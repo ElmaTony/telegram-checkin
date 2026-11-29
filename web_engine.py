@@ -148,6 +148,7 @@ class WebEngine:
         self._active_mids = None
         self._profile_lock = None
         self._login_verified = False
+        self._require_composer = True
         self._self_peer = None
         self._last_send_confirmed_by_reply = False
         self._last_button_mid = None
@@ -371,7 +372,8 @@ class WebEngine:
             await asyncio.sleep(min(.15, max(0, deadline - time.monotonic())))
         return False
 
-    async def assert_destination(self):
+    async def assert_destination(self, require_composer=None):
+        need_comp = self._require_composer if require_composer is None else bool(require_composer)
         info = await self.opened_chat_info()
         actual = info.get('pid')
         self._last_actual_peer = actual
@@ -381,7 +383,8 @@ class WebEngine:
             actual_topic = info.get('title', '')
             if actual_topic.strip() != self._expected_topic.strip():
                 raise RuntimeError(f"话题核对失败：配置「{self._expected_topic}」，当前「{actual_topic}」；未发送")
-            if not self._expected_topic_id or info.get('topic_id') != self._expected_topic_id or info.get('composer_peer') != str(self._expected_peer):
+            composer_peer = info.get('composer_peer')
+            if not self._expected_topic_id or info.get('topic_id') != self._expected_topic_id or ((need_comp or composer_peer is not None) and composer_peer != str(self._expected_peer)):
                 raise RuntimeError(f"话题 ID 核对失败：配置 {self._expected_topic_id or '未解析'}，当前 {info.get('topic_id') or '无'}；未发送")
         return actual
 
@@ -567,6 +570,46 @@ class WebEngine:
         finally:
             await handle.dispose()
 
+    async def _close_search_panel(self, clear_input=False):
+        """Close the sidebar search overlay so subsequent chat-list lookups see normal rows."""
+        try:
+            check_js = r"""() => {
+                const superEl = document.querySelector('.search-super');
+                const searchOpen = !!(superEl && superEl.checkVisibility());
+                const listVisible = [...document.querySelectorAll('ul.chatlist')].some(
+                    ul => ul.checkVisibility() && !ul.closest('.topics-slider') && !ul.closest('.search-super')
+                );
+                return searchOpen && !listVisible;
+            }"""
+            if not await self.page.evaluate(check_js) and not clear_input:
+                return
+            for _ in range(3):
+                handle = await self.page.evaluate_handle(r"""() => {
+                    return [...document.querySelectorAll('.sidebar-header .sidebar-close-button, .sidebar-header__btn.sidebar-close-button, .btn-icon.sidebar-close-button')]
+                        .find(b => b.checkVisibility() && !b.closest('.topics-slider') && !b.closest('.chat')) || null;
+                }""")
+                try:
+                    btn = handle.as_element()
+                    if btn is None:
+                        break
+                    await btn.click(timeout=1000)
+                except Exception:
+                    pass
+                finally:
+                    await handle.dispose()
+                await asyncio.sleep(0.1)
+                if not await self.page.evaluate(check_js):
+                    return
+            if clear_input:
+                try:
+                    box = await self._first(SEL_SEARCH, timeout=400)
+                    await box.fill('', timeout=800)
+                    await box.press('Escape', timeout=800)
+                except Exception:
+                    pass
+        except Exception:
+            pass
+
     async def _open_by_search(self, name, want_num=None):
         """Search by title, but select only a visible result with the exact peer ID."""
         if want_num is None:
@@ -590,28 +633,33 @@ class WebEngine:
             }
             return null;
         }"""
-        for query in queries:
-            try:
-                box = await self._first(SEL_SEARCH, timeout=1500)
-                await box.click(timeout=1500)
-                await box.fill('', timeout=1500)
-                await box.type(query, delay=30, timeout=2000)
-                await box.press('Enter', timeout=1500)
-                deadline = time.monotonic() + 3.5
-                while time.monotonic() < deadline:
-                    handle = await self.page.evaluate_handle(find_js, ref)
-                    try:
-                        row = handle.as_element()
-                        if row is not None:
-                            await row.click(timeout=1500)
-                            if await self._wait_opened(ref, timeout=2):
-                                return True
-                    finally:
-                        await handle.dispose()
-                    await asyncio.sleep(.15)
-            except Exception as error:
-                log.debug('搜索定位 %s 失败：%s', ref, error)
-        return False
+        matched = False
+        try:
+            for query in queries:
+                try:
+                    box = await self._first(SEL_SEARCH, timeout=1500)
+                    await box.click(timeout=1500)
+                    await box.fill('', timeout=1500)
+                    await box.type(query, delay=30, timeout=2000)
+                    await box.press('Enter', timeout=1500)
+                    deadline = time.monotonic() + 3.5
+                    while time.monotonic() < deadline:
+                        handle = await self.page.evaluate_handle(find_js, ref)
+                        try:
+                            row = handle.as_element()
+                            if row is not None:
+                                await row.click(timeout=1500)
+                                if await self._wait_opened(ref, timeout=2):
+                                    matched = True
+                                    return True
+                        finally:
+                            await handle.dispose()
+                        await asyncio.sleep(.15)
+                except Exception as error:
+                    log.debug('搜索定位 %s 失败：%s', ref, error)
+            return False
+        finally:
+            await self._close_search_panel(clear_input=not matched)
 
     def _remember_topic(self, peer, topic, thread):
         previous = self._topic_ids.setdefault(peer, {}).get(topic)
@@ -629,11 +677,12 @@ class WebEngine:
         deadline, started = time.monotonic() + timeout, time.monotonic()
         configured = self._configured_topic_id
         cached = configured or self._topic_ids.get(peer, {}).get(topic)
-        options = {'peer':peer,'title':topic,'id':cached}
+        options = {'peer':peer,'title':topic,'id':cached,'require_composer':bool(self._require_composer)}
         state_js = """options => {
             const state = (""" + self._CHAT_VIEW_JS + """)(options);
             const info = state.info;
-            const opened = info.pid===options.peer && info.composer_peer===options.peer && info.title===options.title &&
+            const compOk = options.require_composer ? info.composer_peer===options.peer : (!info.composer_peer || info.composer_peer===options.peer);
+            const opened = info.pid===options.peer && compOk && info.title===options.title &&
                 info.topic_id && (!options.id || info.topic_id===options.id);
             const pane = [...document.querySelectorAll('.topics-slider .topics-container')].find(p => p.checkVisibility() &&
                 p.querySelector('.sidebar-header__title .peer-title[data-peer-id], .sidebar-header .peer-title[data-peer-id]')?.getAttribute('data-peer-id') === options.peer);
@@ -641,7 +690,8 @@ class WebEngine:
         }"""
         opened_js = """options => {
             const info = (""" + self._CHAT_VIEW_JS + """)();
-            return info.pid===options.peer && info.composer_peer===options.peer && info.title===options.title &&
+            const compOk = options.require_composer ? info.composer_peer===options.peer : (!info.composer_peer || info.composer_peer===options.peer);
+            return info.pid===options.peer && compOk && info.title===options.title &&
                 info.topic_id===options.id ? info : false;
         }"""
         scroll_topic_js = r"""({peer, title, configured, reset=false}) => {
@@ -671,7 +721,9 @@ class WebEngine:
             state = await handle.json_value()
             await handle.dispose()
             info = state['info']
-            if (info.get('pid') == peer and info.get('composer_peer') == peer and info.get('title') == topic
+            comp_peer = info.get('composer_peer')
+            comp_ok = (comp_peer == peer) if self._require_composer else (comp_peer is None or comp_peer == peer)
+            if (info.get('pid') == peer and comp_ok and info.get('title') == topic
                     and info.get('topic_id') and (not cached or info['topic_id'] == cached)):
                 self._remember_topic(peer, topic, info['topic_id'])
                 via = 'already_open'
@@ -758,6 +810,7 @@ class WebEngine:
         self._expected_topic = str(topic) if topic else None
         self._expected_topic_id = None
         self._configured_topic_id = str(topic_id) if topic_id else None
+        self._require_composer = bool(require_composer)
         try:
             await asyncio.wait_for(self._navigate(ref, title, topic, folder, require_composer=require_composer), timeout=45)
             await self.assert_destination()
@@ -886,7 +939,7 @@ class WebEngine:
         """Suspend this peer/topic's draft, then restore it without sending it."""
         self.last_draft_warning = None
         self._automation_text = None
-        await self.assert_destination()
+        await self.assert_destination(require_composer=True)
         composer = await self._first(SEL_COMPOSER)
         text, html = await composer.inner_text(), await composer.inner_html()
         has_atoms = await composer.locator('img,custom-emoji-element,[data-type="mention"]').count()
@@ -1037,7 +1090,7 @@ class WebEngine:
 
     async def send_text(self, text):
         await self._assert_media_clear()
-        await self.assert_destination()
+        await self.assert_destination(require_composer=True)
         if not text or not str(text).strip():
             raise ValueError("签到文字不能为空")
         if await self._composer_text():
@@ -1050,7 +1103,7 @@ class WebEngine:
             if index:
                 await self.page.keyboard.press("Shift+Enter")
             await self.page.keyboard.type(line, delay=random_delay(30, 80))
-        await self.assert_destination()
+        await self.assert_destination(require_composer=True)
         if self.before_send:
             await self.before_send()
         capture_since = time.time()
@@ -1159,7 +1212,7 @@ class WebEngine:
         不产生任何预览。必须走：点附件按钮 → 点「图片或视频」→ 捕获文件选择框 →
         在预览层的「添加说明」里填字 → 点预览层的发送按钮。
         """
-        await self.assert_destination()
+        await self.assert_destination(require_composer=True)
         import pathlib
         path = pathlib.Path(str(image_path))
         if not path.is_absolute():
@@ -1204,7 +1257,7 @@ class WebEngine:
             finally:
                 await el.dispose()
 
-        await self.assert_destination()
+        await self.assert_destination(require_composer=True)
         # 4) 点预览层的发送按钮（Enter 在预览层不保证触发）
         btn = await self._media_control(preview,['.simple-message-input-confirm','.btn-send'],'发送按钮')
         try:
@@ -1568,13 +1621,20 @@ class WebEngine:
         const pane=[...root.querySelectorAll('.bubbles')].find(e=>visible(e,true));
         const owner=button?.closest('.chat')||pane?.closest('.chat');
         const pending=owner?owner.classList.contains('is-go-down-visible'):!!button;
-        const bubble=[...root.querySelectorAll('.bubbles .bubble[data-mid]')].find(b=>b.dataset.peerId===peer&&visible(b));
+        const peerBubbles=[...root.querySelectorAll('.bubbles .bubble[data-mid]')].filter(b=>b.dataset.peerId===peer&&visible(b));
+        const bubble=peerBubbles[0];
+        const maxTs=peerBubbles.reduce((m,b)=>Math.max(m,Number(b.dataset.timestamp||0)),0);
+        const stale_slice=peer.startsWith('-')&&peerBubbles.length>0&&maxTs>0&&(Date.now()/1000-maxTs)>900;
+        const has_unread_divider=[...root.querySelectorAll('.bubbles .is-unread, .bubbles .unread-divider')].some(e=>visible(e,true));
         const empty=[...root.querySelectorAll('.bubbles-inner.no-messages')].some(e=>visible(e,true));
         let scrolled=false;
         const viewport=pane?.querySelector('.bubbles-scrollable');
         const initial_loading=!!viewport&&!bubble&&!empty&&viewport.scrollHeight<=viewport.clientHeight+10;
         if(align&&(!bubble||(pending&&!button))&&viewport&&viewport.scrollTop>=0&&viewport.scrollTop+viewport.clientHeight<viewport.scrollHeight-20){
             const before=viewport.scrollTop;viewport.scrollTop=viewport.scrollHeight;scrolled=Math.abs(viewport.scrollTop-before)>1;
+        }
+        if(!pending&&bubble&&viewport&&viewport.scrollTop>=0&&viewport.scrollTop+viewport.clientHeight<viewport.scrollHeight-20){
+            const before=viewport.scrollTop;viewport.scrollTop=viewport.scrollHeight;scrolled||=Math.abs(viewport.scrollTop-before)>1;
         }
         if(!owner&&!pending&&bubble){
             for(let el=bubble.parentElement;el&&el!==document.body;el=el.parentElement){
@@ -1588,7 +1648,7 @@ class WebEngine:
             const badge=row.querySelector('.dialog-subtitle-badge-unread, .unread');
             return !!(badge&&visible(badge)&&/\d/.test(badge.textContent||''));
         });
-        return {ready:!!bubble||empty,has_jump:pending,clickable:!!button,scrolled,initial_loading,has_unread:unread};
+        return {ready:!!bubble||empty,has_jump:pending,clickable:!!button,scrolled,initial_loading,has_unread:unread,stale_slice,has_unread_divider};
     }"""
 
     async def _scroll_chat_bottom(self):
@@ -1602,6 +1662,7 @@ class WebEngine:
             state=await self.page.evaluate(self._LATEST_VIEW_JS,{'peer':str(self._expected_peer),'align':align})
             waiting_initial=state['initial_loading'] and (current-started)<.9
             waiting_unread=bool(state.get('has_unread')) and attempts==0 and not state['has_jump'] and (current-started)<1.8
+            waiting_stale=bool(state.get('stale_slice') or state.get('has_unread_divider')) and attempts==0 and not state['has_jump'] and (current-started)<1.5
             if state['has_jump'] and not state['clickable'] and not waiting_initial:
                 stuck_since=stuck_since or current
             else:
@@ -1615,7 +1676,7 @@ class WebEngine:
                         try:await button.click(timeout=800)
                         except Exception:pass  # The navigation control can disappear during a valid jump.
                 finally:await handle.dispose()
-            if (state['ready'] or str(self._expected_peer).isdigit()) and not waiting_initial and not waiting_unread and not state['has_jump'] and not state['scrolled']:
+            if (state['ready'] or str(self._expected_peer).isdigit()) and not waiting_initial and not waiting_unread and not waiting_stale and not state['has_jump'] and not state['scrolled']:
                 settled=settled or current
                 if current-settled>=.15:
                     await self.assert_destination()
@@ -1648,12 +1709,15 @@ class WebEngine:
                     if(rawBody){
                         const clone=rawBody.cloneNode(true);
                         clone.querySelectorAll('img[alt]').forEach(img=>img.replaceWith(img.alt));
-                        clone.querySelectorAll('.time, .reactions, .reply-markup').forEach(n=>n.remove());
+                        clone.querySelectorAll('.time, .reactions, reactions-element, .reply-markup').forEach(n=>n.remove());
                         text=clone.textContent||'';
                     }else{
-                        text=b.textContent||'';
+                        const clone=b.cloneNode(true);
+                        clone.querySelectorAll('img[alt]').forEach(img=>img.replaceWith(img.alt));
+                        clone.querySelectorAll('.time, .reactions, reactions-element, .reply-markup, .reply, .name, .bubble-name, .avatar, .peer-title').forEach(n=>n.remove());
+                        text=clone.textContent||'';
                     }
-                    const t=text.replace(/[\uE000-\uF8FF]/g, '').trim().replace(/(?:\s*(?:edited|已编辑))?(?:\s*\d{1,2}:\d{2}(?:\s*[AP]M)?){1,2}\s*$/i, '').trim();
+                    const t=text.replace(/[\u200b-\u200f\uFEFF\uE000-\uF8FF]/g, '').trim().replace(/(?:\s*(?:edited|已编辑))?(?:\s*\d{1,2}:\d{2}(?:\s*[AP]M)?){1,2}\s*$/i, '').trim();
                     const btns=[...b.querySelectorAll('.reply-markup-button, .btn-reply-markup, .reply-markup .btn-item')].filter(el=>el.checkVisibility()).map(el=>{
                         const c=(el.querySelector('.reply-markup-button-text')||el).cloneNode(true);
                         c.querySelectorAll('img[alt]').forEach(img=>img.replaceWith(img.alt));
@@ -1666,7 +1730,7 @@ class WebEngine:
                     capture.records.set(mid,record);
                     if(capture.records.size>1000)capture.records.delete(capture.records.keys().next().value);
             };
-            capture.scan = () => document.querySelectorAll('.bubbles .bubble[data-mid]').forEach(capture.read);
+            capture.scan = () => document.querySelectorAll(`.bubbles .bubble[data-mid][data-peer-id="${CSS.escape(String(options.peer))}"]`).forEach(capture.read);
             capture.observer=new MutationObserver(mutations => {
                 // Bots can remove a command before the next poll, or even in the same DOM batch.
                 for (const mutation of mutations) {

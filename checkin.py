@@ -61,6 +61,8 @@ def selftest():
     print("[判定] 群自定义词优先：")
     check("自定义成功词命中", judge_replies(g_kw, {}, ["签到成功，获得简介推广奖励；以账户记录为准"]), "success")
     check("自定义已签到=成功", judge_replies(g_kw, {}, ["签到失败，您今天已经签到过了。"]), "success")
+    check("已打过卡=成功", judge_replies({}, {}, ["打卡失败，你今天已经打过卡了"]), "success")
+    check("请勿重复签到=成功", judge_replies({}, {}, ["签到失败，请勿重复签到"]), "success")
     check("无词兜底全局失败", judge_replies({}, {}, ["签到失败"]), "failed")
     check("无词兜底全局成功", judge_replies({}, {}, ["签到成功"]), "success")
     check("都没命中=未确认", judge_replies({}, {}, ["你好呀"]), "unconfirmed")

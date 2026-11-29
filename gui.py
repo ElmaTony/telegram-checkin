@@ -8,6 +8,7 @@ import io
 import json
 import logging
 import os
+import re
 import secrets
 import shutil
 import subprocess
@@ -464,6 +465,7 @@ def api_config_save():
     if active_renames and isinstance(cfg.get('schedule'), dict) and isinstance(cfg['schedule'].get('accounts'), list):
         cfg['schedule']['accounts'] = [active_renames.get(name, name) for name in cfg['schedule']['accounts']]
     from web_engine import PROFILES_DIR
+    warnings = []
     with _lock, FileLock(BASE_DIR / 'data' / 'locks' / 'round.lock'):
         _refresh_login()
         if BOT['busy']:
@@ -477,6 +479,20 @@ def api_config_save():
                 and not os.environ.get('CHECKIN_GUI_TOKEN', '').strip()
                 and not str(cfg.get('gui_token') or '').strip()):
             raise ValueError('监听非本机地址时不能清空 gui_token')
+        if (isinstance(current.get('schedule'), dict) and current['schedule'].get('enabled') is True
+                and isinstance(cfg.get('schedule'), dict) and cfg['schedule'].get('enabled') is True
+                and isinstance(cfg.get('accounts'), list)):
+            valid_names = {a.get('name') for a in cfg['accounts'] if isinstance(a, dict) and isinstance(a.get('name'), str)}
+            sch_accounts = cfg['schedule'].get('accounts')
+            if isinstance(sch_accounts, list) and all(isinstance(n, str) for n in sch_accounts) and len(set(sch_accounts)) == len(sch_accounts):
+                had_selected = bool(sch_accounts)
+                filtered = [n for n in sch_accounts if n in valid_names]
+                cfg['schedule']['accounts'] = filtered
+                if (had_selected and not filtered) or not any(
+                    a.get('groups') for a in cfg['accounts'] if isinstance(a, dict) and (not filtered or a.get('name') in filtered)
+                ):
+                    cfg['schedule']['enabled'] = False
+                    warnings.append('已自动关闭定时计划（当前计划范围内已无签到会话）')
         error = validate_config(cfg)
         if error:
             raise ValueError(error)
@@ -557,7 +573,7 @@ def api_config_save():
                 shutil.rmtree(staging_dir, ignore_errors=True)
             for lock in locks:
                 lock.release()
-    return jsonify(ok=True, warnings=[], revision=revision(cfg))
+    return jsonify(ok=True, warnings=warnings, revision=revision(cfg))
 
 
 def _queue(mode):
@@ -875,10 +891,21 @@ def api_judge():
     return jsonify(ok=True, confirm=confirm, hits=hits, note='仅测试话术匹配，不验证消息归属，也不发送消息')
 
 
-def _history_rows(collect_accounts=False):
+def _history_rows(collect_accounts=False, date_from=None, date_to=None):
     rows = []
     accounts = set()
+    scoped = date_from is not None or date_to is not None
+    f_from = date_from if date_from is not None else request.args.get('from', '')
+    f_to = date_to if date_to is not None else request.args.get('to', '')
+    f_acc = '' if scoped else request.args.get('account', '')
+    f_status = '' if scoped else request.args.get('status', '')
+    f_q = '' if scoped else request.args.get('q', '').lower()
     for path in sorted(HISTORY_DIR.glob('*.csv'), reverse=True):
+        if not collect_accounts and re.fullmatch(r'\d{4}-\d{2}', path.stem):
+            if re.match(r'^\d{4}-\d{2}', f_from) and path.stem < f_from[:7]:
+                continue
+            if re.match(r'^\d{4}-\d{2}', f_to) and path.stem > f_to[:7]:
+                continue
         with path.open(encoding='utf-8-sig', newline='') as stream:
             reader = csv.reader(stream)
             next(reader, None)
@@ -888,15 +915,15 @@ def _history_rows(collect_accounts=False):
                 if collect_accounts and row[1]:
                     accounts.add(row[1])
                 item = dict(zip(('time', 'account', 'group', 'status', 'detail'), row[:5]))
-                if request.args.get('account') and item['account'] != request.args['account']:
+                if f_acc and item['account'] != f_acc:
                     continue
-                if request.args.get('status') and item['status'] != request.args['status']:
+                if f_status and item['status'] != f_status:
                     continue
-                if request.args.get('q', '').lower() not in ' '.join(row).lower():
+                if f_q and f_q not in ' '.join(row).lower():
                     continue
-                if request.args.get('from') and item['time'][:10] < request.args['from']:
+                if f_from and item['time'][:10] < f_from:
                     continue
-                if request.args.get('to') and item['time'][:10] > request.args['to']:
+                if f_to and item['time'][:10] > f_to:
                     continue
                 rows.append(item)
     ordered = sorted(rows, key=lambda row: row['time'], reverse=True)
@@ -939,12 +966,13 @@ def api_history_download():
 @app.get('/api/stats')
 def api_stats():
     days = _parse_int_arg('days', 30, 1, 365)
-    now_dt = local_now(read_cfg())
+    cfg = read_cfg()
+    now_dt = local_now(cfg)
     today_str = f'{now_dt:%Y-%m-%d}'
     since = f'{now_dt - timedelta(days=days-1):%Y-%m-%d}'
     keys = ('成功', '未确认', '失败')
     total, by_day, by_account = dict.fromkeys(keys, 0), {}, {}
-    for row in _history_rows():
+    for row in _history_rows(date_from=since, date_to=today_str):
         if not since <= row['time'][:10] <= today_str:
             continue
         day, account, status = row['time'][:10], row['account'], row['status']
@@ -953,7 +981,15 @@ def api_stats():
         by_day.setdefault(day, dict.fromkeys(keys, 0))[status] += 1
         by_account.setdefault(account, dict.fromkeys(keys, 0))[status] += 1
         total[status] += 1
-    return jsonify(ok=True, days=days, total=total, per_day=[{'date': key, **value} for key, value in sorted(by_day.items())], per_acc=[{'account': key, **value} for key, value in by_account.items()], basis='执行记录（含手动重签）')
+    cfg_names = [a.get('name') for a in cfg.get('accounts', []) if isinstance(a, dict) and isinstance(a.get('name'), str)]
+    ordered_accounts = [
+        *(name for name in dict.fromkeys(cfg_names) if name in by_account),
+        *sorted(name for name in by_account if name not in set(cfg_names)),
+    ]
+    return jsonify(ok=True, days=days, total=total, per_day=[{'date': key, **value} for key, value in sorted(by_day.items())], per_acc=[{'account': key, **by_account[key]} for key in ordered_accounts], basis='执行记录（含手动重签）')
+
+
+_LOG_HEAD = re.compile(r'^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}')
 
 
 @app.get('/api/logs')
@@ -975,9 +1011,24 @@ def api_logs():
             lines.extend(split_lines)
         else:
             with LOG_PATH.open(encoding='utf-8', errors='replace') as stream:
+                record = []
+
+                def flush_record():
+                    if not record:
+                        return
+                    head = record[0]
+                    if (not level or f'[{level}]' in head) and (not query or query in ''.join(record).lower()):
+                        lines.extend(record[-500:])
+
                 for line in stream:
-                    if (not level or f'[{level}]' in line) and query in line.lower():
-                        lines.append(line)
+                    if _LOG_HEAD.match(line):
+                        flush_record()
+                        record = [line]
+                    elif record:
+                        record.append(line)
+                    else:
+                        record = [line]
+                flush_record()
     return jsonify(ok=True, text=''.join(lines))
 
 

@@ -1366,5 +1366,107 @@ class EngineDOMTests(_SharedChromiumTestCase):
         self.assertEqual(by_mid['900']['mentions'], ['555001'])
         self.assertEqual(by_mid['499']['mentions'], ['555001'])
 
+    async def test_scroll_chat_bottom_waits_for_go_down_on_stale_cached_slice_without_sidebar_badge(self):
+        self.engine._expected_peer = '-101'
+        stale_ts = int(time.time()) - 7200
+        await self.page.set_content(f'''
+          <div class="chat tabs-tab active">
+            <div class="chat-info"><span class="peer-title" data-peer-id="-101">BusyGroup</span></div>
+            <div class="bubbles"><div class="bubbles-scrollable" style="height:200px;overflow:auto"><div class="bubbles-inner">
+              <div class="bubble is-in" data-mid="100" data-peer-id="-101" data-timestamp="{stale_ts}"><div class="message">yesterday cached</div></div>
+            </div></div></div>
+          </div>
+          <script>
+            setTimeout(() => {{
+              const chat = document.querySelector('.chat.active');
+              chat.classList.add('is-go-down-visible');
+              const btn = document.createElement('button');
+              btn.className = 'bubbles-go-down';
+              btn.style.cssText = 'width:40px;height:40px';
+              btn.textContent = '1200';
+              btn.onclick = () => {{
+                chat.classList.remove('is-go-down-visible');
+                btn.remove();
+                chat.querySelector('.bubbles-inner').innerHTML =
+                  '<div class="bubble is-in" data-mid="9001" data-peer-id="-101" data-timestamp="' + Math.floor(Date.now()/1000) + '"><div class="message">latest</div></div>';
+              }};
+              chat.append(btn);
+            }}, 350);
+          </script>
+        ''')
+        boundary = await self.engine.snapshot_incoming()
+        self.assertIn('9001', boundary['seen'])
+        self.assertNotIn('100', boundary['seen'])
+
+    async def test_open_by_search_closes_search_panel_and_restores_chatlist_visibility(self):
+        await self.page.set_content('''
+          <div class="sidebar">
+            <div class="sidebar-header">
+              <button class="sidebar-close-button" style="display:none">Back</button>
+              <input class="input-search-input">
+            </div>
+            <ul class="chatlist"><li class="chatlist-chat" data-peer-id="-202">Other</li></ul>
+            <div class="search-super" style="display:none"></div>
+          </div>
+          <div class="chat-info"><span class="peer-title" data-peer-id="-999">Old</span></div>
+          <div contenteditable="true" class="input-message-input" data-peer-id="-999"></div>
+          <script>
+            const box = document.querySelector('.input-search-input');
+            const list = document.querySelector('ul.chatlist');
+            const sup = document.querySelector('.search-super');
+            const closeBtn = document.querySelector('.sidebar-close-button');
+            closeBtn.onclick = () => {
+              sup.style.display = 'none';
+              closeBtn.style.display = 'none';
+              list.style.display = '';
+              box.value = '';
+            };
+            box.addEventListener('input', () => {
+              list.style.display = 'none';
+              sup.style.display = 'block';
+              closeBtn.style.display = 'inline-block';
+              sup.innerHTML = box.value === 'Target' ? '<div class="row" data-peer-id="-101">Target</div>' : '';
+              const row = sup.querySelector('.row');
+              if (row) row.onclick = () => {
+                document.querySelector('.peer-title').dataset.peerId = '-101';
+                document.querySelector('[contenteditable]').dataset.peerId = '-101';
+              };
+            });
+          </script>
+        ''')
+        self.assertTrue(await self.engine._open_by_search('Target', -101))
+        self.assertTrue(await self.page.locator('ul.chatlist').is_visible())
+        self.assertFalse(await self.page.locator('.search-super').is_visible())
+
+        self.assertFalse(await self.engine._open_by_search('Missing', -303))
+        self.assertTrue(await self.page.locator('ul.chatlist').is_visible())
+        self.assertEqual(await self.page.locator('.input-search-input').input_value(), '')
+
+    async def test_readonly_forum_topic_allows_missing_composer_when_not_sending(self):
+        await self.forum()
+        await self.page.locator('[contenteditable]').evaluate('el => el.remove()')
+        await self.engine.open_chat('-101', 'Forum', '讨论区', require_composer=False)
+        self.assertEqual(await self.engine.assert_destination(), '-101')
+        with self.assertRaisesRegex(RuntimeError, '话题 ID 核对失败'):
+            await self.engine.assert_destination(require_composer=True)
+        with self.assertRaisesRegex(RuntimeError, '话题 ID 核对失败'):
+            await self.engine.send_text('must not send')
+
+    async def test_in_collect_strips_reactions_element_zero_width_and_non_message_chrome(self):
+        await self.page.evaluate('''() => {
+            const pane = document.querySelector('.bubbles');
+            const b1 = document.createElement('div');
+            b1.className = 'bubble is-in'; b1.dataset.mid = '601'; b1.dataset.peerId = '-101';
+            b1.innerHTML = '<div class="message">\u200b签到\uFEFF成功<reactions-element>👍 3</reactions-element><span class="time">09:00</span></div>';
+            const b2 = document.createElement('div');
+            b2.className = 'bubble is-in'; b2.dataset.mid = '602'; b2.dataset.peerId = '-101';
+            b2.innerHTML = '<span class="avatar">AB</span><span class="bubble-name">User</span>打卡完成<span class="time">09:01</span>';
+            pane.append(b1, b2);
+        }''')
+        data = await self.page.evaluate(self.engine._IN_COLLECT_JS, {'peer': '-101', 'reset': True})
+        by_mid = {item['mid']: item['t'] for item in data['items']}
+        self.assertEqual(by_mid['601'], '签到成功')
+        self.assertEqual(by_mid['602'], '打卡完成')
+
 
 if __name__=='__main__': unittest.main()

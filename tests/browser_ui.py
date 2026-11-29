@@ -65,7 +65,7 @@ async def main():
           (29,'开源讨论','成功','已签到，连续签到 7 天。')])]
    return await route.fulfill(json={'ok':True,'rows':rows,'total':4,'counts':{'失败':1,'成功':2,'未确认':1},'page':1,'limit':100})
   if path=='/api/stats':return await route.fulfill(json={'ok':True,'total':{'成功':2,'未确认':1,'失败':1},'per_day':[{'date':'2026-10-30','成功':2,'未确认':1,'失败':1}],'per_acc':[{'account':'主账号','成功':2,'未确认':1,'失败':1}]})
-  if path=='/api/logs':return await route.fulfill(json={'ok':True,'text':'2026-10-30 [INFO] 本地测试日志\n'})
+  if path=='/api/logs':return await route.fulfill(json={'ok':True,'text':'2026-10-30 [INFO] 本地测试日志\n2026-10-30 [ERROR] 测试报错\nTraceback (most recent call last):\n  RuntimeError: demo\n'})
   return await route.fulfill(body='fixture data',content_type='text/plain')
 
  async def click_api(page,button,path):
@@ -142,6 +142,12 @@ async def main():
   await page.get_by_role('combobox',name='筛选账号',exact=True).select_option('')
   await page.get_by_role('button',name='账号与规则',exact=True).click()
   await page.locator('.global-settings summary').click()
+  assert await page.locator('[data-global="success_keywords"]').input_value()==''
+  assert await page.locator('[data-global="fail_keywords"]').input_value()==''
+  status['accounts'][1]['status']='待扫码'
+  await page.wait_for_function("document.querySelectorAll('.account-card')[1]?.innerText.includes('待扫码')",timeout=7000)
+  status['accounts'][1]['status']='上次已登录'
+  await page.wait_for_function("document.querySelectorAll('.account-card')[1]?.innerText.includes('上次已登录')",timeout=7000)
   assert await page.get_by_role('spinbutton',name='账号间隔最小值').input_value()=='2'
   assert await page.get_by_role('spinbutton',name='账号间隔最大值').input_value()=='2'
   await page.get_by_role('spinbutton',name='反馈窗口上限（秒）').fill('23')
@@ -240,6 +246,8 @@ async def main():
   await page.get_by_role('heading',name='执行记录',exact=True).wait_for()
   await page.get_by_role('button',name='运行日志',exact=True).click()
   await page.get_by_text('本地测试日志',exact=False).wait_for()
+  assert await page.locator('.log-output .log-line.is-error').count()==3
+  assert await page.locator('.log-output').evaluate('el=>[...el.childNodes].every(n=>n.nodeType===1)')
   await page.get_by_role('button',name='签到工作台',exact=True).click()
   await page.locator('.metric-failed').click()
   assert await page.locator('.task-table tbody tr').count()==1

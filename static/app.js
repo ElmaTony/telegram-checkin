@@ -144,6 +144,7 @@ async function refreshStatus(){
   banner();
   syncExecutionButtons();
   syncActivityRows();
+  syncAccountsRuntime();
   if(state.page==='automation')syncAutomationRuntime();
   if(state.page==='logs'&&state.logAutoFollow&&(data.busy||['queued','running','cancelling'].includes(previous?.status)))loadLogs().catch(()=>{});
   if(changed&&state.page==='overview'&&!composing)render();
@@ -158,6 +159,29 @@ async function loadConfig(force=false){
  state.draft.accounts.forEach(a=>{a.groups??=[];state.origins.set(a,a.name);});
  state.accountIndex=Math.max(0,Math.min(state.accountIndex,state.draft.accounts.length-1));
  state.checkedGroups.clear();
+}
+
+function syncAccountsRuntime(){
+ if(state.page!=='accounts'||!state.draft)return;
+ const busy=Boolean(state.status?.busy),accounts=state.status?.accounts||[];
+ main.querySelectorAll('.account-card').forEach((card,idx)=>{
+  const a=state.draft.accounts[idx];if(!a)return;
+  const live=accounts.find(x=>x.name===state.origins.get(a));
+  const loggedIn=live?.status==='上次已登录';
+  const sub=card.querySelector('p');
+  if(sub)sub.textContent=`${live?.status||'尚未保存或登录'} · ${a.groups?.length||0} 个会话`;
+  const loginBtn=card.querySelector('[data-action="login"]');
+  if(loginBtn){
+   loginBtn.textContent=loggedIn?'重新扫码':'扫码登录';
+   loginBtn.className=loggedIn?'small ghost':'small';
+   loginBtn.disabled=busy;
+  }
+ });
+ const activeAcc=state.draft.accounts[state.accountIndex];
+ const liveActive=activeAcc?accounts.find(x=>x.name===state.origins.get(activeAcc)):null;
+ const clearBtn=main.querySelector('[data-action="clear-session"]');
+ if(clearBtn)clearBtn.disabled=busy||state.dirty||liveActive?.status!=='上次已登录';
+ main.querySelectorAll('[data-action="save-config"],[data-action="delete-account"],[data-action="batch-add-groups"]').forEach(el=>el.disabled=busy);
 }
 
 function syncAutomationRuntime(){
@@ -212,6 +236,7 @@ async function saveConfig(){
   else {state.automation=null;state.automationDraft=null;}
  }
  await loadConfig(true);await refreshStatus();render();notify('配置已保存');
+ for(const warning of saved.warnings||[])notify(warning,true);
 }
 
 function readHistoryForm(){
@@ -612,6 +637,7 @@ async function onAction(el){
  if(action==='history-prev'||action==='history-next'){const prev=state.historyPage;state.historyPage=Math.max(1,prev+(action==='history-prev'?-1:1));try{await loadHistory();}catch(error){state.historyPage=prev;throw error;}}
  if(action==='history-reset'){state.historyFilter={q:'',account:'',status:'',from:'',to:''};state.historyPage=1;await loadHistory();}
  if(action==='history-range'){
+  readHistoryForm();
   const days=Number(el.dataset.days||1);
   const end=state.status?.today||new Date().toISOString().slice(0,10);
   state.historyFilter={...state.historyFilter,from:shiftDay(end,-(days-1)),to:end};
@@ -757,7 +783,7 @@ document.addEventListener('input',event=>{
  if(el.dataset.control==='chooser-search'){state.chooser.query=el.value;if(!composing){const pos=el.selectionStart;drawChooser();const next=document.querySelector('#chooser-search');next?.focus();if(typeof pos==='number')next?.setSelectionRange(pos,pos);}}
  if(el.dataset.accountName!==undefined){state.draft.accounts[Number(el.dataset.accountName)].name=el.value;markDirty();}
  if(el.dataset.delay){const [type,side]=el.dataset.delay.split(':'),key=type+'_delay_seconds';const values=range(state.draft[key],type==='account'?[0,0]:[1,3]);values[Number(side)]=Number(el.value);state.draft[key]=values;markDirty();}
- if(el.dataset.global){const key=el.dataset.global;state.draft[key]=el.type==='checkbox'?el.checked:key.endsWith('_keywords')?words(el.value):el.type==='number'?Number(el.value):el.value;markDirty();}
+ if(el.dataset.global){const key=el.dataset.global;if(key.endsWith('_keywords')){const list=words(el.value);if(list.length)state.draft[key]=list;else delete state.draft[key];}else state.draft[key]=el.type==='checkbox'?el.checked:el.type==='number'?Number(el.value):el.value;markDirty();}
  if(el.dataset.editor){
   const key=el.dataset.editor;state.editor.group[key]=el.type==='checkbox'?el.checked:key.endsWith('_keywords')?words(el.value):el.value;
   if(key==='share_group'){const box=modal.querySelector('[data-editor="primary"]');if(box){const has=!!el.value.trim();box.disabled=!has;if(!has){box.checked=false;delete state.editor.group.primary;}}}
@@ -788,7 +814,16 @@ document.addEventListener('change',event=>{
   const file=el.files[0];el.value='';
   file.text().then(async text=>{
    const {cfg}=await api('/api/config/parse',{text});
-   if(!cfg.schedule&&state.cfg?.schedule)cfg.schedule=copy(state.cfg.schedule);
+   if(!cfg.schedule&&state.cfg?.schedule){
+    const sch=copy(state.cfg.schedule);
+    const validNames=new Set((cfg.accounts||[]).map(a=>a.name));
+    if(Array.isArray(sch.accounts)&&sch.accounts.length){
+     sch.accounts=sch.accounts.filter(n=>validNames.has(n));
+     if(!sch.accounts.length)sch.enabled=false;
+    }
+    if(sch.enabled&&!cfg.accounts.some(a=>(a.groups||[]).length&&(!sch.accounts?.length||sch.accounts.includes(a.name))))sch.enabled=false;
+    cfg.schedule=sch;
+   }
    if(!cfg.notifications&&state.cfg?.notifications)cfg.notifications=copy(state.cfg.notifications);
    state.draft=cfg;state.origins=new WeakMap();
    cfg.accounts.forEach(a=>{a.groups??=[];if(state.cfg.accounts.some(old=>old.name===a.name))state.origins.set(a,a.name);});
@@ -802,7 +837,7 @@ document.addEventListener('submit',event=>{
  const form=event.target;event.preventDefault();
  (async()=>{
   if(form.id==='token-form'){sessionStorage.setItem('gui_token',document.querySelector('#token-input').value.trim());document.querySelector('#token-dialog').close();await Promise.allSettled([loadConfig(true),refreshStatus()]);if(state.page==='automation')await loadAutomation(true);if(state.page==='history')await loadHistory();if(state.page==='stats')await loadStats();if(state.page==='logs')await loadLogs();render();}
-  if(form.id==='account-form'){const name=new FormData(form).get('name').trim();if(state.draft.accounts.some(a=>a.name.toLowerCase()===name.toLowerCase()))throw new Error('已有同名账号');state.draft.accounts.push({name,groups:[]});state.accountIndex=state.draft.accounts.length-1;state.groupQuery='';markDirty();closeModal();render();}
+  if(form.id==='account-form'){const name=new FormData(form).get('name').trim();if(!name)throw new Error('请输入有效的账号名称');if(state.draft.accounts.some(a=>a.name.toLowerCase()===name.toLowerCase()))throw new Error('已有同名账号');state.draft.accounts.push({name,groups:[]});state.accountIndex=state.draft.accounts.length-1;state.groupQuery='';markDirty();closeModal();render();}
   if(form.id==='group-form')await saveEditor();
   if(form.id==='history-filters'){readHistoryForm();state.historyPage=1;await loadHistory();}
   if(form.id==='log-filters'){const data=new FormData(form);state.logLevel=data.get('level');state.logQuery=data.get('q');await loadLogs();}

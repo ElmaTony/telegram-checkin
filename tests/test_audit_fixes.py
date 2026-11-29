@@ -528,6 +528,118 @@ class AuditFixGuiTests(unittest.TestCase):
         self.assertLessEqual(len(slimmed[-1]['t']), 300)
         self.assertTrue(slimmed[-1]['t'].endswith('…'))
 
+        # Multiline tracebacks stay intact when filtering /api/logs by ERROR
+        multiline_log = self.root / 'multiline.log'
+        multiline_log.write_text(
+            '2026-11-29 00:10:00 [INFO] startup ok\n'
+            '2026-11-29 00:11:00 [ERROR] task crashed\n'
+            'Traceback (most recent call last):\n'
+            '  File "app.py", line 1, in <module>\n'
+            'RuntimeError: boom-marker\n'
+            '2026-11-29 00:12:00 [INFO] trailing info\n',
+            encoding='utf-8',
+        )
+        with patch.object(gui, 'LOG_PATH', multiline_log):
+            err_log = self.client.get('/api/logs?level=ERROR').json['text']
+        self.assertIn('task crashed', err_log)
+        self.assertIn('Traceback (most recent call last):', err_log)
+        self.assertIn('RuntimeError: boom-marker', err_log)
+        self.assertNotIn('trailing info', err_log)
+
+        # /api/stats skips out-of-range month CSVs and orders per_acc consistently by config order
+        stats_cfg = {
+            'accounts': [
+                {'name': 'Second', 'groups': [{'chat': '-101', 'message': '签到'}]},
+                {'name': 'First', 'groups': [{'chat': '-102', 'message': '签到'}]},
+            ]
+        }
+        config.save_config(stats_cfg)
+        import core.timeutil as timeutil
+        hist_dir = self.root / 'history'
+        hist_dir.mkdir(exist_ok=True)
+        now_dt = timeutil.now(stats_cfg)
+        cur_ym = f'{now_dt:%Y-%m}'
+        today_s = f'{now_dt:%Y-%m-%d}'
+        (hist_dir / f'{cur_ym}.csv').write_text(
+            '\ufeff时间,账号,群聊,状态,详情\n'
+            f'{today_s} 08:00:00,First,G1,成功,ok\n'
+            f'{today_s} 08:01:00,Second,G2,成功,ok\n'
+            f'{today_s} 08:02:00,First,G1,成功,ok\n',
+            encoding='utf-8',
+        )
+        old_csv = hist_dir / '2000-01.csv'
+        old_csv.write_text('\ufeff时间,账号,群聊,状态,详情\n2000-01-01 00:00:00,Old,G0,成功,ok\n', encoding='utf-8')
+        real_open = Path.open
+        opened_names = []
+
+        def tracked_open(self_path, *a, **kw):
+            opened_names.append(self_path.name)
+            return real_open(self_path, *a, **kw)
+
+        with patch.object(gui, 'HISTORY_DIR', hist_dir), patch.object(Path, 'open', tracked_open):
+            stats_resp = self.client.get('/api/stats?days=7').json
+        self.assertNotIn('2000-01.csv', opened_names)
+        self.assertEqual([item['account'] for item in stats_resp['per_acc']], ['Second', 'First'])
+
+        # Clearing all groups in an enabled schedule via POST /api/config auto-disables schedule with warning
+        sch_cfg = {
+            'accounts': [{'name': 'Second', 'groups': [{'chat': '-101', 'message': '签到'}]}],
+            'schedule': {'enabled': True, 'time': '09:00', 'timezone': 'Asia/Hong_Kong', 'headless': True, 'catch_up': True, 'accounts': ['Second']},
+        }
+        config.save_config(sch_cfg)
+        cleared_cfg = copy.deepcopy(sch_cfg)
+        cleared_cfg['accounts'][0]['groups'] = []
+        save_resp = self.client.post('/api/config', json={'cfg': cleared_cfg})
+        self.assertEqual(save_resp.status_code, 200, save_resp.get_data(as_text=True))
+        self.assertTrue(save_resp.json['warnings'])
+        self.assertFalse(config.load_config()['schedule']['enabled'])
+
+        # _recheck uses require_composer=False and includes button_mid for command_button
+        class RecheckButtonEngine(ButtonFakeEngine):
+            def __init__(self):
+                super().__init__()
+                self.open_require = None
+            async def open_chat(self, *args, require_composer=True, **kwargs):
+                self.open_require = require_composer
+            async def _scroll_chat_bottom(self): pass
+            async def collect_feedback_history(self, boundary): return {'items': [], 'aliases': []}
+            async def watch_new_incoming(self, known, seconds, *args, **kwargs):
+                self.watch_kwargs.append({
+                    'sent_mids': list(kwargs.get('sent_mids') or []),
+                    'watch_button_mid': kwargs.get('watch_button_mid'),
+                })
+                self.last_allowed_mids = sorted(kwargs.get('sent_mids') or [])
+                self.last_replied = ['签到成功 +5']
+                self.last_evidence = [{'source': 'button_popup', 'mid': '40', 't': '签到成功 +5'}]
+                return ['签到成功 +5']
+        eng5 = RecheckButtonEngine()
+        cmd_btn_prev = {'actions': [{'ok': True, 'clicked': True, 'buttons_complete': True, 'button_mid': '40', 'with_image': False, 'error': None, 'confirm': 'unconfirmed', 'sent': True, 'sent_mids': ['10'], 'boundary': {'peer': '-101', 'cutoff': 1.0}}]}
+        res5 = asyncio.run(runner._recheck(eng5, {'chat': '-101', 'method': 'command_button', 'message': '/sign', 'click_button': '确认'}, cmd_btn_prev, {'reply_wait_seconds': 6}))
+        self.assertFalse(eng5.open_require)
+        self.assertEqual(eng5.watch_kwargs[0]['watch_button_mid'], '40')
+        self.assertEqual(eng5.watch_kwargs[0]['sent_mids'], ['10', '40'])
+        self.assertEqual(res5['actions'][0]['sent_mids'], ['10'])
+        self.assertEqual(res5['confirm'], 'success')
+
+        # run_probe_round serializes browser launch + login checks across accounts
+        probe_events = []
+        class SerialProbeEngine:
+            def __init__(self, acc, cfg): self.name = acc['name']
+            async def launch(self):
+                probe_events.append(('launch_enter', self.name))
+                await asyncio.sleep(0.03)
+            async def is_logged_in(self):
+                probe_events.append(('login_done', self.name))
+                return True
+            async def probe_chat(self, chat, *args):
+                return {'chat': chat, 'name': chat, 'ok': True, 'elapsed': 0}
+            async def close(self): pass
+        probe_cfg = {'accounts': [{'name': 'P1', 'groups': [{'chat': '-101'}]}, {'name': 'P2', 'groups': [{'chat': '-102'}]}]}
+        with patch.object(runner, 'BASE_DIR', self.root), patch.object(web_engine, 'WebEngine', SerialProbeEngine):
+            asyncio.run(runner.run_probe_round(probe_cfg))
+        self.assertEqual(probe_events[:2], [('launch_enter', 'P1'), ('login_done', 'P1')])
+        self.assertEqual(probe_events[2:], [('launch_enter', 'P2'), ('login_done', 'P2')])
+
 
 if __name__ == '__main__':
     unittest.main()
