@@ -28,6 +28,7 @@
 
 import argparse
 import asyncio
+import json
 import logging
 import sys
 import uuid
@@ -35,8 +36,8 @@ import uuid
 from core.config import load_config, validate_config
 from core.log import setup_logging
 from core.logic import (click_steps, group_actions, infer_method,
-                        judge_replies, merge_action_results)
-from core.runner import run_web_round, clean_title
+                        judge_replies, merge_action_results, recheck_eligible)
+from core.runner import clean_title, run_probe_round, run_web_round
 from core.state import load_state
 from core.timeutil import now as local_now
 from core import scheduler, notifications
@@ -62,6 +63,8 @@ def selftest():
     check("自定义成功词命中", judge_replies(g_kw, {}, ["签到成功，获得简介推广奖励；以账户记录为准"]), "success")
     check("自定义已签到=成功", judge_replies(g_kw, {}, ["签到失败，您今天已经签到过了。"]), "success")
     check("已打过卡=成功", judge_replies({}, {}, ["打卡失败，你今天已经打过卡了"]), "success")
+    check("已经签过=成功", judge_replies({}, {}, ["签到失败，您今天已经签过了"]), "success")
+    check("无需重复打卡=成功", judge_replies({}, {}, ["打卡失败：今日无需重复打卡"]), "success")
     check("请勿重复签到=成功", judge_replies({}, {}, ["签到失败，请勿重复签到"]), "success")
     check("无词兜底全局失败", judge_replies({}, {}, ["签到失败"]), "failed")
     check("无词兜底全局成功", judge_replies({}, {}, ["签到成功"]), "success")
@@ -215,7 +218,7 @@ def parse_only(argv):
     return None
 
 
-async def main(only=None):
+def _prepare_account_scope(only=None):
     setup_logging()
     cfg = load_config()
     if only is None:
@@ -224,6 +227,11 @@ async def main(only=None):
         sys.exit("尚未配置账号，请先打开控制台添加账号与会话")
     if only and only not in {a["name"] for a in cfg["accounts"]}:
         sys.exit(f"找不到账号：{only}")
+    return cfg, only
+
+
+async def main(only=None):
+    cfg, only = _prepare_account_scope(only)
     state = load_state()
     round_date = f"{local_now(cfg):%Y-%m-%d}"
 
@@ -249,6 +257,56 @@ async def main(only=None):
     else:
         log.info("本轮全部完成")
     return 1 if retry_map else 0
+
+
+async def recheck_main(only=None):
+    cfg, only = _prepare_account_scope(only)
+    state = load_state()
+    today = f"{local_now(cfg):%Y-%m-%d}"
+    last = state.get("_last", {})
+    chats_by_account = {}
+    for account in cfg["accounts"]:
+        if only and account["name"] != only:
+            continue
+        eligible = []
+        for group in account.get("groups", []):
+            chat = str(group["chat"])
+            prev = last.get(account["name"], {}).get(chat, {})
+            if isinstance(prev, dict) and prev.get("date") == today and prev.get("confirm") == "unconfirmed" and recheck_eligible(prev, today):
+                eligible.append(chat)
+        if eligible:
+            chats_by_account[account["name"]] = eligible
+    if not chats_by_account:
+        log.info("今日没有待补查的未确认会话")
+        return 0
+    log.info("开始只读补查%s（不重发消息）", f"（账号：{only}）" if only else "")
+    try:
+        retry_map = await run_web_round(cfg, state, only=only, chats_by_account=chats_by_account, recheck=True)
+    except RuntimeError as error:
+        if "正在被其他进程使用" in str(error):
+            log.warning("%s", error)
+            return 1
+        raise
+    if retry_map:
+        log.warning("补查后仍有未确认会话：%s", retry_map)
+    else:
+        log.info("待补查会话已全部确认")
+    return 1 if retry_map else 0
+
+
+async def probe_main(only=None):
+    cfg, only = _prepare_account_scope(only)
+    log.info("开始只读体检%s（不发送消息）", f"（账号：{only}）" if only else "")
+    try:
+        report = await run_probe_round(cfg, only=only)
+    except RuntimeError as error:
+        if "正在被其他进程使用" in str(error):
+            log.warning("%s", error)
+            return 1
+        raise
+    print(json.dumps(report, ensure_ascii=False, indent=2))
+    summary = report.get("summary") or {}
+    return 0 if (not summary.get("bad") and not summary.get("account_errors")) else 1
 
 
 async def scheduled_main():
@@ -310,11 +368,13 @@ def _parse_cli(argv):
     mode.add_argument('--gui', action='store_true', help='打开网页控制台')
     mode.add_argument('--selftest', action='store_true', help='跑逻辑自检（不连接 Telegram）')
     mode.add_argument('--schedule', action='store_true', help='每日定时服务（无需打开 GUI）')
+    mode.add_argument('--recheck', action='store_true', help='只读补查今日未确认项（不重发）')
+    mode.add_argument('--probe', action='store_true', help='只读体检账号登录与目标会话（不发送）')
     mode.add_argument('--notify-test', action='store_true', help='测试 Server酱微信推送')
-    parser.add_argument('--account', help='只跑指定账号（仅用于单次签到）')
+    parser.add_argument('--account', help='只跑指定账号（用于单次签到、--recheck 或 --probe）')
     args = parser.parse_args(argv)
     if args.account and (args.gui or args.selftest or args.schedule or args.notify_test):
-        parser.error('--account 仅可用于单次执行签到')
+        parser.error('--account 仅可用于单次执行签到、--recheck 或 --probe')
     return args
 
 
@@ -330,7 +390,13 @@ if __name__ == "__main__":
         result = notifications.send_preview(load_config(), load_state())
         sys.exit(0 if result['ok'] else 1)
     else:
+        coro = (
+            scheduled_main() if args.schedule
+            else recheck_main(args.account) if args.recheck
+            else probe_main(args.account) if args.probe
+            else main(args.account)
+        )
         try:
-            sys.exit(asyncio.run(scheduled_main() if args.schedule else main(args.account)))
+            sys.exit(asyncio.run(coro))
         except KeyboardInterrupt:
             print("\n已中断")

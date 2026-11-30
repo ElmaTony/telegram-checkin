@@ -11,7 +11,7 @@
   <p>No API ID or API Hash required — includes a local web console, daily scheduler, read-only evidence recheck, lossless draft recovery, and WeChat (ServerChan) summaries.</p>
 
   <p>
-    <a href="#installation"><strong>Download v1.3.9</strong></a> ·
+    <a href="#installation"><strong>Download v1.3.10</strong></a> ·
     <a href="#key-features">Key Features</a> ·
     <a href="#screenshots">Screenshots</a> ·
     <a href="#quick-start">Quick Start</a> ·
@@ -129,6 +129,8 @@ On Linux, use `playwright install --with-deps chromium` to install system browse
 | --- | --- |
 | *(none)* / `--gui` | Start the local Web UI and built-in scheduler (`http://127.0.0.1:8577`) |
 | `--run` | Run check-ins immediately (combine with `--account <name>` for a single account) |
+| `--recheck` | Run a read-only feedback recheck for today's unconfirmed chats (supports `--account <name>`) |
+| `--probe` | Verify account login and target chat readiness read-only (supports `--account <name>`) |
 | `--schedule` | Run the daily scheduler in headless CLI mode without starting the Web UI |
 | `--login <account>` | Open a visible browser window to scan and sign in to Telegram Web |
 | `--doctor --browser` | Verify bundled assets, writable data directory, timezone database, and Chromium launch |

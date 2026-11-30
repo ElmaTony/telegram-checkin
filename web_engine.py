@@ -271,6 +271,11 @@ class WebEngine:
                         )
                     except Exception:
                         pass
+                if self.profile.exists():
+                    try:
+                        self.marker().write_text("ok", encoding="utf-8")
+                    except OSError:
+                        pass
                 return True
             await asyncio.sleep(.25)
         self.marker().unlink(missing_ok=True)
@@ -835,26 +840,31 @@ class WebEngine:
         if ref.startswith("@") and not self._expected_peer:
             # Resolve a username from an actual matching search result, never its hash.
             await self._close_topic_panel()
-            box = await self._first(SEL_SEARCH, timeout=1500)
-            await box.fill("")
-            await box.type(ref, delay=30)
-            await asyncio.sleep(1.5)
-            candidates = self.page.locator('.search-super .row, .chatlist-chat')
-            for index in range(await candidates.count()):
-                candidate = candidates.nth(index)
-                if not await candidate.is_visible():
-                    continue
-                username = await candidate.get_attribute('data-username') or ''
-                text = await candidate.inner_text()
-                if username.lstrip('@').lower() == ref[1:].lower() or ref.lower() in text.lower().split():
-                    pid = await candidate.get_attribute('data-peer-id')
-                    if pid and pid.lstrip('-').isdigit():
-                        self._resolved_peers[ref.lower()] = pid
-                        self._expected_peer = pid
-                        await candidate.click()
-                        if await ready():
-                            return
-            raise RuntimeError("无法可靠解析 @用户名，请从会话列表选用数字 ID；未发送")
+            matched = False
+            try:
+                box = await self._first(SEL_SEARCH, timeout=1500)
+                await box.fill("")
+                await box.type(ref, delay=30)
+                await asyncio.sleep(1.5)
+                candidates = self.page.locator('.search-super .row, .chatlist-chat')
+                for index in range(await candidates.count()):
+                    candidate = candidates.nth(index)
+                    if not await candidate.is_visible():
+                        continue
+                    username = await candidate.get_attribute('data-username') or ''
+                    text = await candidate.inner_text()
+                    if username.lstrip('@').lower() == ref[1:].lower() or ref.lower() in text.lower().split():
+                        pid = await candidate.get_attribute('data-peer-id')
+                        if pid and pid.lstrip('-').isdigit():
+                            self._resolved_peers[ref.lower()] = pid
+                            self._expected_peer = pid
+                            await candidate.click()
+                            if await ready():
+                                matched = True
+                                return
+                raise RuntimeError("无法可靠解析 @用户名，请从会话列表选用数字 ID；未发送")
+            finally:
+                await self._close_search_panel(clear_input=not matched)
         target_ref = str(self._expected_peer or ref)
         if topic:
             info = await self.opened_chat_info()
@@ -1703,6 +1713,7 @@ class WebEngine:
                         }
                     }
                     capture.ids.set(b,mid);
+                    const hadTimeNode=!!b.querySelector('.time');
                     const message=b.querySelector('.message');
                     const rawBody=message?.querySelector('[data-message-text-source]')||message;
                     let text='';
@@ -1717,7 +1728,8 @@ class WebEngine:
                         clone.querySelectorAll('.time, .reactions, reactions-element, .reply-markup, .reply, .name, .bubble-name, .avatar, .peer-title').forEach(n=>n.remove());
                         text=clone.textContent||'';
                     }
-                    const t=text.replace(/[\u200b-\u200f\uFEFF\uE000-\uF8FF]/g, '').trim().replace(/(?:\s*(?:edited|已编辑))?(?:\s*\d{1,2}:\d{2}(?:\s*[AP]M)?){1,2}\s*$/i, '').trim();
+                    let t=text.replace(/[\u200b-\u200f\uFEFF\uE000-\uF8FF]/g, '').trim();
+                    if(!hadTimeNode) t=t.replace(/(?:\s*(?:edited|已编辑))?(?:\s*\d{1,2}:\d{2}(?:\s*[AP]M)?){1,2}\s*$/i, '').trim();
                     const btns=[...b.querySelectorAll('.reply-markup-button, .btn-reply-markup, .reply-markup .btn-item')].filter(el=>el.checkVisibility()).map(el=>{
                         const c=(el.querySelector('.reply-markup-button-text')||el).cloneNode(true);
                         c.querySelectorAll('img[alt]').forEach(img=>img.replaceWith(img.alt));
@@ -2168,8 +2180,14 @@ def random_delay(lo, hi):
 def load_cfg():
     import yaml
     path = BASE_DIR / "config.yaml"
-    with open(path, encoding="utf-8") as f:
-        return yaml.safe_load(f) or {}
+    try:
+        with open(path, encoding="utf-8") as f:
+            cfg = yaml.safe_load(f) or {}
+        if not isinstance(cfg, dict):
+            raise ValueError("配置必须是对象")
+        return cfg
+    except (OSError, ValueError, yaml.YAMLError) as error:
+        sys.exit(f"无法读取 config.yaml：{error}")
 
 
 def find_account(cfg, name):

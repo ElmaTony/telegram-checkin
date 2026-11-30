@@ -4,6 +4,7 @@ import copy
 import http.client
 import json
 import os
+import sys
 import tempfile
 import time
 import unittest
@@ -639,6 +640,223 @@ class AuditFixGuiTests(unittest.TestCase):
             asyncio.run(runner.run_probe_round(probe_cfg))
         self.assertEqual(probe_events[:2], [('launch_enter', 'P1'), ('login_done', 'P1')])
         self.assertEqual(probe_events[2:], [('launch_enter', 'P2'), ('login_done', 'P2')])
+
+    def test_button_only_recheck_and_hint_priority(self):
+        self.assertEqual(logic.judge_replies({}, {}, ['签到失败，您今天已经签过了'], ['签到失败，您今天已经签过了']), 'success')
+        self.assertEqual(logic.judge_replies({}, {}, ['打卡失败：今日无需重复打卡'], ['打卡失败：今日无需重复打卡']), 'success')
+
+        unclicked = {'date': '2026-11-29', 'confirm': 'unconfirmed', 'actions': [{'button_only': True, 'clicked': False, 'boundary': {'peer': '701', 'cutoff': 1.0}}]}
+        self.assertFalse(logic.recheck_eligible(unclicked, '2026-11-29'))
+
+        btn_res = {
+            'date': '2026-11-29',
+            'confirm': 'unconfirmed',
+            'actions': [{
+                'button_only': True, 'ok': True, 'clicked': True, 'sent': True,
+                'confirm': 'unconfirmed', 'button_mid': '40',
+                'boundary': {'peer': '-101', 'cutoff': 1.0},
+                'trusted_replies': ['签到成功 +10'],
+                'replies': ['签到成功 +10'],
+                'evidence': [],
+            }],
+        }
+        self.assertTrue(logic.recheck_eligible(btn_res, '2026-11-29'))
+        hint = logic.feedback_hint({'success_keywords': ['专属词']}, {}, btn_res)
+        self.assertEqual(hint['code'], 'rule_mismatch')
+        self.assertEqual(logic.feedback_hint({}, {}, btn_res)['code'], 'button_feedback')
+        self.assertIn('按钮点击状态待核对', notifications._reason({'confirm': 'unconfirmed', 'actions': [{'button_only': True, 'clicked': False}]}, {}))
+        self.assertIn('已点击按钮', notifications._reason({'confirm': 'unconfirmed', 'sent': True, 'actions': [{'button_only': True, 'clicked': True}]}, {}))
+
+        # runner._recheck inspects button_only edits using persisted initial snapshot without re-clicking
+        watch_calls = []
+
+        class BtnOnlyRecheckEngine:
+            def __init__(self):
+                self.last_sent_mids = set()
+                self.last_replied = []
+                self.last_evidence = []
+                self.last_allowed_mids = []
+                self.click_calls = 0
+
+            async def open_chat(self, *args, require_composer=True, **kwargs): pass
+            async def _scroll_chat_bottom(self): pass
+            async def collect_feedback_history(self, boundary): return {'items': [], 'aliases': []}
+            async def click_existing_button(self, *args):
+                self.click_calls += 1
+                return '40'
+
+            async def watch_new_incoming(self, known, seconds, *args, **kwargs):
+                watch_calls.append(dict(kwargs))
+                self.last_replied = ['🎉 今日已签到']
+                self.last_evidence = [{'source': 'button_popup', 'mid': '40', 't': '🎉 今日已签到'}]
+                self.last_allowed_mids = list(kwargs.get('sent_mids') or [])
+                return ['🎉 今日已签到']
+
+        eng = BtnOnlyRecheckEngine()
+        prev_btn = {
+            'actions': [{
+                'button_only': True, 'ok': True, 'clicked': True, 'sent': True, 'confirm': 'unconfirmed',
+                'button_mid': '40', 'button_initial_text': '请点击签到', 'button_initial_buttons': ['✅ 签到'],
+                'boundary': {'peer': '-101', 'cutoff': 1.0}, 'replies': [], 'trusted_replies': [], 'evidence': [],
+            }]
+        }
+        updated = asyncio.run(runner._recheck(eng, {'chat': '-101', 'method': 'button_only', 'click_button': '✅ 签到'}, prev_btn, {'reply_wait_seconds': 6}))
+        self.assertEqual(eng.click_calls, 0)
+        self.assertEqual(watch_calls[0]['watch_button_mid'], '40')
+        self.assertEqual(watch_calls[0]['button_initial_text'], '请点击签到')
+        self.assertEqual(watch_calls[0]['button_initial_buttons'], ['✅ 签到'])
+        self.assertEqual(updated['confirm'], 'success')
+
+    def test_probe_multi_action_image_scope_and_zero_group_accounts(self):
+        img_file = self.root / 'check.jpg'
+        img_file.write_bytes(b'jpg')
+        probed_methods = []
+        launched_accounts = []
+
+        class MultiProbeEngine:
+            def __init__(self, acc, cfg):
+                self.name = acc['name']
+                launched_accounts.append(self.name)
+
+            async def launch(self): pass
+            async def is_logged_in(self): return True
+            async def close(self): pass
+
+            async def probe_chat(self, chat, title=None, topic=None, folder=None, method=None, topic_id=None):
+                probed_methods.append((self.name, chat, method))
+                return {'chat': chat, 'name': title or chat, 'ok': True, 'elapsed': 0.01}
+
+        multi_cfg = {
+            'accounts': [
+                {'name': 'A1', 'groups': [
+                    {'chat': '-101', 'actions': [{'method': 'text', 'message': 'hi'}, {'method': 'image_text', 'message': 'img', 'image': str(img_file)}]},
+                    {'chat': '-102', 'actions': [{'method': 'text', 'message': 'hi'}, {'method': 'image_only', 'image': 'missing.png'}]},
+                ]},
+                {'name': 'A2', 'groups': [{'chat': '-201', 'message': '签到'}]},
+                {'name': 'EmptyAcc', 'groups': []},
+            ]
+        }
+        with patch.object(runner, 'BASE_DIR', self.root), patch.object(web_engine, 'WebEngine', MultiProbeEngine):
+            res_single = asyncio.run(runner.run_probe_round(multi_cfg, only='A1', chats=['-101']))
+        self.assertEqual(launched_accounts, ['A1'])
+        self.assertEqual(probed_methods, [('A1', '-101', 'image_text')])
+        self.assertTrue(res_single['accounts'][0]['chats'][0]['ok'])
+
+        probed_methods.clear()
+        launched_accounts.clear()
+        with patch.object(runner, 'BASE_DIR', self.root), patch.object(web_engine, 'WebEngine', MultiProbeEngine):
+            res_missing = asyncio.run(runner.run_probe_round(multi_cfg, only='A1', chats=['-102']))
+        self.assertFalse(res_missing['accounts'][0]['chats'][0]['ok'])
+        self.assertIn('配置的图片不存在', res_missing['accounts'][0]['chats'][0]['error'])
+
+        launched_accounts.clear()
+        with patch.object(runner, 'BASE_DIR', self.root), patch.object(web_engine, 'WebEngine', MultiProbeEngine):
+            res_empty = asyncio.run(runner.run_probe_round(multi_cfg, only='EmptyAcc'))
+        self.assertEqual(launched_accounts, ['EmptyAcc'])
+        self.assertTrue(res_empty['accounts'][0]['login'])
+        self.assertEqual(res_empty['accounts'][0]['chats'], [])
+
+    def test_gui_batch_recheck_cancel_login_judge_case_rename_and_logs(self):
+        import core.timeutil as timeutil
+        cfg = {
+            'accounts': [
+                {'name': 'Main', 'groups': [{'chat': '-101', 'message': '签到'}, {'chat': '-102', 'message': '签到'}]},
+                {'name': 'Empty', 'groups': []},
+            ]
+        }
+        config.save_config(cfg)
+        today_s = f'{timeutil.now(cfg):%Y-%m-%d}'
+        state.save_state({
+            '_last': {
+                'Main': {
+                    '-101': {'date': today_s, 'confirm': 'unconfirmed', 'actions': [{'sent': True, 'sent_mids': ['11'], 'boundary': {'peer': '-101', 'cutoff': 1.0}}]},
+                    '-102': {'date': today_s, 'confirm': 'success', 'actions': []},
+                }
+            }
+        })
+
+        batch_resp = self.client.post('/api/recheck', json={})
+        self.assertEqual(batch_resp.status_code, 202, batch_resp.get_data(as_text=True))
+        self.assertEqual(gui.TRIGGER['mode'], 'recheck')
+        self.assertEqual(gui.TRIGGER['chats_by_account'], {'Main': ['-101']})
+        self.client.post('/api/cancel', json={})
+
+        probe_empty = self.client.post('/api/probe', json={'account': 'Empty'})
+        self.assertEqual(probe_empty.status_code, 202)
+        self.client.post('/api/cancel', json={})
+
+        # Cancelling active login_process marks job cancelled instead of failed
+        class FakeProc:
+            def __init__(self): self.returncode = None
+            def poll(self): return self.returncode
+            def terminate(self): self.returncode = -15
+
+        proc = FakeProc()
+        gui.BOT.update(busy=True, scanning=False, cancel_requested=False, login_process=proc, job={'id': 'login1', 'mode': 'login', 'status': 'running'})
+        self.assertEqual(self.client.post('/api/cancel', json={}).status_code, 200)
+        with gui._lock:
+            gui._refresh_login()
+        self.assertEqual(gui.BOT['job']['status'], 'cancelled')
+        self.assertEqual(gui.BOT['job']['error'], '')
+
+        # /api/judge ignores generic failure words inside confirmation prompts unless group explicitly overrides
+        judge_res = self.client.post('/api/judge', json={'text': '资料校验出现异常，是否确认继续打卡？', 'group': {}}).json
+        self.assertEqual(judge_res['confirm'], 'unconfirmed')
+        self.assertEqual(judge_res['hits']['fail_keywords'], [])
+
+        # Orphan .loggedin marker blocks conflicting rename; pure-case rename updates profile path
+        (self.profiles / 'Main').mkdir(exist_ok=True)
+        (self.profiles / 'Main.loggedin').write_text('ok', encoding='utf-8')
+        (self.profiles / 'Taken.loggedin').write_text('ok', encoding='utf-8')
+        conflict_cfg = copy.deepcopy(cfg)
+        conflict_cfg['accounts'][0]['name'] = 'Taken'
+        conflict_resp = self.client.post('/api/config', json={'cfg': conflict_cfg, 'renames': {'Main': 'Taken'}})
+        self.assertEqual(conflict_resp.status_code, 409)
+
+        case_cfg = copy.deepcopy(cfg)
+        case_cfg['accounts'][0]['name'] = 'main'
+        case_resp = self.client.post('/api/config', json={'cfg': case_cfg, 'renames': {'Main': 'main'}})
+        self.assertEqual(case_resp.status_code, 200)
+        self.assertEqual(os.listdir(self.profiles).count('main'), 1)
+
+        # /api/logs fast-path drops leading partial traceback without timestamp header
+        big_log = self.root / 'big.log'
+        filler = ''.join(f'2026-11-29 00:00:{i % 60:02d} [INFO] line-{i} ' + ('x' * 800) + '\n' for i in range(420))
+        content = '2026-11-29 00:00:00 [ERROR] old err\nTraceback-orphan-part\n' + filler + '2026-11-29 00:10:00 [INFO] final-marker\n'
+        big_log.write_text(content, encoding='utf-8')
+        with patch.object(gui, 'LOG_PATH', big_log):
+            log_text = self.client.get('/api/logs').json['text']
+        first_line = log_text.splitlines()[0]
+        self.assertRegex(first_line, r'^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}')
+        self.assertIn('final-marker', log_text)
+
+    def test_cli_recheck_and_probe_flags_and_dispatch(self):
+        import app as app_entry
+        args_recheck = checkin._parse_cli(['--recheck', '--account', 'A'])
+        self.assertTrue(args_recheck.recheck)
+        self.assertEqual(args_recheck.account, 'A')
+        args_probe = checkin._parse_cli(['--probe'])
+        self.assertTrue(args_probe.probe)
+        with self.assertRaises(SystemExit):
+            checkin._parse_cli(['--recheck', '--gui'])
+
+        cfg = {'accounts': [{'name': 'A', 'groups': [{'chat': '-101', 'message': '签到'}]}]}
+        today_s = f'{checkin.local_now(cfg):%Y-%m-%d}'
+        config.save_config(cfg)
+        state.save_state({'_last': {'A': {'-101': {'date': today_s, 'confirm': 'unconfirmed', 'actions': [{'sent': True, 'sent_mids': ['1'], 'boundary': {'peer': '-101', 'cutoff': 1.0}}]}}}})
+        with patch.object(checkin, 'setup_logging'), \
+             patch.object(checkin, 'load_config', return_value=cfg), \
+             patch.object(checkin, 'load_state', side_effect=state.load_state), \
+             patch.object(checkin, 'run_web_round', AsyncMock(return_value={})) as mock_round, \
+             patch.object(checkin, 'run_probe_round', AsyncMock(return_value={'summary': {'total': 1, 'ok': 1, 'bad': 0, 'account_errors': 0}})) as mock_probe:
+            with patch.object(sys, 'argv', ['app.py', '--recheck', '--account', 'A']):
+                self.assertEqual(app_entry.main(), 0)
+            mock_round.assert_awaited_once()
+            self.assertTrue(mock_round.await_args.kwargs['recheck'])
+            self.assertEqual(mock_round.await_args.kwargs['chats_by_account'], {'A': ['-101']})
+            with patch.object(sys, 'argv', ['app.py', '--probe', '--account', 'A']):
+                self.assertEqual(app_entry.main(), 0)
+            mock_probe.assert_awaited_once_with(cfg, only='A')
 
 
 if __name__ == '__main__':

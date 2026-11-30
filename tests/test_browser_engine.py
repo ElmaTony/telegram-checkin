@@ -1461,12 +1461,69 @@ class EngineDOMTests(_SharedChromiumTestCase):
             const b2 = document.createElement('div');
             b2.className = 'bubble is-in'; b2.dataset.mid = '602'; b2.dataset.peerId = '-101';
             b2.innerHTML = '<span class="avatar">AB</span><span class="bubble-name">User</span>打卡完成<span class="time">09:01</span>';
-            pane.append(b1, b2);
+            const b3 = document.createElement('div');
+            b3.className = 'bubble is-in'; b3.dataset.mid = '603'; b3.dataset.peerId = '-101';
+            b3.innerHTML = '<div class="message"><div data-message-text-source="">下次可签到时间 08:00</div><span class="time">09:02</span></div>';
+            pane.append(b1, b2, b3);
         }''')
         data = await self.page.evaluate(self.engine._IN_COLLECT_JS, {'peer': '-101', 'reset': True})
         by_mid = {item['mid']: item['t'] for item in data['items']}
         self.assertEqual(by_mid['601'], '签到成功')
         self.assertEqual(by_mid['602'], '打卡完成')
+        self.assertEqual(by_mid['603'], '下次可签到时间 08:00')
+
+    async def test_username_navigation_closes_search_overlay_and_login_writes_marker(self):
+        await self.page.set_content('''
+          <div class="sidebar">
+            <div class="sidebar-header">
+              <button class="sidebar-close-button" style="display:none">Back</button>
+              <input class="input-search-input">
+            </div>
+            <ul class="chatlist"><li class="chatlist-chat" data-peer-id="-202">Other</li></ul>
+            <div class="search-super" style="display:none"></div>
+          </div>
+          <div class="chat-info"><span class="peer-title" data-peer-id="-999">Old</span></div>
+          <div contenteditable="true" class="input-message-input" data-peer-id="-999"></div>
+          <script>
+            const box = document.querySelector('.input-search-input');
+            const list = document.querySelector('ul.chatlist');
+            const sup = document.querySelector('.search-super');
+            const closeBtn = document.querySelector('.sidebar-close-button');
+            closeBtn.onclick = () => {
+              sup.style.display = 'none';
+              closeBtn.style.display = 'none';
+              list.style.display = '';
+            };
+            box.addEventListener('input', () => {
+              list.style.display = 'none';
+              sup.style.display = 'block';
+              closeBtn.style.display = 'inline-block';
+              sup.innerHTML = box.value === '@demo_bot'
+                ? '<div class="row" data-peer-id="705" data-username="demo_bot">@demo_bot DemoBot</div>'
+                : '';
+              const row = sup.querySelector('.row');
+              if (row) row.onclick = () => {
+                document.querySelector('.peer-title').dataset.peerId = '705';
+                document.querySelector('[contenteditable]').dataset.peerId = '705';
+              };
+            });
+          </script>
+        ''')
+        await self.engine.open_chat('@demo_bot', 'DemoBot')
+        self.assertEqual(self.engine._expected_peer, '705')
+        self.assertTrue(await self.page.locator('ul.chatlist').is_visible())
+        self.assertFalse(await self.page.locator('.search-super').is_visible())
+
+        import web_engine
+        with tempfile.TemporaryDirectory() as directory:
+            with patch.object(web_engine, 'PROFILES_DIR', Path(directory)):
+                eng = WebEngine({'name': 'MarkerAcc'}, {})
+                eng.profile.mkdir(parents=True, exist_ok=True)
+                eng.page = SimpleNamespace(goto=AsyncMock(return_value=None))
+                eng._looks_logged_in_now = AsyncMock(return_value=True)
+                self.assertFalse(eng.marker().exists())
+                self.assertTrue(await eng.is_logged_in())
+                self.assertTrue(eng.marker().is_file())
 
 
 if __name__=='__main__': unittest.main()

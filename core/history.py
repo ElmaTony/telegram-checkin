@@ -28,7 +28,7 @@ def result_detail(r):
 def append_history(account, r):
     """每条结果立刻追加进 history/年-月.csv，中途崩溃也不丢。"""
     try:
-        HISTORY_DIR.mkdir(exist_ok=True)
+        HISTORY_DIR.mkdir(parents=True, exist_ok=True)
         ts = local_now()
         path = HISTORY_DIR / f"{ts:%Y-%m}.csv"
         is_new = not path.exists() or path.stat().st_size == 0

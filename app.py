@@ -13,6 +13,8 @@ def main():
     mode.add_argument('--gui', action='store_true', help='启动网页工作台（默认）')
     mode.add_argument('--login', metavar='ACCOUNT', help='为已保存账号打开扫码浏览器')
     mode.add_argument('--run', action='store_true', help='执行一轮签到')
+    mode.add_argument('--recheck', action='store_true', help='只读补查今日未确认的会话（不重发）')
+    mode.add_argument('--probe', action='store_true', help='只读体检账号登录与目标会话（不发送）')
     mode.add_argument('--schedule', action='store_true', help='常驻每日调度服务')
     mode.add_argument('--install-browser', action='store_true', help='下载 Chromium 浏览器')
     mode.add_argument('--install-browser-deps', action='store_true', help='安装 Linux 浏览器系统依赖（需要管理员权限）')
@@ -21,12 +23,12 @@ def main():
     mode.add_argument('--notify-test', action='store_true', help='测试 Server酱微信推送')
     mode.add_argument('--version', action='store_true', help='显示版本')
     parser.add_argument('--browser', action='store_true', help='诊断时实际启动无界面浏览器')
-    parser.add_argument('--account', help='只执行指定账号，与 --run 配合使用')
+    parser.add_argument('--account', help='只执行指定账号，与 --run、--recheck 或 --probe 配合使用')
     args = parser.parse_args()
     if args.browser and not args.doctor:
         parser.error('--browser 需要同时使用 --doctor')
-    if args.account and not args.run:
-        parser.error('--account 需要同时使用 --run')
+    if args.account and not (args.run or args.recheck or args.probe):
+        parser.error('--account 需要同时使用 --run、--recheck 或 --probe')
     if args.home:
         os.environ['CHECKIN_HOME'] = args.home
     from core.paths import RESOURCE_DIR, configure_browser_path
@@ -56,11 +58,18 @@ def main():
         setup_logging()
         result = notifications.send_preview(load_config(), load_state())
         return 0 if result['ok'] else 1
-    elif args.run or args.schedule:
-        from checkin import main as checkin_main, scheduled_main
-        sys.argv = ['checkin', *(['--schedule'] if args.schedule else []), *(['--account', args.account] if args.account else [])]
+    elif args.run or args.schedule or args.recheck or args.probe:
+        from checkin import main as checkin_main, probe_main, recheck_main, scheduled_main
+        flag = '--schedule' if args.schedule else '--recheck' if args.recheck else '--probe' if args.probe else None
+        sys.argv = ['checkin', *([flag] if flag else []), *(['--account', args.account] if args.account else [])]
+        coro = (
+            scheduled_main() if args.schedule
+            else recheck_main(args.account) if args.recheck
+            else probe_main(args.account) if args.probe
+            else checkin_main(args.account)
+        )
         try:
-            return asyncio.run(scheduled_main() if args.schedule else checkin_main(args.account)) or 0
+            return asyncio.run(coro) or 0
         except KeyboardInterrupt:
             print('\n已中断')
             return 130

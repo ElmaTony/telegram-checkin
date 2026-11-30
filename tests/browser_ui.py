@@ -140,8 +140,14 @@ async def main():
   assert await page.locator('.inspector').count()==0
   await page.get_by_role('textbox',name='搜索会话或账号').fill('')
   await page.get_by_role('combobox',name='筛选账号',exact=True).select_option('')
+  await click_api(page,page.get_by_role('button',name='补查全部待核对',exact=False),'/api/recheck')
+  assert [p for p in posts if p['path']=='/api/recheck'][-1]['body']=={}
+  await page.get_by_role('button',name='取消任务',exact=True).first.click()
+  await page.wait_for_function("document.querySelector('#job-banner').hidden")
   await page.get_by_role('button',name='账号与规则',exact=True).click()
   await page.locator('.global-settings summary').click()
+  assert await page.locator('[data-global="web_browser_channel"]').input_value()==''
+  assert await page.locator('[data-global="reply_mode"]').input_value()=='reply_only'
   assert await page.locator('[data-global="success_keywords"]').input_value()==''
   assert await page.locator('[data-global="fail_keywords"]').input_value()==''
   status['accounts'][1]['status']='待扫码'
@@ -174,6 +180,7 @@ async def main():
   g=saved['accounts'][0]['groups'][0]
   assert g['topic']=='每日签到新话题' and g['folder']=='签到' and g['primary'] and g['reply_mode']=='after'
   assert saved['reply_wait_seconds']==23
+  assert 'web_browser_channel' not in saved and 'reply_mode' not in saved
   await page.locator('[data-action="edit-group"][data-index="1"]').click()
   assert await page.get_by_role('textbox',name='按钮文字 · 一行一级').input_value()=='确认签到\n领取奖励'
   await page.get_by_role('button',name='保存到草稿',exact=True).click()

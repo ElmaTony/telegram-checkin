@@ -188,6 +188,8 @@ def _reason(result, cfg):
     """Human-facing causes without raw exceptions, URLs, paths or bot chatter."""
     actions = result.get('actions') or []
     if result['confirm'] == 'unconfirmed':
+        if any((a.get('button_only') or a.get('method') == 'button_only') and not a.get('clicked') for a in actions):
+            return '按钮点击状态待核对；请先查看 Telegram，勿重复点击。'
         uncertain = result.get('sent') is None or any(
             not a.get('button_only') and a.get('method') != 'button_only' and not a.get('confirmed_by_reply')
             and (
@@ -209,6 +211,8 @@ def _reason(result, cfg):
             for item in result.get('evidence') or [])
         if candidate:
             return '已发出；捕获到候选反馈，归属尚未确认。'
+        if actions and all(a.get('button_only') or a.get('method') == 'button_only' for a in actions):
+            return '已点击按钮；尚无可信的签到反馈。'
         return '已发出；尚无可信的签到反馈。'
     error = str(result.get('error') or ' '.join(str(a.get('error') or '') for a in actions))
     if any(word in error for word in ('未登录', '登录失效', '扫码', '未能登录')):

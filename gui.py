@@ -29,7 +29,7 @@ from core.history import HISTORY_DIR
 from core.locks import FileLock
 from core.log import LOG_PATH, setup_logging
 from core.logic import (group_actions, infer_method, judge_replies, feedback_hint, recheck_eligible, _kw_hit,
-                        DEFAULT_SUCCESS_KW, DEFAULT_FAIL_KW)
+                        _result_keyword_hit, DEFAULT_SUCCESS_KW, DEFAULT_FAIL_KW)
 from core.runner import ACTIVITY, PROBE, run_probe_round, run_web_round
 from core.state import load_state, save_state
 from core.storage import atomic_write
@@ -44,7 +44,7 @@ app.json.ensure_ascii = False
 log = logging.getLogger('checkin')
 BOT = {'loop': None, 'busy': False, 'scanning': False, 'cfg_error': None, 'task': None,
        'cancel_requested': False, 'login_process': None, 'job': None}
-TRIGGER = {'event': threading.Event(), 'only': None, 'chats': None, 'mode': 'checkin'}
+TRIGGER = {'event': threading.Event(), 'only': None, 'chats': None, 'chats_by_account': None, 'mode': 'checkin'}
 _lock = threading.RLock()
 _test_push_lock = threading.Lock()
 SCHEDULER = None
@@ -93,10 +93,12 @@ def _refresh_login():
     process = BOT.get('login_process')
     if process is not None and process.poll() is not None:
         returncode = process.returncode
-        BOT.update(busy=False, scanning=False, login_process=None)
+        cancelled = bool(BOT.get('cancel_requested'))
+        BOT.update(busy=False, scanning=False, login_process=None, cancel_requested=False)
         if BOT.get('job'):
-            BOT['job'].update(status='completed' if returncode == 0 else 'failed',
-                              error='' if returncode == 0 else '登录未完成，请重试扫码', ended=f'{_safe_now():%H:%M:%S}')
+            status = 'completed' if returncode == 0 else ('cancelled' if cancelled else 'failed')
+            error = '' if status != 'failed' else '登录未完成，请重试扫码'
+            BOT['job'].update(status=status, error=error, ended=f'{_safe_now():%H:%M:%S}')
 
 
 def _reserve(mode, scanning=False, show_browser=True):
@@ -145,7 +147,7 @@ async def _submit_scheduled(cfg, current):
                 BOT['job']['scheduled'] = False
                 _release(job_id, 'cancelled')
                 return False
-            TRIGGER.update(only=None, chats=None, mode='checkin', scheduled_accounts=schedule.get('accounts', []))
+            TRIGGER.update(only=None, chats=None, chats_by_account=None, mode='checkin', scheduled_accounts=schedule.get('accounts', []))
             TRIGGER['event'].set()
         except BaseException:
             if job_id is not None:
@@ -179,7 +181,7 @@ async def bot_loop():
         with _lock:
             if not TRIGGER['event'].is_set():
                 continue
-            only, chats, mode = TRIGGER['only'], TRIGGER['chats'], TRIGGER['mode']
+            only, chats, chats_by_account, mode = TRIGGER['only'], TRIGGER['chats'], TRIGGER.get('chats_by_account'), TRIGGER['mode']
             job_id = BOT['job']['id']
             scheduled = bool(BOT['job'].get('scheduled'))
             scheduled_accounts = list(TRIGGER.get('scheduled_accounts') or []) if scheduled else []
@@ -196,7 +198,7 @@ async def bot_loop():
             # Manual tasks explicitly choose a visible browser; never inherit an audit's mode.
             cfg['web_headless'] = not BOT['job']['show_browser']
             BOT['cfg_error'] = None
-            operation = run_probe_round(cfg, only, chats) if mode == 'probe' else run_web_round(cfg, load_state(), only, chats, recheck=mode == 'recheck', accounts=scheduled_accounts)
+            operation = run_probe_round(cfg, only, chats) if mode == 'probe' else run_web_round(cfg, load_state(), only, chats, chats_by_account=chats_by_account, recheck=mode == 'recheck', accounts=scheduled_accounts)
             task = asyncio.create_task(operation)
             with _lock:
                 BOT['task'] = task
@@ -516,8 +518,9 @@ def api_config_save():
                 pairs = []
                 for old, new in active_renames.items():
                     old_profile, new_profile = safe_name(old), safe_name(new)
-                    src, dst = PROFILES_DIR / old_profile, PROFILES_DIR / new_profile
-                    if dst.exists() and new_profile.casefold() not in moving_sources and src.resolve() != dst.resolve():
+                    dst = PROFILES_DIR / new_profile
+                    dst_marker = PROFILES_DIR / (new_profile + '.loggedin')
+                    if (dst.exists() or dst_marker.exists()) and new_profile.casefold() not in moving_sources and old_profile.casefold() != new_profile.casefold():
                         raise RuntimeError('新账号名对应的登录会话已存在，请更换名称')
                     pairs.append((old_profile, new_profile))
                 staging_root = PROFILES_DIR.parent / 'session-rename'
@@ -527,7 +530,7 @@ def api_config_save():
                     for suffix in ('', '.loggedin'):
                         source = PROFILES_DIR / (old_profile + suffix)
                         target = PROFILES_DIR / (new_profile + suffix)
-                        if source.exists() and source != target:
+                        if source.exists() and old_profile != new_profile:
                             temp = staging_dir / f'{idx}{suffix or ".dir"}'
                             source.rename(temp)
                             staged_moves.append((source, temp, target))
@@ -597,18 +600,38 @@ def _queue(mode):
         if account is not None and account not in {a['name'] for a in cfg.get('accounts', [])}:
             raise ValueError('找不到指定账号')
         chosen = [a for a in cfg.get('accounts', []) if not account or a['name'] == account]
-        if not any(a.get('groups') for a in chosen):
+        if not chosen:
+            raise ValueError('尚未配置账号，请先添加账号')
+        if mode != 'probe' and not any(a.get('groups') for a in chosen):
             raise ValueError('没有可执行的签到会话，请先添加账号和群')
         if chats and not set(chats).issubset({str(g['chat']) for a in chosen for g in a.get('groups', [])}):
             raise ValueError('指定会话不在当前账号配置中')
-        if mode == 'recheck' and (not account or not chats):
-            raise ValueError('补查必须指定账号与会话')
+        chats_by_account = None
         if mode == 'recheck':
-            latest = load_state().get('_last', {}).get(account, {})
-            if any(not recheck_eligible(latest.get(chat, {}), f'{local_now(cfg):%Y-%m-%d}') for chat in chats):
-                raise ValueError('只能补查今天且保留发送消息 ID 或可靠发送边界的结果；旧记录请先在 Telegram 核对')
+            today_str = f'{local_now(cfg):%Y-%m-%d}'
+            state_last = load_state().get('_last', {})
+            if chats is not None:
+                if not account:
+                    raise ValueError('补查指定会话时必须提供账号')
+                if any(not recheck_eligible(state_last.get(account, {}).get(chat, {}), today_str) for chat in chats):
+                    raise ValueError('只能补查今天且保留发送消息 ID 或可靠发送边界的结果；旧记录请先在 Telegram 核对')
+            else:
+                chats_by_account = {}
+                for item in chosen:
+                    acc_last = state_last.get(item['name'], {})
+                    eligible = [
+                        str(g['chat']) for g in item.get('groups', [])
+                        if isinstance(acc_last.get(str(g['chat']), {}), dict)
+                        and acc_last[str(g['chat'])].get('date') == today_str
+                        and acc_last[str(g['chat'])].get('confirm') == 'unconfirmed'
+                        and recheck_eligible(acc_last[str(g['chat'])], today_str)
+                    ]
+                    if eligible:
+                        chats_by_account[item['name']] = eligible
+                if not chats_by_account:
+                    raise ValueError('当前范围内没有可安全补查的待核对会话')
         job_id = _reserve(mode, show_browser=show_browser)
-        TRIGGER.update(only=account, chats=chats, mode=mode, scheduled_accounts=[])
+        TRIGGER.update(only=account, chats=chats, chats_by_account=chats_by_account, mode=mode, scheduled_accounts=[])
         TRIGGER['event'].set()
     return jsonify(ok=True, job_id=job_id), 202
 
@@ -633,6 +656,9 @@ def api_cancel():
     body()
     with _lock:
         if BOT.get('login_process'):
+            BOT['cancel_requested'] = True
+            if BOT.get('job'):
+                BOT['job']['status'] = 'cancelling'
             BOT['login_process'].terminate()
             return jsonify(ok=True)
         if not BOT['busy']:
@@ -887,7 +913,7 @@ def api_judge():
     confirm = judge_replies(group, cfg, [text], [text])
     keys = ('success_keywords', 'fail_keywords')
     defaults = {'success_keywords': DEFAULT_SUCCESS_KW, 'fail_keywords': DEFAULT_FAIL_KW}
-    hits = {key: [word for word in (group.get(key) or cfg.get(key) or defaults[key]) if _kw_hit(text, word)] for key in keys}
+    hits = {key: [word for word in (group.get(key) or cfg.get(key) or defaults[key]) if (_kw_hit(text, word) if group.get(key) else _result_keyword_hit(text, word))] for key in keys}
     return jsonify(ok=True, confirm=confirm, hits=hits, note='仅测试话术匹配，不验证消息归属，也不发送消息')
 
 
@@ -992,12 +1018,33 @@ def api_stats():
 _LOG_HEAD = re.compile(r'^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}')
 
 
+def _collect_log_records(stream_lines, records, level='', query=''):
+    record = []
+
+    def flush():
+        if not record:
+            return
+        head = record[0]
+        if (not level or f'[{level}]' in head) and (not query or query in ''.join(record).lower()):
+            records.append(record[:100])
+
+    for line in stream_lines:
+        if _LOG_HEAD.match(line):
+            flush()
+            record = [line]
+        elif record:
+            record.append(line)
+        else:
+            record = [line]
+    flush()
+
+
 @app.get('/api/logs')
 def api_logs():
     level, query = request.args.get('level', ''), request.args.get('q', '').lower()
     if level not in ('', 'INFO', 'WARNING', 'ERROR', 'CRITICAL'):
         raise ValueError('日志级别无效')
-    lines = deque(maxlen=500)
+    records = deque(maxlen=500)
     if LOG_PATH.exists():
         if not level and not query and LOG_PATH.stat().st_size > 262144:
             with LOG_PATH.open('rb') as stream:
@@ -1008,28 +1055,14 @@ def api_logs():
             split_lines = chunk.splitlines(keepends=True)
             if offset > 0 and split_lines:
                 split_lines = split_lines[1:]
-            lines.extend(split_lines)
+                first_head = next((i for i, line in enumerate(split_lines) if _LOG_HEAD.match(line)), None)
+                if first_head is not None:
+                    split_lines = split_lines[first_head:]
+            _collect_log_records(split_lines, records)
         else:
             with LOG_PATH.open(encoding='utf-8', errors='replace') as stream:
-                record = []
-
-                def flush_record():
-                    if not record:
-                        return
-                    head = record[0]
-                    if (not level or f'[{level}]' in head) and (not query or query in ''.join(record).lower()):
-                        lines.extend(record[-500:])
-
-                for line in stream:
-                    if _LOG_HEAD.match(line):
-                        flush_record()
-                        record = [line]
-                    elif record:
-                        record.append(line)
-                    else:
-                        record = [line]
-                flush_record()
-    return jsonify(ok=True, text=''.join(lines))
+                _collect_log_records(stream, records, level=level, query=query)
+    return jsonify(ok=True, text=''.join(line for rec in records for line in rec))
 
 
 @app.get('/api/logs/download')

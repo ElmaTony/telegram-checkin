@@ -13,7 +13,7 @@ _BUTTON_PATH = re.compile(
     r"^/(?:(?:c/(?P<chat>[1-9]\d*))|(?P<username>[A-Za-z][A-Za-z0-9_]{2,}))"
     r"/(?P<first>[1-9]\d*)(?:/(?P<second>[1-9]\d*))?$"
 )
-DEFAULT_SUCCESS_KW = ["签到成功", "打卡成功", "签到完成", "打卡完成", "已签到", "已经签到", "已签过", "今日已签", "今天已签", "已打卡", "已经打卡", "打过卡", "无需重复签到", "请勿重复签到", "请勿重复打卡", "成功"]
+DEFAULT_SUCCESS_KW = ["签到成功", "打卡成功", "签到完成", "打卡完成", "已签到", "已经签到", "已签过", "已经签过", "今日已签", "今天已签", "已打卡", "已经打卡", "打过卡", "无需重复签到", "无需重复打卡", "请勿重复签到", "请勿重复打卡", "成功"]
 DEFAULT_FAIL_KW = ["签到失败", "打卡失败", "失败", "禁言", "被禁", "封禁", "错误", "无法", "异常"]
 _GENERIC_RESULT_WORDS = {"成功", "失败", "禁言", "被禁", "封禁", "错误", "无法", "异常"}
 _CONFIRMATION_PROMPT = re.compile(r"(?:是否|要不要)[^。！？\n]{0,16}(?:继续|确认)[^。！？\n]{0,12}(?:签到|打卡)")
@@ -126,10 +126,12 @@ def merge_action_results(action_results):
     for i, a in enumerate(action_results, 1):
         pfx = f"[动作{i}] " if multi else ""
         replies.extend(pfx + rep for rep in a.get("replies", []))
-    errs = [f"动作{i}: {a['error']}" for i, a in enumerate(action_results, 1) if a["error"]]
-    return {"ok": bool(action_results) and all(a["ok"] for a in action_results),
-            "clicked": any(a["clicked"] for a in action_results),
-            "with_image": any(a["with_image"] for a in action_results),
+    errs = [f"动作{i}: {a['error']}" for i, a in enumerate(action_results, 1) if a.get("error")]
+    return {"ok": bool(action_results) and all(
+                a["ok"] if "ok" in a else (bool(a.get("sent") or a.get("clicked")) and not a.get("error"))
+                for a in action_results),
+            "clicked": any(bool(a.get("clicked")) for a in action_results),
+            "with_image": any(bool(a.get("with_image")) for a in action_results),
             "replies": replies,
             "confirm": max((a.get("confirm", "unconfirmed") for a in action_results),
                            key=lambda c: order.get(c, 2), default="failed"),
@@ -213,14 +215,20 @@ def recheck_eligible(result, today=None):
     if today is not None and result.get('date') != today:
         return False
     for action in result.get('actions') or []:
-        if action.get('button_only'):
-            continue
         boundary = action.get('boundary') or {}
         if not boundary.get('peer'):
             continue
+        cutoff = boundary.get('cutoff')
+        if action.get('button_only'):
+            if action.get('clicked') is True and (
+                action.get('button_mid')
+                or action.get('trusted_replies')
+                or (isinstance(cutoff, (int, float)) and math.isfinite(cutoff) and cutoff > 0)
+            ):
+                return True
+            continue
         if action.get('sent_mids'):
             return True
-        cutoff = boundary.get('cutoff')
         if action.get('sent') is True and isinstance(cutoff, (int, float)) and math.isfinite(cutoff) and cutoff > 0:
             return True
     return False
@@ -232,12 +240,11 @@ def feedback_hint(group, cfg, result):
         return None
     pending = [action for action in result.get('actions') or [] if action.get('confirm') == 'unconfirmed']
     for action in pending:
-        if action.get('button_only'):
-            return {'code':'button_feedback', 'message':'请核对点击后出现的机器人弹窗和签到判定词，避免重复点击。'}
-    for action in pending:
         if action.get('buttons_complete') is False:
             return {'code':'buttons_pending', 'message':'必需按钮尚未完成。请先核对原消息，避免重复发送口令。'}
     for action in pending:
+        if action.get('button_only'):
+            continue
         sent_mids = action.get('sent_mids') or []
         has_server_mid = any('.' not in str(m) for m in sent_mids)
         if action.get('sent') is not False and not has_server_mid and not action.get('confirmed_by_reply'):
@@ -246,12 +253,15 @@ def feedback_hint(group, cfg, result):
             return {'code':'missing_message_id', 'message':message}
     for action in pending:
         trusted = action.get('trusted_replies') or []
-        if action.get('error') or not action.get('sent') or not action.get('boundary', {}).get('peer') or not trusted:
+        if action.get('error') or not (action.get('sent') or action.get('clicked')) or not action.get('boundary', {}).get('peer') or not trusted:
             continue
         custom = any(settings.get(key) for settings in (group, cfg) for key in ('success_keywords','fail_keywords'))
         if (custom and judge_replies(group, cfg, trusted, trusted) == 'unconfirmed'
                 and judge_replies({}, {}, trusted, trusted) != 'unconfirmed'):
             return {'code':'rule_mismatch', 'message':'已捕获本轮关联反馈，但当前自定义判定词未命中。请检查该会话的成功／失败词；可先修改规则，再仅补查反馈。'}
+    for action in pending:
+        if action.get('button_only'):
+            return {'code':'button_feedback', 'message':'请核对点击后出现的机器人弹窗或消息更新，避免重复点击；若已调整判定词可仅补查反馈。'}
     return None
 
 

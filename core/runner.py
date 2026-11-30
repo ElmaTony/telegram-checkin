@@ -9,6 +9,7 @@ import re
 import time
 from contextvars import ContextVar
 from datetime import datetime
+from pathlib import Path
 
 from . import BASE_DIR
 from .history import append_history
@@ -123,13 +124,18 @@ def _store(state, name, group, result, today, history=True):
     log.info('[%s] %s：%s%s', name, result['name'], status_of(result), f'，{result["error"]}' if result.get('error') else '')
 
 
+def _accepts_kw(fn, name):
+    params = inspect.signature(fn).parameters.values()
+    return any(p.name == name or p.kind == inspect.Parameter.VAR_KEYWORD for p in params)
+
+
 async def _send_group_actions(engine, state, name, group, cfg, lo, hi, today=None):
     engine.last_draft_warning = None
     today = today or f'{local_now():%Y-%m-%d}'
     configured_actions = group_actions(group)
     all_button_only = bool(configured_actions) and all((a.get('method') or infer_method(a)) == 'button_only' for a in configured_actions)
     _progress(name, '打开会话', group)
-    open_kwargs = {'require_composer': False} if all_button_only and 'require_composer' in inspect.signature(engine.open_chat).parameters else {}
+    open_kwargs = {'require_composer': False} if all_button_only and _accepts_kw(engine.open_chat, 'require_composer') else {}
     for attempt in range(2):
         try:
             await engine.open_chat(str(group['chat']), group.get('title'), group.get('topic'), group.get('folder'), group.get('topic_id'), **open_kwargs)
@@ -168,11 +174,6 @@ async def _wait_until(deadline):
     # Some event loops can wake a timer before its requested deadline.
     while (remaining := deadline - time.monotonic()) > 0:
         await asyncio.sleep(remaining)
-
-
-def _accepts_kw(fn, name):
-    params = inspect.signature(fn).parameters.values()
-    return any(p.name == name or p.kind == inspect.Parameter.VAR_KEYWORD for p in params)
 
 
 async def _watch_feedback(engine, boundary, group, cfg, *, sent_mids, started_at=None, min_wait=0.0, max_wait=None, **extra):
@@ -255,6 +256,10 @@ async def _execute_group_actions(engine, state, name, group, cfg, lo, hi, today=
             if button_only:
                 boundary['button_only'] = True
                 action['button_mid'] = await engine.click_existing_button(configured['click_button'], configured.get('button_message'), 0)
+                if getattr(engine, '_last_button_initial_text', None) is not None:
+                    action['button_initial_text'] = engine._last_button_initial_text
+                if getattr(engine, '_last_button_initial_buttons', None) is not None:
+                    action['button_initial_buttons'] = list(engine._last_button_initial_buttons)
                 action.update(clicked=True, buttons_complete=True)
             elif method in ('image_text', 'image_only'):
                 action['with_image'] = True
@@ -280,6 +285,10 @@ async def _execute_group_actions(engine, state, name, group, cfg, lo, hi, today=
                     action['clicked'] = True
                 if getattr(engine, '_last_button_mid', None):
                     action['button_mid'] = engine._last_button_mid
+                if getattr(engine, '_last_button_initial_text', None) is not None:
+                    action['button_initial_text'] = engine._last_button_initial_text
+                if getattr(engine, '_last_button_initial_buttons', None) is not None:
+                    action['button_initial_buttons'] = list(engine._last_button_initial_buttons)
                 action['buttons_complete'] = True
             action['ok'] = True
             action['sent_mids'] = sorted(outgoing_mids)
@@ -402,6 +411,35 @@ async def _execute_group_actions(engine, state, name, group, cfg, lo, hi, today=
     return group.get('title') or str(group['chat']), actions, None, mode
 
 
+def _button_watch_extra(engine, action):
+    extra = {}
+    if action.get('button_mid') and _accepts_kw(engine.watch_new_incoming, 'watch_button_mid'):
+        extra['watch_button_mid'] = action['button_mid']
+    for key in ('button_initial_text', 'button_initial_buttons'):
+        if key in action and _accepts_kw(engine.watch_new_incoming, key):
+            extra[key] = action[key]
+    return extra
+
+
+def _merge_recheck_feedback(action, engine, replies):
+    action['replies'] = list(dict.fromkeys([*action.get('replies', []), *replies]))
+    action['trusted_replies'] = list(dict.fromkeys([*action.get('trusted_replies', []), *engine.last_replied]))
+    evidence = {(item.get('mid'), item.get('t')): item for item in action.get('evidence', [])}
+    evidence.update({(item.get('mid'), item.get('t')): item for item in engine.last_evidence})
+    action['evidence'] = list(evidence.values())
+
+
+def _finalize_recheck_action(action, group, cfg):
+    action.setdefault('replies', [])
+    action.setdefault('trusted_replies', [])
+    action.setdefault('ok', not action.get('error'))
+    action['confirm'] = _judge_action(group, cfg, action)
+    _reconcile_action_warning(action)
+    if action.get('ok') and action['confirm'] != 'unconfirmed':
+        action['error'] = None
+        action.pop('warning', None)
+
+
 async def _recheck(engine, group, result, cfg):
     # Work on a private copy; the previous result may be referenced by live state.
     result = {'actions': copy.deepcopy(result['actions'])}
@@ -410,13 +448,26 @@ async def _recheck(engine, group, result, cfg):
     await engine._scroll_chat_bottom()
     configured = group_actions(group)
     for index, action in enumerate(result['actions']):
+        reviewable_failure = action.get('confirm') == 'failed' and action.get('ok') and not action.get('error')
         if action.get('button_only'):
+            if not action.get('clicked'):
+                continue
+            if action.get('confirm') != 'unconfirmed' and not reviewable_failure:
+                continue
+            boundary = action.get('boundary') or {}
+            if boundary.get('peer'):
+                await engine.collect_feedback_history(boundary)
+                reply_target_mids = [str(action['button_mid'])] if action.get('button_mid') else []
+                watch_extra = _button_watch_extra(engine, action)
+                if reply_target_mids or str(boundary['peer']).isdigit():
+                    replies = await _watch_feedback(engine, boundary, group, cfg, sent_mids=reply_target_mids, max_wait=1.5, **watch_extra)
+                    _merge_recheck_feedback(action, engine, replies)
+            _finalize_recheck_action(action, group, cfg)
             continue
         if index < len(configured) and infer_method(configured[index]) == 'command_button' and not action.get('clicked'):
             action.setdefault('buttons_complete', False)
         if action.get('buttons_complete') is False and action.get('confirm') == 'success':
             action['confirm'] = 'unconfirmed'
-        reviewable_failure = action.get('confirm') == 'failed' and action.get('ok') and not action.get('error')
         if (action.get('confirm') != 'unconfirmed' and not reviewable_failure) or not action.get('sent'):
             continue
         history = await engine.collect_feedback_history(action['boundary'])
@@ -440,23 +491,13 @@ async def _recheck(engine, group, result, cfg):
             continue
         outgoing_mids = list(action['sent_mids'])
         reply_target_mids = sorted(set(outgoing_mids) | ({str(action['button_mid'])} if action.get('clicked') and action.get('button_mid') else set()))
-        watch_extra = {}
-        if action.get('clicked') and action.get('button_mid') and _accepts_kw(engine.watch_new_incoming, 'watch_button_mid'):
-            watch_extra['watch_button_mid'] = action.get('button_mid')
+        watch_extra = _button_watch_extra(engine, action) if action.get('clicked') and action.get('button_mid') else {}
         engine.last_sent_mids.update(outgoing_mids)
         replies = await _watch_feedback(engine, action['boundary'], group, cfg, sent_mids=reply_target_mids, max_wait=1.5, **watch_extra)
         allowed_after = [m for m in getattr(engine, 'last_allowed_mids', outgoing_mids) if m in set(outgoing_mids) or m != str(action.get('button_mid') or '')]
         action['sent_mids'] = allowed_after if outgoing_mids else action['sent_mids']
-        action['replies'] = list(dict.fromkeys([*action.get('replies', []), *replies]))
-        action['trusted_replies'] = list(dict.fromkeys([*action.get('trusted_replies', []), *engine.last_replied]))
-        evidence = {(item.get('mid'), item.get('t')):item for item in action.get('evidence', [])}
-        evidence.update({(item.get('mid'), item.get('t')):item for item in engine.last_evidence})
-        action['evidence'] = list(evidence.values())
-        action['confirm'] = _judge_action(group, cfg, action)
-        _reconcile_action_warning(action)
-        if action.get('ok') and action['confirm'] != 'unconfirmed':
-            action['error'] = None
-            action.pop('warning', None)
+        _merge_recheck_feedback(action, engine, replies)
+        _finalize_recheck_action(action, group, cfg)
     return _result(group, result['actions'], engine, cfg=cfg)
 
 
@@ -694,8 +735,28 @@ async def _probe_account(account, cfg, chats=None):
             _progress(account['name'], '只读体检', group)
             PROBE['progress'] = ACTIVITY['act']
             actions = group_actions(group)
-            probe_method = 'button_only' if actions and all((a.get('method') or infer_method(a)) == 'button_only' for a in actions) else infer_method(group)
-            result['chats'].append(await engine.probe_chat(str(group['chat']), group.get('title'), group.get('topic'), group.get('folder'), probe_method, group.get('topic_id')))
+            methods = [a.get('method') or infer_method(a) for a in actions]
+            probe_method = (
+                'button_only' if (methods and all(m == 'button_only' for m in methods))
+                else ('image_text' if any(m in ('image_text', 'image_only') for m in methods)
+                      else (methods[0] if methods else 'text'))
+            )
+            chat_res = await engine.probe_chat(str(group['chat']), group.get('title'), group.get('topic'), group.get('folder'), probe_method, group.get('topic_id'))
+            if chat_res.get('ok'):
+                for act, m in zip(actions, methods):
+                    if m not in ('image_text', 'image_only'):
+                        continue
+                    raw_img = act.get('image')
+                    img_items = list(raw_img) if isinstance(raw_img, (list, tuple)) else ([raw_img] if raw_img is not None else [])
+                    for item in img_items:
+                        p = Path(str(item))
+                        full = p if p.is_absolute() else (BASE_DIR / p)
+                        if not full.is_file():
+                            chat_res.update(ok=False, error=f'配置的图片不存在：{full}')
+                            break
+                    if not chat_res.get('ok'):
+                        break
+            result['chats'].append(chat_res)
     except asyncio.CancelledError:
         result['error'] = '用户取消体检'
         raise
@@ -715,7 +776,13 @@ async def run_probe_round(cfg, only=None, chats=None):
     PROBE.update(running=True, progress='准备体检', result=None, started=f'{local_now():%Y-%m-%d %H:%M:%S}')
     try:
         sem_token = _LAUNCH_SEM.set(asyncio.Semaphore(1))
-        accounts = await asyncio.gather(*[_probe_account(a, cfg, chats) for a in cfg.get('accounts', []) if (not only or a['name'] == only) and a.get('groups')])
+        candidates = [a for a in cfg.get('accounts', []) if not only or a['name'] == only]
+        if chats is not None:
+            targets = [a for a in candidates if any(str(g['chat']) in chats for g in a.get('groups', []))]
+        else:
+            with_groups = [a for a in candidates if a.get('groups')]
+            targets = candidates if only else (with_groups or candidates)
+        accounts = await asyncio.gather(*[_probe_account(a, cfg, chats) for a in targets])
         total = sum(len(a['chats']) for a in accounts)
         ok = sum(chat['ok'] for a in accounts for chat in a['chats'])
         PROBE['result'] = {'time': PROBE['started'], 'accounts': accounts, 'summary': {'total': total, 'ok': ok, 'bad': total-ok, 'account_errors': sum(bool(a['error']) for a in accounts)}}
