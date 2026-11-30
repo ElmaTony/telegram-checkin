@@ -14,6 +14,13 @@ export const icon = name => `<svg class="icon" viewBox="0 0 24 24" fill="none" s
 export const button = (action,label,{primary=false,iconName='',extra='',disabled=false,kind=''}={}) => `<button type="button" data-action="${action}" class="${primary?'primary ':''}${kind}" ${disabled?'disabled':''} ${extra}>${iconName?icon(iconName):''}${label}</button>`;
 export const keyOf = row => JSON.stringify([row.account,row.chat]);
 export const flatten = status => (status?.accounts||[]).flatMap(a=>(a.groups||[]).map(g=>({...g,account:a.name,login:a.status})));
+export function isSystemBlocked(row,rows=[]){
+ if(row.done||row.confirm)return false;
+ if(row.system_blocked)return true;
+ if(!row.share_group)return false;
+ return rows.some(other=>other.account===row.account&&String(other.chat)!==String(row.chat)&&other.share_group===row.share_group&&(other.done||other.confirm==='success'||other.confirm==='unconfirmed'||other.sent===true||(other.sent===null&&Boolean(other.confirm))));
+}
+export const isRunnableTodo = (row,rows=[]) => !row.done&&row.confirm!=='success'&&!isSystemBlocked(row,rows);
 export const actionsOf = group => copy(group.actions?.length?group.actions:[{method:group.method||(group.image?(group.message?'image_text':'image_only'):group.click_button?'command_button':'text'),message:group.message??'签到',image:group.image||'',click_button:group.click_button||'',button_message:group.button_message||''}]);
 export const conversationLabels = {group:'群组/频道',forum:'论坛话题',private:'私聊/机器人',unknown:'类型待识别'};
 export function conversationKind(row){
@@ -46,6 +53,7 @@ export function resultHint(row){
  if(row.confirm==='unconfirmed'&&sendUncertain(row))return (row.actions||[]).some(action=>action.sent_mids?.length)?'仅有临时消息 ID，请先核对 Telegram':row.sent===null?'发送状态待核对，请先检查 Telegram':'缺少发送消息 ID，请先核对 Telegram';
  if(row.confirm==='unconfirmed'&&row.feedback_hint?.message)return row.feedback_hint.message;
  if(row.confirm==='unconfirmed')return row.candidate_replies?.length?'已捕获候选反馈，需核对归属':row.can_recheck?'可先补查反馈，无需重发':'缺少发送消息 ID，请先核对 Telegram';
+ if(!row.confirm&&row.system_blocked)return '同系统其他会话已发送待核对，请先补查';
  if(row.confirm!=='failed')return '';
  const error=row.error||'';
  if(/消息区|最新消息/.test(error))return '消息区尚未就绪，本次未发送';

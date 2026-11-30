@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Local control panel: atomic jobs, full evidence, safe configuration and sessions."""
 import asyncio
+import concurrent.futures
 import copy
 import csv
 import hashlib
@@ -24,13 +25,13 @@ from flask import Flask, Response, jsonify, request
 
 from core import BASE_DIR
 from core.paths import RESOURCE_DIR, account_lock_path, login_command, visible_browser_available
-from core.config import CONFIG_PATH, load_config, safe_name, save_config, validate_config
+from core.config import CONFIG_PATH, load_config, normalize_config, safe_name, save_config, validate_config
 from core.history import HISTORY_DIR
 from core.locks import FileLock
 from core.log import LOG_PATH, setup_logging
 from core.logic import (group_actions, infer_method, judge_replies, feedback_hint, recheck_eligible, _kw_hit,
                         _result_keyword_hit, DEFAULT_SUCCESS_KW, DEFAULT_FAIL_KW)
-from core.runner import ACTIVITY, PROBE, run_probe_round, run_web_round
+from core.runner import ACTIVITY, PROBE, _blocked_systems, run_probe_round, run_web_round
 from core.state import load_state, save_state
 from core.storage import atomic_write
 from core.timeutil import now as local_now
@@ -305,6 +306,7 @@ def api_status():
     accounts = []
     for account in cfg.get('accounts', []):
         groups = []
+        blocked = _blocked_systems(account.get('groups', []), state, account['name'], today)
         chat_cache = state.get('_chat_cache', {}).get(account['name'], {})
         forum_ids = {str(item['id']) for dialogs in chat_cache.get('lists', {}).values() for item in dialogs if item.get('is_forum')}
         forum_ids.update(chat for chat, item in chat_cache.get('topics', {}).items() if item.get('is_forum'))
@@ -324,6 +326,7 @@ def api_status():
                            'name': group.get('title') or state.get('_titles', {}).get(chat) or chat,
                            'method': infer_method(actions[0]), 'methods': [infer_method(action) for action in actions], 'action_count': len(actions),
                            'share_group': group.get('share_group', ''), 'topic': group.get('topic', ''),
+                           'system_blocked': bool(group.get('share_group') and group.get('share_group') in blocked and not done and not latest.get('confirm')),
                            'topic_id': group.get('topic_id'), 'is_forum': bool(group.get('is_forum') or group.get('topic') or chat in forum_ids),
                            'source': latest.get('source') or ('legacy' if latest or done else 'unknown'),
                            'done': done, 'confirm': latest.get('confirm') or ('success' if done else None),
@@ -408,7 +411,7 @@ def api_notification_test():
             try:
                 if (local_now(read_cfg()) - datetime.fromisoformat(previous['time'])).total_seconds() < 30:
                     raise RuntimeError('请等待 30 秒再测试，避免重复占用推送额度')
-            except ValueError:
+            except (ValueError, TypeError):
                 pass
         result = notifications.send_preview(read_cfg(), load_state())
     finally:
@@ -440,6 +443,7 @@ def api_config_parse():
     error = validate_config(parsed)
     if error:
         raise ValueError(error)
+    normalize_config(parsed)
     try:
         json.dumps(parsed, ensure_ascii=False)
     except TypeError as error:
@@ -464,6 +468,8 @@ def api_config_save():
     if not isinstance(renames, dict) or any(not isinstance(k, str) or not isinstance(v, str) for k, v in renames.items()):
         raise ValueError('renames 必须是账号名映射')
     active_renames = {old: new for old, new in renames.items() if old != new}
+    if len(set(active_renames.values())) != len(active_renames):
+        raise ValueError('不能将多个旧账号同时改名为同一账号')
     if active_renames and isinstance(cfg.get('schedule'), dict) and isinstance(cfg['schedule'].get('accounts'), list):
         cfg['schedule']['accounts'] = [active_renames.get(name, name) for name in cfg['schedule']['accounts']]
     from web_engine import PROFILES_DIR
@@ -760,12 +766,16 @@ def _scan(account_name, folder='', refresh=False, folders_only=False, topic_chat
             finally:
                 if round_lock:
                     round_lock.release()
-                _release(job_id, 'failed' if failed else 'completed', str(failed or ''))
+                cancelled = isinstance(failed, asyncio.CancelledError)
+                _release(job_id, 'cancelled' if cancelled else ('failed' if failed else 'completed'), '' if cancelled else str(failed or ''))
     try:
         return call(scan(), timeout=300)
     except _LoopNotReadyError:
         _release(job_id, 'failed', '后台尚未就绪')
         raise
+    except (asyncio.CancelledError, concurrent.futures.CancelledError):
+        _release(job_id, 'cancelled')
+        raise RuntimeError('已取消读取操作') from None
 
 
 @app.get('/api/dialogs')
@@ -852,6 +862,11 @@ def api_delete_account():
             config_written = False
             try:
                 cfg['accounts'] = [a for a in cfg['accounts'] if a['name'] != name]
+                if isinstance(state.get('_titles'), dict):
+                    remaining_chats = {str(g.get('chat')) for a in cfg['accounts'] for g in a.get('groups', [])}
+                    for title_chat in list(state['_titles'].keys()):
+                        if title_chat not in remaining_chats:
+                            state['_titles'].pop(title_chat, None)
                 if isinstance(cfg.get('schedule'), dict) and isinstance(cfg['schedule'].get('accounts'), list):
                     cfg['schedule']['accounts'] = [acc for acc in cfg['schedule']['accounts'] if acc != name]
                     if cfg['schedule'].get('enabled') and not any(
@@ -932,26 +947,29 @@ def _history_rows(collect_accounts=False, date_from=None, date_to=None):
                 continue
             if re.match(r'^\d{4}-\d{2}', f_to) and path.stem > f_to[:7]:
                 continue
-        with path.open(encoding='utf-8-sig', newline='') as stream:
-            reader = csv.reader(stream)
-            next(reader, None)
-            for row in reader:
-                if len(row) < 5:
-                    continue
-                if collect_accounts and row[1]:
-                    accounts.add(row[1])
-                item = dict(zip(('time', 'account', 'group', 'status', 'detail'), row[:5]))
-                if f_acc and item['account'] != f_acc:
-                    continue
-                if f_status and item['status'] != f_status:
-                    continue
-                if f_q and f_q not in ' '.join(row).lower():
-                    continue
-                if f_from and item['time'][:10] < f_from:
-                    continue
-                if f_to and item['time'][:10] > f_to:
-                    continue
-                rows.append(item)
+        try:
+            with path.open(encoding='utf-8-sig', errors='replace', newline='') as stream:
+                reader = csv.reader(line.replace('\x00', '') for line in stream)
+                next(reader, None)
+                for row in reader:
+                    if len(row) < 5:
+                        continue
+                    if collect_accounts and row[1]:
+                        accounts.add(row[1])
+                    item = dict(zip(('time', 'account', 'group', 'status', 'detail'), row[:5]))
+                    if f_acc and item['account'] != f_acc:
+                        continue
+                    if f_status and item['status'] != f_status:
+                        continue
+                    if f_q and f_q not in ' '.join(row).lower():
+                        continue
+                    if f_from and item['time'][:10] < f_from:
+                        continue
+                    if f_to and item['time'][:10] > f_to:
+                        continue
+                    rows.append(item)
+        except csv.Error:
+            log.warning('部分执行记录文件包含损坏行，已跳过：%s', path.name)
     ordered = sorted(rows, key=lambda row: row['time'], reverse=True)
     return (ordered, sorted(accounts)) if collect_accounts else ordered
 

@@ -1,6 +1,7 @@
 """日志初始化与日志路径。"""
 import logging
 from logging.handlers import RotatingFileHandler
+import os
 import sys
 
 from . import BASE_DIR
@@ -16,15 +17,16 @@ def setup_logging():
                 stream.reconfigure(encoding="utf-8", errors="replace")
             except Exception:
                 pass
-    LOG_PATH.parent.mkdir(parents=True, exist_ok=True)
     fmt = logging.Formatter("%(asctime)s [%(levelname)s] %(message)s")
     root = logging.getLogger()
     root.setLevel(logging.INFO)
     if root.handlers:  # 幂等：重复调用（GUI/CLI 混用）不重复挂 handler
         return
-    file_handler = RotatingFileHandler(LOG_PATH, maxBytes=5*1024*1024, backupCount=3, encoding="utf-8")
-    file_handler.setFormatter(fmt)
+    if os.environ.get("CHECKIN_NO_FILE_LOG") != "1":
+        LOG_PATH.parent.mkdir(parents=True, exist_ok=True)
+        file_handler = RotatingFileHandler(LOG_PATH, maxBytes=5*1024*1024, backupCount=3, encoding="utf-8")
+        file_handler.setFormatter(fmt)
+        root.addHandler(file_handler)
     console = logging.StreamHandler(sys.stdout)
     console.setFormatter(fmt)
-    root.addHandler(file_handler)
     root.addHandler(console)

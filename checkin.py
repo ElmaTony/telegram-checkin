@@ -14,6 +14,8 @@
     python checkin.py --account 主号          只跑指定账号
     python checkin.py --gui                  打开网页控制台（等价 python gui.py）
     python checkin.py --selftest             跑逻辑自检（不连接 Telegram）
+    python checkin.py --recheck              只读补查今日未确认会话（不重发）
+    python checkin.py --probe                只读体检账号登录与目标会话（不发送）
     python checkin.py --schedule             每日定时服务（无需打开 GUI）
     python checkin.py --notify-test          测试 Server酱微信推送
 首次登录：python web_engine.py login 账号名（或 GUI 总览页点「扫码登录」）
@@ -400,3 +402,4 @@ if __name__ == "__main__":
             sys.exit(asyncio.run(coro))
         except KeyboardInterrupt:
             print("\n已中断")
+            sys.exit(130)

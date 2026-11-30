@@ -1,4 +1,4 @@
-import {api,download,notify,copy,esc,icon,button,pages,flatten,keyOf,methods,option,range,words,normalizeValue,actionsOf,lines,formatTime} from './core.js';
+import {api,download,notify,copy,esc,icon,button,pages,flatten,keyOf,methods,option,range,words,normalizeValue,actionsOf,lines,formatTime,isRunnableTodo} from './core.js';
 import {accountsView,groupEditor,historyView,statsView,logsView} from './views.js';
 import {automationView,parseTimeParts,renderTimezoneList,tzOffset,timePopoverHtml,timezonePopoverHtml} from './automation.js';
 import {workbench} from './workbench.js';
@@ -9,7 +9,7 @@ const state={page:'overview',status:null,selected:null,query:'',accountFilter:''
  history:null,historyFilter:{q:'',account:'',status:'',from:'',to:''},historyPage:1,stats:null,statsDays:30,logs:null,logLevel:'',logQuery:'',logAutoFollow:true,editor:null,
  chooser:{dialogs:[],folders:[],checked:new Set(),query:'',folder:'',loading:false,error:''},pendingPlan:null,pendingDelete:null,dismissedJobKey:null,
  automation:null,automationDraft:null,automationKey:'',automationClearKey:false,prevNotifyEnabled:false,automationScope:'all',automationDirty:false,testingNotification:false,
- openPicker:null,tzQuery:'',tzShowAll:false};
+ openPicker:null,tzQuery:'',tzShowAll:false,lastStartedJobId:null};
 const reqSeq={status:0,history:0,stats:0,logs:0,nav:0};
 let composing=false;
 
@@ -19,8 +19,8 @@ function syncExecutionButtons(){
  main.querySelectorAll('[data-action="run"],[data-action="run-chat"],[data-action="run-account"],[data-action="run-account-filter"],[data-action="recheck"],[data-action="recheck-all"],[data-action="probe"],[data-action="probe-chat"]').forEach(el=>{
   let unavailable=busy||(state.page==='accounts'&&state.dirty);
   const action=el.dataset.action;
-  if(action==='run')unavailable||=!rows.some(r=>!r.done&&r.confirm!=='success');
-  if(action==='run-account-filter')unavailable||=!state.accountFilter||!rows.some(r=>r.account===state.accountFilter&&!r.done&&r.confirm!=='success');
+  if(action==='run')unavailable||=!rows.some(r=>isRunnableTodo(r,rows));
+  if(action==='run-account-filter')unavailable||=!state.accountFilter||!rows.some(r=>r.account===state.accountFilter&&isRunnableTodo(r,rows));
   if(action==='run-account')unavailable||=!accounts.some(a=>a.name===el.dataset.account);
   if(action==='recheck')unavailable||=!selectedRow(el.dataset.key)?.can_recheck;
   if(action==='recheck-all')unavailable||=!rows.some(r=>(!state.accountFilter||r.account===state.accountFilter)&&r.confirm==='unconfirmed'&&r.can_recheck);
@@ -142,7 +142,8 @@ async function refreshStatus(){
    runtimeEl.textContent=sch?.enabled?`每天 ${sch.time} · 自动调度已启用`:'自动调度未启用 · 手动模式';
   }
   document.querySelector('#last-update').textContent='更新于 '+new Date().toLocaleTimeString('zh-CN',{hour12:false});
-  if(previous&&previous.id===data.job?.id&&['queued','running','cancelling'].includes(previous.status)&&!data.busy){
+  if(data.job?.id&&!data.busy&&((previous&&previous.id===data.job.id&&['queued','running','cancelling'].includes(previous.status))||state.lastStartedJobId===data.job.id)){
+   if(state.lastStartedJobId===data.job.id)state.lastStartedJobId=null;
    notify(data.job.status==='cancelled'?'任务已取消，已发出的消息请核对反馈':data.job.status==='failed'?data.job.error:'本轮执行结束，结果已更新',data.job.status==='failed');
    if(data.job.mode==='probe'&&data.probe?.result)showProbe(data.probe.result);
   }
@@ -473,7 +474,8 @@ function planProbe(){
 function plan({row=null,account=null}={}){
  if(state.status?.busy)throw new Error('当前任务正在运行，请等待结束或取消任务');
  if(account!==null&&!(state.status?.accounts||[]).some(a=>a.name===account))throw new Error('请选择有效账号');
- const targets=row?[row]:flatten(state.status).filter(r=>(account===null||r.account===account)&&!r.done&&r.confirm!=='success');
+ const allRows=flatten(state.status);
+ const targets=row?[row]:allRows.filter(r=>(account===null||r.account===account)&&isRunnableTodo(r,allRows));
  if(!targets.length){notify(account!==null?'此账号今天没有待签到会话；需要再次发送时请选择单群重签。':'今天没有待执行的会话；需要重签时请在会话详情中单独选择。');return;}
  state.pendingPlan=row?{account:row.account,chats:[row.chat]}:account!==null?{account,chats:targets.map(r=>r.chat)}:{};
  const byAccount=Map.groupBy?Map.groupBy(targets,r=>r.account):targets.reduce((map,r)=>(map.set(r.account,[...(map.get(r.account)||[]),r]),map),new Map());
@@ -481,7 +483,7 @@ function plan({row=null,account=null}={}){
  showModal(`<h2>${row?.confirm?'核对后再次发送':row?'确认单群签到':account!==null?'确认单账号签到':'确认本轮签到'}</h2><p class="muted">本操作会按已保存的规则发送消息。共用系统签中一个后，其余成员共享结果。</p>${state.dirty?'<div class="dialog-error">你有未保存的配置，本轮将使用磁盘上已保存的规则。</div>':''}<div class="plan-list">${[...byAccount].map(([name,rows])=>`<p><strong>${esc(name)}</strong> · ${rows.length} 个目标<br>${rows.map(r=>esc(r.name)).join('、')}</p>`).join('')}</div>${targets.some(r=>r.confirm)?'<p class="small-note">部分目标已有执行记录。已发未确认或旧记录不完整时，再次发送可能重复签到，请先核对 Telegram。</p>':''}<label class="check-label"><input type="checkbox" id="show-run-browser" ${visible?'checked':'disabled'}>显示签到过程（打开 Telegram 浏览器窗口）</label>${visible?'':'<p class="small-note">当前服务器没有可视桌面，本轮使用后台浏览器。</p>'}<div class="dialog-actions">${button('close-modal','返回检查')}${button('confirm-run','确认发送',{primary:true,iconName:'play'})}</div>`,'确认签到发送');
 }
 
-async function startJob(mode,params={}){await api('/api/'+mode,params);await refreshStatus();notify(mode==='recheck'?'正在补查反馈，不会重新发送':mode==='probe'?'只读体检已开始（打开会话会标为已读）':'签到任务已提交');}
+async function startJob(mode,params={}){const res=await api('/api/'+mode,params);state.lastStartedJobId=res.job_id||null;await refreshStatus();if(state.status?.busy||state.status?.job?.id!==res.job_id)notify(mode==='recheck'?'正在补查反馈，不会重新发送':mode==='probe'?'只读体检已开始（打开会话会标为已读）':'签到任务已提交');}
 
 function showProbe(result){
  const summary=result.summary;

@@ -13,6 +13,7 @@ sys.path.insert(0, str(ROOT))
 from core.locks import FileLock
 
 EXCLUDED = {'.git', '.venv', '.audit-venv', '.audit-browsers', 'node_modules', 'data', 'history', 'images'}
+TEST_TEMP_PREFIXES = ('regression-', 'draft-test-', 'gui-fixture-', 'round-', 'scope-')
 
 
 def candidates(root=ROOT, current=None):
@@ -32,11 +33,17 @@ def candidates(root=ROOT, current=None):
         if path.is_file() and (path.name.startswith('capture-') and path.suffix == '.json' or path.name in ('checkin.log.1', 'checkin.log.2', 'checkin.log.3')) and current-path.stat().st_mtime > 30*86400:
             items.append((path, '超过 30 天的诊断日志'))
     for path in (root/'audit').iterdir() if (root/'audit').exists() else []:
-        if path.is_dir() and path.name.startswith(('live-review-', 'real-run-', 'regression-', 'draft-test-')):
-            if current-path.stat().st_mtime > 14*86400:
+        if not path.is_dir():
+            continue
+        age = current - path.stat().st_mtime
+        if path.name.startswith(('live-review-', 'real-run-')):
+            if age > 14*86400:
                 items.append((path, '超过 14 天的审计临时目录'))
             elif path.name.startswith('live-review-') and not (path/'events.jsonl').exists():
                 items.append((path, '未启动任务的重复审计快照'))
+        elif path.name.startswith(TEST_TEMP_PREFIXES):
+            if age > 14*86400 or (age > 3600 and not any(path.iterdir())):
+                items.append((path, '超过 14 天或已废弃的空测试临时目录'))
     # Preserve the running audit entry and reusable visual review helpers.
     for path in (root/'audit').glob('*.py'):
         if path.name not in {'live_review_gui.py','review_gui_live.py','refined-ui-capture.py'}:

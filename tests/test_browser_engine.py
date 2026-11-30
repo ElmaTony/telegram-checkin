@@ -1525,5 +1525,54 @@ class EngineDOMTests(_SharedChromiumTestCase):
                 self.assertTrue(await eng.is_logged_in())
                 self.assertTrue(eng.marker().is_file())
 
+    async def test_click_button_prefers_exact_label_skips_disabled_and_disarms_observer(self):
+        self.engine._expected_peer = '701'
+        self.engine._mids_chat = '701'
+        now = int(time.time())
+        await self.page.set_content('''
+          <div class="chat active"><div class="chat-info"><span class="peer-title" data-peer-id="701">Bot</span></div>
+          <div contenteditable="true" class="input-message-input" data-peer-id="701"></div>
+          <div class="bubbles"><div class="bubbles-inner no-messages"></div></div></div>
+        ''')
+        boundary = await self.engine.snapshot_incoming()
+        await self.page.evaluate(f'''() => {{
+            const inner = document.querySelector('.bubbles-inner');
+            inner.classList.remove('no-messages');
+            inner.innerHTML = `
+              <div class="bubble is-in" data-mid="30" data-peer-id="701" data-timestamp="{now}">
+                <span class="message">请选择</span>
+                <div class="reply-markup">
+                  <button class="reply-markup-button" disabled id="b-disabled">签到</button>
+                  <button class="reply-markup-button" id="b-sub">签到排行</button>
+                  <button class="reply-markup-button" id="b-exact">签到</button>
+                </div>
+              </div>
+            `;
+            window.clickedIds = [];
+            for (const id of ['b-disabled', 'b-sub', 'b-exact']) {{
+              document.getElementById(id).onclick = () => {{
+                window.clickedIds.push(id);
+                if (id === 'b-exact') {{
+                  const t = document.createElement('div');
+                  t.className = 'toast';
+                  t.style.height = '24px';
+                  t.textContent = '签到成功 +5';
+                  document.body.append(t);
+                }}
+              }};
+            }}
+        }}''')
+        self.engine._active_mids = {'29'}
+        self.assertTrue(await self.engine.click_button('签到', timeout=2))
+        self.assertEqual(await self.page.evaluate('window.clickedIds'), ['b-exact'])
+        self.assertTrue(await self.page.evaluate('Boolean(window.__checkinPopupCapture?.observer)'))
+        self.engine.send_started_monotonic = time.monotonic() - 1.0  # Expired budget still reads captured toast on first read
+        found = await self.engine.watch_new_incoming(
+            boundary, 0.1, 'reply_only', idle_after=0.05,
+            sent_mids=['29', '30'], check_popup=True, watch_button_mid='30',
+        )
+        self.assertEqual(found, ['签到成功 +5'])
+        self.assertIsNone(await self.page.evaluate('window.__checkinPopupCapture?.observer'))
+
 
 if __name__=='__main__': unittest.main()

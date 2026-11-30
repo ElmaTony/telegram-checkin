@@ -858,6 +858,156 @@ class AuditFixGuiTests(unittest.TestCase):
                 self.assertEqual(app_entry.main(), 0)
             mock_probe.assert_awaited_once_with(cfg, only='A')
 
+    def test_shared_system_blocking_and_same_day_sync(self):
+        import core.timeutil as timeutil
+        cfg = {
+            'accounts': [{
+                'name': 'Main',
+                'groups': [
+                    {'chat': '-101', 'title': 'G1', 'share_group': 'SysA', 'message': '签到'},
+                    {'chat': '-102', 'title': 'G2', 'share_group': 'SysA', 'message': '签到'},
+                ],
+            }]
+        }
+        config.save_config(cfg)
+        today_s = f'{timeutil.now(cfg):%Y-%m-%d}'
+
+        # Failed unsent does not block sibling
+        state.save_state({'_last': {'Main': {'-101': {'date': today_s, 'confirm': 'failed', 'sent': False}}}})
+        groups = self.client.get('/api/status').json['accounts'][0]['groups']
+        self.assertFalse(groups[1]['system_blocked'])
+
+        # Unconfirmed send blocks sibling from duplicate execution in UI
+        state.save_state({'Main': {'-101': today_s}, '_last': {'Main': {'-101': {'date': today_s, 'confirm': 'unconfirmed', 'sent': True}}}})
+        groups = self.client.get('/api/status').json['accounts'][0]['groups']
+        self.assertFalse(groups[0]['system_blocked'])
+        self.assertTrue(groups[1]['system_blocked'])
+
+        # Same-day completed winner propagates to newly added member without launching browser
+        state.save_state({'Main': {'-101': today_s}, '_last': {'Main': {'-101': {'date': today_s, 'confirm': 'success', 'name': 'G1', 'replies': ['签到成功']}}}})
+        with patch.object(runner, 'BASE_DIR', self.root), \
+             patch.object(runner, 'load_state', side_effect=state.load_state), \
+             patch.object(runner, 'save_capture'), \
+             patch.object(runner, '_web_account_worker', AsyncMock()) as worker:
+            asyncio.run(runner.run_web_round(cfg, {}))
+        worker.assert_not_called()
+        synced = state.load_state()
+        self.assertEqual(synced['Main']['-102'], today_s)
+        self.assertEqual(synced['_last']['Main']['-102']['source'], 'shared')
+
+    def test_recheck_preserves_draft_warning_and_rejects_hard_errors(self):
+        import core.timeutil as timeutil
+        hard_err = {'date': '2026-11-30', 'confirm': 'failed', 'actions': [{'ok': False, 'confirm': 'failed', 'error': '按钮缺失', 'sent': True, 'sent_mids': ['10'], 'boundary': {'peer': '-101', 'cutoff': 1.0}}]}
+        self.assertFalse(logic.recheck_eligible(hard_err, '2026-11-30'))
+        reviewable = {'date': '2026-11-30', 'confirm': 'failed', 'actions': [{'ok': True, 'confirm': 'failed', 'error': None, 'sent': True, 'sent_mids': ['10'], 'boundary': {'peer': '-101', 'cutoff': 1.0}}]}
+        self.assertTrue(logic.recheck_eligible(reviewable, '2026-11-30'))
+
+        today_s = f'{timeutil.now():%Y-%m-%d}'
+        prev = {
+            'date': today_s, 'confirm': 'unconfirmed', 'sent': True,
+            'expected_peer': '-101', 'actual_peer': '-101', 'draft_warning': '草稿备份保留于 /tmp/draft.json',
+            'actions': [{'ok': True, 'confirm': 'unconfirmed', 'sent': True, 'sent_mids': ['10'], 'boundary': {'peer': '-101', 'cutoff': 1.0}}],
+        }
+        st = {'_last': {'Audit': {'-101': copy.deepcopy(prev)}}}
+
+        class RecheckFakeEngine:
+            def __init__(self, acc, cfg):
+                self.last_draft_warning = None
+                self._expected_peer = None
+                self._last_actual_peer = None
+            async def launch(self): pass
+            async def ensure_login(self): pass
+            async def close(self): pass
+
+        with patch.object(web_engine, 'WebEngine', RecheckFakeEngine), \
+             patch.object(runner, 'append_history'), \
+             patch.object(runner, '_recheck', AsyncMock(side_effect=RuntimeError('net timeout'))):
+            await_res = asyncio.run(runner._web_account_worker({'name': 'Audit', 'groups': [{'chat': '-101', 'title': 'G1'}]}, {}, st, today_s, 0, 0, 1, ['-101'], recheck=True))
+        saved = st['_last']['Audit']['-101']
+        self.assertEqual(saved['draft_warning'], '草稿备份保留于 /tmp/draft.json')
+        self.assertEqual(saved['expected_peer'], '-101')
+        self.assertEqual(saved['confirm'], 'unconfirmed')
+        self.assertIn('net timeout', saved['error'])
+        self.assertEqual(await_res['Audit'], ['-101'])
+
+        # Successful recheck also preserves draft_warning
+        with patch.object(web_engine, 'WebEngine', RecheckFakeEngine), \
+             patch.object(runner, 'append_history'), \
+             patch.object(runner, '_recheck', AsyncMock(return_value={'chat': '-101', 'name': 'G1', 'ok': True, 'confirm': 'success', 'sent': True, 'error': None, 'actions': [], 'replies': ['ok'], 'draft_warning': ''})):
+            asyncio.run(runner._web_account_worker({'name': 'Audit', 'groups': [{'chat': '-101', 'title': 'G1'}]}, {}, st, today_s, 0, 0, 1, ['-101'], recheck=True))
+        self.assertEqual(st['_last']['Audit']['-101']['draft_warning'], '草稿备份保留于 /tmp/draft.json')
+        self.assertEqual(st['_last']['Audit']['-101']['confirm'], 'success')
+
+    def test_config_normalization_renames_titles_csv_and_scan_cancel(self):
+        import concurrent.futures
+        import core.history as history_mod
+        import core.log as log_mod
+
+        # Control newline validation & chat normalization
+        self.assertIsNotNone(config.validate_config({'accounts': [{'name': 'Bad\nName', 'groups': []}]}))
+        self.assertIsNotNone(config.validate_config({'accounts': [{'name': 'A', 'groups': [{'chat': '-101', 'title': 'Line1\r\nLine2'}]}]}))
+        raw_cfg = {'accounts': [{'name': 'A', 'groups': [{'chat': ' #-101 ', 'message': '签到'}]}]}
+        config.save_config(raw_cfg)
+        self.assertEqual(config.load_config()['accounts'][0]['groups'][0]['chat'], '-101')
+
+        # Duplicate rename target rejected
+        dup_cfg = {'accounts': [{'name': 'C', 'groups': []}]}
+        config.save_config({'accounts': [{'name': 'A', 'groups': []}, {'name': 'B', 'groups': []}]})
+        self.assertEqual(self.client.post('/api/config', json={'cfg': dup_cfg, 'renames': {'A': 'C', 'B': 'C'}}).status_code, 400)
+
+        # Deleting account prunes orphaned _titles while keeping shared group titles
+        config.save_config({
+            'accounts': [
+                {'name': 'Keep', 'groups': [{'chat': '-101', 'message': '签到'}]},
+                {'name': 'Drop', 'groups': [{'chat': '-101', 'message': '签到'}, {'chat': '-999', 'message': '签到'}]},
+            ]
+        })
+        state.save_state({'_titles': {'-101': 'SharedTitle', '-999': 'OrphanTitle'}})
+        self.assertEqual(self.client.post('/api/delete_account', json={'account': 'Drop'}).status_code, 200)
+        titles = state.load_state()['_titles']
+        self.assertEqual(titles, {'-101': 'SharedTitle'})
+
+        # Naive ISO timestamp in last notification status does not raise TypeError
+        notifications.STATUS_PATH.parent.mkdir(parents=True, exist_ok=True)
+        notifications.STATUS_PATH.write_text(json.dumps({'kind': 'test', 'time': '2026-11-30T10:00:00'}), encoding='utf-8')
+        notifications.save_key(KEY)
+        with patch.object(notifications, '_post', return_value={'ok': True, 'message': 'accepted', 'error': ''}):
+            self.assertEqual(self.client.post('/api/notifications/test', json={}).status_code, 200)
+
+        # NUL bytes in corrupted CSV do not crash /api/history
+        hist_dir = self.root / 'history'
+        hist_dir.mkdir(exist_ok=True)
+        (hist_dir / '2026-11.csv').write_bytes('\ufeff时间,账号,群聊,状态,详情\n2026-11-30 09:00:00,Keep,G1,成功,ok\x00part\n'.encode('utf-8'))
+        with patch.object(gui, 'HISTORY_DIR', hist_dir), patch.object(history_mod, 'HISTORY_DIR', hist_dir):
+            h_resp = self.client.get('/api/history')
+        self.assertEqual(h_resp.status_code, 200)
+        self.assertEqual(h_resp.json['total'], 1)
+
+        # Cancelled scan releases job as cancelled and returns 409 JSON
+        def cancel_call(coro, **kwargs):
+            coro.close()
+            raise concurrent.futures.CancelledError()
+
+        with patch.object(gui, 'call', side_effect=cancel_call):
+            with patch.object(gui, 'load_state', return_value={}):
+                scan_resp = self.client.get('/api/dialogs?account=Keep&refresh=1')
+        self.assertEqual(scan_resp.status_code, 409)
+        self.assertFalse(gui.BOT['busy'])
+        self.assertEqual(gui.BOT['job']['status'], 'cancelled')
+
+        # CHECKIN_NO_FILE_LOG=1 prevents creating RotatingFileHandler on production LOG_PATH
+        prod_log = self.root / 'never_created.log'
+        root_logger = log_mod.logging.getLogger()
+        orig_handlers = list(root_logger.handlers)
+        root_logger.handlers.clear()
+        try:
+            with patch.object(log_mod, 'LOG_PATH', prod_log), patch.dict(os.environ, {'CHECKIN_NO_FILE_LOG': '1'}):
+                log_mod.setup_logging()
+            self.assertFalse(prod_log.exists())
+        finally:
+            root_logger.handlers.clear()
+            root_logger.handlers.extend(orig_handlers)
+
 
 if __name__ == '__main__':
     unittest.main()

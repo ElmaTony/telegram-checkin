@@ -1,4 +1,4 @@
-import {esc,icon,button,field,option,empty,keyOf,badge,statusInfo,sendLabel,resultHint,methodLabel,methods,conversationLabels,conversationKind,actionMethods,isMultiStep,configuredRows,matchesSearch} from './core.js';
+import {esc,icon,button,field,option,empty,keyOf,badge,statusInfo,sendLabel,resultHint,methodLabel,methods,conversationLabels,conversationKind,actionMethods,isMultiStep,configuredRows,matchesSearch,isRunnableTodo} from './core.js';
 import {inspector} from './views.js';
 
 export function workbench(state){
@@ -6,7 +6,7 @@ export function workbench(state){
  const accountRows=rows.filter(row=>!state.accountFilter||row.account===state.accountFilter);
  const counts={success:0,pending:0,unconfirmed:0,failed:0};
  accountRows.forEach(row=>counts[statusInfo(row).code]++);
- const todoCount=accountRows.filter(row=>!row.done&&row.confirm!=='success').length;
+ const todoCount=accountRows.filter(row=>isRunnableTodo(row,rows)).length;
  const recheckCount=accountRows.filter(row=>row.confirm==='unconfirmed'&&row.can_recheck).length;
  const hasAccounts=Boolean(state.status?.accounts?.length);
  const busy=state.status?.busy,automation=state.status?.automation,scheduled=automation?.settings?.enabled;

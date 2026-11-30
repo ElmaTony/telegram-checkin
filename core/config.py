@@ -97,6 +97,8 @@ def validate_config(cfg):
     for index, account in enumerate(accounts, 1):
         if not isinstance(account, dict) or not isinstance(account.get("name"), str):
             return f"账号 {index} 必须包含字符串 name"
+        if any(c in account["name"] for c in ("\r", "\n")):
+            return f"账号「{account['name']}」名称不能包含换行符"
         try:
             profile = safe_name(account["name"]).casefold()
         except ValueError as error:
@@ -121,8 +123,11 @@ def validate_config(cfg):
             if group.get("reply_mode", cfg.get("reply_mode", "reply_only")) not in ("after", "reply_only"):
                 return "群的 reply_mode 无效（after / reply_only）"
             for key in ("title", "topic", "folder", "share_group"):
-                if key in group and not isinstance(group[key], str):
-                    return f"群的 {key} 必须是字符串"
+                if key in group:
+                    if not isinstance(group[key], str):
+                        return f"群的 {key} 必须是字符串"
+                    if any(c in group[key] for c in ("\r", "\n")):
+                        return f"群的 {key} 不能包含换行符"
             if 'is_forum' in group and not isinstance(group['is_forum'], bool):
                 return 'is_forum 必须是布尔值'
             if group.get('is_forum') and not group.get('topic', '').strip():
@@ -175,6 +180,19 @@ def validate_config(cfg):
     return None
 
 
+def normalize_config(cfg):
+    """Normalize group chat identifiers (strip whitespace and leading #) in place."""
+    if not isinstance(cfg, dict):
+        return cfg
+    for account in cfg.get("accounts") or []:
+        if not isinstance(account, dict):
+            continue
+        for group in account.get("groups") or []:
+            if isinstance(group, dict) and group.get("chat") is not None:
+                group["chat"] = str(group["chat"]).strip().lstrip("#")
+    return cfg
+
+
 def load_config():
     try:
         with open(CONFIG_PATH, encoding="utf-8") as stream:
@@ -184,7 +202,7 @@ def load_config():
     error = validate_config(cfg)
     if error:
         sys.exit(error)
-    return cfg
+    return normalize_config(cfg)
 
 
 def sync_group_keywords(cfg):
@@ -206,6 +224,7 @@ def save_config(cfg):
     error = validate_config(cfg)
     if error:
         raise ValueError(error)
+    normalize_config(cfg)
     if CONFIG_PATH.exists():
         previous = CONFIG_PATH.read_text(encoding="utf-8")
         try:

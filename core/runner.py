@@ -518,6 +518,30 @@ def _blocked_systems(members, state, name, today):
     return blocked
 
 
+def _sync_completed_systems(members, state, name, today):
+    """Propagate an existing same-day system win to newly added incomplete members."""
+    last_acc = state.get('_last', {}).get(name, {})
+    done_acc = state.get(name, {})
+    by_system = {}
+    for group in members:
+        system = group.get('share_group')
+        if system:
+            by_system.setdefault(system, []).append(group)
+    for system, sys_members in by_system.items():
+        winner_chat = next(
+            (
+                str(group['chat']) for group in sys_members
+                if done_acc.get(str(group['chat'])) == today
+                and isinstance(last_acc.get(str(group['chat']), {}), dict)
+                and last_acc.get(str(group['chat']), {}).get('date', today) == today
+                and last_acc.get(str(group['chat']), {}).get('confirm') == 'success'
+            ),
+            None,
+        )
+        if winner_chat is not None and any(done_acc.get(str(group['chat'])) != today for group in sys_members):
+            share_result_to_members(state, name, today, system, sys_members, winner_chat)
+
+
 async def _web_account_worker(account, cfg, state, today, lo, hi, wait_seconds, chats, recheck=False):
     from web_engine import WebEngine
     name = account['name']
@@ -556,11 +580,16 @@ async def _web_account_worker(account, cfg, state, today, lo, hi, wait_seconds, 
                 _progress(name, '仅补查反馈', group)
                 try:
                     result = await _recheck(engine, group, {'actions': previous['actions']}, cfg)
+                    if previous.get('draft_warning') and not result.get('draft_warning'):
+                        result['draft_warning'] = previous['draft_warning']
                 except asyncio.CancelledError:
                     raise
                 except Exception as error:
-                    result = _result(group, previous['actions'], engine, cfg=cfg)
-                    result.update(error=f'补查未完成：{error}', stage='recheck_failed')
+                    result = _result(group, copy.deepcopy(previous['actions']), cfg=cfg)
+                    for field in ('expected_peer', 'actual_peer', 'draft_warning'):
+                        if previous.get(field) and not result.get(field):
+                            result[field] = previous[field]
+                    result.update(error=f'补查未完成：{error}', recheck_error=f'补查未完成：{error}', stage='recheck_failed')
                 results[result['chat']] = (group, result)
                 _store(state, name, group, result, today)
                 if result['confirm'] == 'success' and group.get('share_group'):
@@ -606,6 +635,8 @@ async def _web_account_worker(account, cfg, state, today, lo, hi, wait_seconds, 
                 _progress(name, '补查反馈', group)
                 try:
                     updated = await _recheck(engine, group, result, cfg)
+                    if result.get('draft_warning') and not updated.get('draft_warning'):
+                        updated['draft_warning'] = result['draft_warning']
                     results[updated['chat']] = (group, updated)
                     _store(state, name, group, updated, today)
                     if updated['confirm'] == 'success' and group.get('share_group'):
@@ -664,6 +695,8 @@ async def run_web_round(cfg, state, only=None, chats=None, chats_by_account=None
             if accounts and account['name'] not in accounts:
                 continue
             selected = (chats_by_account or {}).get(account['name'], chats)
+            if selected is None and not recheck:
+                _sync_completed_systems(account.get('groups', []), state, account['name'], today)
             blocked = set() if (selected is not None or recheck) else _blocked_systems(account.get('groups', []), state, account['name'], today)
             todo = any(
                 (str(g['chat']) in selected if selected is not None else (

@@ -806,6 +806,7 @@ class WebEngine:
             await handle.dispose()
 
     async def open_chat(self, chat_ref, title=None, topic=None, folder=None, topic_id=None, require_composer=True):
+        await self._disarm_popup_capture()
         await self._assert_media_clear()
         ref = str(chat_ref).strip().lstrip("#")
         self._mids_chat = ref
@@ -1314,6 +1315,18 @@ class WebEngine:
         window.__checkinPopupCapture = cap;
     }"""
 
+    async def _disarm_popup_capture(self):
+        if not self.page or not hasattr(self.page, 'evaluate'):
+            return
+        try:
+            await self.page.evaluate(
+                "() => { if (window.__checkinPopupCapture?.observer) { "
+                "window.__checkinPopupCapture.observer.disconnect(); "
+                "window.__checkinPopupCapture.observer = null; } }"
+            )
+        except Exception:
+            pass
+
     _CLICK_BUTTON_JS = r"""({peer, allowed, privateChat, cutoff, seen, textPart, selectors}) => {
         const normalize = v => String(v || '').replace(/[\u200b-\u200f\uFEFF\uFE0E\uFE0F\uE000-\uF8FF]/g, '').replace(/\s+/g, ' ').trim();
         const needle = normalize(textPart);
@@ -1322,6 +1335,12 @@ class WebEngine:
         const activeChats = [...document.querySelectorAll('.chat.active')].filter(c => c.checkVisibility());
         const root = activeChats.find(c => c.querySelector('.peer-title')?.dataset?.peerId === peer) || activeChats[0] || document;
         const bubbles = [...root.querySelectorAll('.bubbles .bubble.is-in')];
+        const labelOf = btn => {
+            const clone = (btn.querySelector('.reply-markup-button-text') || btn).cloneNode(true);
+            clone.querySelectorAll('img[alt]').forEach(img => img.replaceWith(img.alt));
+            clone.querySelectorAll('[data-sticker-emoji]').forEach(n => n.replaceWith(n.dataset.stickerEmoji || ''));
+            return normalize(clone.textContent);
+        };
         for (let i = bubbles.length - 1; i >= 0; i--) {
             const b = bubbles[i];
             if (peer && b.dataset.peerId && b.dataset.peerId !== peer) continue;
@@ -1330,15 +1349,14 @@ class WebEngine:
             const replyTo = b.getAttribute('data-reply-to-mid');
             const related = (replyTo && allowedSet.has(String(replyTo))) || (privateChat && stamp >= Math.floor(cutoff) - 5);
             if (!related || (mid && seenSet.has(String(mid)))) continue;
-            const btns = [...b.querySelectorAll(selectors)].filter(el => el.checkVisibility() && !el.parentElement?.closest(selectors));
-            for (const btn of btns) {
-                const clone = (btn.querySelector('.reply-markup-button-text') || btn).cloneNode(true);
-                clone.querySelectorAll('img[alt]').forEach(img => img.replaceWith(img.alt));
-                clone.querySelectorAll('[data-sticker-emoji]').forEach(n => n.replaceWith(n.dataset.stickerEmoji || ''));
-                if (normalize(clone.textContent).includes(needle)) {
-                    const isLink = !!btn.getAttribute('href') || !!btn.querySelector('a[href], [href]');
-                    return {el: btn, mid: mid ? String(mid) : null, ts: stamp, isLink};
-                }
+            const btns = [...b.querySelectorAll(selectors)].filter(el =>
+                el.checkVisibility() && !el.parentElement?.closest(selectors)
+                && !el.matches('[disabled], [aria-disabled="true"], .is-disabled')
+            );
+            const picked = btns.find(btn => labelOf(btn) === needle) || btns.find(btn => labelOf(btn).includes(needle));
+            if (picked) {
+                const isLink = picked.classList.contains('is-link') || !!picked.getAttribute('href') || !!picked.querySelector('.reply-markup-button-icon, a[href], [href]');
+                return {el: picked, mid: mid ? String(mid) : null, ts: stamp, isLink};
             }
         }
         return null;
@@ -1397,11 +1415,18 @@ class WebEngine:
                                 await asyncio.sleep(min(0.18, max(0, deadline - time.monotonic())))
                             await self.assert_destination()
                             await self.page.evaluate(self._ARM_POPUP_CAPTURE_JS)
-                            await button.click(timeout=max(100, int((deadline - time.monotonic()) * 1000)))
-                            self.send_started_monotonic = time.monotonic()
-                            if meta.get("mid") and self._active_mids is not None:
-                                self._active_mids.add(meta["mid"])
-                            return True
+                            clicked_now = False
+                            try:
+                                await button.click(timeout=max(100, int((deadline - time.monotonic()) * 1000)))
+                                clicked_now = True
+                            except Exception as click_err:
+                                if 'not attached to the DOM' not in str(click_err):
+                                    raise
+                            if clicked_now:
+                                self.send_started_monotonic = time.monotonic()
+                                if meta.get("mid") and self._active_mids is not None:
+                                    self._active_mids.add(meta["mid"])
+                                return True
                     finally:
                         await el_handle.dispose()
             finally:
@@ -1548,9 +1573,12 @@ class WebEngine:
     async def read_button_popup(self, seconds, *, poll_timeout=None):
         """Read the new Telegram callback alert or toast before dismissing its sole OK button."""
         base_remaining = (self.send_started_monotonic + seconds - time.monotonic()) if self.send_started_monotonic is not None else seconds
-        remaining = min(base_remaining, poll_timeout) if poll_timeout is not None else base_remaining
-        if remaining <= 0:
-            return ''
+        if base_remaining <= 0:
+            if poll_timeout is None:
+                return ''
+            remaining = 0.03
+        else:
+            remaining = min(base_remaining, poll_timeout) if poll_timeout is not None else base_remaining
         try:
             handle = await self.page.wait_for_function(r"""() => {
                 const clean = v => String(v || '').replace(/[\u200b-\u200f\uFEFF\uFE0E\uFE0F\uE000-\uF8FF]/g, '').trim();
@@ -1890,75 +1918,79 @@ class WebEngine:
         first_read = True
         button_mid_str = str(watch_button_mid) if watch_button_mid else None
         initial_btns_set = set(button_initial_buttons) if button_initial_buttons is not None else None
-        while first_read or time.monotonic() < deadline:
-            first_read = False
-            if check_popup:
-                popup_text = await self.read_button_popup(seconds, poll_timeout=0.05)
-                if popup_text:
-                    rec = {'source': 'button_popup', 't': popup_text, 'mid': button_mid_str, 'ts': time.time()}
-                    found.append(popup_text)
-                    replied.append(popup_text)
-                    evidence.append(rec)
+        try:
+            while first_read or time.monotonic() < deadline:
+                first_read = False
+                if check_popup:
+                    popup_text = await self.read_button_popup(seconds, poll_timeout=0.05)
+                    if popup_text:
+                        rec = {'source': 'button_popup', 't': popup_text, 'mid': button_mid_str, 'ts': time.time()}
+                        found.append(popup_text)
+                        replied.append(popup_text)
+                        evidence.append(rec)
+                        break
+                remaining = deadline - time.monotonic()
+                remaining = remaining if remaining > 0 else .25
+                try:
+                    data = await asyncio.wait_for(self.page.evaluate(self._IN_COLLECT_JS, {"peer": known["peer"], "reset": False}), timeout=remaining)
+                except asyncio.TimeoutError:
                     break
-            remaining = deadline - time.monotonic()
-            remaining = remaining if remaining > 0 else .25
-            try:
-                data = await asyncio.wait_for(self.page.evaluate(self._IN_COLLECT_JS, {"peer": known["peer"], "reset": False}), timeout=remaining)
-            except asyncio.TimeoutError:
-                break
-            for old, new in data.get("aliases", []):
-                if str(old) in self.last_sent_mids:
-                    self.last_sent_mids.add(str(new))
-                if str(old) in allowed:
-                    allowed.add(str(new))
-            has_server_mid = any('.' not in str(m) for m in allowed)
-            if not has_server_mid and known.get('sent_at') and not known.get('button_only'):
-                recovered = await self.recover_sent_mids(known, self._automation_text)
-                allowed.update(recovered['sent_mids'])
-                self.last_sent_mids.update(allowed)
-            for record in data.get("items", []):
-                mid = str(record["mid"])
-                if record.get("out"):
-                    continue
-                exact = str(record.get("rm")) in allowed
-                edited_text = bool(button_mid_str and mid == button_mid_str and button_initial_text is not None and record.get('t', '') != button_initial_text)
-                new_btns = [lbl for lbl in (record.get('btns') or []) if lbl not in initial_btns_set] if (button_mid_str and mid == button_mid_str and initial_btns_set is not None) else []
-                edited_button = edited_text or bool(new_btns)
-                effective_text = record.get("t") if (edited_text or not new_btns) else " / ".join(new_btns)
-                if not effective_text:
-                    continue
-                if not exact and not edited_button and record.get("ts", 0) < int(known["cutoff"]) - 5:
-                    continue
-                private = str(known["peer"]).isdigit()
-                mentioned_self = False
-                if not exact and not private and not edited_button and len(record.get("mentions") or []) == 1:
-                    own = self._self_peer
-                    if own is None:
-                        own = await self.current_user_peer()
-                        await self.assert_destination()
-                    mentioned_self = bool(own and record["mentions"] == [own])
-                relation = 'button_edit' if edited_button else ('reply:' + str(record.get('rm')) if exact else 'mention:' + str(record['mentions'][0]) if mentioned_self else 'private' if private else 'unrelated')
-                if not edited_button and mid in seen and (mid not in known['versions'] or known['versions'][mid] == effective_text and relations.get(mid, 'unrelated') == relation):
-                    continue
-                if edited_button and known['versions'].get(mid) == effective_text and relations.get(mid) == 'button_edit':
-                    continue
-                if not exact and not mentioned_self and not private and not edited_button and mode == "reply_only":
-                    continue
-                seen.add(mid)
-                known["seen"] = sorted(seen)
-                known["versions"][mid] = effective_text
-                relations[mid] = relation
-                found.append(effective_text)
-                source = "button_popup" if edited_button else ("reply_to_sent" if exact else "mention_self" if mentioned_self else "private_chat" if private else "unrelated")
-                record = {k: v for k, v in record.items() if k != "btns"}
-                record = {**record, "t": effective_text, "source": source}
-                evidence.append(record)
-                if exact or mentioned_self or private or edited_button:
-                    replied.append(effective_text)
-                    last_related = time.monotonic()
-            if last_related is not None and time.monotonic() - last_related >= idle_after and (is_complete is None or is_complete(replied)):
-                break
-            await asyncio.sleep(min(.2, max(0, deadline - time.monotonic())))
+                for old, new in data.get("aliases", []):
+                    if str(old) in self.last_sent_mids:
+                        self.last_sent_mids.add(str(new))
+                    if str(old) in allowed:
+                        allowed.add(str(new))
+                has_server_mid = any('.' not in str(m) for m in allowed)
+                if not has_server_mid and known.get('sent_at') and not known.get('button_only'):
+                    recovered = await self.recover_sent_mids(known, self._automation_text)
+                    allowed.update(recovered['sent_mids'])
+                    self.last_sent_mids.update(allowed)
+                for record in data.get("items", []):
+                    mid = str(record["mid"])
+                    if record.get("out"):
+                        continue
+                    exact = str(record.get("rm")) in allowed
+                    edited_text = bool(button_mid_str and mid == button_mid_str and button_initial_text is not None and record.get('t', '') != button_initial_text)
+                    new_btns = [lbl for lbl in (record.get('btns') or []) if lbl not in initial_btns_set] if (button_mid_str and mid == button_mid_str and initial_btns_set is not None) else []
+                    edited_button = edited_text or bool(new_btns)
+                    effective_text = record.get("t") if (edited_text or not new_btns) else " / ".join(new_btns)
+                    if not effective_text:
+                        continue
+                    if not exact and not edited_button and record.get("ts", 0) < int(known["cutoff"]) - 5:
+                        continue
+                    private = str(known["peer"]).isdigit()
+                    mentioned_self = False
+                    if not exact and not private and not edited_button and len(record.get("mentions") or []) == 1:
+                        own = self._self_peer
+                        if own is None:
+                            own = await self.current_user_peer()
+                            await self.assert_destination()
+                        mentioned_self = bool(own and record["mentions"] == [own])
+                    relation = 'button_edit' if edited_button else ('reply:' + str(record.get('rm')) if exact else 'mention:' + str(record['mentions'][0]) if mentioned_self else 'private' if private else 'unrelated')
+                    if not edited_button and mid in seen and (mid not in known['versions'] or known['versions'][mid] == effective_text and relations.get(mid, 'unrelated') == relation):
+                        continue
+                    if edited_button and known['versions'].get(mid) == effective_text and relations.get(mid) == 'button_edit':
+                        continue
+                    if not exact and not mentioned_self and not private and not edited_button and mode == "reply_only":
+                        continue
+                    seen.add(mid)
+                    known["seen"] = sorted(seen)
+                    known["versions"][mid] = effective_text
+                    relations[mid] = relation
+                    found.append(effective_text)
+                    source = "button_popup" if edited_button else ("reply_to_sent" if exact else "mention_self" if mentioned_self else "private_chat" if private else "unrelated")
+                    record = {k: v for k, v in record.items() if k != "btns"}
+                    record = {**record, "t": effective_text, "source": source}
+                    evidence.append(record)
+                    if exact or mentioned_self or private or edited_button:
+                        replied.append(effective_text)
+                        last_related = time.monotonic()
+                if last_related is not None and time.monotonic() - last_related >= idle_after and (is_complete is None or is_complete(replied)):
+                    break
+                await asyncio.sleep(min(.2, max(0, deadline - time.monotonic())))
+        finally:
+            if check_popup:
+                await self._disarm_popup_capture()
         self.last_replied, self.last_evidence = replied, evidence
         self.last_allowed_mids = sorted(allowed)
         return found

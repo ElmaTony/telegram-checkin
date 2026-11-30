@@ -215,6 +215,9 @@ def recheck_eligible(result, today=None):
     if today is not None and result.get('date') != today:
         return False
     for action in result.get('actions') or []:
+        act_confirm = action.get('confirm', 'unconfirmed')
+        if not (act_confirm == 'unconfirmed' or (act_confirm == 'failed' and action.get('ok') and not action.get('error'))):
+            continue
         boundary = action.get('boundary') or {}
         if not boundary.get('peer'):
             continue
