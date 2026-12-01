@@ -1,8 +1,7 @@
-"""Tests for anti-flood group chat messager core logic, service safety, API and frozen-account fast-fail."""
+"""Tests for group chat messager batch pacing, daily windows, 30-min check-in separation and risk breakers."""
 import asyncio
 import copy
 import json
-import os
 import random
 import tempfile
 import threading
@@ -20,7 +19,7 @@ from web_engine import AccountFrozenError, ChatRestrictedError
 
 
 CFG_BASE = {
-    'schedule': {'timezone': 'Asia/Hong_Kong'},
+    'schedule': {'enabled': False, 'time': '09:00', 'timezone': 'Asia/Hong_Kong'},
     'accounts': [
         {
             'name': 'TesterA',
@@ -52,11 +51,14 @@ def _valid_task(**overrides):
         'order': 'random',
         'mode': 'interval',
         'total_count': 3,
-        'interval_min_seconds': 60,
-        'interval_max_seconds': 90,
-        'batch_size': 1,
-        'start_time': '09:00',
-        'end_time': '12:00',
+        'interval_min_seconds': 5,
+        'interval_max_seconds': 15,
+        'batch_size': 10,
+        'rest_min_seconds': 300,
+        'rest_max_seconds': 600,
+        'start_time': '20:00',
+        'end_time': '22:00',
+        'daily_enabled': False,
         'show_browser': False,
     }
     base.update(overrides)
@@ -64,62 +66,103 @@ def _valid_task(**overrides):
 
 
 class MessagerValidationTests(unittest.TestCase):
-    def test_rejects_below_60_second_interval_and_invalid_ranges(self):
-        for bad in (0, 1, 30, 59, -5):
-            with self.subTest(bad=bad), self.assertRaisesRegex(ValueError, '60 秒'):
-                messager.validate_messager_task(_valid_task(interval_min_seconds=bad, interval_max_seconds=90), CFG_BASE)
-        with self.assertRaisesRegex(ValueError, '不能小于最小'):
-            messager.validate_messager_task(_valid_task(interval_min_seconds=120, interval_max_seconds=90), CFG_BASE)
-        with self.assertRaisesRegex(ValueError, '1 到 3'):
-            messager.validate_messager_task(_valid_task(batch_size=4), CFG_BASE)
+    def test_validates_fast_intervals_batches_300_cap_and_no_daily_limit_block(self):
+        for bad in (0, 1, 2, -5):
+            with self.subTest(bad=bad), self.assertRaisesRegex(ValueError, '3 秒'):
+                messager.validate_messager_task(_valid_task(interval_min_seconds=bad, interval_max_seconds=15), CFG_BASE)
+        with self.assertRaisesRegex(ValueError, '不能小于最小间隔'):
+            messager.validate_messager_task(_valid_task(interval_min_seconds=20, interval_max_seconds=10), CFG_BASE)
+        with self.assertRaisesRegex(ValueError, '1 到 300'):
+            messager.validate_messager_task(_valid_task(batch_size=301), CFG_BASE)
         with self.assertRaisesRegex(ValueError, '非空发言内容'):
             messager.validate_messager_task(_valid_task(messages='  \n  '), CFG_BASE)
         with self.assertRaisesRegex(ValueError, '500 字'):
             messager.validate_messager_task(_valid_task(messages=['a' * 501]), CFG_BASE)
-        with self.assertRaisesRegex(ValueError, '1 到 200'):
-            messager.validate_messager_task(_valid_task(total_count=201), CFG_BASE)
+        with self.assertRaisesRegex(ValueError, '1 到 300'):
+            messager.validate_messager_task(_valid_task(total_count=301), CFG_BASE)
         with self.assertRaisesRegex(ValueError, '话题'):
             messager.validate_messager_task(_valid_task(is_forum=True, topic='', topic_id=''), CFG_BASE)
-        with self.assertRaisesRegex(ValueError, '单日安全上限'):
-            messager.validate_messager_task(_valid_task(total_count=5, daily_limit=4), CFG_BASE)
-        with self.assertRaisesRegex(ValueError, '阶段休息最短时长'):
-            messager.validate_messager_task(_valid_task(rest_every=2, rest_min_seconds=30), CFG_BASE)
-        with self.assertRaisesRegex(ValueError, '阶段休息最长时长'):
-            messager.validate_messager_task(_valid_task(rest_every=2, rest_min_seconds=300, rest_max_seconds=200), CFG_BASE)
+        with self.assertRaisesRegex(ValueError, '批间休息最短时长'):
+            messager.validate_messager_task(_valid_task(rest_min_seconds=5), CFG_BASE)
+        with self.assertRaisesRegex(ValueError, '批间休息最长时长'):
+            messager.validate_messager_task(_valid_task(rest_min_seconds=300, rest_max_seconds=200), CFG_BASE)
+
+        # Up to 300 messages per day/run is accepted and legacy daily_limit field is ignored without blocking.
+        task, _ = messager.validate_messager_task(_valid_task(total_count=300, batch_size=25, daily_limit=50), CFG_BASE)
+        self.assertEqual(task['total_count'], 300)
+        self.assertEqual(task['batch_size'], 25)
+        self.assertNotIn('daily_limit', task)
+
+        # Fast 3-second minimum works cleanly
+        task_fast, _ = messager.validate_messager_task(_valid_task(interval_min_seconds=3, interval_max_seconds=8), CFG_BASE)
+        self.assertEqual(task_fast['interval_min_seconds'], 3)
+
+    def test_30_minute_separation_with_checkin_schedule(self):
+        self.assertEqual(messager.window_checkin_gap_minutes('20:00', '22:00', '20:30'), 0)
+        self.assertEqual(messager.window_checkin_gap_minutes('20:00', '22:00', '19:30'), 30)
+        self.assertEqual(messager.window_checkin_gap_minutes('20:00', '22:00', '19:31'), 29)
+        self.assertEqual(messager.window_checkin_gap_minutes('20:00', '22:00', '22:29'), 29)
+        self.assertEqual(messager.window_checkin_gap_minutes('20:00', '22:00', '22:30'), 30)
+        # Cross-midnight distance check
+        self.assertEqual(messager.window_checkin_gap_minutes('23:00', '00:10', '00:39'), 29)
+        self.assertEqual(messager.window_checkin_gap_minutes('23:00', '00:10', '00:40'), 30)
+
+        cfg_on = copy.deepcopy(CFG_BASE)
+        cfg_on['schedule']['enabled'] = True
+        cfg_on['schedule']['time'] = '09:00'
+
+        for start, end in (('08:31', '11:00'), ('07:00', '08:31'), ('08:50', '09:10'), ('09:29', '12:00')):
+            with self.subTest(start=start, end=end), self.assertRaisesRegex(ValueError, '至少间隔 30 分钟'):
+                messager.validate_messager_task(_valid_task(mode='window', start_time=start, end_time=end), cfg_on)
+
+        # Boundary >= 30 minutes passes
+        for start, end in (('06:00', '08:30'), ('09:30', '12:00')):
+            task_ok, _ = messager.validate_messager_task(_valid_task(mode='window', start_time=start, end_time=end), cfg_on)
+            self.assertEqual(task_ok['start_time'], start)
+
+        # Buffer check blocks interval start within +-30 min of scheduled check-in time
+        tz = ZoneInfo('Asia/Hong_Kong')
+        self.assertGreater(messager.checkin_buffer_wait_seconds(cfg_on, datetime(2026, 12, 1, 8, 30, 0, tzinfo=tz)), 0)
+        self.assertGreater(messager.checkin_buffer_wait_seconds(cfg_on, datetime(2026, 12, 1, 9, 29, 59, tzinfo=tz)), 0)
+        self.assertEqual(messager.checkin_buffer_wait_seconds(cfg_on, datetime(2026, 12, 1, 9, 30, 0, tzinfo=tz)), 0.0)
+        with self.assertRaisesRegex(ValueError, '30 分钟保护期'):
+            messager.validate_messager_task(
+                _valid_task(mode='interval'),
+                cfg_on,
+                now_dt=datetime(2026, 12, 1, 8, 45, 0, tzinfo=tz),
+                for_start=True,
+            )
 
     def test_window_capacity_and_cross_midnight_calculation(self):
-        # 09:00-09:05 = 300s => max_safe = 300 // 60 + 1 = 6
+        # 09:00-09:05 = 300s at 5s min interval => max 61 messages
         task, _ = messager.validate_messager_task(
-            _valid_task(mode='window', start_time='09:00', end_time='09:05', total_count=6),
+            _valid_task(mode='window', start_time='09:00', end_time='09:05', total_count=61, interval_min_seconds=5, interval_max_seconds=10),
             CFG_BASE,
         )
-        self.assertEqual(task['total_count'], 6)
-        with self.assertRaisesRegex(ValueError, '最多可发送 6 条'):
+        self.assertEqual(task['total_count'], 61)
+        with self.assertRaisesRegex(ValueError, '最多可发送 61 条'):
             messager.validate_messager_task(
-                _valid_task(mode='window', start_time='09:00', end_time='09:05', total_count=7),
+                _valid_task(mode='window', start_time='09:00', end_time='09:05', total_count=62, interval_min_seconds=5, interval_max_seconds=10),
                 CFG_BASE,
             )
 
-        # Runtime check when window partially elapsed (only 120s left -> max 3 messages)
         tz = ZoneInfo('Asia/Hong_Kong')
-        now_dt = datetime(2026, 12, 1, 9, 3, 0, tzinfo=tz)
-        with self.assertRaisesRegex(ValueError, '最多发送 3 条'):
+        now_dt = datetime(2026, 12, 1, 9, 4, 0, tzinfo=tz)  # 60s left -> max 13 at 5s
+        with self.assertRaisesRegex(ValueError, '最多发送 13 条'):
             messager.validate_messager_task(
-                _valid_task(mode='window', start_time='09:00', end_time='09:05', total_count=4),
+                _valid_task(mode='window', start_time='09:00', end_time='09:05', total_count=14, interval_min_seconds=5, interval_max_seconds=10),
                 CFG_BASE,
                 now_dt=now_dt,
                 for_start=True,
             )
 
-        # Cross-midnight window: 23:00-01:00 (2h = 7200s => max 121)
-        now_night = datetime(2026, 12, 1, 23, 30, 0, tzinfo=tz)
-        _, bounds = messager.validate_messager_task(
-            _valid_task(mode='window', start_time='23:00', end_time='01:00', total_count=10),
-            CFG_BASE,
-            now_dt=now_night,
-            for_start=True,
-        )
-        self.assertEqual(bounds['window_end'], datetime(2026, 12, 2, 1, 0, 0, tzinfo=tz))
+        # Cross-midnight anchor consistency: 23:30 on Dec 1 and 00:30 on Dec 2 share anchor 2026-12-01
+        a1, _, e1 = messager.active_window_for_now('23:00', '01:00', datetime(2026, 12, 1, 23, 30, 0, tzinfo=tz))
+        a2, _, e2 = messager.active_window_for_now('23:00', '01:00', datetime(2026, 12, 2, 0, 30, 0, tzinfo=tz))
+        self.assertEqual(a1, '2026-12-01')
+        self.assertEqual(a2, '2026-12-01')
+        self.assertEqual(e1, datetime(2026, 12, 2, 1, 0, 0, tzinfo=tz))
+        self.assertEqual(e2, datetime(2026, 12, 2, 1, 0, 0, tzinfo=tz))
 
     def test_shuffle_bag_never_repeats_adjacent_when_multiple_unique_messages(self):
         deck = messager.MessageDeck(['句一', '句二', '句三'], order='random', rng=random.Random(42))
@@ -128,42 +171,32 @@ class MessagerValidationTests(unittest.TestCase):
         for a, b in zip(history, history[1:]):
             self.assertNotEqual(a, b)
 
-    def test_compute_next_delay_guardrails_and_jitter(self):
+    def test_compute_next_delay_batch_rest_and_window_spreading(self):
         rng = random.Random(7)
-        # Equal interval still produces >= 60s positive jitter
-        t_eq = _valid_task(interval_min_seconds=60, interval_max_seconds=60, total_count=5, batch_size=1)
+        # Equal interval still produces >= 5s positive jitter
+        t_eq = _valid_task(interval_min_seconds=5, interval_max_seconds=5, total_count=5, batch_size=1)
         delay_eq, tag = messager.compute_next_delay(t_eq, 1, 1000.0, rng=rng)
         self.assertEqual(tag, 'interval')
-        self.assertGreaterEqual(delay_eq, 60.0)
-        self.assertLessEqual(delay_eq, 75.0)
+        self.assertGreaterEqual(delay_eq, 5.0)
+        self.assertLessEqual(delay_eq, 7.0)
 
-        # Batch size > 1 still waits 60-90s between intra-batch sends
-        t_batch = _valid_task(interval_min_seconds=300, interval_max_seconds=600, total_count=5, batch_size=2)
+        # Batch of 2 with intra-batch 5-12s and inter-batch rest 300-600s
+        t_batch = _valid_task(interval_min_seconds=5, interval_max_seconds=12, total_count=5, batch_size=2, rest_min_seconds=300, rest_max_seconds=600)
         d1, tag1 = messager.compute_next_delay(t_batch, 1, 1000.0, rng=rng)
-        d2, tag2 = messager.compute_next_delay(t_batch, 2, 1100.0, rng=rng)
-        self.assertEqual(tag1, 'batch_cooldown')
-        self.assertTrue(60.0 <= d1 <= 90.0)
-        self.assertEqual(tag2, 'interval')
+        d2, tag2 = messager.compute_next_delay(t_batch, 2, 1010.0, rng=rng)
+        self.assertEqual(tag1, 'interval')
+        self.assertTrue(5.0 <= d1 <= 12.0)
+        self.assertEqual(tag2, 'rest_break')
         self.assertTrue(300.0 <= d2 <= 600.0)
 
-        # Window mode respects >= 60s floor and stops cleanly if < 60s left
-        t_win = _valid_task(mode='window', total_count=4)
+        # Window mode stops cleanly if < interval_min left
+        t_win = _valid_task(mode='window', total_count=4, interval_min_seconds=10, interval_max_seconds=20, batch_size=1)
         d_ok, w_tag = messager.compute_next_delay(t_win, 1, 1000.0, window_end_ts=1300.0, rng=rng)
         self.assertEqual(w_tag, 'window')
-        self.assertGreaterEqual(d_ok, 60.0)
-        self.assertLessEqual(d_ok, 180.0)  # must reserve >= (remaining-1)*60 = 120s
-        d_stop, stop_reason = messager.compute_next_delay(t_win, 1, 1250.0, window_end_ts=1300.0, rng=rng)
+        self.assertGreaterEqual(d_ok, 10.0)
+        d_stop, stop_reason = messager.compute_next_delay(t_win, 1, 1295.0, window_end_ts=1300.0, rng=rng)
         self.assertIsNone(d_stop)
-        self.assertIn('60 秒', stop_reason)
-
-        # Periodic rest break overrides shorter cycle delay every rest_every sends
-        t_rest = _valid_task(interval_min_seconds=60, interval_max_seconds=90, total_count=6, rest_every=2, rest_min_seconds=180, rest_max_seconds=240)
-        d_reg, tag_reg = messager.compute_next_delay(t_rest, 1, 1000.0, rng=rng)
-        d_brk, tag_brk = messager.compute_next_delay(t_rest, 2, 1100.0, rng=rng)
-        self.assertEqual(tag_reg, 'interval')
-        self.assertTrue(60.0 <= d_reg <= 90.0)
-        self.assertEqual(tag_brk, 'rest_break')
-        self.assertTrue(180.0 <= d_brk <= 240.0)
+        self.assertIn('10 秒', stop_reason)
 
 
 class FakeEngine:
@@ -256,7 +289,8 @@ class MessagerServiceTests(unittest.IsolatedAsyncioTestCase):
             p.stop()
         self._tmp.cleanup()
 
-    async def test_service_completes_all_messages_and_wraps_draft_and_locks(self):
+    async def test_batch_reuses_single_browser_session_and_rests_between_batches(self):
+        # 1) batch_size=3, total_count=3 -> single browser launch & single draft_enter/exit
         script = {'calls': [], 'sent': [], 'events': []}
         delays = []
 
@@ -273,7 +307,10 @@ class MessagerServiceTests(unittest.IsolatedAsyncioTestCase):
             post_send_settle=0.0,
             rng=random.Random(1),
         )
-        run_id = svc.start(_valid_task(total_count=3, order='sequential', interval_min_seconds=60, interval_max_seconds=80), self.cfg, asyncio.get_running_loop(), visible_ok=False)
+        run_id = svc.start(
+            _valid_task(total_count=3, batch_size=3, order='sequential', interval_min_seconds=5, interval_max_seconds=12),
+            self.cfg, asyncio.get_running_loop(), visible_ok=False,
+        )
         self.assertTrue(run_id)
         for _ in range(100):
             if not svc.active:
@@ -284,12 +321,45 @@ class MessagerServiceTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(summary['sent_count'], 3)
         self.assertEqual(script['sent'], ['早上好', '大家今天忙吗', '欢迎交流'])
         self.assertEqual(len(delays), 2)
-        self.assertTrue(all(60.0 <= d <= 80.0 for d in delays))
-        self.assertEqual(script['events'].count('draft_enter'), 3)
-        self.assertEqual(script['events'].count('draft_exit'), 3)
-        self.assertEqual(script['events'].count('close'), 3)
-        # Never writes check-in history CSV files
+        self.assertTrue(all(5.0 <= d <= 12.0 for d in delays))
+        self.assertEqual(script['events'].count('launch'), 1)
+        self.assertEqual(script['events'].count('draft_enter'), 1)
+        self.assertEqual(script['events'].count('draft_exit'), 1)
+        self.assertEqual(script['events'].count('close'), 1)
         self.assertEqual(list((self.root / 'history').glob('*.csv')), [])
+
+        # 2) batch_size=2, total_count=3, rest=300..400 -> 2 browser sessions separated by inter-batch rest
+        script2 = {'calls': [], 'sent': [], 'events': []}
+        delays2 = []
+
+        async def fast_sleep2(sec):
+            delays2.append(sec)
+            await asyncio.sleep(0)
+
+        svc2 = messager.MessagerService(
+            lambda: self.cfg,
+            lambda: False,
+            base_dir=self.root,
+            engine_factory=lambda acc, cfg: FakeEngine(script2),
+            sleep_fn=fast_sleep2,
+            post_send_settle=0.0,
+            rng=random.Random(2),
+        )
+        svc2.start(
+            _valid_task(account='TesterB', chat='-100201', total_count=3, batch_size=2, interval_min_seconds=6, interval_max_seconds=10, rest_min_seconds=300, rest_max_seconds=400),
+            self.cfg, asyncio.get_running_loop(), visible_ok=False,
+        )
+        for _ in range(100):
+            if not svc2.active:
+                break
+            await asyncio.sleep(0.01)
+        self.assertEqual(svc2.summary()['status'], 'completed')
+        self.assertEqual(svc2.summary()['sent_count'], 3)
+        self.assertEqual(script2['events'].count('launch'), 2)
+        self.assertEqual(script2['events'].count('draft_exit'), 2)
+        self.assertEqual(len(delays2), 2)
+        self.assertTrue(6.0 <= delays2[0] <= 10.0)
+        self.assertTrue(300.0 <= delays2[1] <= 400.0)
 
     async def test_circuit_breaker_halts_on_restriction_temp_mid_and_draft_warning(self):
         async def fast_sleep(_):
@@ -311,7 +381,7 @@ class MessagerServiceTests(unittest.IsolatedAsyncioTestCase):
                     engine_factory=lambda acc, cfg, s=script: FakeEngine(s),
                     sleep_fn=fast_sleep, post_send_settle=0.0,
                 )
-                svc.start(_valid_task(total_count=5), self.cfg, asyncio.get_running_loop(), visible_ok=False)
+                svc.start(_valid_task(total_count=5, batch_size=1), self.cfg, asyncio.get_running_loop(), visible_ok=False)
                 for _ in range(100):
                     if not svc.active:
                         break
@@ -321,12 +391,12 @@ class MessagerServiceTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(len(script['sent']), expected_sent)
                 self.assertIn(expected_err, summary['risk_error'])
 
-    async def test_service_yields_to_checkin_and_stops_cleanly(self):
+    async def test_service_yields_to_checkin_busy_and_30min_buffer_then_stops_cleanly(self):
         script = {'calls': [], 'sent': [], 'events': []}
         self.busy = True
 
         async def controlled_sleep(sec):
-            if sec >= 10:
+            if sec >= 5:
                 self.busy = True
             await asyncio.sleep(0.01)
 
@@ -339,10 +409,10 @@ class MessagerServiceTests(unittest.IsolatedAsyncioTestCase):
             post_send_settle=0.0,
         )
         with self.assertRaisesRegex(RuntimeError, '签到或扫描'):
-            svc.start(_valid_task(total_count=2), self.cfg, asyncio.get_running_loop(), visible_ok=False)
+            svc.start(_valid_task(total_count=2, batch_size=1), self.cfg, asyncio.get_running_loop(), visible_ok=False)
 
         self.busy = False
-        svc.start(_valid_task(total_count=2), self.cfg, asyncio.get_running_loop(), visible_ok=False)
+        svc.start(_valid_task(total_count=2, batch_size=1), self.cfg, asyncio.get_running_loop(), visible_ok=False)
         for _ in range(100):
             if svc.summary()['status'] == 'waiting_checkin':
                 break
@@ -356,6 +426,46 @@ class MessagerServiceTests(unittest.IsolatedAsyncioTestCase):
             await asyncio.sleep(0.01)
         self.assertEqual(svc.summary()['status'], 'stopped')
 
+    async def test_daily_window_scheduler_fires_once_per_day_and_respects_checkin_buffer(self):
+        script = {'calls': [], 'sent': [], 'events': []}
+        tz = ZoneInfo('Asia/Hong_Kong')
+
+        async def fast_sleep(_):
+            await asyncio.sleep(0)
+
+        svc = messager.MessagerService(
+            lambda: self.cfg, lambda: False,
+            base_dir=self.root,
+            engine_factory=lambda acc, cfg: FakeEngine(script),
+            sleep_fn=fast_sleep, post_send_settle=0.0,
+        )
+        # Save an enabled daily_window preset at 20:00-22:00 with check-in enabled at 09:00
+        self.cfg['schedule']['enabled'] = True
+        self.cfg['schedule']['time'] = '09:00'
+        config.save_config(self.cfg)
+        svc.save_tasks([
+            _valid_task(id='daily1', mode='window', start_time='20:00', end_time='22:00', total_count=2, batch_size=2, daily_enabled=True, order='sequential'),
+        ], self.cfg)
+
+        loop = asyncio.get_running_loop()
+        # Outside window -> does not fire
+        with patch.object(messager, 'local_now', return_value=datetime(2026, 12, 1, 18, 0, 0, tzinfo=tz)):
+            self.assertFalse(svc.scheduler_tick(loop, visible_ok=False))
+
+        # Inside window -> fires once and completes
+        with patch.object(messager, 'local_now', return_value=datetime(2026, 12, 1, 20, 5, 0, tzinfo=tz)):
+            self.assertTrue(svc.scheduler_tick(loop, visible_ok=False))
+            for _ in range(100):
+                if not svc.active:
+                    break
+                await asyncio.sleep(0.01)
+        self.assertEqual(svc.summary()['status'], 'completed')
+        self.assertEqual(len(script['sent']), 2)
+
+        # Second tick on the same day does NOT re-trigger
+        with patch.object(messager, 'local_now', return_value=datetime(2026, 12, 1, 21, 0, 0, tzinfo=tz)):
+            self.assertFalse(svc.scheduler_tick(loop, visible_ok=False))
+
     async def test_load_runtime_state_converges_stale_running_on_restart(self):
         for stale_status in ('waiting', 'paused'):
             messager._state_file(self.root).write_text(json.dumps({
@@ -366,11 +476,10 @@ class MessagerServiceTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(loaded['status'], 'interrupted')
             self.assertIsNone(loaded['next_send_at'])
 
-    async def test_cross_run_cooldown_daily_limit_pause_resume_and_probe(self):
+    async def test_cross_run_cooldown_pause_resume_and_probe(self):
         async def fast_sleep(_):
             await asyncio.sleep(0)
 
-        # 1) probe_target passes, detects slow_mode, and blocks unauthenticated session
         for label, extra, exp_ok, exp_err in [
             ('ok', {}, True, ''),
             ('slow', {'pre_risk': {'kind': 'slow_mode', 'reason': '群聊当前处于慢速模式冷却中（04:30）'}}, False, '慢速模式'),
@@ -388,7 +497,7 @@ class MessagerServiceTests(unittest.IsolatedAsyncioTestCase):
             if exp_err:
                 self.assertIn(exp_err, res['error'])
 
-        # 2) Run 1 completes 2 messages (daily_limit=3) -> Run 2 enforces >= 60s cross-run cooldown -> Run 3 hits quota limit
+        # Cross-run short cooldown enforces >= interval_min_seconds across consecutive runs
         delays = []
 
         async def record_sleep(sec):
@@ -401,32 +510,23 @@ class MessagerServiceTests(unittest.IsolatedAsyncioTestCase):
             engine_factory=lambda acc, cfg: FakeEngine(script2),
             sleep_fn=record_sleep, post_send_settle=0.0, rng=random.Random(3),
         )
-        svc.start(_valid_task(total_count=2, daily_limit=3, order='sequential', interval_min_seconds=60, interval_max_seconds=65), self.cfg, asyncio.get_running_loop(), visible_ok=False)
+        svc.start(_valid_task(total_count=2, batch_size=1, order='sequential', interval_min_seconds=10, interval_max_seconds=15), self.cfg, asyncio.get_running_loop(), visible_ok=False)
         for _ in range(100):
             if not svc.active:
                 break
             await asyncio.sleep(0.01)
         self.assertEqual(svc.summary()['sent_count'], 2)
-        self.assertEqual(len(delays), 1)
-
-        # Exceeding remaining daily quota (already=2, limit=3 -> total=2 rejected)
-        with self.assertRaisesRegex(ValueError, '剩余安全配额'):
-            svc.start(_valid_task(total_count=2, daily_limit=3), self.cfg, asyncio.get_running_loop(), visible_ok=False)
-
-        # Starting immediately with total=1 stays within quota=3, and triggers cross-run cooldown >= ~59s + jitter
         delays.clear()
-        svc.start(_valid_task(total_count=1, daily_limit=3), self.cfg, asyncio.get_running_loop(), visible_ok=False)
+        svc.start(_valid_task(total_count=1, batch_size=1, interval_min_seconds=10, interval_max_seconds=15), self.cfg, asyncio.get_running_loop(), visible_ok=False)
         for _ in range(100):
             if not svc.active:
                 break
             await asyncio.sleep(0.01)
         self.assertEqual(svc.summary()['status'], 'completed')
         self.assertEqual(len(delays), 1)
-        self.assertGreaterEqual(delays[0], 55.0)
-        with self.assertRaisesRegex(ValueError, '达到单群单日上限'):
-            svc.start(_valid_task(total_count=1, daily_limit=3), self.cfg, asyncio.get_running_loop(), visible_ok=False)
+        self.assertGreaterEqual(delays[0], 9.0)
 
-        # 3) Pause / Resume preserves progress and completes
+        # Pause / Resume preserves progress and completes
         pause_gate = asyncio.Event()
         pause_script = {'calls': [], 'sent': [], 'events': []}
 
@@ -439,7 +539,7 @@ class MessagerServiceTests(unittest.IsolatedAsyncioTestCase):
             engine_factory=lambda acc, cfg: FakeEngine(pause_script),
             sleep_fn=gating_sleep, post_send_settle=0.0,
         )
-        svc_pr.start(_valid_task(account='TesterB', chat='-100201', title='Another Group', total_count=2, order='sequential'), self.cfg, asyncio.get_running_loop(), visible_ok=False)
+        svc_pr.start(_valid_task(account='TesterB', chat='-100201', title='Another Group', total_count=2, batch_size=1, order='sequential'), self.cfg, asyncio.get_running_loop(), visible_ok=False)
         for _ in range(100):
             if svc_pr.summary()['sent_count'] == 1:
                 break
@@ -461,31 +561,6 @@ class MessagerServiceTests(unittest.IsolatedAsyncioTestCase):
             await asyncio.sleep(0.01)
         self.assertEqual(svc_pr.summary()['status'], 'completed')
         self.assertEqual(len(pause_script['sent']), 2)
-
-        # 4) Window resume rejects if remaining window can no longer fit >=60s per remaining message
-        tz = ZoneInfo('Asia/Hong_Kong')
-        t_start = datetime(2026, 12, 1, 10, 0, 0, tzinfo=tz)
-        t_expired = datetime(2026, 12, 1, 10, 4, 30, tzinfo=tz)
-        with patch.object(messager, 'local_now', return_value=t_start):
-            svc_win = messager.MessagerService(
-                lambda: self.cfg, lambda: False, base_dir=self.root,
-                engine_factory=lambda acc, cfg: FakeEngine({'calls': [], 'sent': [], 'events': []}),
-                sleep_fn=lambda _: asyncio.sleep(0.05), post_send_settle=0.0,
-            )
-            svc_win.start(_valid_task(account='TesterB', chat='-100202', title='Win Group', mode='window', start_time='10:00', end_time='10:05', total_count=4), self.cfg, asyncio.get_running_loop(), visible_ok=False)
-            for _ in range(100):
-                if svc_win.summary()['sent_count'] == 1:
-                    break
-                await asyncio.sleep(0.01)
-            svc_win.pause()
-        with patch.object(messager, 'local_now', return_value=t_expired):
-            with self.assertRaisesRegex(ValueError, '无法继续'):
-                svc_win.resume(self.cfg)
-        svc_win.stop()
-        for _ in range(100):
-            if not svc_win.active:
-                break
-            await asyncio.sleep(0.01)
 
 
 class MessagerApiAndRunnerTests(unittest.TestCase):
@@ -543,12 +618,26 @@ class MessagerApiAndRunnerTests(unittest.TestCase):
     def test_messager_api_routes_and_account_sync(self):
         res = self.client.get('/api/messager')
         self.assertEqual(res.status_code, 200)
-        self.assertEqual(res.get_json()['guardrails']['min_interval_seconds'], 60)
+        self.assertEqual(res.get_json()['guardrails']['min_interval_seconds'], 3)
+        self.assertEqual(res.get_json()['guardrails']['max_total_count'], 300)
+        self.assertEqual(res.get_json()['guardrails']['checkin_buffer_minutes'], 30)
 
-        # Reject < 60s via API
-        bad = self.client.post('/api/messager/start', json=_valid_task(interval_min_seconds=20))
+        # Reject < 3s via API
+        bad = self.client.post('/api/messager/start', json=_valid_task(interval_min_seconds=1))
         self.assertEqual(bad.status_code, 400)
-        self.assertIn('60 秒', bad.get_json()['error'])
+        self.assertIn('3 秒', bad.get_json()['error'])
+
+        # Reject saving a daily window conflicting (<30 min) with enabled check-in schedule
+        cfg_sch = copy.deepcopy(self.cfg)
+        cfg_sch['schedule']['enabled'] = True
+        cfg_sch['schedule']['time'] = '20:15'
+        config.save_config(cfg_sch)
+        bad_win = self.client.post('/api/messager/tasks', json={
+            'tasks': [_valid_task(mode='window', start_time='20:00', end_time='22:00', daily_enabled=True)],
+        })
+        self.assertEqual(bad_win.status_code, 400)
+        self.assertIn('至少间隔 30 分钟', bad_win.get_json()['error'])
+        config.save_config(self.cfg)
 
         # Probe endpoint works read-only via fake engine; pause/resume reject when idle
         p_ok = self.client.post('/api/messager/probe', json={'account': 'TesterA', 'chat': '-100101', 'title': 'Demo Group'})
@@ -590,7 +679,7 @@ class MessagerApiAndRunnerTests(unittest.TestCase):
         self.assertNotIn('TesterRenamed', after_del['state']['last_sent_by_account'])
 
         # Start with remaining account TesterB, verify HTTP pause -> resume -> stop
-        start_res = self.client.post('/api/messager/start', json=_valid_task(account='TesterB', chat='-100201', total_count=5))
+        start_res = self.client.post('/api/messager/start', json=_valid_task(account='TesterB', chat='-100201', total_count=5, batch_size=1))
         self.assertEqual(start_res.status_code, 202)
         for _ in range(100):
             if self.svc.summary()['sent_count'] >= 1:
@@ -640,7 +729,6 @@ class MessagerApiAndRunnerTests(unittest.TestCase):
         st = state.load_state()
         with patch('web_engine.WebEngine', FrozenMockEngine):
             retries = asyncio.run(runner._web_account_worker(account, {'accounts': [account]}, st, '2026-12-01', 0, 0, 0, None))
-        # Opened only the first chat; immediately aborted remaining 2 without looping through them
         self.assertEqual(calls, ['-1001'])
         self.assertEqual(set(retries['TesterA']), {'-1001', '-1002', '-1003'})
         for cid in ('-1001', '-1002', '-1003'):

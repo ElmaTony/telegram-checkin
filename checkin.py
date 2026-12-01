@@ -315,8 +315,12 @@ async def probe_main(only=None):
 
 async def scheduled_main():
     setup_logging()
+    from core import messager
+    checkin_busy = False
+    msg_svc = messager.MessagerService(load_config, lambda: checkin_busy)
 
     async def submit(cfg, current):
+        nonlocal checkin_busy
         job_id = uuid.uuid4().hex
         # Reserve the round before claiming. Another GUI/CLI round can finish first.
         from core.locks import FileLock
@@ -336,7 +340,9 @@ async def scheduled_main():
         round_date = f"{local_now(cfg):%Y-%m-%d}"
         state = None
         status, error = 'completed', ''
+        checkin_busy = True
         try:
+            await msg_svc.wait_until_idle_slot(timeout=25.0)
             scheduler.complete(job_id, 'running', cfg=cfg)
             state = load_state()
             await run_web_round(cfg, state, accounts=selected)
@@ -358,11 +364,18 @@ async def scheduled_main():
         else:
             await notifications.notify_round(cfg, state, accounts=selected, source='每日定时签到', today=round_date)
         finally:
+            checkin_busy = False
             scheduler.complete(job_id, status, error, cfg)
         return True
 
     log.info('每日定时服务已启动；按配置时间执行，Ctrl+C 停止')
-    await scheduler.DailyScheduler(load_config, submit).run()
+    try:
+        await asyncio.gather(
+            scheduler.DailyScheduler(load_config, submit).run(),
+            msg_svc.run_scheduler(visible_ok_fn=lambda: False),
+        )
+    finally:
+        await msg_svc.shutdown()
 
 
 def _parse_cli(argv):

@@ -1,6 +1,6 @@
 import {api,download,notify,copy,esc,icon,button,pages,flatten,keyOf,methods,option,range,words,normalizeValue,actionsOf,lines,formatTime,isRunnableTodo} from './core.js';
 import {accountsView,groupEditor,historyView,statsView,logsView} from './views.js';
-import {automationView,parseTimeParts,renderTimezoneList,tzOffset,timePopoverHtml,timezonePopoverHtml} from './automation.js';
+import {automationView,parseTimeParts,renderTimezoneList,tzOffset,timePopoverHtml,timezonePopoverHtml,findCheckinScheduleConflict} from './automation.js';
 import {messagerView,createMessagerDraft,evaluateMessagerRisk,parseMessagerMessages,cleanMessagerMessages,messagerPrecheckHtml,messagerTopicsFieldHtml,messagerRuntimeCardHtml,messagerPresetsHtml,messagerTargetProbeHtml} from './messager.js';
 import {workbench} from './workbench.js';
 
@@ -244,15 +244,14 @@ function buildMessagerPayload(draft){
   order:draft.order==='sequential'?'sequential':'random',
   mode:draft.mode==='window'?'window':'interval',
   total_count:Number(draft.total_count),
-  daily_limit:Number(draft.daily_limit||60),
   interval_min_seconds:Number(draft.interval_min_seconds),
   interval_max_seconds:Number(draft.interval_max_seconds),
-  batch_size:Number(draft.batch_size||1),
-  rest_every:Number(draft.rest_every||0),
-  rest_min_seconds:Number(draft.rest_min_seconds||180),
-  rest_max_seconds:Number(draft.rest_max_seconds||360),
-  start_time:String(draft.start_time||'09:00').trim(),
-  end_time:String(draft.end_time||'12:00').trim(),
+  batch_size:Number(draft.batch_size||10),
+  rest_min_seconds:Number(draft.rest_min_seconds||300),
+  rest_max_seconds:Number(draft.rest_max_seconds||600),
+  start_time:String(draft.start_time||'20:00').trim(),
+  end_time:String(draft.end_time||'22:00').trim(),
+  daily_enabled:Boolean(draft.mode==='window'&&draft.daily_enabled),
   show_browser:Boolean(draft.show_browser),
  };
 }
@@ -278,9 +277,10 @@ function renderMessagerRuntimeCard(){
 function syncMessagerPrecheck(){
  if(state.page!=='messager'||!state.messagerDraft)return;
  const visibleOk=state.status?.browser?.visible_available!==false;
+ const cfg=state.cfg||state.draft;
  const box=main.querySelector('#messager-precheck');
- if(box)box.innerHTML=messagerPrecheckHtml(state.messagerDraft,visibleOk,state.messager);
- const risk=evaluateMessagerRisk(state.messagerDraft,state.messager);
+ if(box)box.innerHTML=messagerPrecheckHtml(state.messagerDraft,visibleOk,state.messager,cfg,state.status);
+ const risk=evaluateMessagerRisk(state.messagerDraft,state.messager,cfg,state.status);
  const countEl=main.querySelector('#messager-corpus-count'),uniqEl=main.querySelector('#messager-corpus-unique');
  if(countEl)countEl.textContent=String(risk.messageCount);
  if(uniqEl)uniqEl.textContent=String(risk.uniqueCount);
@@ -290,13 +290,14 @@ function syncMessagerPrecheck(){
  const startBtn=main.querySelector('[data-action="start-messager"]');
  if(startBtn)startBtn.disabled=busy||msgActive||!risk.ok||state.messagerTopicsLoading;
  const saveBtn=main.querySelector('[data-action="save-messager-preset"]');
- if(saveBtn)saveBtn.disabled=busy||msgActive;
+ if(saveBtn)saveBtn.disabled=busy||msgActive||risk.hasViolations;
  const probeBtn=main.querySelector('[data-action="messager-probe-target"]');
  if(probeBtn)probeBtn.disabled=msgActive||busy||Boolean(state.messagerProbe?.loading)||!state.messagerDraft.account||!String(state.messagerDraft.chat||'').trim();
- const restDisabled=msgActive||Number(state.messagerDraft.rest_every||0)===0;
+ const restDisabled=msgActive||!risk.needRest;
  const rMin=main.querySelector('#messager-rest-min'),rMax=main.querySelector('#messager-rest-max');
  if(rMin)rMin.disabled=restDisabled;
  if(rMax)rMax.disabled=restDisabled;
+ main.querySelectorAll('[data-action="messager-rest-preset"]').forEach(btn=>btn.disabled=restDisabled);
 }
 function renderMessagerTopicsOnly(){
  const wrap=main.querySelector('#messager-topics-wrap');
@@ -380,6 +381,10 @@ async function saveAutomation(){
  if(!/^(?:[01]\d|2[0-3]):[0-5]\d$/.test(String(state.automationDraft.schedule.time||'')))throw new Error('定时签到时间必须为 HH:MM（00:00–23:59）');
  if(!String(state.automationDraft.schedule.timezone||'').trim())throw new Error('请填写有效的运行时区');
  if(state.automationScope==='selected'&&!state.automationDraft.schedule.accounts.length)throw new Error('请至少勾选一个定时账号，或明确选择全部账号');
+ if(state.automationDraft.schedule.enabled){
+  const conflict=findCheckinScheduleConflict(state.automationDraft.schedule.time,state.automation?.messager_windows,30);
+  if(conflict)throw new Error(`定时签到时间（${state.automationDraft.schedule.time}）与已启用的群聊发言时间段「${conflict.name||conflict.start_time}」（${conflict.start_time}–${conflict.end_time}）间隔不足 30 分钟，请先调整`);
+ }
  await api('/api/automation',{...state.automationDraft,revision:state.automation.revision,...(state.automationKey?{sendkey:state.automationKey}:state.automationClearKey?{clear_sendkey:true}:{})});
  await loadAutomation(true);
  if(state.dirty){state.draft.schedule=copy(state.automationDraft.schedule);state.draft.notifications=copy(state.automationDraft.notifications);state.revision=state.automation.revision;}
@@ -659,7 +664,8 @@ function plan({row=null,account=null}={}){
  state.pendingPlan=row?{account:row.account,chats:[row.chat]}:account!==null?{account,chats:targets.map(r=>r.chat)}:{};
  const byAccount=Map.groupBy?Map.groupBy(targets,r=>r.account):targets.reduce((map,r)=>(map.set(r.account,[...(map.get(r.account)||[]),r]),map),new Map());
  const visible=state.status?.browser?.visible_available!==false;
- showModal(`<h2>${row?.confirm?'核对后再次发送':row?'确认单群签到':account!==null?'确认单账号签到':'确认本轮签到'}</h2><p class="muted">本操作会按已保存的规则发送消息。共用系统签中一个后，其余成员共享结果。</p>${state.dirty?'<div class="dialog-error">你有未保存的配置，本轮将使用磁盘上已保存的规则。</div>':''}<div class="plan-list">${[...byAccount].map(([name,rows])=>`<p><strong>${esc(name)}</strong> · ${rows.length} 个目标<br>${rows.map(r=>esc(r.name)).join('、')}</p>`).join('')}</div>${targets.some(r=>r.confirm)?'<p class="small-note">部分目标已有执行记录。已发未确认或旧记录不完整时，再次发送可能重复签到，请先核对 Telegram。</p>':''}<label class="check-label"><input type="checkbox" id="show-run-browser" ${visible?'checked':'disabled'}>显示签到过程（打开 Telegram 浏览器窗口）</label>${visible?'':'<p class="small-note">当前服务器没有可视桌面，本轮使用后台浏览器。</p>'}<div class="dialog-actions">${button('close-modal','返回检查')}${button('confirm-run','确认发送',{primary:true,iconName:'play'})}</div>`,'确认签到发送');
+ const notifyNote=row?'单群手动执行或重签不会触发微信结果推送，避免消耗每日推送额度。':'';
+ showModal(`<h2>${row?.confirm?'核对后再次发送':row?'确认单群签到':account!==null?'确认单账号签到':'确认本轮签到'}</h2><p class="muted">本操作会按已保存的规则发送消息。共用系统签中一个后，其余成员共享结果。${notifyNote?esc(notifyNote):''}</p>${state.dirty?'<div class="dialog-error">你有未保存的配置，本轮将使用磁盘上已保存的规则。</div>':''}<div class="plan-list">${[...byAccount].map(([name,rows])=>`<p><strong>${esc(name)}</strong> · ${rows.length} 个目标<br>${rows.map(r=>esc(r.name)).join('、')}</p>`).join('')}</div>${targets.some(r=>r.confirm)?'<p class="small-note">部分目标已有执行记录。已发未确认或旧记录不完整时，再次发送可能重复签到，请先核对 Telegram。</p>':''}<label class="check-label"><input type="checkbox" id="show-run-browser" ${visible?'checked':'disabled'}>显示签到过程（打开 Telegram 浏览器窗口）</label>${visible?'':'<p class="small-note">当前服务器没有可视桌面，本轮使用后台浏览器。</p>'}<div class="dialog-actions">${button('close-modal','返回检查')}${button('confirm-run','确认发送',{primary:true,iconName:'play'})}</div>`,'确认签到发送');
 }
 
 async function startJob(mode,params={}){const res=await api('/api/'+mode,params);state.lastStartedJobId=res.job_id||null;await refreshStatus();if(state.status?.busy||state.status?.job?.id!==res.job_id)notify(mode==='recheck'?'正在补查反馈，不会重新发送':mode==='probe'?'只读体检已开始（打开会话会标为已读）':'签到任务已提交');}
@@ -723,6 +729,15 @@ async function onAction(el){
   syncMessagerPrecheck();
   return;
  }
+ if(el.dataset.action==='messager-rest-preset'){
+  const lo=Number(el.dataset.lo),hi=Number(el.dataset.hi);
+  state.messagerDraft.rest_min_seconds=lo;state.messagerDraft.rest_max_seconds=hi;
+  const rLo=main.querySelector('#messager-rest-min'),rHi=main.querySelector('#messager-rest-max');
+  if(rLo)rLo.value=String(lo);
+  if(rHi)rHi.value=String(hi);
+  syncMessagerPrecheck();
+  return;
+ }
  if(el.dataset.action==='new-messager-draft'){
   state.messagerDraft=createMessagerDraft(state.cfg||state.draft,state.status,null);
   state.messagerTopics=null;state.messagerTopicsError='';state.messagerProbe=null;state.openPicker=null;
@@ -730,7 +745,7 @@ async function onAction(el){
   return;
  }
  if(el.dataset.action==='save-messager-preset'){
-  const draft=state.messagerDraft,risk=evaluateMessagerRisk(draft);
+  const draft=state.messagerDraft,risk=evaluateMessagerRisk(draft,state.messager,state.cfg||state.draft,state.status);
   if(!risk.ok)throw new Error(risk.errors[0]);
   const item=buildMessagerPayload(draft);
   const list=[...(state.messager?.tasks||[])];
@@ -741,7 +756,19 @@ async function onAction(el){
   const savedItem=idx>=0?res.tasks[idx]:res.tasks[0];
   if(savedItem?.id)draft.id=savedItem.id;
   if(state.page==='messager')render();
-  notify('已保存为常用发言预设');
+  notify(item.daily_enabled?'已保存并开启每日定时发言方案':'已保存为常用发言预设');
+  return;
+ }
+ if(el.dataset.action==='toggle-messager-daily'){
+  const list=copy(state.messager?.tasks||[]);
+  const target=list.find(t=>t.id===el.dataset.id);
+  if(!target)throw new Error('找不到该预设');
+  target.daily_enabled=!target.daily_enabled;
+  const res=await api('/api/messager/tasks',{tasks:list});
+  state.messager=res;
+  if(state.messagerDraft?.id===target.id)state.messagerDraft.daily_enabled=Boolean(target.daily_enabled);
+  if(state.page==='messager')render();
+  notify(target.daily_enabled?'已开启此方案每日定时时间段自动发送':'已关闭此方案每日定时自动发送');
   return;
  }
  if(el.dataset.action==='load-messager-preset'){
@@ -777,11 +804,14 @@ async function onAction(el){
  }
  if(el.dataset.action==='start-messager'){
   if(state.status?.busy)throw new Error('当前正在执行签到或扫描任务，请等待结束');
-  const draft=state.messagerDraft,risk=evaluateMessagerRisk(draft,state.messager);
+  const draft=state.messagerDraft,risk=evaluateMessagerRisk(draft,state.messager,state.cfg||state.draft,state.status);
   if(!risk.ok)throw new Error(risk.errors[0]);
-  const restPart=draft.mode!=='window'&&Number(draft.rest_every||0)>0?`；每 ${draft.rest_every} 条休息 ${draft.rest_min_seconds}–${draft.rest_max_seconds} 秒`:'';
-  const modeDesc=draft.mode==='window'?`指定时间段 ${draft.start_time}–${draft.end_time} 内定量发送 ${draft.total_count} 条`:`按安全间隔 ${draft.interval_min_seconds}–${draft.interval_max_seconds} 秒（每轮 ${draft.batch_size} 条）共发送 ${draft.total_count} 条${restPart}`;
-  showModal(`<h2>确认启动群聊定量发言？</h2><p class="muted">本任务将按预设防风控规则自动向群聊发送自定义内容。</p><div class="plan-list"><p><strong>发送账号</strong>：${esc(draft.account)}</p><p><strong>目标群聊</strong>：${esc(draft.title||draft.chat)}${draft.topic?` · 话题「${esc(draft.topic)}」`:''}</p><p><strong>发送计划</strong>：${esc(modeDesc)}</p><p><strong>单日配额</strong>：单群单日上限 ${esc(draft.daily_limit)} 条（今日已发 ${risk.todaySent} 条）</p><p><strong>候选语料</strong>：共 ${risk.messageCount} 条（${draft.order==='sequential'?'按顺序循环':'随机洗牌 · 相邻不重复'}）</p></div><div class="evidence-block draft-warning"><div class="eyebrow">防风控与安全承诺</div><p class="small-note">任意两条间隔硬性 ≥60 秒并严格执行跨任务冷却；发送前后自动保护并恢复原会话草稿；检测到冻结、禁言、慢速模式或 Flood 提示即刻熔断停止。</p></div><div class="dialog-actions">${button('close-modal','返回检查')}${button('confirm-start-messager','确认启动',{primary:true,iconName:'play'})}</div>`,'确认启动群聊发言');
+  const needRest=Number(draft.batch_size)<Number(draft.total_count);
+  const restPart=draft.mode!=='window'&&needRest?`；批间休息 ${draft.rest_min_seconds}–${draft.rest_max_seconds} 秒`:'';
+  const modeDesc=draft.mode==='window'
+   ?`${draft.daily_enabled?'每日 ':''}指定时间段 ${draft.start_time}–${draft.end_time} 分批发送 ${draft.total_count} 条（每批最多 ${draft.batch_size} 条，句间 ${draft.interval_min_seconds}–${draft.interval_max_seconds} 秒）`
+   :`按句间 ${draft.interval_min_seconds}–${draft.interval_max_seconds} 秒分批发送（每批 ${draft.batch_size} 条）共 ${draft.total_count} 条${restPart}`;
+  showModal(`<h2>确认启动群聊定量发言？</h2><p class="muted">本任务将按预设分批节奏向群聊发送自定义内容。</p><div class="plan-list"><p><strong>发送账号</strong>：${esc(draft.account)}</p><p><strong>目标群聊</strong>：${esc(draft.title||draft.chat)}${draft.topic?` · 话题「${esc(draft.topic)}」`:''}</p><p><strong>发送计划</strong>：${esc(modeDesc)}</p><p><strong>今日已发</strong>：${risk.todaySent} 条 · <strong>候选语料</strong>：共 ${risk.messageCount} 条（${draft.order==='sequential'?'按顺序循环':'随机洗牌 · 相邻不重复'}）</p></div><div class="evidence-block draft-warning"><div class="eyebrow">防风控与错峰保护</div><p class="small-note">句间基础间隔 ≥3 秒；发送前后自动保护并恢复原会话草稿；若逢每日定时签到前后 30 分钟或检测到冻结、禁言、慢速、Flood 提示立即暂停避让或熔断。</p></div><div class="dialog-actions">${button('close-modal','返回检查')}${button('confirm-start-messager','确认启动',{primary:true,iconName:'play'})}</div>`,'确认启动群聊发言');
   return;
  }
  if(el.dataset.action==='confirm-start-messager'){
@@ -789,7 +819,7 @@ async function onAction(el){
   closeModal();
   await api('/api/messager/start',payload);
   await Promise.all([refreshStatus(),loadMessager(false)]);
-  render();notify('群聊发言任务已启动（严格按 ≥60 秒安全节奏执行）');
+  render();notify('群聊发言任务已启动');
   return;
  }
  if(el.dataset.action==='pause-messager'){
@@ -1057,7 +1087,7 @@ async function onAction(el){
  if(action==='import-config')document.querySelector('#config-file').click();
 }
 
-const inFlightActions=new Set(['save-config','save-automation','confirm-run','confirm-probe','recheck-all','confirm-delete','confirm-clear-session','cancel','login','history-prev','history-next','save-messager-preset','duplicate-messager-preset','confirm-start-messager','pause-messager','resume-messager','stop-messager','messager-probe-target']);
+const inFlightActions=new Set(['save-config','save-automation','confirm-run','confirm-probe','recheck-all','confirm-delete','confirm-clear-session','cancel','login','history-prev','history-next','save-messager-preset','duplicate-messager-preset','toggle-messager-daily','confirm-start-messager','pause-messager','resume-messager','stop-messager','messager-probe-target']);
 document.addEventListener('click',event=>{
  if(state.openPicker&&!event.target.closest('.picker-wrap'))closePickerDom();
  if(event.target.id==='schedule-time'&&state.openPicker!=='time'){openPickerDom('time',false);return;}

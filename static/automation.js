@@ -91,6 +91,44 @@ export function parseTimeParts(value){
  return {hour:String(h).padStart(2,'0'),minute:String(min).padStart(2,'0')};
 }
 
+function hhmmToMin(hhmm){
+ const [h,m]=String(hhmm||'').trim().split(':').map(Number);
+ return h*60+m;
+}
+
+function minToHhmm(totalMin){
+ const v=((Math.round(totalMin)%1440)+1440)%1440;
+ return `${String(Math.floor(v/60)).padStart(2,'0')}:${String(v%60).padStart(2,'0')}`;
+}
+
+export function forbiddenCheckinBand(checkinHhmm,bufferMin=30){
+ if(!/^(?:[01]\d|2[0-3]):[0-5]\d$/.test(String(checkinHhmm||'').trim()))return ['',''];
+ const c=hhmmToMin(checkinHhmm);
+ return [minToHhmm(c-bufferMin),minToHhmm(c+bufferMin)];
+}
+
+export function windowCheckinGapMinutes(startHhmm,endHhmm,checkinHhmm){
+ const re=/^(?:[01]\d|2[0-3]):[0-5]\d$/;
+ if(!re.test(String(startHhmm||'').trim())||!re.test(String(endHhmm||'').trim())||!re.test(String(checkinHhmm||'').trim()))return null;
+ const s=hhmmToMin(startHhmm),e=hhmmToMin(endHhmm),c=hhmmToMin(checkinHhmm);
+ if(s===e)return c===s?0:Math.min(Math.abs(c-s),1440-Math.abs(c-s));
+ const inside=s<e?(c>=s&&c<=e):(c>=s||c<=e);
+ if(inside)return 0;
+ const dist=(a,b)=>{const d=Math.abs(a-b)%1440;return Math.min(d,1440-d);};
+ return Math.min(dist(c,s),dist(c,e));
+}
+
+export function findCheckinScheduleConflict(checkinHhmm,windows=[],bufferMin=30){
+ if(!Array.isArray(windows)||!windows.length)return null;
+ for(const w of windows){
+  const gap=windowCheckinGapMinutes(w?.start_time,w?.end_time,checkinHhmm);
+  if(gap!==null&&gap<bufferMin){
+   return {...w,gap};
+  }
+ }
+ return null;
+}
+
 function tzItemHtml(id,label,current){
  const selected=String(current||'').trim()===id;
  const offset=tzOffset(id);
@@ -212,6 +250,9 @@ export function automationView(state){
  const savedZone=runtime.settings?.timezone||s.timezone;
  const accountsList=state.status?.accounts||[];
  const canClearKey=Boolean(data.key?.configured&&data.key.source!=='environment');
+ const msgWindows=Array.isArray(data.messager_windows)?data.messager_windows:[];
+ const conflict=s.enabled?findCheckinScheduleConflict(s.time,msgWindows,30):null;
+ const conflictHtml=conflict?`<div class="dialog-error" role="alert">定时签到时间（${esc(s.time)}）与已启用的群聊发言时间段「${esc(conflict.name||conflict.start_time)}」（${esc(conflict.start_time)}–${esc(conflict.end_time)}）间隔仅 ${conflict.gap} 分钟（须至少间隔 30 分钟）。</div>`:(msgWindows.length?`<p class="small-note">已启用每日群聊水群时段（${msgWindows.map(w=>`${esc(w.start_time)}–${esc(w.end_time)}`).join('、')}），签到时间须与之保持 ≥ 30 分钟间隔。</p>`:'');
  const keyTag=state.automationClearKey?'待清除密钥（保存后生效）':data.key?.configured?'密钥已配置'+(data.key.source==='environment'?' · 环境变量':''):'尚未配置密钥';
  const keyPlaceholder=state.automationClearKey?'将移除已保存的密钥；或直接输入新密钥覆盖':data.key?.configured?'已配置，留空保留原密钥':'粘贴 SCT 或 sctp 开头的 SendKey';
  return `<div class="page-heading"><div><h1>定时与微信通知</h1><p class="subtitle">设置按天执行的签到计划，整轮结束后合并推送结果。</p></div><div class="actions"><span class="save-state">${state.automationDirty?'有未保存修改':'设置已保存'}</span>${button('reload-automation',state.automationDirty?'放弃修改并载入':'重新载入')}${button('save-automation','保存设置',{primary:true,disabled:busy})}</div></div>
@@ -219,6 +260,7 @@ export function automationView(state){
  <div class="fields">${timePickerField(s.time,state.openPicker==='time')}${timezonePickerField(s.timezone,state.openPicker==='timezone',state.tzQuery,state.tzShowAll)}
  <fieldset class="account-scope"><legend>定时执行账号</legend><div class="actions"><label class="check-label"><input type="radio" name="schedule-scope" data-schedule-scope="all" ${state.automationScope==='all'?'checked':''}>全部账号</label><label class="check-label"><input type="radio" name="schedule-scope" data-schedule-scope="selected" ${state.automationScope==='selected'?'checked':''}>指定账号</label></div>${state.automationScope==='selected'?`<div class="schedule-accounts">${accountsList.length?accountsList.map(a=>`<label class="check-label"><input type="checkbox" data-schedule-account="${esc(a.name)}" ${s.accounts.includes(a.name)?'checked':''}>${esc(a.name)}</label>`).join(''):'<p class="small-note">还没有配置账号，请先在「账号与规则」中添加。</p>'}</div>`:''}<p class="small-note">${state.automationScope==='all'?'全部已配置账号，新增账号也会加入计划。':'仅执行勾选账号；至少选择一个。'}</p></fieldset>
  <div><label class="check-label"><input type="checkbox" data-schedule="headless" ${s.headless?'checked':''}>定时任务使用后台浏览器</label><label class="check-label"><input type="checkbox" data-schedule="catch_up" ${s.catch_up?'checked':''}>当天错过时间，服务恢复后补跑一次</label></div></div>
+ ${conflictHtml}
  <div class="runtime-card"><div class="eyebrow">已保存的计划</div><p class="automation-next">${runtime.settings?.enabled?esc(formatTime(runtime.next_run,savedZone)||'等待执行'):'定时签到未启用'}</p><p class="small-note automation-last">上次：${esc(labels[runtime.last_run?.status]||'尚无定时执行记录')}${runtime.last_run?.started?' · '+esc(formatTime(runtime.last_run.started,savedZone)):''}</p><p class="small-note automation-service">${esc(runtime.error||runtime.service_error||(!runtime.active?'定时服务未就绪，请检查服务进程':'控制台服务正在管理计划'))}</p></div>
  <p class="footnote">服务需保持运行。当天已发送或发送状态不明的群不会自动重发；进程中断后，同日自动计划也不会再次发起。已运行的当天计划不会因修改时间重跑。</p></section>
  <section class="panel ${n.enabled?'':'is-disabled-module'}"><div class="panel-heading"><div><div class="eyebrow">SERVER酱</div><h2>微信结果通知</h2></div><label class="check-label switch-toggle"><input type="checkbox" data-notification="enabled" ${n.enabled?'checked':''}><span>启用</span></label></div>

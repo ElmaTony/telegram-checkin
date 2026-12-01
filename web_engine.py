@@ -149,6 +149,7 @@ class WebEngine:
         self.last_topic_selection = None
         self.last_draft_warning = None
         self._automation_text = None
+        self._dispatch_attempted = False
         self._capture_by_chat = {}
         self._sent_by_chat = {}
         self._resolved_peers = {}
@@ -1091,12 +1092,27 @@ class WebEngine:
         """Suspend this peer/topic's draft, then restore it without sending it."""
         self.last_draft_warning = None
         self._automation_text = None
+        self._dispatch_attempted = False
         await self.assert_destination(require_composer=True)
         composer = await self._first(SEL_COMPOSER)
         text, html = await composer.inner_text(), await composer.inner_html()
         has_atoms = await composer.locator('img,custom-emoji-element,[data-type="mention"]').count()
         if not text.strip() and not has_atoms:
-            yield
+            try:
+                yield
+            finally:
+                auto = str(self._automation_text or '').strip()
+                if auto and not getattr(self, '_dispatch_attempted', False):
+                    try:
+                        await self.assert_destination()
+                        cur = (await composer.inner_text()).strip()
+                        cur_atoms = await composer.locator('img,custom-emoji-element,[data-type="mention"]').count()
+                        if cur and not cur_atoms and (cur == auto or auto.startswith(cur)):
+                            await composer.click()
+                            await composer.press('ControlOrMeta+A')
+                            await composer.press('Backspace')
+                    except Exception:
+                        pass
             return
         record = {'peer':str(self._expected_peer),'topic':self._expected_topic,
                   'topic_id':self._expected_topic_id,'text':text,'html':html,'has_atoms':bool(has_atoms),'created':time.time()}
@@ -1240,6 +1256,74 @@ class WebEngine:
         if boundary is not None:
             boundary.update(cutoff=self.send_started_at if capture_since is None else capture_since, sent_at=self.send_started_at)
 
+    _SEL_SEND_BTN = (
+        ".chat-input button.btn-send.send:not(.record):not(.edit):not(.schedule):not(.scheduled), "
+        "button.btn-send.send:not(.record):not(.edit):not(.schedule):not(.scheduled), "
+        ".chat-input .btn-send:not(.record):not(.edit):not(.schedule):not(.scheduled), "
+        "button.send:not(.record):not(.edit):not(.schedule):not(.scheduled)"
+    )
+
+    async def _has_new_outgoing_since(self, pre_mid, capture_since):
+        mid = await self._last_out_mid()
+        if mid and str(mid) != str(pre_mid):
+            return True
+        boundary = self._capture_by_chat.get(self._mids_chat, {})
+        peer = str(boundary.get('peer') or '')
+        if not peer:
+            return False
+        seen = {str(m) for m in boundary.get('seen', ())}
+        existing = set(self.last_sent_mids)
+        cutoff = int(capture_since) - 5
+        try:
+            observed = await self.page.evaluate(self._IN_COLLECT_JS, {'peer': peer, 'reset': False})
+        except Exception:
+            return False
+        return any(
+            record.get('out')
+            and str(record['mid']) not in seen
+            and str(record['mid']) not in existing
+            and record.get('ts', 0) >= cutoff
+            for record in observed.get('items', [])
+        )
+
+    async def _click_send_button(self, on_dispatch=None):
+        if not self.page or not hasattr(self.page, 'query_selector_all'):
+            return False
+        try:
+            controls = await self.page.query_selector_all(self._SEL_SEND_BTN)
+        except Exception:
+            return False
+        target = None
+        try:
+            for control in controls:
+                try:
+                    valid = await control.evaluate("""el => {
+                        if (!el.checkVisibility()) return false;
+                        if (el.disabled || el.getAttribute('aria-disabled') === 'true') return false;
+                        const cls = el.classList;
+                        return !cls.contains('record') && !cls.contains('edit') && !cls.contains('schedule') && !cls.contains('scheduled');
+                    }""")
+                except Exception:
+                    valid = False
+                if valid and target is None:
+                    target = control
+                else:
+                    await control.dispose()
+            if target is None:
+                return False
+            if on_dispatch is not None:
+                on_dispatch()
+            await target.click(timeout=1500)
+            return True
+        except Exception:
+            return False
+        finally:
+            if target is not None:
+                try:
+                    await target.dispose()
+                except Exception:
+                    pass
+
     async def send_text(self, text):
         await self._assert_media_clear()
         await self.assert_destination(require_composer=True)
@@ -1248,6 +1332,7 @@ class WebEngine:
         if await self._composer_text():
             raise RuntimeError("目标输入框已有草稿，已保留草稿并停止发送")
         self._automation_text = str(text)
+        self._dispatch_attempted = False
         composer = await self._first(SEL_COMPOSER)
         await composer.click()
         pre_mid = await self._last_out_mid()
@@ -1258,15 +1343,61 @@ class WebEngine:
         await self.assert_destination(require_composer=True)
         if self.before_send:
             await self.before_send()
+
+        def _mark_dispatched():
+            self._dispatch_attempted = True
+
         capture_since = time.time()
-        try:
-            await self.page.keyboard.press("Enter")
-        except Exception as original:
-            error = RuntimeError('发送按键结果待核对，请先核对消息，不要直接重发')
-            error.sent = error.uncertain = True
-            raise error from original
-        self._start_send_clock(capture_since)
-        for _ in range(30):
+        clicked_btn = await self._click_send_button(on_dispatch=_mark_dispatched)
+        if clicked_btn:
+            self._start_send_clock(capture_since)
+            for _ in range(10):
+                await asyncio.sleep(.1)
+                if not await self._composer_text():
+                    await self._track_sent_mid(pre_mid)
+                    return
+
+        need_keyboard = not clicked_btn or not await self._has_new_outgoing_since(pre_mid, capture_since)
+        if need_keyboard:
+            try:
+                cur_text = (await self._composer_text()).strip()
+            except Exception:
+                cur_text = ''
+            if clicked_btn and not cur_text:
+                await self._track_sent_mid(pre_mid)
+                return
+            capture_since = time.time()
+            try:
+                if cur_text and cur_text != str(text).strip() and hasattr(composer, 'press'):
+                    await composer.click()
+                    await composer.press('ControlOrMeta+A')
+                    await composer.press('Backspace')
+                    for index, line in enumerate(str(text).split("\n")):
+                        if index:
+                            await self.page.keyboard.press("Shift+Enter")
+                        await self.page.keyboard.type(line, delay=random_delay(15, 35))
+                elif hasattr(composer, 'focus'):
+                    await composer.focus()
+                _mark_dispatched()
+                await self.page.keyboard.press("Enter")
+            except Exception as original:
+                error = RuntimeError('发送按键结果待核对，请先核对消息，不要直接重发')
+                error.sent = error.uncertain = True
+                raise error from original
+            self._start_send_clock(capture_since)
+            for _ in range(8):
+                await asyncio.sleep(.1)
+                if not await self._composer_text():
+                    await self._track_sent_mid(pre_mid)
+                    return
+            if not clicked_btn and not await self._has_new_outgoing_since(pre_mid, capture_since):
+                cur_after_enter = (await self._composer_text()).strip()
+                if cur_after_enter == str(text).strip():
+                    if await self._click_send_button(on_dispatch=_mark_dispatched):
+                        clicked_btn = True
+                        self._start_send_clock(capture_since)
+
+        for _ in range(27):
             await asyncio.sleep(.1)
             if not await self._composer_text():
                 await self._track_sent_mid(pre_mid)

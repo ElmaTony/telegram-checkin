@@ -1780,5 +1780,117 @@ class EngineDOMTests(_SharedChromiumTestCase):
         self.assertIn('04:58', slow['reason'])
         self.assertIsNone(await self.engine.detect_send_restriction(since_ts=now, check_popups=True))
 
+    async def test_slash_command_autocomplete_swallowing_enter_dispatches_once_via_send_button(self):
+        self.engine._expected_peer = self.engine._mids_chat = '701'
+        now = int(time.time())
+        await self.page.set_content(f'''
+          <div class="chat active">
+            <div class="chat-info"><span class="peer-title" data-peer-id="701">Bot</span></div>
+            <div class="bubbles"><div class="bubbles-scrollable"><div class="bubbles-inner">
+              <div class="bubble is-in" data-mid="100" data-peer-id="701" data-timestamp="{now - 60}"><span class="message">hi</span></div>
+            </div></div></div>
+            <div class="chat-input">
+              <div class="autocomplete-helper commands-helper"><div>/checkin</div></div>
+              <div class="chat-input-container">
+                <div contenteditable="true" class="input-message-input" data-peer-id="701"></div>
+              </div>
+              <button type="button" class="btn-send record" aria-label="Voice">Mic</button>
+              <button type="button" class="btn-send send" aria-label="Send">Send</button>
+            </div>
+          </div>
+          <script>
+            window.micClicked = 0;
+            window.sendClicked = 0;
+            window.enterCount = 0;
+            document.querySelector('.btn-send.record').onclick = () => {{ window.micClicked++; }};
+            const composer = document.querySelector('[contenteditable]');
+            composer.addEventListener('keydown', e => {{
+              if (e.key === 'Enter') {{
+                // Simulate Telegram Web K slash-command autocomplete intercepting Enter without sending.
+                e.preventDefault();
+                window.enterCount++;
+              }}
+            }});
+            document.querySelector('.btn-send.send').onclick = () => {{
+              window.sendClicked++;
+              const txt = composer.textContent.trim();
+              if (!txt) return;
+              composer.textContent = '';
+              const b = document.createElement('div');
+              b.className = 'bubble is-out';
+              b.dataset.mid = String(990 + window.sendClicked);
+              b.dataset.peerId = '701';
+              b.dataset.timestamp = String(Math.floor(Date.now() / 1000));
+              b.innerHTML = `<span class="message">${{txt}}</span>`;
+              document.querySelector('.bubbles-inner').append(b);
+            }};
+          </script>
+        ''')
+        await self.engine.snapshot_incoming()
+        await self.engine.send_text('/checkin')
+        self.assertEqual(await self.page.evaluate('window.micClicked'), 0)
+        self.assertEqual(await self.page.evaluate('window.sendClicked'), 1)
+        self.assertEqual(await self.page.locator('.bubble.is-out').count(), 1)
+        self.assertIn('991', self.engine.last_sent_mids)
+
+    async def test_delayed_send_button_recovers_after_autocomplete_eats_enter(self):
+        self.engine._expected_peer = self.engine._mids_chat = '701'
+        now = int(time.time())
+        await self.page.set_content(f'''
+          <div class="chat active">
+            <div class="chat-info"><span class="peer-title" data-peer-id="701">Bot</span></div>
+            <div class="bubbles"><div class="bubbles-scrollable"><div class="bubbles-inner">
+              <div class="bubble is-in" data-mid="100" data-peer-id="701" data-timestamp="{now - 60}"><span class="message">hi</span></div>
+            </div></div></div>
+            <div class="chat-input">
+              <div contenteditable="true" class="input-message-input" data-peer-id="701"></div>
+              <button type="button" class="btn-send record">Mic</button>
+            </div>
+          </div>
+          <script>
+            window.sendClicked = 0;
+            const composer = document.querySelector('[contenteditable]');
+            const btn = document.querySelector('.btn-send');
+            composer.addEventListener('input', () => {{
+              // Simulate async Web K toggle from .record -> .send slightly after typing starts.
+              setTimeout(() => {{
+                btn.className = 'btn-send send';
+                btn.textContent = 'Send';
+              }}, 300);
+            }});
+            composer.addEventListener('keydown', e => {{
+              if (e.key === 'Enter') e.preventDefault();
+            }});
+            btn.addEventListener('click', () => {{
+              if (!btn.classList.contains('send')) return;
+              window.sendClicked++;
+              const txt = composer.textContent.trim();
+              composer.textContent = '';
+              const b = document.createElement('div');
+              b.className = 'bubble is-out';
+              b.dataset.mid = '995';
+              b.dataset.peerId = '701';
+              b.dataset.timestamp = String(Math.floor(Date.now() / 1000));
+              b.innerHTML = `<span class="message">${{txt}}</span>`;
+              document.querySelector('.bubbles-inner').append(b);
+            }});
+          </script>
+        ''')
+        await self.engine.snapshot_incoming()
+        await self.engine.send_text('/checkin')
+        self.assertEqual(await self.page.evaluate('window.sendClicked'), 1)
+        self.assertEqual(await self.page.locator('.bubble.is-out').count(), 1)
+        self.assertIn('995', self.engine.last_sent_mids)
+
+    async def test_failed_precheck_in_empty_composer_cleans_up_unsent_automation_text(self):
+        composer = self.page.locator('[contenteditable]')
+        async def abort_before_send():
+            raise RuntimeError('destination changed mid-flight')
+        self.engine.before_send = abort_before_send
+        with self.assertRaisesRegex(RuntimeError, 'destination changed'):
+            async with self.engine.preserve_draft():
+                await self.engine.send_text('/checkin')
+        self.assertEqual((await composer.inner_text()).strip(), '')
+
 
 if __name__=='__main__': unittest.main()

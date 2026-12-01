@@ -12,7 +12,7 @@ from unittest.mock import AsyncMock, patch
 from zipfile import ZipFile
 
 import gui
-from core import config, history as history_mod, log as log_mod, scheduler, notifications, state, runner, timeutil
+from core import config, history as history_mod, log as log_mod, scheduler, notifications, state, runner, timeutil, messager
 from tools import package_release, maintenance
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -28,6 +28,8 @@ class AutomationTests(unittest.TestCase):
         (ROOT/'audit').mkdir(exist_ok=True)
         self.directory = tempfile.TemporaryDirectory(prefix='regression-automation-', dir=ROOT/'audit')
         self.root = Path(self.directory.name)
+        (self.root / 'data' / 'locks').mkdir(parents=True)
+        self.svc = messager.MessagerService(gui.read_cfg, lambda: bool(gui.BOT['busy']), base_dir=self.root)
         self.patches = [patch.object(config, 'CONFIG_PATH', self.root/'config.yaml'),
                         patch.object(gui, 'CONFIG_PATH', self.root/'config.yaml'),
                         patch.object(gui, 'BASE_DIR', self.root),
@@ -36,6 +38,10 @@ class AutomationTests(unittest.TestCase):
                         patch.object(scheduler, 'STATE_PATH', self.root/'data'/'schedule-state.json'),
                         patch.object(notifications, 'SECRETS_PATH', self.root/'data'/'secrets.json'),
                         patch.object(notifications, 'STATUS_PATH', self.root/'data'/'notification-status.json'),
+                        patch.object(messager, 'BASE_DIR', self.root),
+                        patch.object(messager, 'TASKS_PATH', self.root/'data'/'messager.json'),
+                        patch.object(messager, 'STATE_PATH', self.root/'data'/'messager-state.json'),
+                        patch.object(gui, 'MESSAGER', self.svc),
                         patch.object(state, 'STATE_PATH', self.root/'state.json'),
                         patch.object(gui, 'HISTORY_DIR', self.root/'history'),
                         patch.object(history_mod, 'HISTORY_DIR', self.root/'history'),
@@ -45,13 +51,16 @@ class AutomationTests(unittest.TestCase):
         for item in self.patches:
             item.start()
         self.original_bot = gui.BOT.copy()
+        self.original_trigger = gui.TRIGGER.copy()
         gui.BOT.update(busy=False, scanning=False, job=None, login_process=None, task=None, cancel_requested=False)
+        gui.TRIGGER.update(only=None, chats=None, chats_by_account=None, mode='checkin', notify=True)
         gui.TRIGGER['event'].clear()
         config.save_config(copy.deepcopy(CFG))
         self.client = gui.app.test_client()
 
     def tearDown(self):
         gui.BOT.clear(); gui.BOT.update(self.original_bot)
+        gui.TRIGGER.clear(); gui.TRIGGER.update(self.original_trigger)
         gui.TRIGGER['event'].clear()
         for item in reversed(self.patches):
             item.stop()
@@ -95,7 +104,7 @@ class AutomationTests(unittest.TestCase):
         self.assertFalse(scheduler.is_due(cfg,{'last_date':'2026-11-01'},datetime(2026,11,1,6,30,tzinfo=timezone.utc)))
 
     def test_corrupted_scheduler_state_fails_closed(self):
-        scheduler.STATE_PATH.parent.mkdir(parents=True)
+        scheduler.STATE_PATH.parent.mkdir(parents=True, exist_ok=True)
         scheduler.STATE_PATH.write_text('{broken',encoding='utf-8')
         with self.assertRaises(RuntimeError):scheduler.claim(CFG,'job',CURRENT)
         self.assertIn('停止自动执行',scheduler.describe(CFG,CURRENT)['error'])
@@ -145,7 +154,7 @@ class AutomationTests(unittest.TestCase):
         submit.assert_not_called()
 
     def test_corrupt_startup_remains_visible_and_never_submits(self):
-        scheduler.STATE_PATH.parent.mkdir(parents=True)
+        scheduler.STATE_PATH.parent.mkdir(parents=True, exist_ok=True)
         scheduler.STATE_PATH.write_text('broken',encoding='utf-8')
         service=scheduler.DailyScheduler(lambda:CFG,AsyncMock())
         async def stop(*args):raise asyncio.CancelledError()
@@ -278,6 +287,78 @@ class AutomationTests(unittest.TestCase):
                 with self.assertRaises(ValueError):maintenance.checked_target(self.root,path)
         expected=self.root/'core'/'__pycache__'
         self.assertEqual(maintenance.checked_target(self.root,expected),expected.resolve())
+
+    def test_single_chat_manual_retry_skips_wechat_notification_while_full_round_notifies(self):
+        # 1) Single-chat retry defaults to notify=False; explicit boolean validation works
+        bad = self.client.post('/api/checkin_now', json={'account': 'A', 'chats': ['-101'], 'notify': 'no'})
+        self.assertEqual(bad.status_code, 400)
+
+        res_single = self.client.post('/api/checkin_now', json={'account': 'A', 'chats': ['-101']})
+        self.assertEqual(res_single.status_code, 202)
+        self.assertFalse(gui.TRIGGER['notify'])
+        self.assertFalse(gui.BOT['job']['notify'])
+
+        async def run_one_bot_turn():
+            async def fake_round(*args, **kwargs):
+                return {}
+            notify_mock = AsyncMock(return_value={'ok': True})
+            with patch.object(gui, 'run_web_round', side_effect=fake_round), patch.object(gui, '_notify_job', notify_mock):
+                gui.BOT['stopping'] = False
+                task = asyncio.create_task(gui.bot_loop())
+                for _ in range(100):
+                    if not gui.BOT['busy']:
+                        break
+                    await asyncio.sleep(0.01)
+                gui.BOT['stopping'] = True
+                await asyncio.wait_for(task, timeout=2.0)
+            return notify_mock
+
+        notify_single = asyncio.run(run_one_bot_turn())
+        notify_single.assert_not_called()
+        self.assertTrue(gui.BOT['job']['notification']['skipped'])
+        self.assertEqual(gui.BOT['job']['notification']['reason'], 'single_chat')
+
+        # 2) Full round without chats defaults to notify=True and triggers _notify_job
+        res_full = self.client.post('/api/checkin_now', json={})
+        self.assertEqual(res_full.status_code, 202)
+        self.assertTrue(gui.TRIGGER['notify'])
+        notify_full = asyncio.run(run_one_bot_turn())
+        notify_full.assert_awaited_once()
+
+    def test_automation_rejects_checkin_schedule_within_30_minutes_of_daily_messager(self):
+        cfg_unlocked = copy.deepcopy(CFG)
+        cfg_unlocked['schedule']['enabled'] = False
+        config.save_config(cfg_unlocked)
+        task_res = self.client.post('/api/messager/tasks', json={
+            'tasks': [{
+                'id': 'win1', 'name': '晚间水群', 'account': 'A', 'chat': '-101',
+                'messages': ['大家好'], 'mode': 'window', 'total_count': 10,
+                'interval_min_seconds': 5, 'interval_max_seconds': 15, 'batch_size': 5,
+                'start_time': '20:00', 'end_time': '22:00', 'daily_enabled': True, 'show_browser': False,
+            }],
+        })
+        self.assertEqual(task_res.status_code, 200)
+
+        data = self.client.get('/api/automation').json
+        self.assertEqual(len(data['messager_windows']), 1)
+
+        # Within 30 minutes (inside 20:00-22:00 or at 19:45 / 22:15) must fail
+        for bad_time in ('19:35', '20:30', '22:29'):
+            bad = self.client.post('/api/automation', json={
+                'schedule': {**data['settings'], 'enabled': True, 'time': bad_time},
+                'notifications': {'enabled': False},
+                'revision': data['revision'],
+            })
+            self.assertEqual(bad.status_code, 400, msg=bad_time)
+            self.assertIn('30 分钟', bad.get_json()['error'])
+
+        # Exactly 30 minutes apart (19:30 or 22:30) succeeds
+        good = self.client.post('/api/automation', json={
+            'schedule': {**data['settings'], 'enabled': True, 'time': '19:30'},
+            'notifications': {'enabled': False},
+            'revision': data['revision'],
+        })
+        self.assertEqual(good.status_code, 200)
 
 
 if __name__=='__main__':unittest.main()

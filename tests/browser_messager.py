@@ -16,6 +16,7 @@ OUT.mkdir(parents=True, exist_ok=True)
 
 async def main():
     cfg = {
+        'schedule': {'enabled': True, 'time': '09:00', 'timezone': 'Asia/Hong_Kong'},
         'accounts': [
             {
                 'name': '示例账号甲',
@@ -23,13 +24,23 @@ async def main():
                     {'chat': '-101', 'title': '日常交流群', 'method': 'text', 'message': '签到'},
                 ],
             }
-        ]
+        ],
     }
     messager_data = {
         'ok': True,
         'tasks': [],
         'today': '2026-12-01',
         'today_counts': {'示例账号甲::-101': 2},
+        'daily_runs': {},
+        'checkin_schedule': {
+            'enabled': True,
+            'time': '09:00',
+            'timezone': 'Asia/Hong_Kong',
+            'buffer_minutes': 30,
+            'avoid_start': '08:30',
+            'avoid_end': '09:30',
+        },
+        'scheduler': {'active': True, 'error': ''},
         'state': {
             'run_id': None,
             'status': 'idle',
@@ -43,13 +54,16 @@ async def main():
             'logs': [],
         },
         'guardrails': {
-            'min_interval_seconds': 60,
+            'min_interval_seconds': 3,
             'max_interval_seconds': 86400,
-            'max_total_count': 200,
-            'max_batch_size': 3,
-            'default_daily_limit': 60,
-            'max_daily_limit': 200,
-            'max_rest_every': 50,
+            'default_interval_min': 5,
+            'default_interval_max': 15,
+            'max_total_count': 300,
+            'default_batch_size': 10,
+            'max_batch_size': 300,
+            'rest_min_floor': 10,
+            'max_rest_seconds': 86400,
+            'checkin_buffer_minutes': 30,
         },
     }
     status = {
@@ -69,6 +83,7 @@ async def main():
         'progress': {},
         'job': None,
         'probe': {},
+        'automation': {'settings': cfg['schedule']},
         'messager': {'active': False, 'paused': False, 'status': 'idle', 'sent_count': 0, 'total_count': 0, 'run_id': None},
     }
     posts = []
@@ -101,14 +116,14 @@ async def main():
                 rt = {
                     'run_id': 'run-1',
                     'status': 'waiting',
-                    'phase': '安全间隔等待中（约 120 秒）',
+                    'phase': '本批已发完 · 批间自然休息中（约 120 秒）',
                     'task': copy.deepcopy(body),
                     'sent_count': 1,
                     'total_count': body['total_count'],
                     'next_send_at': '1970-01-01T00:18:40Z',
                     'stop_reason': '',
                     'risk_error': '',
-                    'logs': [{'index': 1, 'time': '2026-12-01T10:00:00+08:00', 'text': body['messages'][0], 'mid': '881', 'ok': True}],
+                    'logs': [{'index': 1, 'time': '2026-12-01T20:00:00+08:00', 'text': body['messages'][0], 'mid': '881', 'ok': True}],
                 }
                 messager_data['state'] = rt
                 status['messager'] = {
@@ -123,12 +138,12 @@ async def main():
                 status['messager'].update(active=True, paused=True, status='paused', next_send_at=None, phase='已暂停发送（保留当前进度与语料队列）')
                 return await route.fulfill(json={'ok': True, 'active': True, 'paused': True, 'status': 'paused'})
             if url.path == '/api/messager/resume':
-                messager_data['state'].update(status='waiting', next_send_at='1970-01-01T00:18:40Z', phase='已恢复发言任务，继续遵守安全间隔等待…')
-                status['messager'].update(active=True, paused=False, status='waiting', next_send_at='1970-01-01T00:18:40Z', phase='已恢复发言任务，继续遵守安全间隔等待…')
+                messager_data['state'].update(status='waiting', next_send_at='1970-01-01T00:18:40Z', phase='已恢复发言任务，继续准备发送…')
+                status['messager'].update(active=True, paused=False, status='waiting', next_send_at='1970-01-01T00:18:40Z', phase='已恢复发言任务，继续准备发送…')
                 return await route.fulfill(json={'ok': True, 'active': True, 'paused': False, 'status': 'waiting'})
             if url.path == '/api/messager/stop':
-                messager_data['state'].update(status='stopped', next_send_at=None, phase='已手动停止（已完成 1 / 3 条）', stop_reason='已手动停止')
-                status['messager'].update(active=False, paused=False, status='stopped', next_send_at=None, phase='已手动停止（已完成 1 / 3 条）')
+                messager_data['state'].update(status='stopped', next_send_at=None, phase='已手动停止（已完成 1 / 250 条）', stop_reason='已手动停止')
+                status['messager'].update(active=False, paused=False, status='stopped', next_send_at=None, phase='已手动停止（已完成 1 / 250 条）')
                 return await route.fulfill(json={'ok': True, 'active': False, 'status': 'stopped'})
             raise AssertionError('Unexpected POST: ' + url.path)
 
@@ -164,6 +179,9 @@ async def main():
         await page.goto(BASE_URL + '/#messager')
         await page.get_by_role('heading', name='群聊定量发言', exact=True).wait_for()
 
+        # Verify daily_limit input is completely removed
+        assert await page.locator('#messager-daily-limit').count() == 0
+
         # Select from chooser (forum chat + required topic) and run read-only target precheck
         await page.get_by_role('button', name='从会话列表选择', exact=True).click()
         await page.get_by_role('button', name='选择话题', exact=True).click()
@@ -178,60 +196,63 @@ async def main():
         await page.get_by_role('button', name='去重清理', exact=True).click()
         assert await page.locator('#messager-corpus-count').text_content() == '3'
 
-        # Trigger below-60s risk block
-        await page.locator('#messager-interval-min').fill('30')
-        await page.get_by_text('绝对禁止低于 60 秒', exact=False).wait_for()
-        assert await page.get_by_role('button', name='启动发言任务', exact=True).is_disabled()
+        # Trigger below-3s risk block
+        await page.locator('#messager-interval-min').fill('1')
+        await page.get_by_text('最低 3 秒', exact=False).wait_for()
+        assert await page.get_by_role('button', name='立即启动发送', exact=True).is_disabled()
 
         # Verify polling does not wipe draft input
         await page.wait_for_timeout(1500)
-        assert await page.locator('#messager-interval-min').input_value() == '30'
+        assert await page.locator('#messager-interval-min').input_value() == '1'
 
-        # Apply preset interval
-        await page.get_by_role('button', name='3–5 分钟', exact=True).click()
-        assert await page.locator('#messager-interval-min').input_value() == '180'
-        assert await page.get_by_text('防风控安全校验通过', exact=True).is_visible()
+        # Apply fast sentence preset (5-15s) and inter-batch rest preset (5-10 min), and set total_count = 250 (<= 300)
+        await page.get_by_role('button', name='5–15 秒', exact=True).click()
+        assert await page.locator('#messager-interval-min').input_value() == '5'
+        await page.locator('#messager-total').fill('250')
+        await page.get_by_role('button', name='5–10 分钟', exact=True).click()
+        assert await page.locator('#messager-rest-min').input_value() == '300'
+        assert await page.get_by_text('节奏与安全校验通过', exact=True).is_visible()
 
-        # Test daily quota block (total > daily_limit)
-        await page.locator('#messager-daily-limit').fill('2')
-        await page.get_by_text('不能超过单群单日安全上限', exact=False).wait_for()
-        assert await page.get_by_role('button', name='启动发言任务', exact=True).is_disabled()
-        await page.locator('#messager-daily-limit').fill('60')
-        assert await page.get_by_text('防风控安全校验通过', exact=True).is_visible()
+        # Switch to daily/window mode: verify 30-minute conflict check against 09:00 check-in
+        await page.get_by_role('radio', name='每日 / 指定时间段定量发送', exact=True).check()
+        await page.locator('#messager-start-time').fill('08:40')
+        await page.locator('#messager-end-time').fill('10:00')
+        await page.get_by_text('至少间隔 30 分钟', exact=False).wait_for()
+        assert await page.get_by_role('button', name='立即启动发送', exact=True).is_disabled()
 
-        # Switch to window mode, use custom time picker popover, and verify capacity block (09:00-09:05 max 6)
-        await page.get_by_role('radio', name='在指定时间段内定量发完', exact=True).check()
+        # Pick safe evening window 20:00 - 22:00 and enable daily auto trigger
         await page.get_by_role('button', name='选择开始时间（HH:MM）', exact=True).click()
-        await page.locator('.time-popover [data-action="pick-time"][data-time="09:00"]').click()
-        assert await page.locator('#messager-start-time').input_value() == '09:00'
-        await page.locator('#messager-end-time').fill('09:05')
-        await page.locator('#messager-total').fill('10')
-        await page.get_by_text('最多支持 6 条', exact=False).wait_for()
-        assert await page.get_by_role('button', name='启动发言任务', exact=True).is_disabled()
+        await page.locator('[data-action="pick-hour"][data-hour="20"]').click()
+        await page.locator('[data-action="pick-minute"][data-minute="00"]').click()
+        await page.locator('[data-action="close-picker"]').click()
+        await page.locator('#messager-end-time').fill('22:00')
+        await page.locator('#messager-daily-enabled').check()
+        assert await page.get_by_text('节奏与安全校验通过', exact=True).is_visible()
 
-        # Switch back to interval with total=3, save & duplicate preset
-        await page.locator('#messager-total').fill('3')
-        await page.get_by_role('radio', name='按安全间隔定量发送', exact=True).check()
-        await page.locator('#messager-name').fill('水群日常预设')
+        # Save daily preset, toggle daily auto off/on, and duplicate preset
+        await page.locator('#messager-name').fill('晚间水群方案')
         await page.get_by_role('button', name='保存为常用预设', exact=True).click()
-        await page.locator('.messager-preset-card').filter(has_text='水群日常预设').wait_for()
-        await page.get_by_role('button', name='复制', exact=True).click()
-        await page.locator('.messager-preset-card').filter(has_text='水群日常预设（副本）').wait_for()
+        await page.locator('.messager-preset-card').filter(has_text='晚间水群方案').wait_for()
+        await page.locator('.messager-preset-card').first.get_by_role('button', name='关闭每日定时', exact=True).click()
+        await page.locator('.messager-preset-card').first.get_by_role('button', name='开启每日定时', exact=True).wait_for()
+        await page.locator('.messager-preset-card').first.get_by_role('button', name='开启每日定时', exact=True).click()
+        await page.locator('.messager-preset-card').first.get_by_role('button', name='复制', exact=True).click()
+        await page.locator('.messager-preset-card').filter(has_text='晚间水群方案（副本）').wait_for()
 
         await page.evaluate('document.querySelector("#notifications").replaceChildren()')
         await page.screenshot(path=str(OUT / 'messager-desktop.png'), full_page=True)
 
         # Start -> Pause -> Resume -> Stop lifecycle
-        await page.get_by_role('button', name='启动发言任务', exact=True).click()
+        await page.get_by_role('button', name='立即启动发送', exact=True).click()
         await page.get_by_role('heading', name='确认启动群聊定量发言？', exact=True).wait_for()
         await page.get_by_role('button', name='确认启动', exact=True).click()
         await page.locator('#messager-runtime-card').wait_for(state='visible')
-        await page.get_by_text('距离下次发送：约 2 分', exact=False).wait_for()
+        await page.get_by_text('距离下次动作：约 2 分', exact=False).wait_for()
 
         await main_action(page, '暂停发言')
         await page.locator('#messager-runtime-card .status-badge').filter(has_text='已暂停').wait_for()
         await main_action(page, '继续发言')
-        await page.locator('#messager-runtime-card .status-badge').filter(has_text='安全间隔等待中').wait_for()
+        await page.locator('#messager-runtime-card .status-badge').filter(has_text='批间休息等待中').wait_for()
 
         await main_action(page, '停止发言任务')
         await page.locator('#messager-runtime-card .status-badge').filter(has_text='已手动停止').wait_for()
@@ -260,10 +281,10 @@ async def main():
         'js_errors': errors,
         'writes_intercepted': len(posts),
         'checks': [
-            'forum_chooser', 'target_probe', 'corpus_dedup', 'risk_block_below_60s',
-            'daily_quota_block', 'window_time_picker', 'window_capacity_block',
-            'preset_save_duplicate', 'start_pause_resume_stop', 'halted_risk_banner',
-            'responsive_320px', 'dark_theme',
+            'daily_limit_removed', 'forum_chooser', 'target_probe', 'corpus_dedup',
+            'risk_block_below_3s', 'total_250_batch_rest_presets', 'window_checkin_30m_conflict',
+            'daily_window_toggle', 'preset_save_duplicate', 'start_pause_resume_stop',
+            'halted_risk_banner', 'responsive_320px', 'dark_theme',
         ],
     }
     (OUT / 'results.json').write_text(json.dumps(result, ensure_ascii=False, indent=2), encoding='utf-8')

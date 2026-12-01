@@ -45,7 +45,7 @@ app.json.ensure_ascii = False
 log = logging.getLogger('checkin')
 BOT = {'loop': None, 'busy': False, 'scanning': False, 'cfg_error': None, 'task': None,
        'cancel_requested': False, 'login_process': None, 'job': None}
-TRIGGER = {'event': threading.Event(), 'only': None, 'chats': None, 'chats_by_account': None, 'mode': 'checkin'}
+TRIGGER = {'event': threading.Event(), 'only': None, 'chats': None, 'chats_by_account': None, 'mode': 'checkin', 'notify': True}
 _lock = threading.RLock()
 _test_push_lock = threading.Lock()
 SCHEDULER = None
@@ -147,11 +147,12 @@ async def _submit_scheduled(cfg, current):
             schedule = cfg.get('schedule') if isinstance(cfg.get('schedule'), dict) else {}
             job_id = _reserve('checkin', show_browser=not schedule.get('headless', True))
             BOT['job']['scheduled'] = True
+            BOT['job']['notify'] = True
             if not scheduler.claim(cfg, job_id, current):
                 BOT['job']['scheduled'] = False
                 _release(job_id, 'cancelled')
                 return False
-            TRIGGER.update(only=None, chats=None, chats_by_account=None, mode='checkin', scheduled_accounts=schedule.get('accounts', []))
+            TRIGGER.update(only=None, chats=None, chats_by_account=None, mode='checkin', scheduled_accounts=schedule.get('accounts', []), notify=True)
             TRIGGER['event'].set()
         except BaseException:
             if job_id is not None:
@@ -186,6 +187,7 @@ async def bot_loop():
             if not TRIGGER['event'].is_set():
                 continue
             only, chats, chats_by_account, mode = TRIGGER['only'], TRIGGER['chats'], TRIGGER.get('chats_by_account'), TRIGGER['mode']
+            should_notify = bool(TRIGGER.get('notify', True))
             job_id = BOT['job']['id']
             scheduled = bool(BOT['job'].get('scheduled'))
             scheduled_accounts = list(TRIGGER.get('scheduled_accounts') or []) if scheduled else []
@@ -217,13 +219,19 @@ async def bot_loop():
                 with _lock:
                     BOT['job']['retry_map'] = result
             if mode == 'checkin':
-                notification = await _notify_job(cfg, only=only, chats=chats, accounts=scheduled_accounts, source=source, today=round_date)
+                if should_notify:
+                    notification = await _notify_job(cfg, only=only, chats=chats, accounts=scheduled_accounts, source=source, today=round_date)
+                else:
+                    notification = {'ok': True, 'skipped': True, 'reason': 'single_chat'}
                 with _lock:
                     BOT['job']['notification'] = notification
             _release(job_id)
         except asyncio.CancelledError:
             if cfg is not None and mode == 'checkin' and not BOT.get('stopping'):
-                notification = await _notify_job(cfg, only=only, chats=chats, accounts=scheduled_accounts, cancelled=True, source=source, today=round_date)
+                if should_notify:
+                    notification = await _notify_job(cfg, only=only, chats=chats, accounts=scheduled_accounts, cancelled=True, source=source, today=round_date)
+                else:
+                    notification = {'ok': True, 'skipped': True, 'reason': 'single_chat'}
                 with _lock:
                     BOT['job']['notification'] = notification
             _release(job_id, 'cancelled')
@@ -231,7 +239,10 @@ async def bot_loop():
             BOT['cfg_error'] = str(error) if isinstance(error, SystemExit) else None
             log.exception('任务执行失败')
             if cfg is not None and mode == 'checkin':
-                notification = await _notify_job(cfg, only=only, chats=chats, accounts=scheduled_accounts, error=str(error), source=source, today=round_date)
+                if should_notify:
+                    notification = await _notify_job(cfg, only=only, chats=chats, accounts=scheduled_accounts, error=str(error), source=source, today=round_date)
+                else:
+                    notification = {'ok': True, 'skipped': True, 'reason': 'single_chat'}
                 with _lock:
                     BOT['job']['notification'] = notification
             _release(job_id, 'failed', str(error))
@@ -359,9 +370,33 @@ def api_status():
 @app.get('/api/automation')
 def api_automation_get():
     cfg = read_cfg()
+    payload = MESSAGER.get_payload(cfg)
+    messager_windows = [
+        {
+            'id': t.get('id', ''),
+            'name': t.get('name') or t.get('title') or t.get('chat') or '',
+            'start_time': t.get('start_time', ''),
+            'end_time': t.get('end_time', ''),
+            'daily_enabled': True,
+        }
+        for t in payload.get('tasks', [])
+        if isinstance(t, dict) and t.get('mode') == 'window' and t.get('daily_enabled')
+    ]
+    rt_state = payload.get('state') or {}
+    rt_task = rt_state.get('task') or {}
+    if rt_state.get('status') in messager.ACTIVE_STATUSES and rt_task.get('mode') == 'window':
+        messager_windows.append({
+            'id': rt_task.get('id', ''),
+            'name': rt_task.get('name') or rt_task.get('title') or rt_task.get('chat') or '当前活动任务',
+            'start_time': rt_task.get('start_time', ''),
+            'end_time': rt_task.get('end_time', ''),
+            'daily_enabled': bool(rt_task.get('daily_enabled')),
+            'active_run': True,
+        })
     return jsonify(ok=True, **scheduler.describe(cfg), notifications=cfg.get('notifications', {}),
                    key=notifications.key_status(), notification=notifications.last_status(), revision=revision(cfg),
-                   active=bool(SCHEDULER and SCHEDULER.active), service_error=SCHEDULER.error if SCHEDULER else '')
+                   active=bool(SCHEDULER and SCHEDULER.active), service_error=SCHEDULER.error if SCHEDULER else '',
+                   messager_windows=messager_windows)
 
 
 @app.post('/api/automation')
@@ -386,6 +421,7 @@ def api_automation_save():
         error = validate_config(cfg)
         if error:
             raise ValueError(error)
+        MESSAGER.validate_checkin_schedule(cfg)
         key_change = bool(key or data.get('clear_sendkey'))
         previous_secret_raw = notifications.SECRETS_PATH.read_text(encoding='utf-8') if key_change and notifications.SECRETS_PATH.exists() else None
         try:
@@ -512,6 +548,7 @@ def api_config_save():
         error = validate_config(cfg)
         if error:
             raise ValueError(error)
+        MESSAGER.validate_checkin_schedule(cfg)
         normalize_config(cfg)
         old_names = {a['name'] for a in current.get('accounts', [])}
         new_names = {a['name'] for a in cfg.get('accounts', [])}
@@ -613,6 +650,10 @@ def _queue(mode):
     chats = data.get('chats')
     if chats is not None and (not isinstance(chats, list) or not chats or len(chats)>1000 or any(not isinstance(c, str) for c in chats)):
         raise ValueError('chats 必须是非空字符串数组，最多 1000 项')
+    notify = data.get('notify')
+    if notify is not None and not isinstance(notify, bool):
+        raise ValueError('notify 必须是布尔值')
+    should_notify = (not (chats is not None and len(set(chats)) == 1)) if notify is None else notify
     with _lock:
         cfg = read_cfg()
         error = validate_config(cfg)
@@ -652,7 +693,8 @@ def _queue(mode):
                 if not chats_by_account:
                     raise ValueError('当前范围内没有可安全补查的待核对会话')
         job_id = _reserve(mode, show_browser=show_browser)
-        TRIGGER.update(only=account, chats=chats, chats_by_account=chats_by_account, mode=mode, scheduled_accounts=[])
+        BOT['job']['notify'] = should_notify
+        TRIGGER.update(only=account, chats=chats, chats_by_account=chats_by_account, mode=mode, scheduled_accounts=[], notify=should_notify)
         TRIGGER['event'].set()
     return jsonify(ok=True, job_id=job_id), 202
 
@@ -1243,7 +1285,11 @@ def run():
     workers = []
     def background():
         asyncio.set_event_loop(BOT['loop'])
-        workers.extend([BOT['loop'].create_task(SCHEDULER.run()), BOT['loop'].create_task(bot_loop())])
+        workers.extend([
+            BOT['loop'].create_task(SCHEDULER.run()),
+            BOT['loop'].create_task(MESSAGER.run_scheduler(BOT['loop'], visible_ok_fn=visible_browser_available)),
+            BOT['loop'].create_task(bot_loop()),
+        ])
         BOT['loop'].run_forever()
     threading.Thread(target=background, daemon=True).start()
     url = f'http://{host}:{port}'
@@ -1273,8 +1319,8 @@ def run():
             if TRIGGER['event'].is_set() and BOT.get('job'):
                 TRIGGER['event'].clear()
                 _release(BOT['job']['id'], 'cancelled')
-            if workers:
-                workers[0].cancel()
+            for idx in range(min(2, len(workers))):
+                workers[idx].cancel()
             await MESSAGER.shutdown()
             await asyncio.gather(*workers, return_exceptions=True)
         try:
