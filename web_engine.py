@@ -13,6 +13,7 @@
 import asyncio
 import json
 import logging
+import re
 import socket
 import sys
 import time
@@ -112,6 +113,14 @@ class TopicSelectionError(RuntimeError):
     """An ambiguous destination must stop navigation instead of trying other routes."""
 
 
+class AccountFrozenError(RuntimeError):
+    """Account-wide restriction (such as a frozen account) must halt remaining sends."""
+
+
+class ChatRestrictedError(RuntimeError):
+    """Per-chat restriction prevents composing or sending messages."""
+
+
 class WebEngine:
     def __init__(self, acc, cfg):
         self.name = acc["name"]
@@ -150,6 +159,7 @@ class WebEngine:
         self._login_verified = False
         self._require_composer = True
         self._self_peer = None
+        self._self_peer_checked_at = None
         self._last_send_confirmed_by_reply = False
         self._last_button_mid = None
         self._last_button_initial_text = None
@@ -316,6 +326,11 @@ class WebEngine:
             self.marker().unlink(missing_ok=True)
             raise RuntimeError("网页版未登录（运行 python web_engine.py login 账号名 扫码）")
         self._login_verified = True
+        if self._self_peer is None and hasattr(self.page, 'locator'):
+            try:
+                await self.current_user_peer()
+            except Exception:
+                pass
         return True
 
     # ---------- 签到动作 ----------
@@ -542,7 +557,7 @@ class WebEngine:
             if topic:
                 return await self._enter_topic(str(topic), timeout=5)
             return await self._wait_opened(ref, timeout=3)
-        except TopicSelectionError:
+        except (TopicSelectionError, AccountFrozenError, ChatRestrictedError):
             raise
         except Exception as error:
             log.debug('文件夹直达未完成：%s', error)
@@ -823,6 +838,101 @@ class WebEngine:
         except asyncio.TimeoutError as error:
             raise RuntimeError(f"打开 {title or ref} 超过 45 秒；未发送，请检查会话是否仍可访问") from error
 
+    _SEND_RESTRICTION_JS = r"""({peer=null, sinceTs=null, checkPopups=false} = {}) => {
+        const clean = v => String(v || '').replace(/[\u200b-\u200f\uFEFF\uFE0E\uFE0F\uE000-\uF8FF]/g, '').replace(/\s+/g, ' ').trim();
+        const isVisible = el => {
+            if (!el) return false;
+            if (typeof el.checkVisibility === 'function' && !el.checkVisibility()) return false;
+            const r = el.getBoundingClientRect ? el.getBoundingClientRect() : {width: 0, height: 0};
+            return r.width > 0 || r.height > 0 || el.offsetParent !== null;
+        };
+        const activeChats = [...document.querySelectorAll('.chat.active')].filter(isVisible);
+        const root = (peer && activeChats.find(c =>
+            c.querySelector(`.peer-title[data-peer-id="${peer}"], [data-peer-id="${peer}"]`)
+        )) || activeChats[0] || document;
+        const hasEditable = [...root.querySelectorAll(
+            "div[contenteditable='true'].input-message-input, div[contenteditable='true'][data-peer-id]"
+        )].some(isVisible);
+        let composerBanner = '';
+        if (!hasEditable) {
+            const centering = [...root.querySelectorAll('.chat-input-container.is-centering')].find(isVisible);
+            if (centering) {
+                const blockedInput = centering.querySelector('.input-message-input');
+                if (!blockedInput || blockedInput.getAttribute('contenteditable') === 'false') {
+                    const ctrl = centering.querySelector('.chat-input-control');
+                    if (ctrl && isVisible(ctrl)) {
+                        composerBanner = clean(ctrl.innerText || '');
+                    }
+                }
+            }
+        }
+        let hasSendError = false;
+        if (sinceTs !== null && sinceTs !== undefined) {
+            const floorTs = Math.floor(Number(sinceTs)) - 5;
+            hasSendError = [...root.querySelectorAll('.bubbles .bubble.is-out.is-error')].some(b => {
+                if (!isVisible(b)) return false;
+                if (peer && b.dataset.peerId && b.dataset.peerId !== String(peer)) return false;
+                const ts = Number(b.dataset.timestamp || 0);
+                return !b.dataset.timestamp || ts >= floorTs;
+            });
+        }
+        const popups = [];
+        if (checkPopups) {
+            const cap = window.__checkinPopupCapture;
+            if (Array.isArray(cap?.toasts)) {
+                for (const t of cap.toasts) {
+                    const txt = clean(t);
+                    if (txt && !popups.includes(txt)) popups.push(txt);
+                }
+            }
+            const preToasts = cap?.preToasts;
+            const preDialogs = cap?.preDialogs;
+            for (const el of document.querySelectorAll('.toast, .popup-confirmation, .popup-peer')) {
+                if (!isVisible(el)) continue;
+                if (preToasts?.has?.(el) || preDialogs?.has?.(el)) continue;
+                const txt = clean(el.innerText || el.textContent || '');
+                if (txt && !popups.includes(txt)) popups.push(txt);
+            }
+        }
+        return {hasEditable, composerBanner, hasSendError, popups};
+    }"""
+
+    _FROZEN_RE = re.compile(r'冻结|frozen|suspended', re.IGNORECASE)
+    _RESTRICTION_POPUP_RE = re.compile(
+        r'FLOOD[_\s]*WAIT|Too Many Requests|slow\s*mode|慢速模式|禁言|限制发言|发言权限|'
+        r'无法发送|sending messages is restricted|banned|冻结|frozen|suspended',
+        re.IGNORECASE,
+    )
+
+    async def detect_send_restriction(self, *, since_ts=None, check_popups=False):
+        """Detect frozen account banner, restricted composer, outgoing error bubble, or flood popup."""
+        if not self.page or not hasattr(self.page, 'evaluate'):
+            return None
+        try:
+            data = await self.page.evaluate(self._SEND_RESTRICTION_JS, {
+                'peer': str(self._expected_peer) if self._expected_peer is not None else None,
+                'sinceTs': since_ts,
+                'checkPopups': bool(check_popups),
+            })
+        except Exception:
+            return None
+        if not isinstance(data, dict):
+            return None
+        banner = str(data.get('composerBanner') or '').strip()
+        if banner:
+            if self._FROZEN_RE.search(banner):
+                return {'kind': 'frozen', 'reason': f'账号已被冻结（{banner}）'}
+            return {'kind': 'restricted', 'reason': f'当前会话不可发言（{banner}）'}
+        if data.get('hasSendError'):
+            return {'kind': 'send_error', 'reason': '消息气泡出现发送失败标记（is-error），可能触发慢速模式或发言限制'}
+        for popup in data.get('popups') or []:
+            text = str(popup or '').strip()
+            if text and self._RESTRICTION_POPUP_RE.search(text):
+                if self._FROZEN_RE.search(text):
+                    return {'kind': 'frozen', 'reason': f'账号已被冻结（{text}）'}
+                return {'kind': 'flood_or_restricted', 'reason': f'触发风控或发言限制提示（{text}）'}
+        return None
+
     async def _navigate(self, ref, title, topic, folder, require_composer=True):
         async def ready(timeout=3):
             if topic:
@@ -830,11 +940,26 @@ class WebEngine:
                     return False
             elif not await self._wait_opened(ref, timeout=timeout):
                 return False
-            try:
-                if require_composer:
+            if require_composer:
+                try:
+                    await self.assert_destination(require_composer=False)
+                except RuntimeError:
+                    return False
+                try:
                     await self._first(SEL_COMPOSER, timeout=1500)
+                except RuntimeError:
+                    restriction = await self.detect_send_restriction()
+                    if restriction:
+                        if restriction.get('kind') == 'frozen':
+                            raise AccountFrozenError(f"目标会话 {title or ref} 无法发送：{restriction['reason']}；本次未发送")
+                        if restriction.get('kind') == 'restricted':
+                            raise ChatRestrictedError(f"目标会话 {title or ref} 不可发言：{restriction['reason']}；本次未发送")
+                    return False
+            try:
                 await self.assert_destination()
                 return True
+            except (AccountFrozenError, ChatRestrictedError):
+                raise
             except RuntimeError:
                 return False
 
@@ -898,6 +1023,8 @@ class WebEngine:
                 await item.click(timeout=2500)
                 if await ready(3):
                     return
+            except (TopicSelectionError, AccountFrozenError, ChatRestrictedError):
+                raise
             except Exception as error:
                 log.debug('列表定位失败，改用重载恢复：%s', error)
         await self.page.reload(wait_until="domcontentloaded", timeout=12000)
@@ -1224,6 +1351,7 @@ class WebEngine:
         在预览层的「添加说明」里填字 → 点预览层的发送按钮。
         """
         await self.assert_destination(require_composer=True)
+        self._automation_text = str(caption) if caption else None
         import pathlib
         path = pathlib.Path(str(image_path))
         if not path.is_absolute():
@@ -1472,31 +1600,39 @@ class WebEngine:
         const isSafeButton = el => el.matches('button:not([href], [disabled], [aria-disabled="true"], .is-disabled)') &&
             !el.querySelector('.reply-markup-button-icon, a, [href]');
         const needle = normalize(label);
-        const matchesLabel = t => t === needle || (needle.length >= 2 && t.includes(needle));
+        const exactPred = t => t === needle;
+        const partialPred = t => needle.length >= 2 && t.includes(needle);
         const activeChats = [...document.querySelectorAll('.chat.active')].filter(c => c.checkVisibility());
         const root = activeChats.find(c => c.querySelector('.peer-title')?.dataset?.peerId === peer) || activeChats[0] || document;
         const rows = [...root.querySelectorAll('.bubbles .bubble.is-in[data-mid]')].filter(b => b.dataset.peerId === peer && b.checkVisibility());
-        const inspect = bubble => [...bubble.querySelectorAll(selectors)].filter(el =>
-            el.checkVisibility() && !el.parentElement?.closest(selectors) && matchesLabel(btnText(el))
-        ).map(el => ({safe: isSafeButton(el), mid: bubble.dataset.mid, ts: Number(bubble.dataset.timestamp || 0)}));
+        const collect = (bubbles, predicate) => bubbles.flatMap(b => [...b.querySelectorAll(selectors)].filter(el =>
+            el.checkVisibility() && !el.parentElement?.closest(selectors) && predicate(btnText(el))
+        ).map(el => ({safe: isSafeButton(el), mid: b.dataset.mid, ts: Number(b.dataset.timestamp || 0)})));
         const inScope = rows.filter(b => mid ? b.dataset.mid === mid : (!earliest || Number(b.dataset.timestamp) >= earliest - 5));
-        const scopeMatches = inScope.flatMap(inspect);
-        const safeInScope = scopeMatches.filter(m => m.safe);
-        const unsafeInScope = scopeMatches.filter(m => !m.safe);
-        const olderSafe = (mid || !earliest) ? [] : rows.filter(b => Number(b.dataset.timestamp) < earliest - 5).flatMap(inspect).filter(m => m.safe);
+        const exactInScope = collect(inScope, exactPred);
+        const effectiveMatches = exactInScope.length ? exactInScope : collect(inScope, partialPred);
+        const safeInScope = effectiveMatches.filter(m => m.safe);
+        const unsafeInScope = effectiveMatches.filter(m => !m.safe);
+        const safeMidCounts = {};
+        for (const m of safeInScope) safeMidCounts[m.mid] = (safeMidCounts[m.mid] || 0) + 1;
+        const olderRows = (mid || !earliest) ? [] : rows.filter(b => Number(b.dataset.timestamp) < earliest - 5);
+        const olderExact = collect(olderRows, exactPred);
+        const olderMatches = olderExact.length ? olderExact : collect(olderRows, partialPred);
+        const olderSafe = olderMatches.filter(m => m.safe);
         olderSafe.sort((a, b) => b.ts - a.ts);
         return {
             midFound: mid ? inScope.length > 0 : null,
-            duplicateSafe: safeInScope.length >= 2,
+            duplicateSafe: Object.values(safeMidCounts).some(c => c >= 2),
             unsafeCount: unsafeInScope.length,
             latestOlderTs: olderSafe.length ? olderSafe[0].ts : null,
-            hasBotMessagesWithoutMatch: !mid && rows.length > 0 && !scopeMatches.length && !olderSafe.length,
+            hasBotMessagesWithoutMatch: !mid && rows.length > 0 && !effectiveMatches.length && !olderSafe.length,
         };
     }"""
 
     async def click_existing_button(self, label, reference, earliest=0):
         """Click one incoming message's inline button within the verified conversation."""
         await self.assert_destination()
+        self._automation_text = None
         self._last_button_mid = None
         self._last_button_initial_text = None
         self._last_button_initial_buttons = None
@@ -1639,7 +1775,7 @@ class WebEngine:
         finally:
             await handle.dispose()
 
-    _LATEST_VIEW_JS = r"""({peer, element=false, align=false}) => {
+    _LATEST_VIEW_JS = r"""({peer, element=false, align=false, forceClick=false}) => {
         const visible=(el,empty=false)=>{
             if(!el?.checkVisibility())return false;
             for(let p=el;p&&p!==document.body;p=p.parentElement){
@@ -1650,11 +1786,12 @@ class WebEngine:
         };
         const activeChats=[...document.querySelectorAll('.chat.active')].filter(c=>visible(c,true));
         const root=activeChats.find(c=>c.querySelector('.peer-title')?.dataset?.peerId===peer)||activeChats[0]||document;
-        const button=[...root.querySelectorAll('button.bubbles-go-down')].find(b=>{
-            if(!visible(b)||b.disabled)return false;
+        const rawButtons=[...root.querySelectorAll('button.bubbles-go-down')].filter(b=>visible(b)&&!b.disabled);
+        const button=rawButtons.find(b=>{
             const r=b.getBoundingClientRect(),top=document.elementFromPoint(r.left+r.width/2,r.top+r.height/2);
             return top===b||b.contains(top);
         });
+        if(forceClick){if(rawButtons[0]){rawButtons[0].click();return true;}return false;}
         if(element)return button||null;
         const pane=[...root.querySelectorAll('.bubbles')].find(e=>visible(e,true));
         const owner=button?.closest('.chat')||pane?.closest('.chat');
@@ -1665,8 +1802,11 @@ class WebEngine:
         const stale_slice=peer.startsWith('-')&&peerBubbles.length>0&&maxTs>0&&(Date.now()/1000-maxTs)>900;
         const has_unread_divider=[...root.querySelectorAll('.bubbles .is-unread, .bubbles .unread-divider')].some(e=>visible(e,true));
         const empty=[...root.querySelectorAll('.bubbles-inner.no-messages')].some(e=>visible(e,true));
+        const has_inner=[...root.querySelectorAll('.bubbles-inner')].some(e=>visible(e,true));
+        const has_loader=[...root.querySelectorAll('.bubbles .preloader, .bubbles .bubbles-loading, .bubbles .preloader-container')].some(e=>visible(e,true));
         let scrolled=false;
         const viewport=pane?.querySelector('.bubbles-scrollable');
+        const at_bottom=!viewport||(viewport.scrollTop>=0&&viewport.scrollTop+viewport.clientHeight>=viewport.scrollHeight-20);
         const initial_loading=!!viewport&&!bubble&&!empty&&viewport.scrollHeight<=viewport.clientHeight+10;
         if(align&&(!bubble||(pending&&!button))&&viewport&&viewport.scrollTop>=0&&viewport.scrollTop+viewport.clientHeight<viewport.scrollHeight-20){
             const before=viewport.scrollTop;viewport.scrollTop=viewport.scrollHeight;scrolled=Math.abs(viewport.scrollTop-before)>1;
@@ -1686,7 +1826,7 @@ class WebEngine:
             const badge=row.querySelector('.dialog-subtitle-badge-unread, .unread');
             return !!(badge&&visible(badge)&&/\d/.test(badge.textContent||''));
         });
-        return {ready:!!bubble||empty,has_jump:pending,clickable:!!button,scrolled,initial_loading,has_unread:unread,stale_slice,has_unread_divider};
+        return {ready:!!bubble||empty,has_jump:pending,clickable:!!button,has_raw_button:rawButtons.length>0,has_inner,has_loader,at_bottom,scrolled,initial_loading,has_unread:unread,stale_slice,has_unread_divider};
     }"""
 
     async def _scroll_chat_bottom(self):
@@ -1714,7 +1854,13 @@ class WebEngine:
                         try:await button.click(timeout=800)
                         except Exception:pass  # The navigation control can disappear during a valid jump.
                 finally:await handle.dispose()
-            if (state['ready'] or str(self._expected_peer).isdigit()) and not waiting_initial and not waiting_unread and not waiting_stale and not state['has_jump'] and not state['scrolled']:
+            elif stuck_since is not None and (current-stuck_since)>=1.2 and state.get('has_raw_button') and attempts<10 and (current-last_click)>=.8:
+                if await self.page.evaluate(self._LATEST_VIEW_JS,{'peer':str(self._expected_peer),'forceClick':True}):
+                    attempts+=1;last_click=current
+            stale_jump_class=bool(stuck_since is not None and (current-stuck_since)>=1.2 and not state.get('has_raw_button') and state.get('at_bottom'))
+            effective_jump=bool(state['has_jump'] and not stale_jump_class)
+            settled_inner=bool(state.get('has_inner') and not state.get('has_loader') and (current-started)>=1.2)
+            if (state['ready'] or settled_inner or str(self._expected_peer).isdigit()) and not waiting_initial and not waiting_unread and not waiting_stale and not effective_jump and not state['scrolled']:
                 settled=settled or current
                 if current-settled>=.15:
                     await self.assert_destination()
@@ -1794,8 +1940,11 @@ class WebEngine:
         """Read the active account's ID from its account-menu avatar, never storage."""
         if self._self_peer:
             return self._self_peer
+        if self._self_peer_checked_at is not None and time.monotonic() - self._self_peer_checked_at < 30.0:
+            return None
         toggle = self.page.locator('.sidebar-tools-button:visible').first
         if not await toggle.count():
+            self._self_peer_checked_at = time.monotonic()
             return None
         opened = False
         try:
@@ -1807,7 +1956,9 @@ class WebEngine:
             peers = await avatar.evaluate_all('(items)=>[...new Set(items.map(e=>e.dataset.peerId))]')
             if len(peers) == 1 and str(peers[0]).isdigit():
                 self._self_peer = str(peers[0])
+                self._self_peer_checked_at = None
         except Exception:
+            self._self_peer_checked_at = time.monotonic()
             return None
         finally:
             if opened:
@@ -1816,6 +1967,8 @@ class WebEngine:
                         await self.page.keyboard.press('Escape')
                 except Exception:
                     pass
+        if self._self_peer is None:
+            self._self_peer_checked_at = time.monotonic()
         return self._self_peer
 
     async def collect_feedback_history(self, known, seconds=8):

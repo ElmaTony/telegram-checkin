@@ -24,6 +24,21 @@ def private_values(root=ROOT):
     if (root/'data/secrets.json').is_file():
         secrets=json.loads((root/'data/secrets.json').read_text(encoding='utf-8'))
         values.update(value for value in secrets.values() if isinstance(value,str) and len(value)>12)
+    for rel in ('data/messager.json','data/messager-state.json'):
+        path=root/rel
+        if not path.is_file():continue
+        try:payload=json.loads(path.read_text(encoding='utf-8'))
+        except (OSError,ValueError):continue
+        tasks=[]
+        if isinstance(payload,dict):
+            if isinstance(payload.get('tasks'),list):tasks.extend(payload['tasks'])
+            if isinstance(payload.get('task'),dict):tasks.append(payload['task'])
+        for task in tasks:
+            if not isinstance(task,dict):continue
+            for key in ('account','chat','title','topic','name'):
+                if task.get(key):values.add(str(task[key]))
+            for msg in (task.get('messages') or []):
+                if isinstance(msg,str) and msg.strip():values.add(msg.strip())
     return [value.encode() for value in values if len(value)>=4]
 
 

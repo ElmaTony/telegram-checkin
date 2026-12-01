@@ -130,6 +130,7 @@ def _accepts_kw(fn, name):
 
 
 async def _send_group_actions(engine, state, name, group, cfg, lo, hi, today=None):
+    from web_engine import AccountFrozenError, ChatRestrictedError, TopicSelectionError
     engine.last_draft_warning = None
     today = today or f'{local_now():%Y-%m-%d}'
     configured_actions = group_actions(group)
@@ -140,6 +141,8 @@ async def _send_group_actions(engine, state, name, group, cfg, lo, hi, today=Non
         try:
             await engine.open_chat(str(group['chat']), group.get('title'), group.get('topic'), group.get('folder'), group.get('topic_id'), **open_kwargs)
             break
+        except (TopicSelectionError, AccountFrozenError, ChatRestrictedError):
+            raise
         except RuntimeError as error:
             if attempt == 0 and '超过 45 秒' in str(error):
                 log.warning('[%s] %s 首次打开超时（未发送），重试一次', name, group.get('title') or group['chat'])
@@ -448,6 +451,7 @@ async def _recheck(engine, group, result, cfg):
     await engine._scroll_chat_bottom()
     configured = group_actions(group)
     for index, action in enumerate(result['actions']):
+        engine._automation_text = None
         reviewable_failure = action.get('confirm') == 'failed' and action.get('ok') and not action.get('error')
         if action.get('button_only'):
             if not action.get('clicked'):
@@ -476,12 +480,13 @@ async def _recheck(engine, group, result, cfg):
             if str(old) in ids:
                 ids.add(str(new))
         action['sent_mids'] = sorted(ids)
+        text = action.get('sent_text')
+        if text is None and index < len(configured):
+            candidate = configured[index].get('message')
+            text = candidate if isinstance(candidate, str) else None
+        engine._automation_text = text
         has_server_mid = any('.' not in str(m) for m in (action.get('sent_mids') or []))
         if not has_server_mid:
-            text = action.get('sent_text')
-            if text is None and index < len(configured):
-                candidate = configured[index].get('message')
-                text = candidate if isinstance(candidate, str) else None
             recovered = await engine.recover_sent_mids(action['boundary'], text)
             if recovered['sent_mids']:
                 action['sent_mids'] = sorted(set(action.get('sent_mids') or []) | set(recovered['sent_mids']))
@@ -543,7 +548,7 @@ def _sync_completed_systems(members, state, name, today):
 
 
 async def _web_account_worker(account, cfg, state, today, lo, hi, wait_seconds, chats, recheck=False):
-    from web_engine import WebEngine
+    from web_engine import AccountFrozenError, WebEngine
     name = account['name']
     members = account.get('groups', [])
     blocked = set() if (chats is not None or recheck) else _blocked_systems(members, state, name, today)
@@ -571,6 +576,9 @@ async def _web_account_worker(account, cfg, state, today, lo, hi, wait_seconds, 
         if recheck:
             for group in selected:
                 previous = state.get('_last', {}).get(name, {}).get(str(group['chat']), {})
+                if state.get(name, {}).get(str(group['chat'])) == today and previous.get('confirm') == 'success':
+                    results[str(group['chat'])] = (group, previous)
+                    continue
                 if not recheck_eligible(previous, today):
                     prev_actions = previous.get('actions') or []
                     result = _result(group, prev_actions, engine, cfg=cfg)
@@ -606,6 +614,7 @@ async def _web_account_worker(account, cfg, state, today, lo, hi, wait_seconds, 
                 else:
                     solo.append(group)
             work = [(None, [group]) for group in solo] + [(key, order_chain_members(groups)) for key, groups in chains.items()]
+            frozen_error = None
             for system, groups in work:
                 for group in groups:
                     try:
@@ -613,11 +622,17 @@ async def _web_account_worker(account, cfg, state, today, lo, hi, wait_seconds, 
                         result = _result(group, actions, engine, cfg=cfg)
                     except asyncio.CancelledError:
                         raise
+                    except AccountFrozenError as error:
+                        result = _result(group, [], engine, error, cfg=cfg)
+                        frozen_error = error
                     except Exception as error:
                         result = _result(group, [], engine, error, cfg=cfg)
                     results[result['chat']] = (group, result)
                     needs_check = result['confirm'] == 'unconfirmed' and cfg.get('reply_second_pass') and recheck_eligible(result)
                     _store(state, name, group, result, today, history=not needs_check)
+                    if frozen_error is not None:
+                        log.error('[%s] 检测到账号已被冻结，立即终止该账号后续会话：%s', name, frozen_error)
+                        break
                     if needs_check:
                         pending.append((group, result))
                     if result['confirm'] == 'success' and system:
@@ -631,7 +646,20 @@ async def _web_account_worker(account, cfg, state, today, lo, hi, wait_seconds, 
                     # A sent or uncertain command must not fan out into more sends.
                     if system and (result['confirm'] == 'unconfirmed' or result.get('sent') is not False):
                         break
+                if frozen_error is not None:
+                    break
+            if frozen_error is not None:
+                for group in selected:
+                    if str(group['chat']) not in results:
+                        skipped = _result(group, [], None, frozen_error, cfg=cfg)
+                        results[skipped['chat']] = (group, skipped)
+                        _store(state, name, group, skipped, today)
             for group, result in pending:
+                chat_id = str(group['chat'])
+                latest_prev = state.get('_last', {}).get(name, {}).get(chat_id, {})
+                if state.get(name, {}).get(chat_id) == today and latest_prev.get('confirm') == 'success':
+                    results[chat_id] = (group, latest_prev)
+                    continue
                 _progress(name, '补查反馈', group)
                 try:
                     updated = await _recheck(engine, group, result, cfg)

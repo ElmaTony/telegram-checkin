@@ -18,6 +18,9 @@ import core.config as config
 import core.state as state
 import core.runner as runner
 import core.history as history
+import core.log as log_mod
+import core.notifications as notifications
+import core.scheduler as scheduler
 import core.timeutil as timeutil
 import web_engine
 from core.locks import FileLock
@@ -94,10 +97,17 @@ class IsolatedFiles(unittest.TestCase):
         self.patches = [patch.object(config, 'CONFIG_PATH', self.root/'config.yaml'),
                         patch.object(gui, 'CONFIG_PATH', self.root/'config.yaml'),
                         patch.object(gui, 'BASE_DIR', self.root),
+                        patch.object(runner, 'BASE_DIR', self.root),
+                        patch.object(scheduler, 'BASE_DIR', self.root),
+                        patch.object(scheduler, 'STATE_PATH', self.root/'data'/'schedule-state.json'),
+                        patch.object(notifications, 'SECRETS_PATH', self.root/'data'/'secrets.json'),
+                        patch.object(notifications, 'STATUS_PATH', self.root/'data'/'notification-status.json'),
                         patch.object(state, 'STATE_PATH', self.root/'state.json'),
                         patch.object(web_engine, 'PROFILES_DIR', self.root/'data'/'web_profiles'),
                         patch.object(gui, 'HISTORY_DIR', self.root/'history'),
-                        patch.object(gui, 'LOG_PATH', self.root/'checkin.log')]
+                        patch.object(history, 'HISTORY_DIR', self.root/'history'),
+                        patch.object(gui, 'LOG_PATH', self.root/'checkin.log'),
+                        patch.object(log_mod, 'LOG_PATH', self.root/'checkin.log')]
         for item in self.patches: item.start()
         self.original_bot = gui.BOT.copy()
         gui.BOT.update(busy=False, scanning=False, job=None, task=None, login_process=None, cancel_requested=False)

@@ -37,8 +37,33 @@ def login_command(account):
     return [sys.executable, str(RESOURCE_DIR/'web_engine.py'), 'login', account]
 
 
+def _has_chromium(directory):
+    try:
+        path = Path(directory)
+        return path.is_dir() and any(path.glob('chromium-*'))
+    except OSError:
+        return False
+
+
+def _default_playwright_cache():
+    if sys.platform == 'win32':
+        return Path(os.environ.get('LOCALAPPDATA') or Path.home()/'AppData'/'Local')/'ms-playwright'
+    if sys.platform == 'darwin':
+        return Path.home()/'Library'/'Caches'/'ms-playwright'
+    return Path(os.environ.get('XDG_CACHE_HOME') or Path.home()/'.cache')/'ms-playwright'
+
+
 def configure_browser_path():
-    # Source installations keep the existing Playwright cache. Frozen applications
-    # download to the persistent data home so replacing the program keeps browsers.
+    # Source installations keep the existing Playwright cache unless only a local
+    # repository bundle is present. Frozen apps use persistent data storage.
+    if os.environ.get('PLAYWRIGHT_BROWSERS_PATH', '').strip():
+        return
     if getattr(sys, 'frozen', False):
         os.environ.setdefault('PLAYWRIGHT_BROWSERS_PATH', str(BASE_DIR/'data'/'browsers'))
+        return
+    if _has_chromium(_default_playwright_cache()):
+        return
+    for candidate in (BASE_DIR / 'data' / 'browsers', BASE_DIR / '.audit-browsers'):
+        if _has_chromium(candidate):
+            os.environ['PLAYWRIGHT_BROWSERS_PATH'] = str(candidate)
+            return

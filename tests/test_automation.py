@@ -12,7 +12,7 @@ from unittest.mock import AsyncMock, patch
 from zipfile import ZipFile
 
 import gui
-from core import config, scheduler, notifications, state, runner, timeutil
+from core import config, history as history_mod, log as log_mod, scheduler, notifications, state, runner, timeutil
 from tools import package_release, maintenance
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -31,11 +31,16 @@ class AutomationTests(unittest.TestCase):
         self.patches = [patch.object(config, 'CONFIG_PATH', self.root/'config.yaml'),
                         patch.object(gui, 'CONFIG_PATH', self.root/'config.yaml'),
                         patch.object(gui, 'BASE_DIR', self.root),
+                        patch.object(runner, 'BASE_DIR', self.root),
                         patch.object(scheduler, 'BASE_DIR', self.root),
                         patch.object(scheduler, 'STATE_PATH', self.root/'data'/'schedule-state.json'),
                         patch.object(notifications, 'SECRETS_PATH', self.root/'data'/'secrets.json'),
                         patch.object(notifications, 'STATUS_PATH', self.root/'data'/'notification-status.json'),
                         patch.object(state, 'STATE_PATH', self.root/'state.json'),
+                        patch.object(gui, 'HISTORY_DIR', self.root/'history'),
+                        patch.object(history_mod, 'HISTORY_DIR', self.root/'history'),
+                        patch.object(gui, 'LOG_PATH', self.root/'checkin.log'),
+                        patch.object(log_mod, 'LOG_PATH', self.root/'checkin.log'),
                         patch.dict(os.environ, {'SERVERCHAN_SENDKEY': ''})]
         for item in self.patches:
             item.start()

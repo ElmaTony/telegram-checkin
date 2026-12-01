@@ -16,7 +16,7 @@ from zoneinfo import ZoneInfo
 import checkin
 import gui
 import web_engine
-from core import config, locks, logic, notifications, paths, runner, scheduler, state, storage
+from core import config, history as history_mod, locks, logic, log as log_mod, notifications, paths, runner, scheduler, state, storage
 
 ROOT = Path(__file__).resolve().parents[1]
 KEY = 'SCT' + 'a' * 24
@@ -180,6 +180,136 @@ class AuditFixUnitTests(unittest.TestCase):
         self.assertIn('sys1', blocked)
         self.assertNotIn('sys2', blocked)
 
+    def test_configure_browser_path_discovers_repo_bundle_when_default_missing(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            default_cache = root / 'ms-playwright'
+            audit_browsers = root / '.audit-browsers'
+            (audit_browsers / 'chromium-1200').mkdir(parents=True)
+            with patch.object(paths, 'BASE_DIR', root), \
+                 patch.object(paths, '_default_playwright_cache', return_value=default_cache), \
+                 patch.object(paths.sys, 'frozen', False, create=True), \
+                 patch.dict(os.environ, {'PLAYWRIGHT_BROWSERS_PATH': ''}):
+                paths.configure_browser_path()
+                self.assertEqual(Path(os.environ['PLAYWRIGHT_BROWSERS_PATH']), audit_browsers)
+
+            # System cache with Chromium takes precedence over local fallback
+            (default_cache / 'chromium-1200').mkdir(parents=True)
+            with patch.object(paths, 'BASE_DIR', root), \
+                 patch.object(paths, '_default_playwright_cache', return_value=default_cache), \
+                 patch.object(paths.sys, 'frozen', False, create=True), \
+                 patch.dict(os.environ, {'PLAYWRIGHT_BROWSERS_PATH': ''}):
+                paths.configure_browser_path()
+                self.assertEqual(os.environ.get('PLAYWRIGHT_BROWSERS_PATH'), '')
+
+    def test_default_already_completed_keywords_and_config_whitespace_validation(self):
+        self.assertEqual(logic.judge_replies({}, {}, ['签到失败，您今日已完成签到'], ['签到失败，您今日已完成签到']), 'success')
+        self.assertEqual(logic.judge_replies({}, {}, ['打卡失败，今天已完成打卡'], ['打卡失败，今天已完成打卡']), 'success')
+        self.assertIsNotNone(config.validate_config({'accounts': [{'name': ' Main', 'groups': []}]}))
+        self.assertIsNotNone(config.validate_config({'accounts': [{'name': 'Main ', 'groups': []}]}))
+
+        cfg = {
+            'accounts': [{
+                'name': 'Main',
+                'groups': [
+                    {'chat': ' #-101 ', 'title': ' 群甲 ', 'folder': ' 签到 ', 'share_group': '   ', 'primary': True, 'message': '签到'},
+                    {'chat': '-102', 'title': '群乙', 'share_group': ' SysA ', 'primary': True, 'message': '签到'},
+                ],
+            }]
+        }
+        self.assertIsNone(config.validate_config(cfg))
+        config.normalize_config(cfg)
+        g1, g2 = cfg['accounts'][0]['groups']
+        self.assertEqual(g1['chat'], '-101')
+        self.assertEqual(g1['title'], '群甲')
+        self.assertEqual(g1['folder'], '签到')
+        self.assertNotIn('share_group', g1)
+        self.assertNotIn('primary', g1)
+        self.assertEqual(g2['share_group'], 'SysA')
+        self.assertTrue(g2['primary'])
+
+    def test_shared_system_recheck_and_second_pass_preserve_sibling_shared_success(self):
+        import core.timeutil as timeutil
+        today_s = f'{timeutil.now():%Y-%m-%d}'
+        groups = [
+            {'chat': '-101', 'title': 'G1', 'share_group': 'SysA', 'message': '签到'},
+            {'chat': '-102', 'title': 'G2', 'share_group': 'SysA', 'message': '签到'},
+        ]
+        prev_base = {
+            'date': today_s, 'confirm': 'unconfirmed', 'sent': True,
+            'actions': [{'ok': True, 'confirm': 'unconfirmed', 'sent': True, 'sent_mids': ['10'], 'boundary': {'peer': '-101', 'cutoff': 1.0}}],
+        }
+        st = {
+            '_last': {
+                'Acc': {
+                    '-101': copy.deepcopy(prev_base),
+                    '-102': {**copy.deepcopy(prev_base), 'actions': [{'ok': True, 'confirm': 'unconfirmed', 'sent': True, 'sent_mids': ['20'], 'boundary': {'peer': '-102', 'cutoff': 1.0}}]},
+                }
+            }
+        }
+
+        class SharedRecheckEngine:
+            def __init__(self, acc, cfg):
+                self.last_draft_warning = None
+                self._expected_peer = None
+                self._last_actual_peer = None
+            async def launch(self): pass
+            async def ensure_login(self): pass
+            async def close(self): pass
+
+        async def fake_recheck(engine, group, result, cfg):
+            if str(group['chat']) == '-101':
+                return {'chat': '-101', 'name': 'G1', 'ok': True, 'confirm': 'success', 'sent': True, 'error': None, 'actions': [], 'replies': ['签到成功']}
+            raise AssertionError('Sibling -102 should have been satisfied by shared propagation')
+
+        with patch.object(web_engine, 'WebEngine', SharedRecheckEngine), \
+             patch.object(runner, 'append_history'), \
+             patch.object(state, 'save_state'), \
+             patch.object(runner, '_recheck', side_effect=fake_recheck):
+            retries = asyncio.run(runner._web_account_worker({'name': 'Acc', 'groups': groups}, {}, st, today_s, 0, 0, 1, ['-101', '-102'], recheck=True))
+        self.assertEqual(retries, {})
+        self.assertEqual(st['Acc']['-102'], today_s)
+        self.assertEqual(st['_last']['Acc']['-102']['confirm'], 'success')
+        self.assertEqual(st['_last']['Acc']['-102']['source'], 'shared')
+
+        # Second-pass loop also skips targets already marked shared-success in state
+        st2 = {}
+        calls = {'recheck': 0}
+
+        async def mock_send_unconfirmed(engine, state_obj, acc_name, group, cfg, lo, hi, today=None):
+            act = {'method': 'text', 'ok': True, 'clicked': False, 'with_image': False, 'sent': True,
+                   'confirm': 'unconfirmed', 'error': None, 'sent_mids': ['11'],
+                   'boundary': {'peer': '-101', 'cutoff': 1.0}, 'replies': [], 'trusted_replies': [], 'evidence': []}
+            return group['title'], [act], None, 'reply_only'
+
+        async def second_pass_recheck(*args, **kwargs):
+            calls['recheck'] += 1
+            raise AssertionError('Already shared-success target should not be rechecked in second pass')
+
+        original_store = runner._store
+
+        def store_and_share(state_obj, acc_name, group, result, today, history=True):
+            original_store(state_obj, acc_name, group, result, today, history=history)
+            if str(group['chat']) == '-101':
+                state_obj.setdefault(acc_name, {})['-101'] = today
+                state_obj.setdefault('_last', {}).setdefault(acc_name, {})['-101'] = {
+                    'date': today, 'confirm': 'success', 'source': 'shared', 'name': 'G1', 'replies': ['共享成功'],
+                }
+
+        with patch.object(web_engine, 'WebEngine', SharedRecheckEngine), \
+             patch.object(runner, '_send_group_actions', side_effect=mock_send_unconfirmed), \
+             patch.object(runner, '_store', side_effect=store_and_share), \
+             patch.object(runner, 'append_history'), \
+             patch.object(state, 'save_state'), \
+             patch.object(runner, '_recheck', side_effect=second_pass_recheck):
+            retries2 = asyncio.run(runner._web_account_worker(
+                {'name': 'Acc', 'groups': [{'chat': '-101', 'title': 'G1'}]},
+                {'reply_second_pass': True}, st2, today_s, 0, 0, 1, ['-101'], recheck=False,
+            ))
+        self.assertEqual(retries2, {})
+        self.assertEqual(calls['recheck'], 0)
+        self.assertEqual(st2['_last']['Acc']['-101']['source'], 'shared')
+
 
 class AuditFixGuiTests(unittest.TestCase):
     def setUp(self):
@@ -192,11 +322,16 @@ class AuditFixGuiTests(unittest.TestCase):
             patch.object(config, 'CONFIG_PATH', self.root / 'config.yaml'),
             patch.object(gui, 'CONFIG_PATH', self.root / 'config.yaml'),
             patch.object(gui, 'BASE_DIR', self.root),
+            patch.object(runner, 'BASE_DIR', self.root),
             patch.object(scheduler, 'BASE_DIR', self.root),
             patch.object(scheduler, 'STATE_PATH', self.root / 'data' / 'schedule-state.json'),
             patch.object(notifications, 'SECRETS_PATH', self.root / 'data' / 'secrets.json'),
             patch.object(notifications, 'STATUS_PATH', self.root / 'data' / 'notification-status.json'),
             patch.object(state, 'STATE_PATH', self.root / 'state.json'),
+            patch.object(gui, 'HISTORY_DIR', self.root / 'history'),
+            patch.object(history_mod, 'HISTORY_DIR', self.root / 'history'),
+            patch.object(gui, 'LOG_PATH', self.root / 'checkin.log'),
+            patch.object(log_mod, 'LOG_PATH', self.root / 'checkin.log'),
             patch.object(web_engine, 'PROFILES_DIR', self.profiles),
             patch.dict(os.environ, {'SERVERCHAN_SENDKEY': '', 'CHECKIN_GUI_TOKEN': ''}),
         ]
@@ -1007,6 +1142,52 @@ class AuditFixGuiTests(unittest.TestCase):
         finally:
             root_logger.handlers.clear()
             root_logger.handlers.extend(orig_handlers)
+
+    def test_delete_session_clears_chat_cache_and_notification_clock_skew_and_rotated_logs(self):
+        cfg = {'accounts': [{'name': 'Keep', 'groups': [{'chat': '-101', 'message': '签到'}]}, {'name': 'Other', 'groups': []}]}
+        config.save_config(cfg)
+        (self.profiles / 'Keep').mkdir(exist_ok=True)
+        (self.profiles / 'Keep.loggedin').write_text('ok', encoding='utf-8')
+        state.save_state({'_chat_cache': {'Keep': {'lists': {'': [{'id': '-101'}]}}, 'Other': {'lists': {}}}})
+
+        del_resp = self.client.post('/api/delete_session', json={'account': 'Keep'})
+        self.assertEqual(del_resp.status_code, 200)
+        st = state.load_state()
+        self.assertNotIn('Keep', st.get('_chat_cache', {}))
+        self.assertIn('Other', st.get('_chat_cache', {}))
+
+        # Future timestamp in notification status (negative delta) must not lock out preview tests
+        notifications.STATUS_PATH.parent.mkdir(parents=True, exist_ok=True)
+        notifications.STATUS_PATH.write_text(json.dumps({'kind': 'test', 'time': '2099-12-31T23:59:59+08:00'}), encoding='utf-8')
+        notifications.save_key(KEY)
+        with patch.object(notifications, '_post', return_value={'ok': True, 'message': 'accepted', 'error': ''}):
+            self.assertEqual(self.client.post('/api/notifications/test', json={}).status_code, 200)
+
+        # /api/logs bridges rotated checkin.log.1 and freshly rotated checkin.log
+        cur_log = self.root / 'checkin.log'
+        rot_log = self.root / 'checkin.log.1'
+        rot_log.write_text('2026-12-01 00:00:01 [ERROR] rotated-err-marker\n2026-12-01 00:00:02 [INFO] rotated-info-marker\n', encoding='utf-8')
+        cur_log.write_text('2026-12-01 00:00:03 [INFO] current-info-marker\n', encoding='utf-8')
+        all_text = self.client.get('/api/logs').json['text']
+        self.assertIn('rotated-err-marker', all_text)
+        self.assertIn('current-info-marker', all_text)
+        err_text = self.client.get('/api/logs?level=ERROR').json['text']
+        self.assertIn('rotated-err-marker', err_text)
+        self.assertNotIn('current-info-marker', err_text)
+
+    def test_run_web_round_shared_sync_writes_to_isolated_history_only(self):
+        import core.timeutil as timeutil
+        cfg = {'accounts': [{'name': 'Main', 'groups': [
+            {'chat': '-101', 'title': 'G1', 'share_group': 'SysA', 'message': '签到'},
+            {'chat': '-102', 'title': 'G2', 'share_group': 'SysA', 'message': '签到'},
+        ]}]}
+        config.save_config(cfg)
+        today_s = f'{timeutil.now(cfg):%Y-%m-%d}'
+        state.save_state({'Main': {'-101': today_s}, '_last': {'Main': {'-101': {'date': today_s, 'confirm': 'success', 'name': 'G1', 'replies': ['签到成功']}}}})
+        with patch.object(runner, 'save_capture'):
+            asyncio.run(runner.run_web_round(cfg, {}))
+        ym = today_s[:7]
+        self.assertTrue((self.root / 'history' / f'{ym}.csv').is_file())
 
 
 if __name__ == '__main__':

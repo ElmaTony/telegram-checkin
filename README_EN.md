@@ -11,7 +11,7 @@
   <p>No API ID or API Hash required — includes a local web console, daily scheduler, read-only evidence recheck, lossless draft recovery, and WeChat (ServerChan) summaries.</p>
 
   <p>
-    <a href="#installation"><strong>Download v1.3.11</strong></a> ·
+    <a href="#installation"><strong>Download v1.4.0</strong></a> ·
     <a href="#key-features">Key Features</a> ·
     <a href="#screenshots">Screenshots</a> ·
     <a href="#quick-start">Quick Start</a> ·
@@ -44,6 +44,7 @@
 | **Six Check-in Methods & Multi-Step Flows** | Supports text, command, button-only, command + multi-level buttons, image + text, image-only, chained actions, randomized messages, `{n}` / `X` numeric wildcards, and **shared check-in groups** with primary-first propagation. |
 | **Evidence-Based Anti-Resend** | Monitors bot replies, modal popups, non-modal toasts, and inline button edits to distinguish **Success**, **Unconfirmed**, and **Failed**. Already-sent or uncertain targets use read-only recheck before any resend. |
 | **Lossless Draft Preservation** | Backs up and clears existing Telegram drafts before sending, then restores them to the exact account, chat, and topic on completion, failure, or cancellation; keeps a local backup with a warning if safe restoration cannot be verified. |
+| **Anti-Flood Group Messager** | Sends custom multi-line message pools cleanly across standard groups or forum topics using fixed-interval or time-window pacing, enforcing a strict `≥ 60s` floor with random jitter, non-adjacent shuffle-bag selection, immediate risk circuit-breakers, and automatic yielding to scheduled check-ins. |
 | **Daily Scheduler & WeChat Summary** | Runs an independent daily schedule in any IANA timezone (with custom time picker, searchable 400+ IANA timezone picker, account scoping, headless execution, and same-day catch-up), sending a consolidated **ServerChan** summary when each round finishes. |
 | **Modern Light & Night Workbench** | Built-in Telegram Sky light and night palette with run preview, live stage progress, validated config import/export, date-grouped history, drill-down statistics, and auto-following log viewer. |
 
@@ -159,7 +160,7 @@ On Linux, use `playwright install --with-deps chromium` to install system browse
 | **Failed** | Navigation, topic lookup, sending, or button interaction failed; inspect the details first. |
 
 - **Lossless Draft Recovery**: Existing drafts are backed up and cleared before sending, and restored afterward on success, failure, or cancellation; if safe restoration cannot be verified, the local backup is preserved with an explicit alert.
-- **Anti-Resend Protection**: Already-sent or uncertain chats are never blindly re-sent by the scheduler, and an interrupted scheduled run will not fire a second time on the same day.
+- **Anti-Resend & Risk Circuit-Breakers**: Already-sent or uncertain chats are never blindly re-sent, an interrupted scheduled run will not re-trigger on the same day, frozen accounts or restricted chats halt remaining sends immediately, and group chat messaging strictly refuses intervals below 60 seconds.
 
 ### Data Directory & Upgrades
 

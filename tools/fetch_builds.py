@@ -3,6 +3,7 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 import hashlib
 import io
 import json
+import re
 import subprocess
 import urllib.request
 import urllib.parse
@@ -43,18 +44,38 @@ def _download_target(target, item, headers, version, head):
     return target, paths[0].name
 
 
+_DEFAULT_REPO_URL='https://github.com/ElmaTony/telegram-checkin'
+
+
+def _repository():
+    remote=subprocess.check_output(['git','remote','get-url','origin'],cwd=ROOT,text=True).strip()
+    for url in (remote, _DEFAULT_REPO_URL):
+        match=re.fullmatch(r'https://github\.com/([\w.-]+/[\w.-]+?)(?:\.git)?',url)
+        if match:
+            return match[1]
+    raise RuntimeError('无法解析 GitHub 仓库地址')
+
+
 def main():
     head=subprocess.check_output(['git','rev-parse','HEAD'],cwd=ROOT,text=True).strip()
     version=(ROOT/'VERSION').read_text(encoding='utf-8').strip()
-    base='https://api.github.com/repos/ElmaTony/telegram-checkin'
-    headers={'Authorization':'Bearer '+credential(),'Accept':'application/vnd.github+json','User-Agent':'telegram-checkin-build-fetch'}
+    base=f'https://api.github.com/repos/{_repository()}'
+    headers={'Authorization':'Bearer '+credential(),'Accept':'application/vnd.github+json','User-Agent':'telegram-checkin-build-fetch','X-GitHub-Api-Version':'2022-11-28'}
     opener=urllib.request.build_opener(ArtifactRedirect)
     def get(url):
         with opener.open(urllib.request.Request(url,headers=headers),timeout=90) as r:
             return json.load(r)
     runs=get(base+'/actions/workflows/build.yml/runs?per_page=30&head_sha='+head)['workflow_runs']
-    run=next((r for r in runs if r['head_sha']==head and r['conclusion']=='success'),None)
-    if not run:raise RuntimeError('当前提交的五平台构建尚未全部成功；请查看 GitHub Actions 后重试')
+    matching=[r for r in runs if r['head_sha']==head]
+    run=next((r for r in matching if r['conclusion']=='success'),None)
+    if not run:
+        pending=[r for r in matching if r.get('status')!='completed']
+        failed=[r for r in matching if r.get('status')=='completed' and r.get('conclusion')!='success']
+        if pending:
+            raise RuntimeError(f'当前提交的五平台构建仍在执行（status={pending[0].get("status")}）：{pending[0].get("html_url","")}')
+        if failed:
+            raise RuntimeError(f'当前提交的五平台构建未成功（conclusion={failed[0].get("conclusion")}）：{failed[0].get("html_url","")}')
+        raise RuntimeError('未找到当前提交的五平台构建记录；请确认已推送并触发 GitHub Actions')
     artifacts=get(run['artifacts_url']+'?per_page=100')['artifacts']
     items={}
     for target in TARGETS:

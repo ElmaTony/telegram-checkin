@@ -1916,6 +1916,99 @@ button.stats-row:hover {
 .topic-field .required-mark, .topic-error { color: var(--bad); font-weight: 600; }
 .topic-normal, .topic-loading { color: var(--text); font-size: 12.5px; padding: 6px 0; }
 
+/* Group Chat Messager */
+.messager-topics-wrap { min-width: 0; }
+.messager-runtime-card { display: grid; gap: 12px; }
+.messager-runtime-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+}
+.messager-runtime-right {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+}
+.messager-progress-num {
+  font-size: 16px;
+  font-variant-numeric: tabular-nums;
+}
+.messager-progress-track {
+  width: 100%;
+  height: 8px;
+  border-radius: var(--r-pill);
+  background: var(--soft);
+  border: 1px solid var(--line);
+  overflow: hidden;
+}
+.messager-progress-fill {
+  display: block;
+  height: 100%;
+  border-radius: var(--r-pill);
+  background: var(--accent);
+  transition: width 0.25s ease;
+}
+.messager-progress-fill.success { background: var(--ok); }
+.messager-progress-fill.failed { background: var(--bad); }
+.messager-phase-line { color: var(--text); }
+.messager-logs summary { cursor: pointer; font-size: 12.5px; font-weight: 600; color: var(--muted); }
+.messager-log-list { display: grid; gap: 6px; margin-top: 10px; max-height: 220px; overflow: auto; }
+.messager-log-item {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px 12px;
+  padding: 7px 10px;
+  border: 1px solid var(--line);
+  border-radius: var(--r-sm);
+  background: var(--soft);
+  font-size: 12px;
+}
+.messager-log-item.is-error { border-left: 3px solid var(--bad); background: var(--bad-fill); color: var(--bad); }
+.messager-precheck {
+  margin-top: 16px;
+  padding: 13px 15px;
+  border: 1px solid var(--line);
+  border-radius: var(--r-md);
+  background: var(--soft);
+  font-size: 12.5px;
+}
+.messager-precheck.is-safe { border-left: 4px solid var(--ok); background: var(--ok-fill); }
+.messager-precheck.is-pending { border-left: 4px solid var(--accent); background: var(--accent-fill); }
+.messager-precheck.is-blocked { border-left: 4px solid var(--bad); background: var(--bad-fill); color: var(--bad); }
+.messager-precheck-head {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  gap: 8px;
+  margin-bottom: 8px;
+}
+.messager-precheck-list,
+.messager-guardrails {
+  margin: 6px 0 0;
+  padding-left: 18px;
+  line-height: 1.6;
+}
+.messager-guardrails { color: var(--muted); font-size: 11.5px; margin-top: 8px; }
+.messager-precheck.is-blocked .messager-guardrails { color: var(--muted); }
+.messager-precheck-warn { color: var(--warn); margin-top: 6px; font-weight: 500; }
+.messager-preset-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(240px, 1fr));
+  gap: 12px;
+}
+.messager-preset-card {
+  display: grid;
+  gap: 8px;
+  padding: 14px 16px;
+  border: 1px solid var(--line);
+  border-radius: var(--r-md);
+  background: var(--soft);
+}
+.messager-preset-head { display: flex; align-items: flex-start; justify-content: space-between; gap: 8px; }
+.messager-preset-head h3 { font-size: 14px; overflow-wrap: anywhere; }
+
 /* ==========================================================================
    Dialogs, Chooser & Top-Layer Toasts
    ========================================================================== */
@@ -2142,9 +2235,9 @@ dialog > p, dialog form > p { margin-bottom: 18px; }
     right: 0;
     width: 100%;
     display: grid;
-    grid-template-columns: repeat(6, minmax(0, 1fr));
+    grid-template-columns: repeat(7, minmax(0, 1fr));
     gap: 0;
-    padding: 6px 2px max(6px, env(safe-area-inset-bottom));
+    padding: 6px 0 max(6px, env(safe-area-inset-bottom));
     background: var(--panel);
     border-top: 1px solid var(--line);
     box-shadow: 0 -4px 16px rgba(15, 36, 62, 0.08);
@@ -2153,12 +2246,20 @@ dialog > p, dialog form > p { margin-bottom: 18px; }
     display: flex;
     flex-direction: column;
     gap: 3px;
+    min-width: 0;
+    overflow: hidden;
     padding: 5px 1px;
     border: 0;
     border-radius: var(--r-sm);
-    font-size: 10px;
+    font-size: 9.5px;
     min-height: 48px;
     justify-content: center;
+  }
+  .sidebar nav button span {
+    max-width: 100%;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
   }
   .sidebar nav button .icon { margin: 0; width: 17px; height: 17px; }
   .sidebar nav button[aria-current="page"] { background: var(--accent-fill); color: var(--accent); }

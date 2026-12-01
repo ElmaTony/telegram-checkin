@@ -99,6 +99,8 @@ def validate_config(cfg):
             return f"账号 {index} 必须包含字符串 name"
         if any(c in account["name"] for c in ("\r", "\n")):
             return f"账号「{account['name']}」名称不能包含换行符"
+        if account["name"] != account["name"].strip():
+            return f"账号「{account['name']}」名称首尾不能包含空格"
         try:
             profile = safe_name(account["name"]).casefold()
         except ValueError as error:
@@ -181,15 +183,24 @@ def validate_config(cfg):
 
 
 def normalize_config(cfg):
-    """Normalize group chat identifiers (strip whitespace and leading #) in place."""
+    """Normalize group identifiers and whitespace-padded metadata in place."""
     if not isinstance(cfg, dict):
         return cfg
     for account in cfg.get("accounts") or []:
         if not isinstance(account, dict):
             continue
         for group in account.get("groups") or []:
-            if isinstance(group, dict) and group.get("chat") is not None:
+            if not isinstance(group, dict):
+                continue
+            if group.get("chat") is not None:
                 group["chat"] = str(group["chat"]).strip().lstrip("#")
+            for key in ("title", "folder", "share_group"):
+                if isinstance(group.get(key), str):
+                    group[key] = group[key].strip()
+            if "share_group" in group and not group["share_group"]:
+                group.pop("share_group", None)
+            if not group.get("share_group"):
+                group.pop("primary", None)
     return cfg
 
 

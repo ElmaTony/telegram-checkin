@@ -1574,5 +1574,192 @@ class EngineDOMTests(_SharedChromiumTestCase):
         self.assertEqual(found, ['签到成功 +5'])
         self.assertIsNone(await self.page.evaluate('window.__checkinPopupCapture?.observer'))
 
+    async def test_scroll_chat_bottom_settles_on_cleared_chat_and_stale_go_down_and_covered_button(self):
+        self.engine._expected_peer = '-101'
+        # 1) Cleared chat with date separator only (no data-mid bubbles, no .no-messages)
+        await self.page.set_content('''
+          <div class="chat tabs-tab active">
+            <div class="chat-info"><span class="peer-title" data-peer-id="-101">Cleared</span></div>
+            <div class="bubbles"><div class="bubbles-scrollable" style="height:200px;overflow:auto">
+              <div class="bubbles-inner"><div class="service-msg">今天</div></div>
+            </div></div>
+          </div>
+        ''')
+        started = time.monotonic()
+        await self.engine._scroll_chat_bottom()
+        self.assertLess(time.monotonic() - started, 3.0)
+
+        # 2) Stale .is-go-down-visible class at bottom without clickable button
+        await self.page.set_content('''
+          <div class="chat tabs-tab active is-go-down-visible">
+            <div class="chat-info"><span class="peer-title" data-peer-id="-101">StaleClass</span></div>
+            <div class="bubbles"><div class="bubbles-scrollable" style="height:200px;overflow:auto">
+              <div class="bubbles-inner"><div class="bubble is-in" data-mid="100" data-peer-id="-101" data-timestamp="9999999999"><div class="message">ok</div></div></div>
+            </div></div>
+          </div>
+        ''')
+        started = time.monotonic()
+        await self.engine._scroll_chat_bottom()
+        self.assertLess(time.monotonic() - started, 3.0)
+
+        # 3) Covered button.bubbles-go-down triggers forceClick after 1.2s
+        await self.page.set_content('''
+          <div class="chat tabs-tab active is-go-down-visible">
+            <div class="chat-info"><span class="peer-title" data-peer-id="-101">Covered</span></div>
+            <div class="bubbles"><div class="bubbles-scrollable" style="height:200px;overflow:auto">
+              <div class="bubbles-inner"></div>
+            </div></div>
+            <button class="bubbles-go-down" id="jump" style="position:fixed;right:20px;bottom:20px;width:44px;height:44px">5</button>
+          </div>
+          <div class="toast" style="position:fixed;right:20px;bottom:20px;width:44px;height:44px;z-index:99">遮挡</div>
+          <script>
+            document.getElementById('jump').onclick = () => {
+              const chat = document.querySelector('.chat.active');
+              chat.classList.remove('is-go-down-visible');
+              document.getElementById('jump').remove();
+              chat.querySelector('.bubbles-inner').innerHTML =
+                '<div class="bubble is-in" data-mid="200" data-peer-id="-101" data-timestamp="' + Math.floor(Date.now()/1000) + '"><div class="message">latest</div></div>';
+            };
+          </script>
+        ''')
+        started = time.monotonic()
+        boundary = await self.engine.snapshot_incoming()
+        self.assertLess(time.monotonic() - started, 3.5)
+        self.assertIn('200', boundary['seen'])
+
+    async def test_current_user_peer_cooldown_and_ensure_login_warmup(self):
+        # Missing sidebar toggle triggers 30s cooldown instead of repeated DOM probing
+        self.assertIsNone(await self.engine.current_user_peer())
+        first_checked = self.engine._self_peer_checked_at
+        self.assertIsNotNone(first_checked)
+        await self.page.evaluate('''()=>{
+            const toggle=document.createElement('button');toggle.className='sidebar-tools-button';toggle.setAttribute('aria-expanded','false');
+            const menu=document.createElement('div');menu.setAttribute('role','menu');menu.hidden=true;
+            menu.innerHTML='<div class="avatar active" data-peer-id="777">Current</div>';
+            toggle.onclick=()=>{menu.hidden=false;toggle.setAttribute('aria-expanded','true')};
+            document.addEventListener('keydown',e=>{if(e.key==='Escape'){menu.hidden=true;toggle.setAttribute('aria-expanded','false')}});
+            document.body.append(toggle,menu);
+        }''')
+        # Still inside cooldown -> returns None without probing menu
+        self.assertIsNone(await self.engine.current_user_peer())
+        self.assertEqual(self.engine._self_peer_checked_at, first_checked)
+
+        # ensure_login pre-warms _self_peer on a fresh engine
+        self.engine._self_peer_checked_at = None
+        self.engine._login_verified = False
+        self.engine.is_logged_in = AsyncMock(return_value=True)
+        await self.engine.ensure_login()
+        self.assertEqual(self.engine._self_peer, '777')
+
+    async def test_existing_button_diag_distinguishes_exact_unsafe_from_historical_matches(self):
+        now = int(time.time())
+        old = now - 86400
+        await self.page.set_content(f'''
+          <div class="chat active">
+            <div class="chat-info"><span class="peer-title" data-peer-id="701">Bot</span></div>
+            <div class="bubbles"><div class="bubbles-inner">
+              <div class="bubble is-in" data-mid="10" data-peer-id="701" data-timestamp="{old}">
+                <div class="reply-markup"><button class="reply-markup-button">签到</button></div>
+              </div>
+              <div class="bubble is-in" data-mid="20" data-peer-id="701" data-timestamp="{now}">
+                <div class="reply-markup"><button class="reply-markup-button"><span class="reply-markup-button-icon">↗</span>签到</button></div>
+              </div>
+              <div class="bubble is-in" data-mid="21" data-peer-id="701" data-timestamp="{now}">
+                <div class="reply-markup"><button class="reply-markup-button">每日签到排行</button></div>
+              </div>
+            </div></div>
+          </div>
+        ''')
+        diag = await self.page.evaluate(self.engine._EXISTING_BUTTON_DIAG_JS, {
+            'peer': '701', 'mid': None, 'label': '签到', 'earliest': now - 60, 'selectors': '.reply-markup-button',
+        })
+        self.assertFalse(diag['duplicateSafe'])
+        self.assertEqual(diag['unsafeCount'], 1)
+
+    async def test_detect_send_restriction_distinguishes_healthy_hidden_text_frozen_and_errors(self):
+        from web_engine import AccountFrozenError, ChatRestrictedError
+        # 1) Healthy TipTap composer with hidden i18n strings inside .chat-input-control must NOT false-positive
+        await self.page.set_content('''
+          <div class="chat active">
+            <div class="chat-info"><span class="peer-title" data-peer-id="-101">Healthy</span></div>
+            <div class="chat-input-container">
+              <div contenteditable="true" data-peer-id="-101" class="tiptap input-message-input ProseMirror" data-chat-input-editor="tiptap"></div>
+              <div class="chat-input-control">
+                <span hidden>开始取消屏蔽加入静音您的账号已被冻结</span>
+              </div>
+            </div>
+            <div class="bubbles"><div class="bubbles-inner"></div></div>
+          </div>
+        ''')
+        self.assertIsNone(await self.engine.detect_send_restriction(since_ts=time.time() - 5, check_popups=True))
+
+        # 2) Frozen composer (.chat-input-container.is-centering + contenteditable="false") immediately fails fast in open_chat
+        await self.page.set_content('''
+          <div class="chat active">
+            <div class="chat-info"><span class="peer-title" data-peer-id="-101">FrozenGroup</span></div>
+            <div class="chat-input-container is-centering">
+              <div contenteditable="false" data-peer-id="-101" class="tiptap input-message-input"></div>
+              <div class="chat-input-control">
+                <span>您的账号已被冻结</span><span style="display:none">其他隐藏词</span>
+              </div>
+            </div>
+            <div class="bubbles"><div class="bubbles-inner"></div></div>
+          </div>
+        ''')
+        self.engine.page.reload = AsyncMock()
+        with self.assertRaisesRegex(AccountFrozenError, '冻结'):
+            await self.engine.open_chat('-101', title='FrozenGroup', require_composer=True)
+        self.engine.page.reload.assert_not_awaited()
+
+        # 3) Muted/restricted chat throws ChatRestrictedError immediately when composer is required
+        await self.page.set_content('''
+          <div class="chat active">
+            <div class="chat-info"><span class="peer-title" data-peer-id="-101">MutedGroup</span></div>
+            <div class="chat-input-container is-centering">
+              <div contenteditable="false" data-peer-id="-101" class="tiptap input-message-input"></div>
+              <div class="chat-input-control"><span>管理员已开启全员禁言</span></div>
+            </div>
+            <div class="bubbles"><div class="bubbles-inner"></div></div>
+          </div>
+        ''')
+        with self.assertRaisesRegex(ChatRestrictedError, '禁言'):
+            await self.engine.open_chat('-101', title='MutedGroup', require_composer=True)
+
+        # 4) Old is-error bubbles ignored; new is-error bubble and FloodWait toast detected
+        now = int(time.time())
+        await self.page.set_content(f'''
+          <div class="chat active">
+            <div class="chat-info"><span class="peer-title" data-peer-id="-101">Active</span></div>
+            <div contenteditable="true" data-peer-id="-101" class="tiptap input-message-input"></div>
+            <div class="bubbles"><div class="bubbles-inner">
+              <div class="bubble is-out is-error" data-peer-id="-101" data-mid="10" data-timestamp="{now - 3600}"><div class="message">old err</div></div>
+            </div></div>
+          </div>
+        ''')
+        self.assertIsNone(await self.engine.detect_send_restriction(since_ts=now, check_popups=True))
+
+        await self.page.evaluate(f'''() => {{
+            const b = document.createElement('div');
+            b.className = 'bubble is-out is-error';
+            b.dataset.peerId = '-101';
+            b.dataset.mid = '55';
+            b.dataset.timestamp = '{now}';
+            b.innerHTML = '<div class="message">blocked</div>';
+            document.querySelector('.bubbles-inner').append(b);
+        }}''')
+        err = await self.engine.detect_send_restriction(since_ts=now, check_popups=False)
+        self.assertEqual(err['kind'], 'send_error')
+
+        await self.page.evaluate('''() => {
+            document.querySelector('[data-mid="55"]').remove();
+            const toast = document.createElement('div');
+            toast.className = 'toast';
+            toast.textContent = 'Too Many Requests: FLOOD_WAIT_60';
+            document.body.append(toast);
+        }''')
+        popup_err = await self.engine.detect_send_restriction(since_ts=now, check_popups=True)
+        self.assertEqual(popup_err['kind'], 'flood_or_restricted')
+        self.assertIn('FLOOD_WAIT_60', popup_err['reason'])
+
 
 if __name__=='__main__': unittest.main()

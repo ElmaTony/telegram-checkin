@@ -35,7 +35,7 @@ from core.runner import ACTIVITY, PROBE, _blocked_systems, run_probe_round, run_
 from core.state import load_state, save_state
 from core.storage import atomic_write
 from core.timeutil import now as local_now
-from core import scheduler, notifications
+from core import scheduler, notifications, messager
 
 HOST = '127.0.0.1'
 GUI_HTML = RESOURCE_DIR / 'gui.html'
@@ -73,6 +73,9 @@ def read_cfg():
         return value
     except (OSError, ValueError, yaml.YAMLError) as error:
         raise ValueError(f'无法读取配置：{error}') from error
+
+
+MESSAGER = messager.MessagerService(read_cfg, lambda: bool(BOT['busy'] or BOT['scanning']))
 
 
 def revision(cfg):
@@ -199,8 +202,12 @@ async def bot_loop():
             # Manual tasks explicitly choose a visible browser; never inherit an audit's mode.
             cfg['web_headless'] = not BOT['job']['show_browser']
             BOT['cfg_error'] = None
-            operation = run_probe_round(cfg, only, chats) if mode == 'probe' else run_web_round(cfg, load_state(), only, chats, chats_by_account=chats_by_account, recheck=mode == 'recheck', accounts=scheduled_accounts)
-            task = asyncio.create_task(operation)
+            async def _run_operation():
+                await MESSAGER.wait_until_idle_slot(timeout=25.0)
+                if mode == 'probe':
+                    return await run_probe_round(cfg, only, chats)
+                return await run_web_round(cfg, load_state(), only, chats, chats_by_account=chats_by_account, recheck=mode == 'recheck', accounts=scheduled_accounts)
+            task = asyncio.create_task(_run_operation())
             with _lock:
                 BOT['task'] = task
                 if BOT['cancel_requested']:
@@ -345,7 +352,8 @@ def api_status():
                    browser={'visible_available': visible_browser_available()}, server_time=local_now(cfg).timestamp(),
                    progress=progress_snapshot, job=job_snapshot, cfg_error=cfg_error, probe=probe_snapshot,
                    automation={**scheduler.describe(cfg), 'active': bool(SCHEDULER and SCHEDULER.active),
-                               'service_error': SCHEDULER.error if SCHEDULER else ''}, notification=notifications.last_status())
+                               'service_error': SCHEDULER.error if SCHEDULER else ''}, notification=notifications.last_status(),
+                   messager=MESSAGER.summary())
 
 
 @app.get('/api/automation')
@@ -409,7 +417,7 @@ def api_notification_test():
         previous = notifications.last_status()
         if previous.get('kind') == 'test' and previous.get('time'):
             try:
-                if (local_now(read_cfg()) - datetime.fromisoformat(previous['time'])).total_seconds() < 30:
+                if 0 <= (local_now(read_cfg()) - datetime.fromisoformat(previous['time'])).total_seconds() < 30:
                     raise RuntimeError('请等待 30 秒再测试，避免重复占用推送额度')
             except (ValueError, TypeError):
                 pass
@@ -504,11 +512,14 @@ def api_config_save():
         error = validate_config(cfg)
         if error:
             raise ValueError(error)
+        normalize_config(cfg)
         old_names = {a['name'] for a in current.get('accounts', [])}
         new_names = {a['name'] for a in cfg.get('accounts', [])}
         for old, new in active_renames.items():
             if old not in old_names or new not in new_names:
                 raise ValueError('改名映射中的账号不存在')
+        if MESSAGER.active and MESSAGER.account and (MESSAGER.account in active_renames or MESSAGER.account not in new_names):
+            raise RuntimeError(f'账号「{MESSAGER.account}」正在执行群聊发言任务，请先停止发言任务后再修改或移除')
         state = load_state()
         locks, staged_moves, final_moves = [], [], []
         staging_dir = None
@@ -556,6 +567,10 @@ def api_config_save():
             config_written = True
             if active_renames:
                 save_state(state)
+                for old, new in active_renames.items():
+                    MESSAGER.rename_account(old, new)
+            for removed in old_names - new_names - set(active_renames.keys()):
+                MESSAGER.remove_account(removed)
         except BaseException:
             if final_moves:
                 rollback_dir = PROFILES_DIR.parent / 'session-rename' / ('rb-' + uuid.uuid4().hex)
@@ -727,6 +742,7 @@ def _scan(account_name, folder='', refresh=False, folders_only=False, topic_chat
                 if BOT['cancel_requested']:
                     raise asyncio.CancelledError()
                 BOT['job']['status'] = 'running'
+            await MESSAGER.wait_until_idle_slot(timeout=25.0)
             round_lock = FileLock(BASE_DIR / 'data' / 'locks' / 'round.lock').acquire()
             await engine.launch()
             if topic_chat is not None:
@@ -824,7 +840,13 @@ def api_delete_session():
             raise RuntimeError(_busy_msg())
         if not isinstance(name, str) or name not in {a['name'] for a in read_cfg().get('accounts', [])}:
             raise ValueError('找不到指定账号，未删除任何会话')
+        if MESSAGER.active and MESSAGER.account == name:
+            raise RuntimeError(f'账号「{name}」正在执行群聊发言任务，请先停止发言任务后再清除会话')
         _delete_session(name)
+        state = load_state()
+        if isinstance(state.get('_chat_cache'), dict) and name in state['_chat_cache']:
+            state['_chat_cache'].pop(name, None)
+            save_state(state)
     return jsonify(ok=True)
 
 
@@ -840,6 +862,8 @@ def api_delete_account():
         _verify_revision(data, cfg)
         if not isinstance(name, str) or name not in {a['name'] for a in cfg.get('accounts', [])}:
             raise ValueError('找不到指定账号')
+        if MESSAGER.active and MESSAGER.account == name:
+            raise RuntimeError(f'账号「{name}」正在执行群聊发言任务，请先停止发言任务后再删除账号')
         from web_engine import PROFILES_DIR
         profile, marker = _session_paths(name)
         # Stage the explicit deletion on the same volume. A failed config write can roll it back.
@@ -887,6 +911,7 @@ def api_delete_account():
                 config_written = True
                 save_state(state)
                 committed = True
+                MESSAGER.remove_account(name)
             except BaseException:
                 for source, target in reversed(staged):
                     if target.exists():
@@ -1057,6 +1082,20 @@ def _collect_log_records(stream_lines, records, level='', query=''):
     flush()
 
 
+def _read_log_tail(path, records, max_bytes=262144):
+    with path.open('rb') as stream:
+        size = stream.seek(0, os.SEEK_END)
+        offset = max(0, size - max_bytes)
+        stream.seek(offset)
+        chunk = stream.read().decode('utf-8', errors='replace')
+    split_lines = chunk.splitlines(keepends=True)
+    if offset > 0 and split_lines:
+        split_lines = split_lines[1:]
+        first_head = next((i for i, line in enumerate(split_lines) if _LOG_HEAD.match(line)), None)
+        split_lines = split_lines[first_head:] if first_head is not None else []
+    _collect_log_records(split_lines, records)
+
+
 @app.get('/api/logs')
 def api_logs():
     level, query = request.args.get('level', ''), request.args.get('q', '').lower()
@@ -1064,20 +1103,19 @@ def api_logs():
         raise ValueError('日志级别无效')
     records = deque(maxlen=500)
     if LOG_PATH.exists():
-        if not level and not query and LOG_PATH.stat().st_size > 262144:
-            with LOG_PATH.open('rb') as stream:
-                size = stream.seek(0, os.SEEK_END)
-                offset = max(0, size - 262144)
-                stream.seek(offset)
-                chunk = stream.read().decode('utf-8', errors='replace')
-            split_lines = chunk.splitlines(keepends=True)
-            if offset > 0 and split_lines:
-                split_lines = split_lines[1:]
-                first_head = next((i for i, line in enumerate(split_lines) if _LOG_HEAD.match(line)), None)
-                if first_head is not None:
-                    split_lines = split_lines[first_head:]
-            _collect_log_records(split_lines, records)
+        rotated = LOG_PATH.with_name(LOG_PATH.name + '.1')
+        if not level and not query:
+            if LOG_PATH.stat().st_size > 262144:
+                _read_log_tail(LOG_PATH, records)
+            else:
+                if rotated.exists():
+                    _read_log_tail(rotated, records)
+                with LOG_PATH.open(encoding='utf-8', errors='replace') as stream:
+                    _collect_log_records(stream, records)
         else:
+            if rotated.exists():
+                with rotated.open(encoding='utf-8', errors='replace') as stream:
+                    _collect_log_records(stream, records, level=level, query=query)
             with LOG_PATH.open(encoding='utf-8', errors='replace') as stream:
                 _collect_log_records(stream, records, level=level, query=query)
     return jsonify(ok=True, text=''.join(line for rec in records for line in rec))
@@ -1086,6 +1124,43 @@ def api_logs():
 @app.get('/api/logs/download')
 def api_logs_download():
     return Response(LOG_PATH.read_bytes() if LOG_PATH.exists() else b'', mimetype='text/plain', headers={'Content-Disposition': 'attachment; filename=checkin.log'})
+
+
+@app.get('/api/messager')
+def api_messager_get():
+    cfg = read_cfg()
+    normalize_config(cfg)
+    return jsonify(ok=True, **MESSAGER.get_payload(cfg))
+
+
+@app.post('/api/messager/tasks')
+def api_messager_save_tasks():
+    data = body()
+    cfg = read_cfg()
+    normalize_config(cfg)
+    return jsonify(ok=True, **MESSAGER.save_tasks(data.get('tasks'), cfg))
+
+
+@app.post('/api/messager/start')
+def api_messager_start():
+    data = body()
+    with _lock:
+        _refresh_login()
+        if BOT['busy'] or BOT['scanning']:
+            raise RuntimeError('当前正在执行签到或扫描任务，请等待完成后再启动群聊发言')
+        cfg = read_cfg()
+        error = validate_config(cfg)
+        if error:
+            raise ValueError(error)
+        normalize_config(cfg)
+        run_id = MESSAGER.start(data, cfg, BOT['loop'], visible_ok=visible_browser_available())
+    return jsonify(ok=True, run_id=run_id), 202
+
+
+@app.post('/api/messager/stop')
+def api_messager_stop():
+    body()
+    return jsonify(**MESSAGER.stop())
 
 
 def _gui_listen():
@@ -1171,6 +1246,7 @@ def run():
                 _release(BOT['job']['id'], 'cancelled')
             if workers:
                 workers[0].cancel()
+            await MESSAGER.shutdown()
             await asyncio.gather(*workers, return_exceptions=True)
         try:
             asyncio.run_coroutine_threadsafe(shutdown(), BOT['loop']).result(timeout=60)

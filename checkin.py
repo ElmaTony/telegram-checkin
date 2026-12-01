@@ -66,6 +66,8 @@ def selftest():
     check("自定义已签到=成功", judge_replies(g_kw, {}, ["签到失败，您今天已经签到过了。"]), "success")
     check("已打过卡=成功", judge_replies({}, {}, ["打卡失败，你今天已经打过卡了"]), "success")
     check("已经签过=成功", judge_replies({}, {}, ["签到失败，您今天已经签过了"]), "success")
+    check("已完成签到=成功", judge_replies({}, {}, ["签到失败，您今日已完成签到"], ["签到失败，您今日已完成签到"]), "success")
+    check("已完成打卡=成功", judge_replies({}, {}, ["打卡失败，今天已完成打卡"], ["打卡失败，今天已完成打卡"]), "success")
     check("无需重复打卡=成功", judge_replies({}, {}, ["打卡失败：今日无需重复打卡"]), "success")
     check("请勿重复签到=成功", judge_replies({}, {}, ["签到失败，请勿重复签到"]), "success")
     check("无词兜底全局失败", judge_replies({}, {}, ["签到失败"]), "failed")
@@ -255,7 +257,7 @@ async def main(only=None):
         raise
     await notifications.notify_round(cfg, state, only=only, today=round_date)
     if retry_map:
-        log.warning("有未成功的群（可在 GUI 总览点单个群重签）：%s", retry_map)
+        log.warning("有未确认或未成功的会话（已发送项请先 --recheck 只读补查，勿盲目重发）：%s", retry_map)
     else:
         log.info("本轮全部完成")
     return 1 if retry_map else 0
@@ -318,9 +320,8 @@ async def scheduled_main():
         job_id = uuid.uuid4().hex
         # Reserve the round before claiming. Another GUI/CLI round can finish first.
         from core.locks import FileLock
-        from core import BASE_DIR
         try:
-            reserve = FileLock(BASE_DIR / 'data' / 'locks' / 'round.lock').acquire()
+            reserve = FileLock(scheduler.BASE_DIR / 'data' / 'locks' / 'round.lock').acquire()
         except RuntimeError:
             return False
         try:

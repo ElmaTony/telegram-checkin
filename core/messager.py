@@ -1,0 +1,867 @@
+"""Anti-flood group chat messager with hard safety guardrails and risk circuit breakers."""
+import asyncio
+import copy
+import json
+import logging
+import random
+import re
+import threading
+import time
+import uuid
+from datetime import datetime, time as dt_time, timedelta
+
+from . import BASE_DIR as CORE_BASE_DIR
+from .config import normalize_config, safe_name
+from .locks import FileLock
+from .storage import atomic_write
+from .timeutil import now as local_now, set_timezone, reset_timezone
+
+log = logging.getLogger('checkin.messager')
+
+MIN_INTERVAL_SECONDS = 60
+MAX_INTERVAL_SECONDS = 86400
+MAX_TOTAL_COUNT = 200
+MAX_BATCH_SIZE = 3
+BATCH_COOLDOWN_RANGE = (60.0, 90.0)
+MAX_MESSAGE_LENGTH = 500
+MAX_MESSAGES_POOL = 200
+MAX_TASKS = 50
+MAX_LOG_ENTRIES = 50
+
+BASE_DIR = CORE_BASE_DIR
+TASKS_PATH = BASE_DIR / 'data' / 'messager.json'
+STATE_PATH = BASE_DIR / 'data' / 'messager-state.json'
+
+_CHAT_RE = re.compile(r'^-?\d+$|^@[A-Za-z0-9_]{3,}$')
+_HHMM_RE = re.compile(r'^(?:[01]\d|2[0-3]):[0-5]\d$')
+ACTIVE_STATUSES = {'running', 'waiting', 'waiting_checkin', 'stopping'}
+
+
+class RiskHaltError(RuntimeError):
+    """Raised when Telegram rate limits, bans, restrictions or uncertain state occur."""
+
+
+def _tasks_file(base_dir=None):
+    return (base_dir / 'data' / 'messager.json') if base_dir is not None else TASKS_PATH
+
+
+def _state_file(base_dir=None):
+    return (base_dir / 'data' / 'messager-state.json') if base_dir is not None else STATE_PATH
+
+
+def _root_dir(base_dir=None):
+    return base_dir if base_dir is not None else BASE_DIR
+
+
+def parse_messages(raw):
+    """Parse multiline string or list into cleaned non-empty message candidates."""
+    if isinstance(raw, str):
+        items = raw.splitlines()
+    elif isinstance(raw, list):
+        if any(not isinstance(item, str) for item in raw):
+            raise ValueError('发言内容条目必须是字符串')
+        items = raw
+    else:
+        raise ValueError('发言内容必须是字符串数组或按行分隔的文本')
+    cleaned = [item.strip() for item in items if item.strip()]
+    if not cleaned:
+        raise ValueError('请至少填写 1 条非空发言内容')
+    if len(cleaned) > MAX_MESSAGES_POOL:
+        raise ValueError(f'发言内容候选池最多允许 {MAX_MESSAGES_POOL} 条')
+    for idx, text in enumerate(cleaned, 1):
+        if len(text) > MAX_MESSAGE_LENGTH:
+            raise ValueError(f'第 {idx} 条发言内容超过 {MAX_MESSAGE_LENGTH} 字限制')
+    return cleaned
+
+
+def _parse_int(value, label, lo, hi, default=None):
+    if value is None or value == '':
+        if default is not None:
+            return default
+        raise ValueError(f'请填写{label}')
+    if isinstance(value, bool):
+        raise ValueError(f'{label}必须是整数')
+    try:
+        parsed = int(value)
+    except (TypeError, ValueError) as error:
+        raise ValueError(f'{label}必须是整数') from error
+    if not lo <= parsed <= hi:
+        raise ValueError(f'{label}必须在 {lo} 到 {hi} 之间')
+    return parsed
+
+
+def _parse_hhmm(value, label):
+    if not isinstance(value, str) or not _HHMM_RE.fullmatch(value.strip()):
+        raise ValueError(f'{label}必须为 HH:MM 格式（00:00–23:59）')
+    return value.strip()
+
+
+def compute_window_bounds(start_hhmm, end_hhmm, now_dt=None):
+    """Return static window seconds and optional timezone-aware active [start, end] datetimes."""
+    sh, sm = map(int, start_hhmm.split(':'))
+    eh, em = map(int, end_hhmm.split(':'))
+    start_t = dt_time(sh, sm)
+    end_t = dt_time(eh, em)
+    if start_t == end_t:
+        raise ValueError('时间段的开始时间与结束时间不能相同')
+    start_sec = sh * 3600 + sm * 60
+    end_sec = eh * 3600 + em * 60
+    same_day = start_t < end_t
+    total_window_sec = (end_sec - start_sec) if same_day else (86400 - (start_sec - end_sec))
+    if now_dt is None:
+        return total_window_sec, None, None
+    today_start = now_dt.replace(hour=sh, minute=sm, second=0, microsecond=0)
+    today_end = now_dt.replace(hour=eh, minute=em, second=0, microsecond=0)
+    if same_day:
+        if now_dt >= today_end:
+            raise ValueError(f'今日设定时间段（{start_hhmm}–{end_hhmm}）已结束，请调整结束时间')
+        return total_window_sec, max(now_dt, today_start), today_end
+    tomorrow_end = today_end + timedelta(days=1)
+    if now_dt.time() < end_t:
+        return total_window_sec, now_dt, today_end
+    if now_dt.time() >= start_t:
+        return total_window_sec, now_dt, tomorrow_end
+    return total_window_sec, today_start, tomorrow_end
+
+
+def validate_messager_task(raw, cfg=None, *, now_dt=None, for_start=False, require_id=False):
+    """Validate and normalize a group messager configuration payload."""
+    if not isinstance(raw, dict):
+        raise ValueError('发言任务配置必须是对象')
+    task_id = str(raw.get('id') or '').strip()
+    if require_id and not task_id:
+        raise ValueError('任务预设缺少 id')
+    if not task_id:
+        task_id = uuid.uuid4().hex[:12]
+
+    account = str(raw.get('account') or '').strip()
+    if not account:
+        raise ValueError('请选择发送账号')
+    configured_accounts = [a.get('name') for a in (cfg or {}).get('accounts', []) if isinstance(a, dict)]
+    if for_start or configured_accounts:
+        if account not in configured_accounts:
+            raise ValueError(f'账号「{account}」不在当前已保存配置中')
+
+    chat = str(raw.get('chat') or '').strip().lstrip('#')
+    if not _CHAT_RE.fullmatch(chat):
+        raise ValueError('请输入有效的数字会话 ID 或 @用户名')
+    title = str(raw.get('title') or '').strip()[:120]
+    folder = str(raw.get('folder') or '').strip()[:64]
+    is_forum = bool(raw.get('is_forum'))
+    topic = str(raw.get('topic') or '').strip()
+    topic_id = str(raw.get('topic_id') or '').strip()
+    if is_forum:
+        if not topic or not (topic_id.isdigit() and int(topic_id) > 0):
+            raise ValueError('论坛群必须先识别并选择具体发送话题')
+    elif not topic:
+        topic_id = ''
+    elif topic_id and not (topic_id.isdigit() and int(topic_id) > 0):
+        raise ValueError('topic_id 必须是正整数字符串')
+
+    messages = parse_messages(raw.get('messages', []))
+    order = str(raw.get('order') or 'random').strip()
+    if order not in ('random', 'sequential'):
+        raise ValueError('内容发送顺序只能为 random（随机洗牌）或 sequential（按顺序）')
+
+    mode = str(raw.get('mode') or 'interval').strip()
+    if mode not in ('interval', 'window'):
+        raise ValueError('发送模式只能为 interval（按间隔）或 window（指定时间段）')
+
+    total_count = _parse_int(raw.get('total_count'), '总发送条数', 1, MAX_TOTAL_COUNT)
+    show_browser = raw.get('show_browser', True)
+    if not isinstance(show_browser, bool):
+        raise ValueError('show_browser 必须是布尔值')
+
+    name = str(raw.get('name') or '').strip()[:80] or (title or chat)
+    result = {
+        'id': task_id,
+        'name': name,
+        'account': account,
+        'chat': chat,
+        'title': title,
+        'folder': folder,
+        'is_forum': is_forum,
+        'topic': topic,
+        'topic_id': topic_id,
+        'messages': messages,
+        'order': order,
+        'mode': mode,
+        'total_count': total_count,
+        'show_browser': show_browser,
+    }
+
+    if mode == 'interval':
+        raw_min = raw.get('interval_min_seconds', 180)
+        if isinstance(raw_min, bool):
+            raise ValueError('最小发送间隔必须是整数（秒）')
+        try:
+            lo = int(raw_min)
+        except (TypeError, ValueError) as error:
+            raise ValueError('最小发送间隔必须是整数（秒）') from error
+        if lo < MIN_INTERVAL_SECONDS:
+            raise ValueError(f'为遵守防风控安全红线，最小发送间隔不能低于 {MIN_INTERVAL_SECONDS} 秒（当前 {lo} 秒）')
+        if lo > MAX_INTERVAL_SECONDS:
+            raise ValueError(f'最小发送间隔不能超过 {MAX_INTERVAL_SECONDS} 秒')
+        raw_max = raw.get('interval_max_seconds', lo)
+        if isinstance(raw_max, bool):
+            raise ValueError('最大发送间隔必须是整数（秒）')
+        try:
+            hi = int(raw_max)
+        except (TypeError, ValueError) as error:
+            raise ValueError('最大发送间隔必须是整数（秒）') from error
+        if hi < lo:
+            raise ValueError('最大发送间隔不能小于最小发送间隔')
+        if hi > MAX_INTERVAL_SECONDS:
+            raise ValueError(f'最大发送间隔不能超过 {MAX_INTERVAL_SECONDS} 秒')
+        batch_size = _parse_int(raw.get('batch_size', 1), '单轮发送条数', 1, MAX_BATCH_SIZE, default=1)
+        result.update(interval_min_seconds=lo, interval_max_seconds=hi, batch_size=batch_size,
+                      start_time=str(raw.get('start_time') or '09:00'), end_time=str(raw.get('end_time') or '12:00'))
+        return result, {'window_start': None, 'window_end': None}
+
+    start_time = _parse_hhmm(raw.get('start_time', '09:00'), '开始时间')
+    end_time = _parse_hhmm(raw.get('end_time', '12:00'), '结束时间')
+    ref_now = (now_dt or local_now(cfg)) if for_start else None
+    total_window_sec, active_start, active_end = compute_window_bounds(start_time, end_time, ref_now)
+    max_safe = int(total_window_sec // MIN_INTERVAL_SECONDS) + 1
+    if max(0, total_count - 1) * MIN_INTERVAL_SECONDS > total_window_sec:
+        raise ValueError(
+            f'时间段 {start_time}–{end_time} 在 ≥{MIN_INTERVAL_SECONDS} 秒安全间隔红线下最多可发送 {max_safe} 条'
+            f'（当前设定 {total_count} 条），已拒绝以防触发风控'
+        )
+    if for_start:
+        effective_sec = (active_end - active_start).total_seconds()
+        if effective_sec < 5:
+            raise ValueError(f'当前时间段（{start_time}–{end_time}）剩余时间不足以开始发送')
+        if total_count > 1 and (total_count - 1) * MIN_INTERVAL_SECONDS > effective_sec:
+            max_rem = int(effective_sec // MIN_INTERVAL_SECONDS) + 1
+            raise ValueError(
+                f'当前时间段剩余有效时间仅够在 ≥{MIN_INTERVAL_SECONDS} 秒安全红线下最多发送 {max_rem} 条'
+                f'（当前设定 {total_count} 条），请减少条数或延后结束时间'
+            )
+    result.update(
+        start_time=start_time,
+        end_time=end_time,
+        interval_min_seconds=max(MIN_INTERVAL_SECONDS, _safe_int(raw.get('interval_min_seconds'), 180)),
+        interval_max_seconds=max(MIN_INTERVAL_SECONDS, _safe_int(raw.get('interval_max_seconds'), 300)),
+        batch_size=1,
+    )
+    return result, {'window_start': active_start, 'window_end': active_end}
+
+
+def _safe_int(value, fallback):
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return fallback
+
+
+class MessageDeck:
+    """Select messages sequentially or from a non-adjacent-duplicate shuffle bag."""
+
+    def __init__(self, messages, order='random', rng=None):
+        self.messages = list(messages)
+        self.order = order
+        self.rng = rng or random
+        self._index = 0
+        self._bag = []
+        self._last_text = None
+
+    def next(self):
+        if self.order == 'sequential':
+            text = self.messages[self._index % len(self.messages)]
+            self._index += 1
+            self._last_text = text
+            return text
+        if not self._bag:
+            self._bag = list(self.messages)
+            self.rng.shuffle(self._bag)
+            if len(set(self.messages)) >= 2 and self._last_text is not None and self._bag[0] == self._last_text:
+                swap_idx = next((i for i in range(1, len(self._bag)) if self._bag[i] != self._last_text), None)
+                if swap_idx is not None:
+                    self._bag[0], self._bag[swap_idx] = self._bag[swap_idx], self._bag[0]
+        text = self._bag.pop(0)
+        self._last_text = text
+        return text
+
+
+def compute_next_delay(task, sent_count, now_ts, window_end_ts=None, *, rng=random):
+    """Return (delay_seconds, mode_tag) or (None, stop_reason) enforcing >=60s floor."""
+    remaining = int(task['total_count']) - int(sent_count)
+    if remaining <= 0:
+        return None, 'completed'
+    if task['mode'] == 'interval':
+        lo = max(float(MIN_INTERVAL_SECONDS), float(task['interval_min_seconds']))
+        hi = max(lo, float(task['interval_max_seconds']))
+        batch_size = max(1, min(MAX_BATCH_SIZE, int(task.get('batch_size', 1))))
+        if batch_size > 1 and sent_count % batch_size != 0:
+            delay = rng.uniform(*BATCH_COOLDOWN_RANGE)
+            return round(max(float(MIN_INTERVAL_SECONDS), delay), 2), 'batch_cooldown'
+        if hi == lo:
+            jitter = min(max(12.0, lo * 0.15), 45.0)
+            delay = lo + rng.uniform(0.0, jitter)
+        else:
+            delay = rng.uniform(lo, hi)
+        return round(max(float(MIN_INTERVAL_SECONDS), delay), 2), 'interval'
+
+    if window_end_ts is None:
+        raise ValueError('window 模式缺少结束时间边界')
+    rem_sec = float(window_end_ts) - float(now_ts)
+    if rem_sec < float(MIN_INTERVAL_SECONDS):
+        return None, '已到达或接近时间段结束，为遵守 ≥60 秒安全红线已自动停止剩余发送'
+    reserve = max(0, remaining - 1) * float(MIN_INTERVAL_SECONDS)
+    max_delay = max(float(MIN_INTERVAL_SECONDS), rem_sec - reserve)
+    base = rem_sec / (remaining + 0.3)
+    jittered = base * rng.uniform(0.75, 1.25)
+    delay = max(float(MIN_INTERVAL_SECONDS), min(max_delay, jittered))
+    return round(delay, 2), 'window'
+
+
+def load_tasks(cfg=None, base_dir=None):
+    path = _tasks_file(base_dir)
+    if not path.exists():
+        return []
+    try:
+        data = json.loads(path.read_text(encoding='utf-8'))
+    except (OSError, ValueError):
+        return []
+    raw_tasks = data.get('tasks') if isinstance(data, dict) else data
+    if not isinstance(raw_tasks, list):
+        return []
+    tasks = []
+    for item in raw_tasks:
+        if isinstance(item, dict):
+            tasks.append(item)
+    return tasks
+
+
+def save_tasks_file(tasks, base_dir=None):
+    path = _tasks_file(base_dir)
+    atomic_write(path, json.dumps({'tasks': tasks}, ensure_ascii=False, indent=2))
+
+
+def default_runtime_state():
+    return {
+        'run_id': None,
+        'status': 'idle',
+        'phase': '',
+        'task': None,
+        'sent_count': 0,
+        'total_count': 0,
+        'started_at': None,
+        'ended_at': None,
+        'next_send_at': None,
+        'stop_reason': '',
+        'risk_error': '',
+        'logs': [],
+    }
+
+
+def load_runtime_state(base_dir=None):
+    path = _state_file(base_dir)
+    base = default_runtime_state()
+    if not path.exists():
+        return base
+    try:
+        raw = json.loads(path.read_text(encoding='utf-8'))
+        if not isinstance(raw, dict):
+            return base
+        state = {**base, **raw}
+        if state.get('status') in ACTIVE_STATUSES:
+            state['status'] = 'interrupted'
+            state['next_send_at'] = None
+            state['phase'] = '进程已重启，上次发言任务已中断，请核对后重新发起'
+            state['stop_reason'] = state.get('stop_reason') or '服务进程重启，未自动续发'
+            atomic_write(path, json.dumps(state, ensure_ascii=False, indent=2))
+        if not isinstance(state.get('logs'), list):
+            state['logs'] = []
+        return state
+    except (OSError, ValueError):
+        return base
+
+
+def _default_engine_factory(account, cfg):
+    from web_engine import WebEngine
+    return WebEngine(account, cfg)
+
+
+class MessagerService:
+    """Background service managing one safe, rate-limited group chat message run at a time."""
+
+    def __init__(
+        self,
+        read_cfg,
+        is_checkin_busy,
+        *,
+        base_dir=None,
+        engine_factory=None,
+        sleep_fn=asyncio.sleep,
+        post_send_settle=1.5,
+        rng=None,
+    ):
+        self._read_cfg = read_cfg
+        self._is_checkin_busy = is_checkin_busy
+        self._base_dir = base_dir
+        self._engine_factory = engine_factory or _default_engine_factory
+        self._sleep = sleep_fn
+        self._post_send_settle = float(post_send_settle)
+        self._rng = rng or random
+        self._lock = threading.RLock()
+        self._task = None
+        self._loop = None
+        self._stop_requested = False
+        self._sending_now = False
+        self._state = load_runtime_state(base_dir=base_dir)
+
+    def _save_state(self):
+        atomic_write(_state_file(self._base_dir), json.dumps(self._state, ensure_ascii=False, indent=2))
+
+    @property
+    def active(self):
+        with self._lock:
+            return self._state.get('status') in ACTIVE_STATUSES
+
+    @property
+    def account(self):
+        with self._lock:
+            task = self._state.get('task') or {}
+            return task.get('account') if self._state.get('status') in ACTIVE_STATUSES else None
+
+    @property
+    def sending_now(self):
+        with self._lock:
+            return self._sending_now
+
+    def summary(self):
+        with self._lock:
+            s = self._state
+            task = s.get('task') or {}
+            return {
+                'run_id': s.get('run_id'),
+                'active': s.get('status') in ACTIVE_STATUSES,
+                'status': s.get('status', 'idle'),
+                'phase': s.get('phase', ''),
+                'sending_now': self._sending_now,
+                'sent_count': int(s.get('sent_count') or 0),
+                'total_count': int(s.get('total_count') or 0),
+                'account': task.get('account', ''),
+                'chat': task.get('chat', ''),
+                'target_name': task.get('title') or task.get('chat', ''),
+                'topic': task.get('topic', ''),
+                'mode': task.get('mode', ''),
+                'next_send_at': s.get('next_send_at'),
+                'started_at': s.get('started_at'),
+                'ended_at': s.get('ended_at'),
+                'stop_reason': s.get('stop_reason', ''),
+                'risk_error': s.get('risk_error', ''),
+            }
+
+    def get_payload(self, cfg=None):
+        with self._lock:
+            tasks = load_tasks(cfg, base_dir=self._base_dir)
+            return {
+                'tasks': tasks,
+                'state': copy.deepcopy(self._state),
+                'guardrails': {
+                    'min_interval_seconds': MIN_INTERVAL_SECONDS,
+                    'max_interval_seconds': MAX_INTERVAL_SECONDS,
+                    'max_total_count': MAX_TOTAL_COUNT,
+                    'max_batch_size': MAX_BATCH_SIZE,
+                    'max_message_length': MAX_MESSAGE_LENGTH,
+                    'max_messages_pool': MAX_MESSAGES_POOL,
+                },
+            }
+
+    def save_tasks(self, raw_tasks, cfg=None):
+        if not isinstance(raw_tasks, list):
+            raise ValueError('tasks 必须是数组')
+        if len(raw_tasks) > MAX_TASKS:
+            raise ValueError(f'预设任务最多保存 {MAX_TASKS} 个')
+        normalized = []
+        seen_ids = set()
+        for item in raw_tasks:
+            clean, _ = validate_messager_task(item, cfg, for_start=False)
+            if clean['id'] in seen_ids:
+                clean['id'] = uuid.uuid4().hex[:12]
+            seen_ids.add(clean['id'])
+            normalized.append(clean)
+        with self._lock:
+            save_tasks_file(normalized, base_dir=self._base_dir)
+        return self.get_payload(cfg)
+
+    def rename_account(self, old_name, new_name):
+        with self._lock:
+            tasks = load_tasks(base_dir=self._base_dir)
+            changed = False
+            for task in tasks:
+                if task.get('account') == old_name:
+                    task['account'] = new_name
+                    changed = True
+            if changed:
+                save_tasks_file(tasks, base_dir=self._base_dir)
+            state_task = self._state.get('task')
+            if isinstance(state_task, dict) and state_task.get('account') == old_name:
+                state_task['account'] = new_name
+                self._save_state()
+
+    def remove_account(self, name):
+        with self._lock:
+            tasks = load_tasks(base_dir=self._base_dir)
+            filtered = [t for t in tasks if t.get('account') != name]
+            if len(filtered) != len(tasks):
+                save_tasks_file(filtered, base_dir=self._base_dir)
+
+    def _append_log(self, entry):
+        logs = self._state.setdefault('logs', [])
+        logs.append(entry)
+        if len(logs) > MAX_LOG_ENTRIES:
+            del logs[:-MAX_LOG_ENTRIES]
+
+    def _set_phase(self, status, phase, *, next_send_at=None, error=None, reason=None):
+        with self._lock:
+            self._state['status'] = status
+            self._state['phase'] = phase
+            self._state['next_send_at'] = next_send_at
+            if error is not None:
+                self._state['risk_error'] = error
+            if reason is not None:
+                self._state['stop_reason'] = reason
+            self._save_state()
+
+    def _finish_locked(self, status, reason='', risk_error='', cfg=None):
+        now_dt = local_now(cfg)
+        with self._lock:
+            self._sending_now = False
+            self._stop_requested = False
+            self._task = None
+            self._state.update(
+                status=status,
+                phase=reason or status,
+                next_send_at=None,
+                stop_reason=reason,
+                risk_error=risk_error,
+                ended_at=now_dt.isoformat(timespec='seconds'),
+            )
+            self._save_state()
+
+    def start(self, raw_task, cfg, loop, *, visible_ok=True):
+        if loop is None or not loop.is_running():
+            raise RuntimeError('后台事件循环尚未就绪，请稍后重试')
+        now_dt = local_now(cfg)
+        task, bounds = validate_messager_task(raw_task, cfg, now_dt=now_dt, for_start=True)
+        task['show_browser'] = bool(task['show_browser'] and visible_ok)
+        account_obj = next((a for a in cfg.get('accounts', []) if a.get('name') == task['account']), None)
+        if account_obj is None:
+            raise ValueError('找不到指定的发送账号')
+        run_id = uuid.uuid4().hex[:12]
+        with self._lock:
+            if self._is_checkin_busy():
+                raise RuntimeError('当前正在执行签到或扫描任务，请等待完成后再启动群聊发言')
+            if self._state.get('status') in ACTIVE_STATUSES:
+                raise RuntimeError('已有群聊发言任务正在运行，请先停止当前任务')
+            self._stop_requested = False
+            self._sending_now = False
+            self._loop = loop
+            self._state = {
+                'run_id': run_id,
+                'status': 'running',
+                'phase': '准备启动发言任务',
+                'task': copy.deepcopy(task),
+                'sent_count': 0,
+                'total_count': task['total_count'],
+                'started_at': now_dt.isoformat(timespec='seconds'),
+                'ended_at': None,
+                'next_send_at': None,
+                'stop_reason': '',
+                'risk_error': '',
+                'logs': [],
+            }
+            self._save_state()
+        try:
+            running_loop = asyncio.get_running_loop()
+        except RuntimeError:
+            running_loop = None
+
+        def _attach():
+            with self._lock:
+                if self._state.get('run_id') != run_id:
+                    return
+                t = loop.create_task(self._run_loop(run_id, task, bounds))
+                self._task = t
+                if self._stop_requested:
+                    t.cancel()
+
+        try:
+            if running_loop is loop:
+                _attach()
+            else:
+                loop.call_soon_threadsafe(_attach)
+        except BaseException as err:
+            self._finish_locked('failed', f'启动群聊发言任务失败：{err}', str(err), cfg=cfg)
+            raise
+        return run_id
+
+    def stop(self):
+        with self._lock:
+            if self._state.get('status') not in ACTIVE_STATUSES:
+                return {'ok': True, 'active': False, 'status': self._state.get('status', 'idle')}
+            self._stop_requested = True
+            if self._sending_now:
+                self._state['status'] = 'stopping'
+                self._state['phase'] = '正在完成本条发送并安全恢复草稿后停止…'
+                self._save_state()
+            else:
+                self._state['status'] = 'stopping'
+                self._state['phase'] = '正在停止任务…'
+                self._save_state()
+                if self._task and not self._task.done() and self._loop:
+                    self._loop.call_soon_threadsafe(self._task.cancel)
+        return {'ok': True, 'active': True, 'status': 'stopping'}
+
+    async def wait_until_idle_slot(self, timeout=25.0):
+        """Wait for an in-flight single message send to finish, preserve drafts and release locks."""
+        deadline = time.monotonic() + float(timeout)
+        while time.monotonic() < deadline:
+            with self._lock:
+                sending = self._sending_now
+            if not sending:
+                return True
+            await self._sleep(0.15)
+        raise RuntimeError('群聊发言任务正在完成当前消息与草稿恢复，超时未释放锁；请稍后重试')
+
+    async def shutdown(self, timeout=30.0):
+        with self._lock:
+            task = self._task
+            active = self._state.get('status') in ACTIVE_STATUSES
+            if active:
+                self._stop_requested = True
+                if self._sending_now:
+                    self._state['status'] = 'stopping'
+                    self._state['phase'] = '服务关闭中，正在恢复原草稿并安全停止…'
+                    self._save_state()
+                elif task and not task.done():
+                    task.cancel()
+        if not task or task.done():
+            return
+        try:
+            await asyncio.wait_for(asyncio.shield(task), timeout=float(timeout))
+        except asyncio.TimeoutError:
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+        except BaseException:
+            pass
+
+    async def _sleep_cancellable(self, seconds, target_status='waiting', phase_prefix='等待下次安全发送'):
+        remaining = float(seconds)
+        next_at = (local_now(self._safe_cfg()) + timedelta(seconds=remaining)).isoformat(timespec='seconds')
+        self._set_phase(target_status, f'{phase_prefix}（约 {int(round(remaining))} 秒）', next_send_at=next_at)
+        if self._sleep is not asyncio.sleep:
+            with self._lock:
+                if self._stop_requested:
+                    raise asyncio.CancelledError()
+            await self._sleep(remaining)
+            with self._lock:
+                if self._stop_requested:
+                    raise asyncio.CancelledError()
+            return
+        deadline = time.monotonic() + remaining
+        while True:
+            with self._lock:
+                if self._stop_requested:
+                    raise asyncio.CancelledError()
+            left = deadline - time.monotonic()
+            if left <= 0:
+                break
+            await self._sleep(min(left, 1.0))
+
+    async def _yield_for_checkin(self):
+        waited = False
+        while self._is_checkin_busy():
+            with self._lock:
+                if self._stop_requested:
+                    raise asyncio.CancelledError()
+            if not waited:
+                self._set_phase('waiting_checkin', '当前正在执行签到或扫描，已暂停发言并让路')
+                waited = True
+            await self._sleep(0.5)
+
+    def _safe_cfg(self):
+        try:
+            cfg = self._read_cfg()
+            if isinstance(cfg, dict):
+                normalize_config(cfg)
+            return cfg
+        except Exception:
+            return {'accounts': []}
+
+    async def _acquire_round_lock(self):
+        lock_path = _root_dir(self._base_dir) / 'data' / 'locks' / 'round.lock'
+        deadline = time.monotonic() + 12.0
+        while True:
+            with self._lock:
+                if self._stop_requested:
+                    raise asyncio.CancelledError()
+            if self._is_checkin_busy():
+                await self._yield_for_checkin()
+            try:
+                return FileLock(lock_path).acquire()
+            except RuntimeError:
+                if time.monotonic() >= deadline:
+                    raise RuntimeError('系统执行锁正被其他任务占用，无法开启本条发言')
+                await self._sleep(0.25)
+
+    async def _send_one(self, task, message_text):
+        from web_engine import AccountFrozenError, ChatRestrictedError, TopicSelectionError
+        cfg = self._safe_cfg()
+        account = next((a for a in cfg.get('accounts', []) if a.get('name') == task['account']), None)
+        if account is None:
+            raise ValueError(f'账号「{task["account"]}」已从配置中移除，任务停止')
+        run_cfg = copy.deepcopy(cfg)
+        run_cfg['web_headless'] = not task.get('show_browser', False)
+
+        round_lock = await self._acquire_round_lock()
+        with self._lock:
+            self._sending_now = True
+        engine = None
+        zone_token = set_timezone(run_cfg)
+        try:
+            engine = self._engine_factory(account, run_cfg)
+            self._set_phase('running', f'启动浏览器并进入「{task.get("title") or task["chat"]}」')
+            await engine.launch()
+            await engine.ensure_login()
+            await engine.open_chat(
+                task['chat'],
+                task.get('title') or None,
+                task.get('topic') or None,
+                task.get('folder') or None,
+                task.get('topic_id') or None,
+                require_composer=True,
+            )
+            if hasattr(engine, '_scroll_chat_bottom'):
+                await engine._scroll_chat_bottom()
+            if hasattr(engine, 'detect_send_restriction'):
+                pre_risk = await engine.detect_send_restriction(check_popups=True)
+                if pre_risk:
+                    raise RiskHaltError(pre_risk['reason'])
+            await engine.snapshot_incoming('reply_only')
+            if hasattr(engine, 'page') and getattr(engine, 'page', None) and hasattr(engine, '_ARM_POPUP_CAPTURE_JS'):
+                try:
+                    await engine.page.evaluate(engine._ARM_POPUP_CAPTURE_JS)
+                except Exception:
+                    pass
+            before_mids = set(getattr(engine, 'last_sent_mids', ()) or ())
+            self._set_phase('running', f'正在安全发送（已保护原会话草稿）')
+            send_ts = time.time()
+            async with engine.preserve_draft():
+                try:
+                    await engine.send_text(message_text)
+                except Exception as err:
+                    if hasattr(engine, 'detect_send_restriction'):
+                        post_risk = await engine.detect_send_restriction(since_ts=send_ts, check_popups=True)
+                        if post_risk:
+                            raise RiskHaltError(post_risk['reason']) from err
+                    if getattr(err, 'uncertain', False):
+                        raise RiskHaltError(str(err)) from err
+                    raise
+            if self._post_send_settle > 0:
+                await self._sleep(self._post_send_settle)
+            if hasattr(engine, 'detect_send_restriction'):
+                post_risk = await engine.detect_send_restriction(since_ts=send_ts, check_popups=True)
+                if post_risk:
+                    raise RiskHaltError(post_risk['reason'])
+            if getattr(engine, 'last_draft_warning', None):
+                raise RiskHaltError(f'原草稿恢复需要人工核对，已停止后续发言：{engine.last_draft_warning}')
+            sent_mids = sorted(set(getattr(engine, 'last_sent_mids', ()) or ()) - before_mids)
+            if sent_mids and all('.' in str(m) for m in sent_mids) and not getattr(engine, '_last_send_confirmed_by_reply', False):
+                raise RiskHaltError('仅捕获客户端临时消息 ID，尚未确认服务器接收；为防风控已停止后续发送')
+            return {
+                'time': local_now(run_cfg).isoformat(timespec='seconds'),
+                'text': message_text[:120],
+                'mid': sent_mids[-1] if sent_mids else '',
+                'ok': True,
+            }
+        except (AccountFrozenError, ChatRestrictedError) as err:
+            raise RiskHaltError(str(err)) from err
+        except TopicSelectionError:
+            raise
+        finally:
+            try:
+                if engine is not None:
+                    await engine.close()
+            finally:
+                with self._lock:
+                    self._sending_now = False
+                round_lock.release()
+                reset_timezone(zone_token)
+
+    async def _run_loop(self, run_id, task, bounds):
+        deck = MessageDeck(task['messages'], order=task['order'], rng=self._rng)
+        window_start = bounds.get('window_start')
+        window_end = bounds.get('window_end')
+        window_end_ts = window_end.timestamp() if window_end is not None else None
+        cfg = self._safe_cfg()
+        try:
+            with self._lock:
+                if self._stop_requested:
+                    raise asyncio.CancelledError()
+            if task['mode'] == 'window' and window_start is not None:
+                now_ts = local_now(cfg).timestamp()
+                wait_start = window_start.timestamp() - now_ts
+                slack = (window_end_ts - window_start.timestamp()) - max(0, task['total_count'] - 1) * float(MIN_INTERVAL_SECONDS)
+                if wait_start > 0:
+                    start_jitter = self._rng.uniform(0.0, min(30.0, slack * 0.3)) if slack >= 30.0 else 0.0
+                    await self._sleep_cancellable(wait_start + start_jitter, phase_prefix='等待到达设定开始时间')
+
+            sent = 0
+            while sent < task['total_count']:
+                with self._lock:
+                    if self._stop_requested:
+                        raise asyncio.CancelledError()
+                await self._yield_for_checkin()
+                if window_end_ts is not None:
+                    cfg = self._safe_cfg()
+                    rem = window_end_ts - local_now(cfg).timestamp()
+                    if rem <= 0 or (sent > 0 and rem < 0):
+                        raise RiskHaltError('已到达设定时间段结束边界，已安全停止剩余发送')
+                msg = deck.next()
+                entry = await self._send_one(task, msg)
+                sent += 1
+                entry['index'] = sent
+                with self._lock:
+                    self._state['sent_count'] = sent
+                    self._append_log(entry)
+                    stop_now = self._stop_requested
+                    self._save_state()
+                log.info('[群聊发言] [%s] -> %s (%d/%d) 发送成功', task['account'], task.get('title') or task['chat'], sent, task['total_count'])
+                if stop_now:
+                    self._finish_locked('stopped', f'已手动停止（已安全完成 {sent} / {task["total_count"]} 条）', cfg=self._safe_cfg())
+                    return
+                if sent >= task['total_count']:
+                    break
+                cfg = self._safe_cfg()
+                delay, reason = compute_next_delay(
+                    task, sent, local_now(cfg).timestamp(), window_end_ts, rng=self._rng
+                )
+                if delay is None:
+                    self._finish_locked('halted_risk', reason, reason, cfg=cfg)
+                    log.warning('[群聊发言] %s（已完成 %d / %d）', reason, sent, task['total_count'])
+                    return
+                await self._sleep_cancellable(delay)
+            self._finish_locked('completed', f'已完成全部 {sent} 条消息发送', cfg=self._safe_cfg())
+        except asyncio.CancelledError:
+            with self._lock:
+                sent_now = int(self._state.get('sent_count') or 0)
+                total = int(self._state.get('total_count') or 0)
+                self._finish_locked('stopped', f'已手动停止（已完成 {sent_now} / {total} 条）', cfg=self._safe_cfg())
+            return
+        except RiskHaltError as err:
+            reason = str(err)
+            log.error('[群聊发言] 触发安全熔断已停止：%s', reason)
+            with self._lock:
+                self._append_log({'time': local_now(self._safe_cfg()).isoformat(timespec='seconds'), 'text': reason, 'ok': False, 'risk': True})
+                self._finish_locked('halted_risk', f'风控/异常熔断已停止：{reason}', reason, cfg=self._safe_cfg())
+        except Exception as err:
+            reason = str(err)
+            log.exception('[群聊发言] 任务异常终止：%s', reason)
+            with self._lock:
+                self._append_log({'time': local_now(self._safe_cfg()).isoformat(timespec='seconds'), 'text': reason, 'ok': False})
+                self._finish_locked('failed', f'执行异常已停止：{reason}', reason, cfg=self._safe_cfg())

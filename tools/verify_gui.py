@@ -27,7 +27,7 @@ def main():
         server=create_server(app,host='127.0.0.1',port=port)
         thread=threading.Thread(target=server.run,daemon=True);thread.start()
         try:
-            for name in ('browser_ui.py','browser_automation.py','browser_catalog.py','browser_topics.py','browser_cloud.py'):
+            for name in ('browser_ui.py','browser_automation.py','browser_catalog.py','browser_topics.py','browser_cloud.py','browser_messager.py'):
                 subprocess.run([sys.executable,str(ROOT/'tests'/name)],cwd=ROOT,env=env,check=True,timeout=180)
         finally:
             server.close()
