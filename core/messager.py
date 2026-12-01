@@ -23,6 +23,12 @@ MAX_INTERVAL_SECONDS = 86400
 MAX_TOTAL_COUNT = 200
 MAX_BATCH_SIZE = 3
 BATCH_COOLDOWN_RANGE = (60.0, 90.0)
+DEFAULT_DAILY_LIMIT = 60
+MAX_DAILY_LIMIT = 200
+MAX_REST_EVERY = 50
+REST_MIN_FLOOR = 60
+MAX_REST_SECONDS = 7200
+CROSS_RUN_JITTER_RANGE = (4.0, 15.0)
 MAX_MESSAGE_LENGTH = 500
 MAX_MESSAGES_POOL = 200
 MAX_TASKS = 50
@@ -34,11 +40,16 @@ STATE_PATH = BASE_DIR / 'data' / 'messager-state.json'
 
 _CHAT_RE = re.compile(r'^-?\d+$|^@[A-Za-z0-9_]{3,}$')
 _HHMM_RE = re.compile(r'^(?:[01]\d|2[0-3]):[0-5]\d$')
-ACTIVE_STATUSES = {'running', 'waiting', 'waiting_checkin', 'stopping'}
+ACTIVE_STATUSES = {'running', 'waiting', 'waiting_checkin', 'paused', 'stopping'}
 
 
 class RiskHaltError(RuntimeError):
     """Raised when Telegram rate limits, bans, restrictions or uncertain state occur."""
+
+
+def target_key(account, chat):
+    """Build normalized ledger key combining account name and peer id."""
+    return f'{str(account or "").strip()}::{str(chat or "").strip().lstrip("#")}'
 
 
 def _tasks_file(base_dir=None):
@@ -168,6 +179,26 @@ def validate_messager_task(raw, cfg=None, *, now_dt=None, for_start=False, requi
         raise ValueError('发送模式只能为 interval（按间隔）或 window（指定时间段）')
 
     total_count = _parse_int(raw.get('total_count'), '总发送条数', 1, MAX_TOTAL_COUNT)
+    raw_daily = raw.get('daily_limit')
+    daily_limit = (
+        max(DEFAULT_DAILY_LIMIT, total_count)
+        if raw_daily is None or raw_daily == ''
+        else _parse_int(raw_daily, '单群单日安全上限', 1, MAX_DAILY_LIMIT)
+    )
+    if total_count > daily_limit:
+        raise ValueError(f'计划发送总量（{total_count} 条）不能超过单群单日安全上限（{daily_limit} 条）')
+
+    rest_every = _parse_int(raw.get('rest_every', 0), '阶段休息间隔条数', 0, MAX_REST_EVERY, default=0)
+    rest_min = _parse_int(raw.get('rest_min_seconds', 180), '阶段休息最短时长', REST_MIN_FLOOR, MAX_REST_SECONDS, default=180)
+    raw_rest_max = raw.get('rest_max_seconds')
+    rest_max = (
+        max(360, rest_min)
+        if raw_rest_max is None or raw_rest_max == ''
+        else _parse_int(raw_rest_max, '阶段休息最长时长', REST_MIN_FLOOR, MAX_REST_SECONDS)
+    )
+    if rest_max < rest_min:
+        raise ValueError('阶段休息最长时长不能小于最短时长')
+
     show_browser = raw.get('show_browser', True)
     if not isinstance(show_browser, bool):
         raise ValueError('show_browser 必须是布尔值')
@@ -187,6 +218,10 @@ def validate_messager_task(raw, cfg=None, *, now_dt=None, for_start=False, requi
         'order': order,
         'mode': mode,
         'total_count': total_count,
+        'daily_limit': daily_limit,
+        'rest_every': rest_every,
+        'rest_min_seconds': rest_min,
+        'rest_max_seconds': rest_max,
         'show_browser': show_browser,
     }
 
@@ -301,6 +336,12 @@ def compute_next_delay(task, sent_count, now_ts, window_end_ts=None, *, rng=rand
             delay = lo + rng.uniform(0.0, jitter)
         else:
             delay = rng.uniform(lo, hi)
+        rest_every = _safe_int(task.get('rest_every'), 0)
+        if rest_every > 0 and sent_count > 0 and sent_count % rest_every == 0:
+            r_lo = max(float(REST_MIN_FLOOR), float(_safe_int(task.get('rest_min_seconds'), 180)))
+            r_hi = max(r_lo, float(_safe_int(task.get('rest_max_seconds'), 360)))
+            rest_delay = rng.uniform(r_lo, r_hi)
+            return round(max(float(MIN_INTERVAL_SECONDS), delay, rest_delay), 2), 'rest_break'
         return round(max(float(MIN_INTERVAL_SECONDS), delay), 2), 'interval'
 
     if window_end_ts is None:
@@ -353,6 +394,38 @@ def default_runtime_state():
         'stop_reason': '',
         'risk_error': '',
         'logs': [],
+        'last_sent_by_account': {},
+        'last_sent_by_target': {},
+        'daily_counts': {},
+    }
+
+
+def _normalize_ledger(raw, today_str=None):
+    acc_map = raw.get('last_sent_by_account')
+    tgt_map = raw.get('last_sent_by_target')
+    daily_map = raw.get('daily_counts')
+    clean_acc = {str(k): float(v) for k, v in acc_map.items() if isinstance(v, (int, float))} if isinstance(acc_map, dict) else {}
+    clean_tgt = {str(k): float(v) for k, v in tgt_map.items() if isinstance(v, (int, float))} if isinstance(tgt_map, dict) else {}
+    clean_daily = {}
+    cutoff_str = None
+    if today_str:
+        try:
+            cutoff_str = (datetime.strptime(today_str, '%Y-%m-%d') - timedelta(days=6)).strftime('%Y-%m-%d')
+        except ValueError:
+            cutoff_str = None
+    if isinstance(daily_map, dict):
+        for day, counts in daily_map.items():
+            day_s = str(day)
+            if cutoff_str and day_s < cutoff_str:
+                continue
+            if isinstance(counts, dict):
+                day_clean = {str(k): int(v) for k, v in counts.items() if isinstance(v, (int, float)) and not isinstance(v, bool) and int(v) > 0}
+                if day_clean:
+                    clean_daily[day_s] = day_clean
+    return {
+        'last_sent_by_account': clean_acc,
+        'last_sent_by_target': clean_tgt,
+        'daily_counts': clean_daily,
     }
 
 
@@ -366,6 +439,8 @@ def load_runtime_state(base_dir=None):
         if not isinstance(raw, dict):
             return base
         state = {**base, **raw}
+        ledger = _normalize_ledger(state)
+        state.update(ledger)
         if state.get('status') in ACTIVE_STATUSES:
             state['status'] = 'interrupted'
             state['next_send_at'] = None
@@ -396,6 +471,7 @@ class MessagerService:
         engine_factory=None,
         sleep_fn=asyncio.sleep,
         post_send_settle=1.5,
+        pre_send_settle=None,
         rng=None,
     ):
         self._read_cfg = read_cfg
@@ -404,16 +480,51 @@ class MessagerService:
         self._engine_factory = engine_factory or _default_engine_factory
         self._sleep = sleep_fn
         self._post_send_settle = float(post_send_settle)
+        if pre_send_settle is None:
+            pre_send_settle = (1.2, 2.8) if (sleep_fn is asyncio.sleep and self._post_send_settle > 0) else (0.0, 0.0)
+        self._pre_send_settle = (float(pre_send_settle[0]), float(pre_send_settle[1]))
         self._rng = rng or random
         self._lock = threading.RLock()
         self._task = None
         self._loop = None
+        self._window_end_ts = None
         self._stop_requested = False
+        self._pause_requested = False
         self._sending_now = False
         self._state = load_runtime_state(base_dir=base_dir)
 
     def _save_state(self):
         atomic_write(_state_file(self._base_dir), json.dumps(self._state, ensure_ascii=False, indent=2))
+
+    def _ledger_copy(self, today_str=None):
+        with self._lock:
+            return copy.deepcopy(_normalize_ledger(self._state, today_str=today_str))
+
+    def _cross_run_cooldown_needed(self, account, chat, now_ts):
+        tkey = target_key(account, chat)
+        with self._lock:
+            acc_ts = float((self._state.get('last_sent_by_account') or {}).get(account) or 0.0)
+            tgt_ts = float((self._state.get('last_sent_by_target') or {}).get(tkey) or 0.0)
+        last_ts = max(acc_ts, tgt_ts)
+        if last_ts <= 0:
+            return 0.0
+        elapsed = float(now_ts) - last_ts
+        if 0.0 <= elapsed < float(MIN_INTERVAL_SECONDS):
+            return float(MIN_INTERVAL_SECONDS) - elapsed
+        return 0.0
+
+    def _record_sent_ledger(self, account, chat, cfg):
+        now_dt = local_now(cfg)
+        now_ts = now_dt.timestamp()
+        today_str = now_dt.strftime('%Y-%m-%d')
+        tkey = target_key(account, chat)
+        with self._lock:
+            ledger = _normalize_ledger(self._state, today_str=today_str)
+            ledger['last_sent_by_account'][account] = now_ts
+            ledger['last_sent_by_target'][tkey] = now_ts
+            day_bucket = ledger['daily_counts'].setdefault(today_str, {})
+            day_bucket[tkey] = int(day_bucket.get(tkey) or 0) + 1
+            self._state.update(ledger)
 
     @property
     def active(self):
@@ -438,6 +549,7 @@ class MessagerService:
             return {
                 'run_id': s.get('run_id'),
                 'active': s.get('status') in ACTIVE_STATUSES,
+                'paused': s.get('status') == 'paused',
                 'status': s.get('status', 'idle'),
                 'phase': s.get('phase', ''),
                 'sending_now': self._sending_now,
@@ -456,16 +568,26 @@ class MessagerService:
             }
 
     def get_payload(self, cfg=None):
+        eff_cfg = cfg if cfg is not None else self._safe_cfg()
+        today_str = local_now(eff_cfg).strftime('%Y-%m-%d')
         with self._lock:
-            tasks = load_tasks(cfg, base_dir=self._base_dir)
+            tasks = load_tasks(eff_cfg, base_dir=self._base_dir)
+            daily_counts = (self._state.get('daily_counts') or {}).get(today_str) or {}
             return {
                 'tasks': tasks,
                 'state': copy.deepcopy(self._state),
+                'today': today_str,
+                'today_counts': copy.deepcopy(daily_counts),
                 'guardrails': {
                     'min_interval_seconds': MIN_INTERVAL_SECONDS,
                     'max_interval_seconds': MAX_INTERVAL_SECONDS,
                     'max_total_count': MAX_TOTAL_COUNT,
                     'max_batch_size': MAX_BATCH_SIZE,
+                    'default_daily_limit': DEFAULT_DAILY_LIMIT,
+                    'max_daily_limit': MAX_DAILY_LIMIT,
+                    'max_rest_every': MAX_REST_EVERY,
+                    'rest_min_floor': REST_MIN_FLOOR,
+                    'max_rest_seconds': MAX_REST_SECONDS,
                     'max_message_length': MAX_MESSAGE_LENGTH,
                     'max_messages_pool': MAX_MESSAGES_POOL,
                 },
@@ -498,9 +620,33 @@ class MessagerService:
                     changed = True
             if changed:
                 save_tasks_file(tasks, base_dir=self._base_dir)
+            state_changed = False
             state_task = self._state.get('task')
             if isinstance(state_task, dict) and state_task.get('account') == old_name:
                 state_task['account'] = new_name
+                state_changed = True
+            old_prefix = f'{old_name}::'
+            new_prefix = f'{new_name}::'
+            acc_map = self._state.get('last_sent_by_account')
+            if isinstance(acc_map, dict) and old_name in acc_map:
+                acc_map[new_name] = acc_map.pop(old_name)
+                state_changed = True
+            tgt_map = self._state.get('last_sent_by_target')
+            if isinstance(tgt_map, dict):
+                for key in list(tgt_map.keys()):
+                    if key.startswith(old_prefix):
+                        tgt_map[new_prefix + key[len(old_prefix):]] = tgt_map.pop(key)
+                        state_changed = True
+            daily_map = self._state.get('daily_counts')
+            if isinstance(daily_map, dict):
+                for bucket in daily_map.values():
+                    if not isinstance(bucket, dict):
+                        continue
+                    for key in list(bucket.keys()):
+                        if key.startswith(old_prefix):
+                            bucket[new_prefix + key[len(old_prefix):]] = bucket.pop(key)
+                            state_changed = True
+            if state_changed:
                 self._save_state()
 
     def remove_account(self, name):
@@ -509,6 +655,29 @@ class MessagerService:
             filtered = [t for t in tasks if t.get('account') != name]
             if len(filtered) != len(tasks):
                 save_tasks_file(filtered, base_dir=self._base_dir)
+            state_changed = False
+            prefix = f'{name}::'
+            acc_map = self._state.get('last_sent_by_account')
+            if isinstance(acc_map, dict) and name in acc_map:
+                acc_map.pop(name, None)
+                state_changed = True
+            tgt_map = self._state.get('last_sent_by_target')
+            if isinstance(tgt_map, dict):
+                for key in list(tgt_map.keys()):
+                    if key.startswith(prefix):
+                        tgt_map.pop(key, None)
+                        state_changed = True
+            daily_map = self._state.get('daily_counts')
+            if isinstance(daily_map, dict):
+                for bucket in daily_map.values():
+                    if not isinstance(bucket, dict):
+                        continue
+                    for key in list(bucket.keys()):
+                        if key.startswith(prefix):
+                            bucket.pop(key, None)
+                            state_changed = True
+            if state_changed:
+                self._save_state()
 
     def _append_log(self, entry):
         logs = self._state.setdefault('logs', [])
@@ -532,6 +701,8 @@ class MessagerService:
         with self._lock:
             self._sending_now = False
             self._stop_requested = False
+            self._pause_requested = False
+            self._window_end_ts = None
             self._task = None
             self._state.update(
                 status=status,
@@ -547,20 +718,48 @@ class MessagerService:
         if loop is None or not loop.is_running():
             raise RuntimeError('后台事件循环尚未就绪，请稍后重试')
         now_dt = local_now(cfg)
+        today_str = now_dt.strftime('%Y-%m-%d')
         task, bounds = validate_messager_task(raw_task, cfg, now_dt=now_dt, for_start=True)
         task['show_browser'] = bool(task['show_browser'] and visible_ok)
         account_obj = next((a for a in cfg.get('accounts', []) if a.get('name') == task['account']), None)
         if account_obj is None:
             raise ValueError('找不到指定的发送账号')
         run_id = uuid.uuid4().hex[:12]
+        tkey = target_key(task['account'], task['chat'])
+        target_label = task.get('title') or task['chat']
         with self._lock:
             if self._is_checkin_busy():
                 raise RuntimeError('当前正在执行签到或扫描任务，请等待完成后再启动群聊发言')
             if self._state.get('status') in ACTIVE_STATUSES:
                 raise RuntimeError('已有群聊发言任务正在运行，请先停止当前任务')
+            ledger = self._ledger_copy(today_str=today_str)
+            already_today = int(ledger['daily_counts'].get(today_str, {}).get(tkey, 0) or 0)
+            limit = int(task['daily_limit'])
+            if already_today >= limit:
+                raise ValueError(
+                    f'今日对「{target_label}」已安全发送 {already_today} 条，'
+                    f'达到单群单日上限（{limit} 条），已阻止继续发送'
+                )
+            if already_today + task['total_count'] > limit:
+                remain_quota = max(0, limit - already_today)
+                raise ValueError(
+                    f'今日对「{target_label}」已发 {already_today} 条，'
+                    f'当前单日上限剩余安全配额仅 {remain_quota} 条（低于本次计划 {task["total_count"]} 条）'
+                )
+            if task['mode'] == 'window' and bounds.get('window_end') is not None:
+                need_cd = self._cross_run_cooldown_needed(task['account'], task['chat'], now_dt.timestamp())
+                if need_cd > 0:
+                    eff_after_cd = (bounds['window_end'] - now_dt).total_seconds() - need_cd
+                    if eff_after_cd < 5 or (task['total_count'] > 1 and (task['total_count'] - 1) * MIN_INTERVAL_SECONDS > eff_after_cd):
+                        raise ValueError(
+                            f'距上次发言尚需等待 {int(round(need_cd))} 秒跨任务安全冷却，'
+                            f'计入冷却后当前时间段剩余时间不足以按 ≥{MIN_INTERVAL_SECONDS} 秒发送 {task["total_count"]} 条'
+                        )
             self._stop_requested = False
+            self._pause_requested = False
             self._sending_now = False
             self._loop = loop
+            self._window_end_ts = bounds['window_end'].timestamp() if bounds.get('window_end') is not None else None
             self._state = {
                 'run_id': run_id,
                 'status': 'running',
@@ -574,6 +773,7 @@ class MessagerService:
                 'stop_reason': '',
                 'risk_error': '',
                 'logs': [],
+                **ledger,
             }
             self._save_state()
         try:
@@ -600,11 +800,60 @@ class MessagerService:
             raise
         return run_id
 
+    def pause(self):
+        with self._lock:
+            status = self._state.get('status', 'idle')
+            if status not in {'running', 'waiting', 'waiting_checkin', 'paused'}:
+                raise RuntimeError('当前没有可暂停的活动发言任务')
+            self._pause_requested = True
+            if status == 'paused':
+                return {'ok': True, 'active': True, 'paused': True, 'status': 'paused'}
+            if self._sending_now:
+                self._state['phase'] = '正在完成本条发送并安全恢复草稿后进入暂停…'
+                self._save_state()
+                return {'ok': True, 'active': True, 'paused': False, 'status': self._state['status']}
+            self._state['status'] = 'paused'
+            self._state['phase'] = '已暂停发送（保留当前进度与语料队列）'
+            self._state['next_send_at'] = None
+            self._save_state()
+            return {'ok': True, 'active': True, 'paused': True, 'status': 'paused'}
+
+    def resume(self, cfg=None):
+        with self._lock:
+            status = self._state.get('status', 'idle')
+            if status != 'paused' and not self._pause_requested:
+                raise RuntimeError('当前发言任务未处于暂停状态')
+            task = self._state.get('task') or {}
+            if task.get('mode') == 'window':
+                eff_cfg = cfg if cfg is not None else self._safe_cfg()
+                now_dt = local_now(eff_cfg)
+                sent_now = int(self._state.get('sent_count') or 0)
+                rem_count = max(0, int(task.get('total_count') or 0) - sent_now)
+                if self._window_end_ts is not None:
+                    eff_sec = float(self._window_end_ts) - now_dt.timestamp()
+                else:
+                    _, _, win_end = compute_window_bounds(task['start_time'], task['end_time'], now_dt)
+                    eff_sec = (win_end - now_dt).total_seconds()
+                if eff_sec < 5:
+                    raise ValueError('当前设定时间段已结束或即将结束，无法继续；请停止任务后调整')
+                if rem_count > 1 and (rem_count - 1) * MIN_INTERVAL_SECONDS > eff_sec:
+                    max_rem = int(eff_sec // MIN_INTERVAL_SECONDS) + 1
+                    raise ValueError(
+                        f'当前时间段剩余时间仅够安全发送 {max_rem} 条（还剩 {rem_count} 条未发），无法继续；请停止任务后调整'
+                    )
+            self._pause_requested = False
+            if self._state.get('status') == 'paused':
+                self._state['status'] = 'waiting'
+                self._state['phase'] = '已恢复发言任务，继续遵守安全间隔等待…'
+                self._save_state()
+            return {'ok': True, 'active': True, 'paused': False, 'status': self._state['status']}
+
     def stop(self):
         with self._lock:
             if self._state.get('status') not in ACTIVE_STATUSES:
                 return {'ok': True, 'active': False, 'status': self._state.get('status', 'idle')}
             self._stop_requested = True
+            self._pause_requested = False
             if self._sending_now:
                 self._state['status'] = 'stopping'
                 self._state['phase'] = '正在完成本条发送并安全恢复草稿后停止…'
@@ -616,6 +865,88 @@ class MessagerService:
                 if self._task and not self._task.done() and self._loop:
                     self._loop.call_soon_threadsafe(self._task.cancel)
         return {'ok': True, 'active': True, 'status': 'stopping'}
+
+    async def probe_target(self, raw, cfg):
+        """Read-only target pre-check verifying login, chat/topic access, and no restrictions."""
+        if not isinstance(raw, dict):
+            raise ValueError('预检参数必须是对象')
+        account_name = str(raw.get('account') or '').strip()
+        if not account_name:
+            raise ValueError('请选择发送账号')
+        account = next(
+            (a for a in (cfg or {}).get('accounts', []) if isinstance(a, dict) and a.get('name') == account_name),
+            None,
+        )
+        if account is None:
+            raise ValueError(f'账号「{account_name}」不在当前已保存配置中')
+        chat = str(raw.get('chat') or '').strip().lstrip('#')
+        if not _CHAT_RE.fullmatch(chat):
+            raise ValueError('请输入有效的数字会话 ID 或 @用户名')
+        title = str(raw.get('title') or '').strip()[:120]
+        folder = str(raw.get('folder') or '').strip()[:64]
+        is_forum = bool(raw.get('is_forum'))
+        topic = str(raw.get('topic') or '').strip()
+        topic_id = str(raw.get('topic_id') or '').strip()
+        if is_forum and (not topic or not (topic_id.isdigit() and int(topic_id) > 0)):
+            raise ValueError('论坛群必须先识别并选择具体发送话题后再检查')
+        with self._lock:
+            if self._is_checkin_busy() or self._sending_now:
+                raise RuntimeError('当前有任务正在占用浏览器，请稍后再执行只读检查')
+        lock_path = _root_dir(self._base_dir) / 'data' / 'locks' / 'round.lock'
+        round_lock = FileLock(lock_path).acquire()
+        run_cfg = copy.deepcopy(cfg or {})
+        run_cfg['web_headless'] = True
+        zone_token = set_timezone(run_cfg)
+        engine = self._engine_factory(account, run_cfg)
+        started = time.monotonic()
+        try:
+            await engine.launch()
+            if hasattr(engine, 'is_logged_in'):
+                if not await engine.is_logged_in():
+                    return {
+                        'ok': False, 'account': account_name, 'chat': chat,
+                        'name': title or chat, 'topic': topic, 'composer': False,
+                        'error': '账号尚未登录或登录态失效，请先扫码登录',
+                        'elapsed': round(time.monotonic() - started, 2),
+                    }
+            elif hasattr(engine, 'ensure_login'):
+                await engine.ensure_login()
+            await engine.open_chat(
+                chat,
+                title or None,
+                topic or None,
+                folder or None,
+                topic_id or None,
+                require_composer=True,
+            )
+            if hasattr(engine, 'detect_send_restriction'):
+                risk = await engine.detect_send_restriction(check_popups=True)
+                if risk:
+                    return {
+                        'ok': False, 'account': account_name, 'chat': chat,
+                        'name': title or chat, 'topic': topic, 'composer': False,
+                        'error': risk['reason'],
+                        'elapsed': round(time.monotonic() - started, 2),
+                    }
+            return {
+                'ok': True, 'account': account_name, 'chat': chat,
+                'name': title or chat, 'topic': topic, 'composer': True,
+                'error': '',
+                'elapsed': round(time.monotonic() - started, 2),
+            }
+        except Exception as err:
+            return {
+                'ok': False, 'account': account_name, 'chat': chat,
+                'name': title or chat, 'topic': topic, 'composer': False,
+                'error': str(err),
+                'elapsed': round(time.monotonic() - started, 2),
+            }
+        finally:
+            try:
+                await engine.close()
+            finally:
+                round_lock.release()
+                reset_timezone(zone_token)
 
     async def wait_until_idle_slot(self, timeout=25.0):
         """Wait for an in-flight single message send to finish, preserve drafts and release locks."""
@@ -634,6 +965,7 @@ class MessagerService:
             active = self._state.get('status') in ACTIVE_STATUSES
             if active:
                 self._stop_requested = True
+                self._pause_requested = False
                 if self._sending_now:
                     self._state['status'] = 'stopping'
                     self._state['phase'] = '服务关闭中，正在恢复原草稿并安全停止…'
@@ -650,15 +982,36 @@ class MessagerService:
         except BaseException:
             pass
 
+    async def _wait_if_paused(self):
+        announced = False
+        while True:
+            with self._lock:
+                if self._stop_requested:
+                    raise asyncio.CancelledError()
+                if not self._pause_requested:
+                    return announced
+                if not announced or self._state.get('status') != 'paused':
+                    self._state['status'] = 'paused'
+                    self._state['phase'] = '已暂停发送（保留当前进度与语料队列）'
+                    self._state['next_send_at'] = None
+                    self._save_state()
+                    announced = True
+            await asyncio.sleep(0.05)
+
     async def _sleep_cancellable(self, seconds, target_status='waiting', phase_prefix='等待下次安全发送'):
         remaining = float(seconds)
         next_at = (local_now(self._safe_cfg()) + timedelta(seconds=remaining)).isoformat(timespec='seconds')
         self._set_phase(target_status, f'{phase_prefix}（约 {int(round(remaining))} 秒）', next_send_at=next_at)
         if self._sleep is not asyncio.sleep:
+            resumed = await self._wait_if_paused()
+            if resumed:
+                next_at = (local_now(self._safe_cfg()) + timedelta(seconds=remaining)).isoformat(timespec='seconds')
+                self._set_phase(target_status, f'{phase_prefix}（约 {int(round(remaining))} 秒）', next_send_at=next_at)
             with self._lock:
                 if self._stop_requested:
                     raise asyncio.CancelledError()
             await self._sleep(remaining)
+            await self._wait_if_paused()
             with self._lock:
                 if self._stop_requested:
                     raise asyncio.CancelledError()
@@ -668,6 +1021,13 @@ class MessagerService:
             with self._lock:
                 if self._stop_requested:
                     raise asyncio.CancelledError()
+                pause_now = self._pause_requested
+            if pause_now:
+                paused_left = max(0.0, deadline - time.monotonic())
+                await self._wait_if_paused()
+                deadline = time.monotonic() + paused_left
+                resumed_at = (local_now(self._safe_cfg()) + timedelta(seconds=paused_left)).isoformat(timespec='seconds')
+                self._set_phase(target_status, f'{phase_prefix}（约 {int(round(paused_left))} 秒）', next_send_at=resumed_at)
             left = deadline - time.monotonic()
             if left <= 0:
                 break
@@ -742,6 +1102,9 @@ class MessagerService:
                 pre_risk = await engine.detect_send_restriction(check_popups=True)
                 if pre_risk:
                     raise RiskHaltError(pre_risk['reason'])
+            pre_lo, pre_hi = self._pre_send_settle
+            if pre_hi > 0:
+                await self._sleep(self._rng.uniform(pre_lo, max(pre_lo, pre_hi)))
             await engine.snapshot_incoming('reply_only')
             if hasattr(engine, 'page') and getattr(engine, 'page', None) and hasattr(engine, '_ARM_POPUP_CAPTURE_JS'):
                 try:
@@ -749,7 +1112,7 @@ class MessagerService:
                 except Exception:
                     pass
             before_mids = set(getattr(engine, 'last_sent_mids', ()) or ())
-            self._set_phase('running', f'正在安全发送（已保护原会话草稿）')
+            self._set_phase('running', '正在安全发送（已保护原会话草稿）')
             send_ts = time.time()
             async with engine.preserve_draft():
                 try:
@@ -813,10 +1176,17 @@ class MessagerService:
 
             sent = 0
             while sent < task['total_count']:
+                await self._wait_if_paused()
                 with self._lock:
                     if self._stop_requested:
                         raise asyncio.CancelledError()
                 await self._yield_for_checkin()
+                if sent == 0:
+                    cfg = self._safe_cfg()
+                    need_cd = self._cross_run_cooldown_needed(task['account'], task['chat'], local_now(cfg).timestamp())
+                    if need_cd > 0:
+                        wait_sec = round(need_cd + self._rng.uniform(*CROSS_RUN_JITTER_RANGE), 2)
+                        await self._sleep_cancellable(wait_sec, phase_prefix='距上次发言不足 60 秒，执行跨任务安全冷却')
                 if window_end_ts is not None:
                     cfg = self._safe_cfg()
                     rem = window_end_ts - local_now(cfg).timestamp()
@@ -826,26 +1196,32 @@ class MessagerService:
                 entry = await self._send_one(task, msg)
                 sent += 1
                 entry['index'] = sent
+                cfg_after = self._safe_cfg()
                 with self._lock:
                     self._state['sent_count'] = sent
                     self._append_log(entry)
+                    self._record_sent_ledger(task['account'], task['chat'], cfg_after)
                     stop_now = self._stop_requested
                     self._save_state()
                 log.info('[群聊发言] [%s] -> %s (%d/%d) 发送成功', task['account'], task.get('title') or task['chat'], sent, task['total_count'])
                 if stop_now:
-                    self._finish_locked('stopped', f'已手动停止（已安全完成 {sent} / {task["total_count"]} 条）', cfg=self._safe_cfg())
+                    self._finish_locked('stopped', f'已手动停止（已安全完成 {sent} / {task["total_count"]} 条）', cfg=cfg_after)
                     return
                 if sent >= task['total_count']:
                     break
-                cfg = self._safe_cfg()
-                delay, reason = compute_next_delay(
-                    task, sent, local_now(cfg).timestamp(), window_end_ts, rng=self._rng
+                delay, tag = compute_next_delay(
+                    task, sent, local_now(cfg_after).timestamp(), window_end_ts, rng=self._rng
                 )
                 if delay is None:
-                    self._finish_locked('halted_risk', reason, reason, cfg=cfg)
-                    log.warning('[群聊发言] %s（已完成 %d / %d）', reason, sent, task['total_count'])
+                    self._finish_locked('halted_risk', tag, tag, cfg=cfg_after)
+                    log.warning('[群聊发言] %s（已完成 %d / %d）', tag, sent, task['total_count'])
                     return
-                await self._sleep_cancellable(delay)
+                prefixes = {
+                    'batch_cooldown': '同轮安全冷却等待中',
+                    'rest_break': '阶段性自然休息中',
+                    'window': '时段均匀安全等待中',
+                }
+                await self._sleep_cancellable(delay, phase_prefix=prefixes.get(tag, '等待下次安全发送'))
             self._finish_locked('completed', f'已完成全部 {sent} 条消息发送', cfg=self._safe_cfg())
         except asyncio.CancelledError:
             with self._lock:

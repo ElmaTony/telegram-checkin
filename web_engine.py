@@ -866,6 +866,17 @@ class WebEngine:
                 }
             }
         }
+        let slowModeText = '';
+        if (hasEditable) {
+            for (const el of root.querySelectorAll('.chat-input .slow-mode, .chat-input .slow-mode-counter, .chat-input [class*="slow-mode"]')) {
+                if (!isVisible(el)) continue;
+                const txt = clean(el.innerText || el.textContent || '');
+                if (txt && !/^0+:00$/.test(txt) && (/\d{1,2}:\d{2}/.test(txt) || /^\d+\s*[smh秒分]/i.test(txt))) {
+                    slowModeText = txt;
+                    break;
+                }
+            }
+        }
         let hasSendError = false;
         if (sinceTs !== null && sinceTs !== undefined) {
             const floorTs = Math.floor(Number(sinceTs)) - 5;
@@ -894,7 +905,7 @@ class WebEngine:
                 if (txt && !popups.includes(txt)) popups.push(txt);
             }
         }
-        return {hasEditable, composerBanner, hasSendError, popups};
+        return {hasEditable, composerBanner, slowModeText, hasSendError, popups};
     }"""
 
     _FROZEN_RE = re.compile(r'冻结|frozen|suspended', re.IGNORECASE)
@@ -905,7 +916,7 @@ class WebEngine:
     )
 
     async def detect_send_restriction(self, *, since_ts=None, check_popups=False):
-        """Detect frozen account banner, restricted composer, outgoing error bubble, or flood popup."""
+        """Detect frozen account banner, restricted composer, active slow mode, outgoing error bubble, or flood popup."""
         if not self.page or not hasattr(self.page, 'evaluate'):
             return None
         try:
@@ -923,6 +934,9 @@ class WebEngine:
             if self._FROZEN_RE.search(banner):
                 return {'kind': 'frozen', 'reason': f'账号已被冻结（{banner}）'}
             return {'kind': 'restricted', 'reason': f'当前会话不可发言（{banner}）'}
+        slow_timer = str(data.get('slowModeText') or '').strip()
+        if since_ts is None and slow_timer:
+            return {'kind': 'slow_mode', 'reason': f'群聊当前处于慢速模式冷却中（{slow_timer}）'}
         if data.get('hasSendError'):
             return {'kind': 'send_error', 'reason': '消息气泡出现发送失败标记（is-error），可能触发慢速模式或发言限制'}
         for popup in data.get('popups') or []:

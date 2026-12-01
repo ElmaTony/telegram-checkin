@@ -1163,6 +1163,35 @@ def api_messager_stop():
     return jsonify(**MESSAGER.stop())
 
 
+@app.post('/api/messager/pause')
+def api_messager_pause():
+    body()
+    return jsonify(**MESSAGER.pause())
+
+
+@app.post('/api/messager/resume')
+def api_messager_resume():
+    body()
+    cfg = read_cfg()
+    normalize_config(cfg)
+    return jsonify(**MESSAGER.resume(cfg=cfg))
+
+
+@app.post('/api/messager/probe')
+def api_messager_probe():
+    data = body()
+    with _lock:
+        _refresh_login()
+        if BOT['busy'] or BOT['scanning']:
+            raise RuntimeError('当前正在执行签到、体检或扫描任务，请等待完成后再检查目标群')
+        cfg = read_cfg()
+        error = validate_config(cfg)
+        if error:
+            raise ValueError(error)
+        normalize_config(cfg)
+    return jsonify(**call(MESSAGER.probe_target(data, cfg), timeout=90))
+
+
 def _gui_listen():
     cfg = read_cfg()
     return str(os.environ.get('CHECKIN_GUI_HOST') or cfg.get('gui_host') or HOST), int(os.environ.get('CHECKIN_GUI_PORT') or cfg.get('gui_port') or 8577), str(os.environ.get('CHECKIN_GUI_TOKEN') or cfg.get('gui_token') or '').strip()

@@ -80,6 +80,12 @@ class MessagerValidationTests(unittest.TestCase):
             messager.validate_messager_task(_valid_task(total_count=201), CFG_BASE)
         with self.assertRaisesRegex(ValueError, '话题'):
             messager.validate_messager_task(_valid_task(is_forum=True, topic='', topic_id=''), CFG_BASE)
+        with self.assertRaisesRegex(ValueError, '单日安全上限'):
+            messager.validate_messager_task(_valid_task(total_count=5, daily_limit=4), CFG_BASE)
+        with self.assertRaisesRegex(ValueError, '阶段休息最短时长'):
+            messager.validate_messager_task(_valid_task(rest_every=2, rest_min_seconds=30), CFG_BASE)
+        with self.assertRaisesRegex(ValueError, '阶段休息最长时长'):
+            messager.validate_messager_task(_valid_task(rest_every=2, rest_min_seconds=300, rest_max_seconds=200), CFG_BASE)
 
     def test_window_capacity_and_cross_midnight_calculation(self):
         # 09:00-09:05 = 300s => max_safe = 300 // 60 + 1 = 6
@@ -150,6 +156,15 @@ class MessagerValidationTests(unittest.TestCase):
         self.assertIsNone(d_stop)
         self.assertIn('60 秒', stop_reason)
 
+        # Periodic rest break overrides shorter cycle delay every rest_every sends
+        t_rest = _valid_task(interval_min_seconds=60, interval_max_seconds=90, total_count=6, rest_every=2, rest_min_seconds=180, rest_max_seconds=240)
+        d_reg, tag_reg = messager.compute_next_delay(t_rest, 1, 1000.0, rng=rng)
+        d_brk, tag_brk = messager.compute_next_delay(t_rest, 2, 1100.0, rng=rng)
+        self.assertEqual(tag_reg, 'interval')
+        self.assertTrue(60.0 <= d_reg <= 90.0)
+        self.assertEqual(tag_brk, 'rest_break')
+        self.assertTrue(180.0 <= d_brk <= 240.0)
+
 
 class FakeEngine:
     def __init__(self, script):
@@ -161,6 +176,10 @@ class FakeEngine:
 
     async def launch(self):
         self.script['events'].append('launch')
+
+    async def is_logged_in(self):
+        self.script['events'].append('is_logged_in')
+        return self.script.get('logged_in', True)
 
     async def ensure_login(self):
         self.script['events'].append('ensure_login')
@@ -338,13 +357,135 @@ class MessagerServiceTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(svc.summary()['status'], 'stopped')
 
     async def test_load_runtime_state_converges_stale_running_on_restart(self):
-        messager._state_file(self.root).write_text(json.dumps({
-            'run_id': 'oldrun', 'status': 'waiting', 'sent_count': 2, 'total_count': 10,
-            'task': _valid_task(), 'logs': [],
-        }), encoding='utf-8')
-        loaded = messager.load_runtime_state(base_dir=self.root)
-        self.assertEqual(loaded['status'], 'interrupted')
-        self.assertIsNone(loaded['next_send_at'])
+        for stale_status in ('waiting', 'paused'):
+            messager._state_file(self.root).write_text(json.dumps({
+                'run_id': 'oldrun', 'status': stale_status, 'sent_count': 2, 'total_count': 10,
+                'task': _valid_task(), 'logs': [],
+            }), encoding='utf-8')
+            loaded = messager.load_runtime_state(base_dir=self.root)
+            self.assertEqual(loaded['status'], 'interrupted')
+            self.assertIsNone(loaded['next_send_at'])
+
+    async def test_cross_run_cooldown_daily_limit_pause_resume_and_probe(self):
+        async def fast_sleep(_):
+            await asyncio.sleep(0)
+
+        # 1) probe_target passes, detects slow_mode, and blocks unauthenticated session
+        for label, extra, exp_ok, exp_err in [
+            ('ok', {}, True, ''),
+            ('slow', {'pre_risk': {'kind': 'slow_mode', 'reason': '群聊当前处于慢速模式冷却中（04:30）'}}, False, '慢速模式'),
+            ('logout', {'logged_in': False}, False, '未登录'),
+        ]:
+            script = {'calls': [], 'sent': [], 'events': [], **extra}
+            svc_probe = messager.MessagerService(
+                lambda: self.cfg, lambda: False, base_dir=self.root,
+                engine_factory=lambda acc, cfg, s=script: FakeEngine(s),
+                sleep_fn=fast_sleep, post_send_settle=0.0,
+            )
+            res = await svc_probe.probe_target({'account': 'TesterA', 'chat': '-100101', 'title': 'Demo Group'}, self.cfg)
+            self.assertEqual(res['ok'], exp_ok, msg=label)
+            self.assertEqual(script['sent'], [])
+            if exp_err:
+                self.assertIn(exp_err, res['error'])
+
+        # 2) Run 1 completes 2 messages (daily_limit=3) -> Run 2 enforces >= 60s cross-run cooldown -> Run 3 hits quota limit
+        delays = []
+
+        async def record_sleep(sec):
+            delays.append(sec)
+            await asyncio.sleep(0)
+
+        script2 = {'calls': [], 'sent': [], 'events': []}
+        svc = messager.MessagerService(
+            lambda: self.cfg, lambda: False, base_dir=self.root,
+            engine_factory=lambda acc, cfg: FakeEngine(script2),
+            sleep_fn=record_sleep, post_send_settle=0.0, rng=random.Random(3),
+        )
+        svc.start(_valid_task(total_count=2, daily_limit=3, order='sequential', interval_min_seconds=60, interval_max_seconds=65), self.cfg, asyncio.get_running_loop(), visible_ok=False)
+        for _ in range(100):
+            if not svc.active:
+                break
+            await asyncio.sleep(0.01)
+        self.assertEqual(svc.summary()['sent_count'], 2)
+        self.assertEqual(len(delays), 1)
+
+        # Exceeding remaining daily quota (already=2, limit=3 -> total=2 rejected)
+        with self.assertRaisesRegex(ValueError, '剩余安全配额'):
+            svc.start(_valid_task(total_count=2, daily_limit=3), self.cfg, asyncio.get_running_loop(), visible_ok=False)
+
+        # Starting immediately with total=1 stays within quota=3, and triggers cross-run cooldown >= ~59s + jitter
+        delays.clear()
+        svc.start(_valid_task(total_count=1, daily_limit=3), self.cfg, asyncio.get_running_loop(), visible_ok=False)
+        for _ in range(100):
+            if not svc.active:
+                break
+            await asyncio.sleep(0.01)
+        self.assertEqual(svc.summary()['status'], 'completed')
+        self.assertEqual(len(delays), 1)
+        self.assertGreaterEqual(delays[0], 55.0)
+        with self.assertRaisesRegex(ValueError, '达到单群单日上限'):
+            svc.start(_valid_task(total_count=1, daily_limit=3), self.cfg, asyncio.get_running_loop(), visible_ok=False)
+
+        # 3) Pause / Resume preserves progress and completes
+        pause_gate = asyncio.Event()
+        pause_script = {'calls': [], 'sent': [], 'events': []}
+
+        async def gating_sleep(_):
+            await asyncio.sleep(0.01)
+            await pause_gate.wait()
+
+        svc_pr = messager.MessagerService(
+            lambda: self.cfg, lambda: False, base_dir=self.root,
+            engine_factory=lambda acc, cfg: FakeEngine(pause_script),
+            sleep_fn=gating_sleep, post_send_settle=0.0,
+        )
+        svc_pr.start(_valid_task(account='TesterB', chat='-100201', title='Another Group', total_count=2, order='sequential'), self.cfg, asyncio.get_running_loop(), visible_ok=False)
+        for _ in range(100):
+            if svc_pr.summary()['sent_count'] == 1:
+                break
+            await asyncio.sleep(0.01)
+        p_res = svc_pr.pause()
+        self.assertTrue(p_res['paused'])
+        pause_gate.set()
+        for _ in range(100):
+            if svc_pr.summary()['status'] == 'paused':
+                break
+            await asyncio.sleep(0.01)
+        self.assertEqual(svc_pr.summary()['status'], 'paused')
+        self.assertEqual(len(pause_script['sent']), 1)
+        r_res = svc_pr.resume(self.cfg)
+        self.assertFalse(r_res['paused'])
+        for _ in range(100):
+            if not svc_pr.active:
+                break
+            await asyncio.sleep(0.01)
+        self.assertEqual(svc_pr.summary()['status'], 'completed')
+        self.assertEqual(len(pause_script['sent']), 2)
+
+        # 4) Window resume rejects if remaining window can no longer fit >=60s per remaining message
+        tz = ZoneInfo('Asia/Hong_Kong')
+        t_start = datetime(2026, 12, 1, 10, 0, 0, tzinfo=tz)
+        t_expired = datetime(2026, 12, 1, 10, 4, 30, tzinfo=tz)
+        with patch.object(messager, 'local_now', return_value=t_start):
+            svc_win = messager.MessagerService(
+                lambda: self.cfg, lambda: False, base_dir=self.root,
+                engine_factory=lambda acc, cfg: FakeEngine({'calls': [], 'sent': [], 'events': []}),
+                sleep_fn=lambda _: asyncio.sleep(0.05), post_send_settle=0.0,
+            )
+            svc_win.start(_valid_task(account='TesterB', chat='-100202', title='Win Group', mode='window', start_time='10:00', end_time='10:05', total_count=4), self.cfg, asyncio.get_running_loop(), visible_ok=False)
+            for _ in range(100):
+                if svc_win.summary()['sent_count'] == 1:
+                    break
+                await asyncio.sleep(0.01)
+            svc_win.pause()
+        with patch.object(messager, 'local_now', return_value=t_expired):
+            with self.assertRaisesRegex(ValueError, '无法继续'):
+                svc_win.resume(self.cfg)
+        svc_win.stop()
+        for _ in range(100):
+            if not svc_win.active:
+                break
+            await asyncio.sleep(0.01)
 
 
 class MessagerApiAndRunnerTests(unittest.TestCase):
@@ -359,10 +500,12 @@ class MessagerApiAndRunnerTests(unittest.TestCase):
         self.loop = asyncio.new_event_loop()
         self._loop_thread = threading.Thread(target=self.loop.run_forever, daemon=True)
         self._loop_thread.start()
+        self.svc_script = {'calls': [], 'sent': [], 'events': []}
         self.svc = messager.MessagerService(
             gui.read_cfg,
             lambda: bool(gui.BOT['busy'] or gui.BOT['scanning']),
             base_dir=self.root,
+            engine_factory=lambda acc, cfg: FakeEngine(self.svc_script),
             sleep_fn=lambda s: asyncio.sleep(0.05),
             post_send_settle=0.0,
         )
@@ -407,7 +550,24 @@ class MessagerApiAndRunnerTests(unittest.TestCase):
         self.assertEqual(bad.status_code, 400)
         self.assertIn('60 秒', bad.get_json()['error'])
 
-        # Save preset & sync on account rename / delete
+        # Probe endpoint works read-only via fake engine; pause/resume reject when idle
+        p_ok = self.client.post('/api/messager/probe', json={'account': 'TesterA', 'chat': '-100101', 'title': 'Demo Group'})
+        self.assertEqual(p_ok.status_code, 200)
+        self.assertTrue(p_ok.get_json()['ok'])
+        self.assertEqual(self.svc_script['sent'], [])
+
+        self.svc_script['pre_risk'] = {'kind': 'slow_mode', 'reason': '群聊当前处于慢速模式冷却中（01:15）'}
+        p_slow = self.client.post('/api/messager/probe', json={'account': 'TesterA', 'chat': '-100101', 'title': 'Demo Group'})
+        self.assertEqual(p_slow.status_code, 200)
+        self.assertFalse(p_slow.get_json()['ok'])
+        self.assertIn('慢速模式', p_slow.get_json()['error'])
+        self.svc_script.pop('pre_risk', None)
+
+        p_idle = self.client.post('/api/messager/pause', json={})
+        self.assertGreaterEqual(p_idle.status_code, 400)
+
+        # Save preset & ledger entries, then verify account rename / delete syncs both presets and ledger
+        self.svc._record_sent_ledger('TesterA', '-100101', self.cfg)
         saved = self.client.post('/api/messager/tasks', json={'tasks': [_valid_task()]})
         self.assertEqual(saved.status_code, 200)
         self.assertEqual(len(saved.get_json()['tasks']), 1)
@@ -418,11 +578,40 @@ class MessagerApiAndRunnerTests(unittest.TestCase):
         new_cfg['accounts'][0]['name'] = 'TesterRenamed'
         r_save = self.client.post('/api/config', json={'cfg': new_cfg, 'revision': rev, 'renames': {'TesterA': 'TesterRenamed'}})
         self.assertEqual(r_save.status_code, 200)
-        self.assertEqual(self.client.get('/api/messager').get_json()['tasks'][0]['account'], 'TesterRenamed')
+        after_rename = self.client.get('/api/messager').get_json()
+        self.assertEqual(after_rename['tasks'][0]['account'], 'TesterRenamed')
+        self.assertIn('TesterRenamed', after_rename['state']['last_sent_by_account'])
+        self.assertNotIn('TesterA', after_rename['state']['last_sent_by_account'])
 
         r_del = self.client.post('/api/delete_account', json={'account': 'TesterRenamed'})
         self.assertEqual(r_del.status_code, 200)
-        self.assertEqual(self.client.get('/api/messager').get_json()['tasks'], [])
+        after_del = self.client.get('/api/messager').get_json()
+        self.assertEqual(after_del['tasks'], [])
+        self.assertNotIn('TesterRenamed', after_del['state']['last_sent_by_account'])
+
+        # Start with remaining account TesterB, verify HTTP pause -> resume -> stop
+        start_res = self.client.post('/api/messager/start', json=_valid_task(account='TesterB', chat='-100201', total_count=5))
+        self.assertEqual(start_res.status_code, 202)
+        for _ in range(100):
+            if self.svc.summary()['sent_count'] >= 1:
+                break
+            time.sleep(0.01)
+        pause_res = self.client.post('/api/messager/pause', json={})
+        self.assertEqual(pause_res.status_code, 200)
+        for _ in range(100):
+            if self.svc.summary()['status'] == 'paused':
+                break
+            time.sleep(0.01)
+        self.assertEqual(self.svc.summary()['status'], 'paused')
+        resume_res = self.client.post('/api/messager/resume', json={})
+        self.assertEqual(resume_res.status_code, 200)
+        stop_res = self.client.post('/api/messager/stop', json={})
+        self.assertEqual(stop_res.status_code, 200)
+        for _ in range(100):
+            if not self.svc.active:
+                break
+            time.sleep(0.01)
+        self.assertEqual(self.svc.summary()['status'], 'stopped')
 
     def test_runner_fast_fails_remaining_groups_when_account_frozen(self):
         calls = []

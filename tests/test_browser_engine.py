@@ -1761,5 +1761,24 @@ class EngineDOMTests(_SharedChromiumTestCase):
         self.assertEqual(popup_err['kind'], 'flood_or_restricted')
         self.assertIn('FLOOD_WAIT_60', popup_err['reason'])
 
+        # 5) Visible slow-mode countdown in .chat-input triggers pre-send block (since_ts=None)
+        #    while post-send checks (since_ts set) do not confuse newly-triggered countdowns with send errors.
+        await self.page.set_content('''
+          <div class="chat active">
+            <div class="chat-info"><span class="peer-title" data-peer-id="-101">SlowGroup</span></div>
+            <div class="chat-input">
+              <div class="chat-input-container">
+                <div contenteditable="true" data-peer-id="-101" class="tiptap input-message-input"></div>
+                <span class="slow-mode-counter">04:58</span>
+              </div>
+            </div>
+            <div class="bubbles"><div class="bubbles-inner"></div></div>
+          </div>
+        ''')
+        slow = await self.engine.detect_send_restriction(check_popups=True)
+        self.assertEqual(slow['kind'], 'slow_mode')
+        self.assertIn('04:58', slow['reason'])
+        self.assertIsNone(await self.engine.detect_send_restriction(since_ts=now, check_popups=True))
+
 
 if __name__=='__main__': unittest.main()

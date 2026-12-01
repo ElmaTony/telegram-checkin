@@ -11,7 +11,7 @@
   <p>No API ID or API Hash required — includes a local web console, daily scheduler, read-only evidence recheck, lossless draft recovery, and WeChat (ServerChan) summaries.</p>
 
   <p>
-    <a href="#installation"><strong>Download v1.4.0</strong></a> ·
+    <a href="#installation"><strong>Download v1.4.1</strong></a> ·
     <a href="#key-features">Key Features</a> ·
     <a href="#screenshots">Screenshots</a> ·
     <a href="#quick-start">Quick Start</a> ·
@@ -44,7 +44,7 @@
 | **Six Check-in Methods & Multi-Step Flows** | Supports text, command, button-only, command + multi-level buttons, image + text, image-only, chained actions, randomized messages, `{n}` / `X` numeric wildcards, and **shared check-in groups** with primary-first propagation. |
 | **Evidence-Based Anti-Resend** | Monitors bot replies, modal popups, non-modal toasts, and inline button edits to distinguish **Success**, **Unconfirmed**, and **Failed**. Already-sent or uncertain targets use read-only recheck before any resend. |
 | **Lossless Draft Preservation** | Backs up and clears existing Telegram drafts before sending, then restores them to the exact account, chat, and topic on completion, failure, or cancellation; keeps a local backup with a warning if safe restoration cannot be verified. |
-| **Anti-Flood Group Messager** | Sends custom multi-line message pools cleanly across standard groups or forum topics using fixed-interval or time-window pacing, enforcing a strict `≥ 60s` floor with random jitter, non-adjacent shuffle-bag selection, immediate risk circuit-breakers, and automatic yielding to scheduled check-ins. |
+| **Anti-Flood Group Messager** | Sends custom multi-line message pools (with deduplication and `.txt` import) across standard groups or forum topics using interval or time-window pacing, plus read-only target pre-checks, pause/resume, and optional periodic rest breaks; enforces strict cross-run `≥ 60s` cooldowns, per-chat daily quotas, non-adjacent shuffle-bag selection, pre-send slow-mode & restriction circuit-breakers, and automatic yielding to scheduled check-ins. |
 | **Daily Scheduler & WeChat Summary** | Runs an independent daily schedule in any IANA timezone (with custom time picker, searchable 400+ IANA timezone picker, account scoping, headless execution, and same-day catch-up), sending a consolidated **ServerChan** summary when each round finishes. |
 | **Modern Light & Night Workbench** | Built-in Telegram Sky light and night palette with run preview, live stage progress, validated config import/export, date-grouped history, drill-down statistics, and auto-following log viewer. |
 

@@ -2008,6 +2008,27 @@ button.stats-row:hover {
 }
 .messager-preset-head { display: flex; align-items: flex-start; justify-content: space-between; gap: 8px; }
 .messager-preset-head h3 { font-size: 14px; overflow-wrap: anywhere; }
+.messager-corpus-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+.messager-corpus-head .actions { align-items: center; gap: 6px; }
+.messager-corpus-stats { font-variant-numeric: tabular-nums; }
+.messager-probe-box {
+  margin-top: 8px;
+  padding: 9px 12px;
+  border: 1px solid var(--line);
+  border-radius: var(--r-sm);
+  font-size: 12px;
+  line-height: 1.5;
+  overflow-wrap: anywhere;
+}
+.messager-probe-box.is-loading { background: var(--accent-fill); border-left: 3px solid var(--accent); color: var(--text); }
+.messager-probe-box.is-ok { background: var(--ok-fill); border-left: 3px solid var(--ok); color: var(--ok); }
+.messager-probe-box.is-bad { background: var(--bad-fill); border-left: 3px solid var(--bad); color: var(--bad); }
 
 /* ==========================================================================
    Dialogs, Chooser & Top-Layer Toasts
@@ -2273,9 +2294,11 @@ dialog > p, dialog form > p { margin-bottom: 18px; }
   h1 { font-size: 22px; }
   .page-kicker { font-size: 10px; }
   .page-heading { gap: 12px; margin-bottom: 16px; }
-  .page-heading > .actions { width: 100%; }
-  .page-heading > .actions button { flex: 1; font-size: 12.5px; }
-  .overview-page .page-heading > .actions button:last-child { flex: 1.45; }
+  .page-heading > .actions { width: 100%; flex-wrap: wrap; }
+  .page-heading > .actions button { flex: 1 1 auto; font-size: 12.5px; }
+  .overview-page .page-heading > .actions button:last-child { flex: 1.45 1 auto; }
+  .messager-corpus-head .actions { width: 100%; justify-content: flex-start; }
+  .messager-preset-grid { grid-template-columns: 1fr; }
 
   .overview-summary { margin-bottom: 16px; }
   .summary { grid-template-columns: repeat(2, minmax(0, 1fr)); }
