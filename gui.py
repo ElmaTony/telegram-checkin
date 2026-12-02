@@ -1242,6 +1242,30 @@ def api_messager_probe():
     return jsonify(**call(MESSAGER.probe_target(data, cfg), timeout=90))
 
 
+@app.post('/api/messager/cleanup')
+def api_messager_cleanup():
+    body()
+    with _lock:
+        _refresh_login()
+        if BOT['busy'] or BOT['scanning']:
+            raise RuntimeError('当前正在执行签到、体检或扫描任务，请等待完成后再清理待删消息')
+        cfg = read_cfg()
+        error = validate_config(cfg)
+        if error:
+            raise ValueError(error)
+        normalize_config(cfg)
+        run_id = MESSAGER.cleanup_pending_deletes(cfg, BOT['loop'], visible_ok=visible_browser_available())
+    return jsonify(ok=True, run_id=run_id), 202
+
+
+@app.post('/api/messager/clear_deletes')
+def api_messager_clear_deletes():
+    body()
+    cfg = read_cfg()
+    normalize_config(cfg)
+    return jsonify(ok=True, **MESSAGER.clear_pending_deletes(cfg))
+
+
 def _gui_listen():
     cfg = read_cfg()
     return str(os.environ.get('CHECKIN_GUI_HOST') or cfg.get('gui_host') or HOST), int(os.environ.get('CHECKIN_GUI_PORT') or cfg.get('gui_port') or 8577), str(os.environ.get('CHECKIN_GUI_TOKEN') or cfg.get('gui_token') or '').strip()

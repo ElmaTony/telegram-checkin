@@ -327,5 +327,27 @@ class DistributionTests(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError,'private identifier or key detected'):
                 privacy_check.check(root)
 
+    def test_privacy_scan_allows_historical_builtin_corpus_across_versions(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root=Path(directory)
+            (root/'static').mkdir()
+            (root/'data').mkdir()
+            old_line='OldPublicCorpusLineOne'
+            new_line='NewPublicCorpusLineTwo'
+            secret_line='SecretUserCustomSentence'
+            env={**os.environ,'GIT_AUTHOR_NAME':'Contributors','GIT_AUTHOR_EMAIL':'contributors@example.invalid','GIT_COMMITTER_NAME':'Contributors','GIT_COMMITTER_EMAIL':'contributors@example.invalid'}
+            def git(*args):
+                return subprocess.run(['git',*args],cwd=root,env=env,check=True,capture_output=True)
+            (root/'static'/'corpus.js').write_text(f"export const MESSAGER_CORPUS_POOL = [\n '{old_line}',\n];\n",encoding='utf-8')
+            (root/'README.md').write_text('Anonymous fixture',encoding='utf-8')
+            git('init');git('add','static/corpus.js','README.md');git('commit','-m','v1 corpus')
+            (root/'static'/'corpus.js').write_text(f"export const MESSAGER_CORPUS_POOL = [\n '{new_line}',\n];\n",encoding='utf-8')
+            git('add','static/corpus.js');git('commit','-m','v2 corpus')
+            (root/'data'/'messager.json').write_text(json.dumps({'tasks':[{'account':'FixturePrivateAcct','messages':[old_line,secret_line]}]},ensure_ascii=False),encoding='utf-8')
+            self.assertTrue(privacy_check.check(root,history=True)['passed'])
+            (root/'README.md').write_text(secret_line,encoding='utf-8')
+            with self.assertRaisesRegex(RuntimeError,'private identifier or key detected'):
+                privacy_check.check(root,history=True)
+
 
 if __name__=='__main__':unittest.main()

@@ -1951,5 +1951,191 @@ class EngineDOMTests(_SharedChromiumTestCase):
         self.assertEqual(await self.page.evaluate('window.rightClick || 0'), 1)
         self.assertEqual(await self.page.evaluate('window.wrongClick || 0'), 0)
 
+    async def test_pinned_message_peer_title_and_pua_do_not_corrupt_topic_check(self):
+        self.engine._expected_peer = '-100201'
+        self.engine._expected_topic = '交流大厅'
+        self.engine._expected_topic_id = '31'
+        self.engine._mids_chat = '-100201'
+        await self.page.set_content('''
+          <div class="chat active">
+            <div class="topbar">
+              <div class="chat-info"><span class="peer-title" data-peer-id="-100201" data-thread-id="31">交流大厅\ue105</span></div>
+              <div class="pinned-container">
+                <div class="pinned-message">
+                  <span class="peer-title" data-peer-id="-100201" data-thread-id="99">置顶公告话题</span>
+                  <div class="pinned-message-subtitle">pinned text</div>
+                </div>
+              </div>
+            </div>
+            <div class="bubbles"><div class="bubbles-inner"></div></div>
+            <div class="chat-input"><div contenteditable="true" class="input-message-input" data-peer-id="-100201"></div></div>
+          </div>
+        ''')
+        info = await self.engine.opened_chat_info()
+        self.assertEqual(info['title'], '交流大厅')
+        self.assertEqual(info['topic_id'], '31')
+        await self.engine.assert_destination(require_composer=True)
+
+    async def test_enter_topic_waits_for_async_rendered_topic_rows(self):
+        self.engine._expected_peer = '-100201'
+        self.engine._configured_topic_id = '31'
+        self.engine._require_composer = True
+        await self.page.set_content('''
+          <div class="topics-slider">
+            <div class="topics-container tabs-tab active" style="width:320px;height:240px;overflow:auto">
+              <div class="sidebar-header"><span class="peer-title" data-peer-id="-100201">匿名论坛群</span></div>
+              <div class="scrollable scrollable-y" style="height:200px;overflow:auto"></div>
+            </div>
+          </div>
+          <script>
+            window.topicClicks = [];
+            setTimeout(() => {
+              const sc = document.querySelector('.topics-container .scrollable-y');
+              const row = document.createElement('a');
+              row.className = 'chatlist-chat rp';
+              row.dataset.peerId = '-100201';
+              row.dataset.threadId = '31';
+              row.style.display = 'block';
+              row.style.height = '48px';
+              row.innerHTML = '<div class="row-title"><span class="peer-title">日常交流区\ue102</span></div>';
+              row.onclick = () => {
+                window.topicClicks.push('31');
+                document.querySelector('.topics-slider').remove();
+                const chat = document.createElement('div');
+                chat.className = 'chat active';
+                chat.innerHTML = '<div class="chat-info"><span class="peer-title" data-peer-id="-100201" data-thread-id="31">日常交流区</span></div><div class="chat-input"><div contenteditable="true" class="input-message-input" data-peer-id="-100201"></div></div>';
+                document.body.append(chat);
+              };
+              sc.append(row);
+            }, 220);
+          </script>
+        ''')
+        self.assertTrue(await self.engine._enter_topic('日常交流区'))
+        self.assertEqual(await self.page.evaluate('window.topicClicks'), ['31'])
+
+    async def test_scroll_chat_bottom_ignores_media_attachment_preloaders(self):
+        self.engine._expected_peer = self.engine._mids_chat = '-100778'
+        now = int(time.time())
+        await self.page.set_content(f'''
+          <div class="chat active">
+            <div class="chat-info"><span class="peer-title" data-peer-id="-100778">BusyGroup</span></div>
+            <div class="bubbles">
+              <div class="bubbles-scrollable" style="height:120px;overflow:auto">
+                <div class="bubbles-inner" style="height:100px">
+                  <div class="bubble is-in" data-mid="11" data-peer-id="-100778" data-timestamp="{now}">
+                    <div class="attachment"><div class="preloader-container" style="width:32px;height:32px">loading</div></div>
+                  </div>
+                </div>
+              </div>
+            </div>
+            <div class="chat-input"><div contenteditable="true" class="input-message-input" data-peer-id="-100778"></div></div>
+          </div>
+        ''')
+        start = time.monotonic()
+        await self.engine._scroll_chat_bottom()
+        self.assertLess(time.monotonic() - start, 2.0)
+
+    async def test_delete_own_message_eight_locks_positive_and_negative(self):
+        self.engine._expected_peer = self.engine._mids_chat = '-100301'
+        now = int(time.time())
+        await self.page.set_content(f'''
+          <div class="chat active">
+            <div class="topbar"><div class="chat-info"><span class="peer-title" data-peer-id="-100301">SafeGroup</span></div></div>
+            <div class="bubbles"><div class="bubbles-scrollable" style="height:300px;overflow:auto"><div class="bubbles-inner">
+              <div class="bubble is-in" data-mid="880" data-peer-id="-100301" data-timestamp="{now}"><div class="bubble-content"><span class="message">别人的消息<span class="time">12:00</span></span></div></div>
+              <div class="bubble is-out" data-mid="881" data-peer-id="-100301" data-timestamp="{now}"><div class="bubble-content"><span class="message">晚上买点水果吃<span class="time">12:01</span></span></div></div>
+              <div class="bubble is-out" data-mid="882" data-peer-id="-100301" data-timestamp="{now}"><div class="bubble-content"><span class="message">原文不一样了<span class="time">12:02</span></span></div></div>
+              <div class="bubble is-out" data-mid="883" data-peer-id="-100301" data-timestamp="{now}"><div class="bubble-content"><div class="attachment">photo</div><span class="message">附带图片消息<span class="time">12:03</span></span></div></div>
+              <div class="bubble is-out" data-mid="884" data-peer-id="-100301" data-timestamp="{now}"><div class="bubble-content"><span class="message">触发群管弹窗检查<span class="time">12:04</span></span></div></div>
+            </div></div></div>
+            <div class="chat-input"><div contenteditable="true" class="input-message-input" data-peer-id="-100301"></div></div>
+          </div>
+          <script>
+            window.deletedRecords = [];
+            const escClose = e => {{
+              if (e.key === 'Escape') {{
+                document.querySelectorAll('.btn-menu,.popup').forEach(el => el.remove());
+                document.querySelectorAll('.bubble.menu-open').forEach(el => el.classList.remove('menu-open'));
+              }}
+            }};
+            document.addEventListener('keydown', escClose);
+            document.querySelectorAll('.bubble').forEach(bubble => {{
+              bubble.addEventListener('contextmenu', e => {{
+                e.preventDefault();
+                document.querySelectorAll('.btn-menu,.popup').forEach(el => el.remove());
+                document.querySelectorAll('.bubble.menu-open').forEach(el => el.classList.remove('menu-open'));
+                bubble.classList.add('menu-open');
+                const menu = document.createElement('div');
+                menu.className = 'btn-menu contextmenu active';
+                menu.innerHTML = '<button type="button" class="btn-menu-item danger"><span class="tgico-delete"></span>Delete</button>';
+                menu.querySelector('button').onclick = () => {{
+                  menu.remove();
+                  bubble.classList.remove('menu-open');
+                  const mid = bubble.dataset.mid;
+                  const popup = document.createElement('div');
+                  if (mid === '884') {{
+                    popup.className = 'popup popup-peer popup-delete-chat popup-delete-megagroup-messages active';
+                    popup.innerHTML = '<p>管理员删除确认</p><div class="popup-buttons"><button type="button" class="popup-button btn danger">Delete</button></div>';
+                  }} else {{
+                    popup.className = 'popup popup-peer popup-delete-chat active';
+                    popup.innerHTML = '<p>Delete selected message?</p><label class="checkbox-field popup-peer-checkbox-row"><input type="checkbox"><span>为所有人删除</span></label><div class="popup-buttons"><button type="button" class="popup-button btn danger">Delete</button></div>';
+                  }}
+                  popup.querySelector('.popup-button.danger').onclick = () => {{
+                    const cb = popup.querySelector('input[type="checkbox"]');
+                    window.deletedRecords.push({{mid, checkedAll: cb ? cb.checked : null}});
+                    popup.remove();
+                    bubble.remove();
+                  }};
+                  document.body.append(popup);
+                }};
+                document.body.append(menu);
+              }});
+            }});
+          </script>
+        ''')
+
+        # 1) Negative: temp mid rejected immediately
+        r_temp = await self.engine.delete_own_message('881.1', '晚上买点水果吃', sent_ts=now)
+        self.assertFalse(r_temp['ok'])
+        self.assertEqual(r_temp['status'], 'skipped_mismatch')
+
+        # 2) Negative: incoming message (.is-in) blocked
+        r_in = await self.engine.delete_own_message('880', '别人的消息', sent_ts=now)
+        self.assertFalse(r_in['ok'])
+        self.assertEqual(r_in['status'], 'skipped_mismatch')
+        self.assertEqual(await self.page.locator('[data-mid="880"]').count(), 1)
+
+        # 3) Negative: text mismatch blocked even by 1 char
+        r_diff = await self.engine.delete_own_message('882', '原文完全一致', sent_ts=now)
+        self.assertFalse(r_diff['ok'])
+        self.assertEqual(r_diff['status'], 'skipped_mismatch')
+        self.assertEqual(await self.page.locator('[data-mid="882"]').count(), 1)
+
+        # 4) Negative: media attachment bubble blocked
+        r_att = await self.engine.delete_own_message('883', '附带图片消息', sent_ts=now)
+        self.assertFalse(r_att['ok'])
+        self.assertEqual(r_att['status'], 'skipped_mismatch')
+        self.assertEqual(await self.page.locator('[data-mid="883"]').count(), 1)
+
+        # 5) Negative: megagroup admin delete popup aborted and closed cleanly
+        r_mega = await self.engine.delete_own_message('884', '触发群管弹窗检查', sent_ts=now)
+        self.assertFalse(r_mega['ok'])
+        self.assertEqual(r_mega['status'], 'skipped_mismatch')
+        self.assertEqual(await self.page.locator('[data-mid="884"]').count(), 1)
+
+        # 6) Negative: missing mid reports already_gone without touching neighbors
+        r_missing = await self.engine.delete_own_message('999', '不存在的消息', sent_ts=now)
+        self.assertTrue(r_missing['ok'])
+        self.assertEqual(r_missing['status'], 'already_gone')
+
+        # 7) Positive: exact mid + .is-out + matching text deletes and ticks DeleteForAll checkbox
+        r_ok = await self.engine.delete_own_message('881', '晚上买点水果吃', sent_ts=now)
+        self.assertTrue(r_ok['ok'])
+        self.assertEqual(r_ok['status'], 'deleted')
+        self.assertEqual(await self.page.locator('[data-mid="881"]').count(), 0)
+        self.assertEqual(await self.page.evaluate('window.deletedRecords'), [{'mid': '881', 'checkedAll': True}])
+        # Adjacent bubbles remain completely intact
+        self.assertEqual(await self.page.locator('.bubble').count(), 4)
+
 
 if __name__=='__main__': unittest.main()

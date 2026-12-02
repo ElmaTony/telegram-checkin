@@ -1,8 +1,8 @@
 import {esc,button,field,option,empty,formatTime,icon} from './core.js';
 import {timePopoverHtml,windowCheckinGapMinutes,forbiddenCheckinBand} from './automation.js';
-import {generateMessagerCorpus} from './corpus.js';
+import {generateMessagerCorpus,splitCoherentText} from './corpus.js';
 
-export {generateMessagerCorpus};
+export {generateMessagerCorpus,splitCoherentText};
 
 export const MESSAGER_MIN_INTERVAL = 3;
 export const MESSAGER_MAX_INTERVAL = 86400;
@@ -18,6 +18,19 @@ export const MESSAGER_DEFAULT_REST_MAX = 600;
 export const MESSAGER_MAX_REST_SECONDS = 86400;
 export const MESSAGER_CHECKIN_BUFFER_MINUTES = 30;
 export const MESSAGER_MAX_WINDOWS = 12;
+export const MESSAGER_MIN_DELETE_AFTER = 5;
+export const MESSAGER_MAX_DELETE_AFTER = 86400;
+export const MESSAGER_DEFAULT_DELETE_AFTER = 60;
+
+const DELETE_AFTER_PRESETS = [
+ ['15','15 秒'],
+ ['30','30 秒'],
+ ['60','1 分钟'],
+ ['180','3 分钟'],
+ ['300','5 分钟'],
+ ['900','15 分钟'],
+ ['1800','30 分钟'],
+];
 
 const INTERVAL_PRESETS = [
  ['3','8','3–8 秒'],
@@ -149,6 +162,8 @@ export function createMessagerDraft(cfg,status,preset=null){
   end_time:'22:00',
   daily_enabled:false,
   show_browser:status?.browser?.visible_available!==false,
+  delete_after_enabled:false,
+  delete_after_seconds:MESSAGER_DEFAULT_DELETE_AFTER,
  };
  if(!preset)return base;
  const total=preset.total_count??30;
@@ -172,6 +187,8 @@ export function createMessagerDraft(cfg,status,preset=null){
   start_time:windows[0]?.start_time||preset.start_time||'20:00',
   end_time:windows[0]?.end_time||preset.end_time||'22:00',
   daily_enabled:Boolean(winEnabled&&windows.some(w=>w.daily_enabled)),
+  delete_after_enabled:Boolean(preset.delete_after_enabled),
+  delete_after_seconds:preset.delete_after_seconds??MESSAGER_DEFAULT_DELETE_AFTER,
  };
 }
 
@@ -331,6 +348,12 @@ export function evaluateMessagerRisk(draft,messagerPayload=null,cfg=null,status=
   immediateCount=Number.isInteger(total)?Math.max(0,total-windowSum):0;
  }
 
+ const deleteAfterEnabled=Boolean(draft?.delete_after_enabled);
+ const deleteSec=numVal(draft?.delete_after_seconds??MESSAGER_DEFAULT_DELETE_AFTER);
+ if(deleteAfterEnabled&&(!Number.isInteger(deleteSec)||deleteSec<MESSAGER_MIN_DELETE_AFTER||deleteSec>MESSAGER_MAX_DELETE_AFTER)){
+  violations.push(`发送后自动删除保留时间必须在 ${MESSAGER_MIN_DELETE_AFTER}–${MESSAGER_MAX_DELETE_AFTER} 秒之间`);
+ }
+
  let estimateText='';
  if(!violations.length&&Number.isInteger(total)&&total>=1){
   const batches=Math.ceil(total/batch);
@@ -339,21 +362,22 @@ export function evaluateMessagerRisk(draft,messagerPayload=null,cfg=null,status=
   const avgMsg=hi===lo?lo+Math.min(Math.max(1.5,lo*0.2),5)/2:(lo+hi)/2;
   const avgRest=(rLo+rHi)/2;
   const estSec=intraGaps*avgMsg+interBreaks*avgRest;
+  const delPart=deleteAfterEnabled?` · 发出约 ${formatDuration(deleteSec)} 后自动删除`:'';
   if(!windowsEnabled){
    estimateText=total===1
-    ?'共发送 1 条（单次发送约需 5–10 秒）'
-    :`预计分 ${batches} 批发完（总耗时约 ${formatDuration(estSec)}）· 句间 ${lo===hi?`${lo} 秒起 + 随机抖动`:`${lo}–${hi} 秒随机`}${interBreaks>0?` · 每批最多 ${batch} 条，批间休息 ${formatDuration(rLo)}–${formatDuration(rHi)}`:''}`;
+    ?`共发送 1 条（单次发送约需 5–10 秒）${delPart}`
+    :`预计分 ${batches} 批发完（总耗时约 ${formatDuration(estSec)}）· 句间 ${lo===hi?`${lo} 秒起 + 随机抖动`:`${lo}–${hi} 秒随机`}${interBreaks>0?` · 每批最多 ${batch} 条，批间休息 ${formatDuration(rLo)}–${formatDuration(rHi)}`:''}${delPart}`;
   }else{
    const dailyCount=windows.filter(w=>w.daily_enabled).length;
    const remainderNote=immediateCount>0?`其余 ${immediateCount} 条按分批间隔立即发送`:'全部在指定时间段内按批发送';
-   estimateText=`已配置 ${windows.length} 个时间段${dailyCount?`（其中 ${dailyCount} 个开启每日自动）`:''} · 时段合计 ${windowSum} / ${total} 条（${remainderNote}）· 每批最多 ${batch} 条 · 句间 ${lo}–${hi} 秒${needRest?` · 批间休息 ${formatDuration(rLo)}–${formatDuration(rHi)}`:''}`;
+   estimateText=`已配置 ${windows.length} 个时间段${dailyCount?`（其中 ${dailyCount} 个开启每日自动）`:''} · 时段合计 ${windowSum} / ${total} 条（${remainderNote}）· 每批最多 ${batch} 条 · 句间 ${lo}–${hi} 秒${needRest?` · 批间休息 ${formatDuration(rLo)}–${formatDuration(rHi)}`:''}${delPart}`;
   }
  }
  if(checkinSchedule.enabled&&(!windowsEnabled||immediateCount>0)){
   warnings.push(`已启用每日 ${checkinSchedule.time} 自动签到：若任务运行进入 ${checkinSchedule.avoid_start}–${checkinSchedule.avoid_end} 将自动暂停让路`);
  }
  const errors=[...violations,...missing];
- return {ok:errors.length===0,hasViolations:violations.length>0,errors,violations,missing,warnings,estimateText,messageCount:msgs.length,uniqueCount:new Set(msgs).size,todaySent,checkinSchedule,needRest,windowsEnabled,windowSum,immediateCount,windowsCount:windows.length};
+ return {ok:errors.length===0,hasViolations:violations.length>0,errors,violations,missing,warnings,estimateText,messageCount:msgs.length,uniqueCount:new Set(msgs).size,todaySent,checkinSchedule,needRest,windowsEnabled,windowSum,immediateCount,windowsCount:windows.length,deleteAfterEnabled,deleteSec};
 }
 
 export function messagerPrecheckHtml(draft,visibleAvailable=true,messagerPayload=null,cfg=null,status=null){
@@ -364,6 +388,9 @@ export function messagerPrecheckHtml(draft,visibleAvailable=true,messagerPayload
  const schNote=risk.checkinSchedule.enabled
   ?`<li>已开启每日 <strong>${esc(risk.checkinSchedule.time)}</strong> 自动签到：群聊时间段及执行过程须避开 <strong>${esc(risk.checkinSchedule.avoid_start)}–${esc(risk.checkinSchedule.avoid_end)}</strong>（前后 ≥ 30 分钟）</li>`
   :'<li>未启用每日自动签到；若开启定时签到，群聊发言将自动让路并保留前后 30 分钟间隔</li>';
+ const delNote=risk.deleteAfterEnabled&&Number.isInteger(risk.deleteSec)
+  ?`<li>已开启防留痕定时删除：发出约 <strong>${esc(formatDuration(risk.deleteSec))}</strong> 后自动撤回（仅删除本轮登记正式 ID 且正文 100% 一致的本人消息，绝不误删）</li>`
+  :'';
  return `<div class="messager-precheck ${boxClass}" role="${risk.hasViolations?'alert':'status'}">
   <div class="messager-precheck-head"><strong>${heading}</strong><span>候选文案 ${risk.messageCount} 条（唯一 ${risk.uniqueCount} 条）${esc(countTag)}</span></div>
   ${risk.errors.length?`<ul class="messager-precheck-list">${risk.errors.map(err=>`<li>${esc(err)}</li>`).join('')}</ul>`:''}
@@ -371,8 +398,9 @@ export function messagerPrecheckHtml(draft,visibleAvailable=true,messagerPayload
   ${risk.warnings.length?`<p class="small-note messager-precheck-warn">${esc(risk.warnings.join('；'))}</p>`:''}
   <ul class="messager-guardrails">
    <li>句间基础间隔下限 <strong>≥ ${MESSAGER_MIN_INTERVAL} 秒</strong>，批内复用单一浏览器并保持发完即走，批间自动释放浏览器与执行锁</li>
-   <li>每批发送前后自动备份并无损恢复原会话草稿；随机洗牌袋确保相邻不重复</li>
+   <li>每批发送前后自动备份并无损恢复原会话草稿；连贯语料建议配合「按列表顺序」分句发出</li>
    <li>检测到账号冻结、禁言、慢速模式、Flood 弹窗或临时消息 ID 立即熔断停止</li>
+   ${delNote}
    ${schNote}
   </ul>
   ${visibleAvailable?'':'<p class="small-note">当前服务器无可视桌面，将使用后台浏览器执行。</p>'}
@@ -408,31 +436,50 @@ export function messagerTopicsFieldHtml(draft,topicsState){
  return `<div class="field topic-field"><span>发送位置</span>${data&&!data.is_forum?'<span class="topic-normal" role="status">普通群组 · 无话题</span>':'<span class="topic-normal">若为论坛群，请点击右侧识别话题</span>'}${refresh}${error?`<small role="alert" class="topic-error">${esc(error)}</small>`:''}</div>`;
 }
 
+const DELETE_STATUS_LABELS = {
+ scheduled:'待定时删',
+ deleted:'已删除',
+ already_gone:'已不存在',
+ skipped_mismatch:'安全跳过',
+ no_server_mid:'无正式ID',
+ delete_failed:'删除失败',
+};
+
 export function messagerRuntimeCardHtml(runtime,zone='Asia/Hong_Kong',serverTime=null){
- if(!runtime||(!runtime.run_id&&runtime.status==='idle'))return '';
+ const pendingCount=Number(runtime?.pending_delete_count ?? (runtime?.pending_deletes||[]).length ?? 0);
+ if(!runtime||(!runtime.run_id&&runtime.status==='idle'&&pendingCount<=0))return '';
  const meta=STATUS_META[runtime.status]||STATUS_META.idle;
+ const isActive=['running','waiting','waiting_checkin','paused','stopping'].includes(runtime.status);
  const sent=Number(runtime.sent_count||0),total=Math.max(1,Number(runtime.total_count||1));
  const pct=Math.min(100,Math.round(sent*100/total));
  const nowMs=serverTime?serverTime*1000:Date.now();
  let countdown='';
- if(['running','waiting','waiting_checkin','stopping'].includes(runtime.status)&&runtime.next_send_at){
+ if(isActive&&runtime.next_send_at){
   const targetMs=Date.parse(runtime.next_send_at);
   if(!Number.isNaN(targetMs)){
    const sec=Math.max(0,Math.ceil((targetMs-nowMs)/1000));
    countdown=`距离下次动作：约 ${formatDuration(sec)}`;
   }
  }
+ const deletedCount=Number(runtime.deleted_count||0);
+ const delStat=deletedCount>0||pendingCount>0||runtime.delete_after_enabled
+  ?` · 已删 ${deletedCount}${pendingCount>0?` · 待删 ${pendingCount}`:''}`
+  :'';
  const targetLabel=runtime.target_name||runtime.task?.title||runtime.task?.chat||runtime.chat||'未指定目标';
  const topicLabel=runtime.topic||runtime.task?.topic||'';
  const logs=(runtime.logs||[]).slice(-15).reverse();
+ const pendingBar=!isActive&&pendingCount>0
+  ?`<div class="messager-runtime-actions"><span class="small-note">当前仍有 <strong>${pendingCount}</strong> 条已登记正式 ID 的消息待清理（将严格核对本人消息与原文后删除）。</span><div class="actions">${button('cleanup-messager-deletes',`立即清理待删消息（${pendingCount} 条）`,{kind:'small',primary:true,iconName:'trash'})}${button('clear-messager-deletes','忽略待删记录',{kind:'small ghost'})}</div></div>`
+  :'';
  return `<div class="messager-runtime-head">
    <div><div class="eyebrow">发言执行状态</div><h2>${esc(targetLabel)}${topicLabel?` · ${esc(topicLabel)}`:''}</h2></div>
-   <div class="messager-runtime-right"><span class="status-badge ${meta.cls}"><span aria-hidden="true">${meta.symbol}</span>${esc(meta.label)}</span><strong class="messager-progress-num">${sent} / ${Number(runtime.total_count||0)}</strong></div>
+   <div class="messager-runtime-right"><span class="status-badge ${meta.cls}"><span aria-hidden="true">${meta.symbol}</span>${esc(meta.label)}</span><strong class="messager-progress-num">${sent} / ${Number(runtime.total_count||0)}${esc(delStat)}</strong></div>
   </div>
   <div class="messager-progress-track" role="progressbar" aria-valuenow="${sent}" aria-valuemin="0" aria-valuemax="${Number(runtime.total_count||0)}"><span class="messager-progress-fill ${meta.cls}" style="width:${pct}%"></span></div>
   <p class="small-note messager-phase-line">${esc(runtime.phase||runtime.stop_reason||'准备就绪')}${countdown?` · <strong>${esc(countdown)}</strong>`:''}</p>
+  ${pendingBar}
   ${runtime.risk_error&&(runtime.status==='halted_risk'||runtime.status==='failed')?`<div class="evidence-block error-block"><div class="eyebrow">${runtime.status==='halted_risk'?'风控 / 限制熔断详情':'异常终止详情'}</div><pre>${esc(runtime.risk_error)}</pre></div>`:''}
-  ${logs.length?`<details class="messager-logs"><summary>最近发送记录（${logs.length} 条）</summary><div class="messager-log-list">${logs.map(item=>`<div class="messager-log-item ${item.ok?'':'is-error'}"><span class="mono">${esc(formatTime(item.time,zone)||item.time||'')}</span><span>${item.ok?`#${item.index||''} ${esc(item.text)}`:esc(item.text)}</span>${item.mid?`<span class="muted mono">mid:${esc(item.mid)}</span>`:''}</div>`).join('')}</div></details>`:''}`;
+  ${logs.length?`<details class="messager-logs"><summary>最近发送记录（${logs.length} 条）</summary><div class="messager-log-list">${logs.map(item=>{const dtag=item.delete_status?`<span class="tag">${esc(DELETE_STATUS_LABELS[item.delete_status]||item.delete_status)}</span>`:'';return `<div class="messager-log-item ${item.ok?'':'is-error'}"><span class="mono">${esc(formatTime(item.time,zone)||item.time||'')}</span><span>${item.ok?`#${item.index||''} ${esc(item.text)}`:esc(item.text)}</span>${item.mid?`<span class="muted mono">mid:${esc(item.mid)}</span>`:''}${dtag}</div>`;}).join('')}</div></details>`:''}`;
 }
 
 export function messagerPresetsHtml(tasks,active){
@@ -444,7 +491,8 @@ export function messagerPresetsHtml(tasks,active){
   const tagText=winEnabled
    ?(wins.length>1?`${anyDaily?'每日自动 · ':''}${wins.length} 个时段`:`${anyDaily?'每日自动 · ':''}${wins[0].start_time}–${wins[0].end_time}`)
    :`每批 ${Number(t.batch_size||10)} 条 · 句间 ${t.interval_min_seconds}s`;
-  const batchInfo=`每批 ${Number(t.batch_size||10)} 条 · 句间 ${t.interval_min_seconds}–${t.interval_max_seconds}s · 批休 ${formatDuration(t.rest_min_seconds||300)}–${formatDuration(t.rest_max_seconds||600)}`;
+  const delText=t.delete_after_enabled?` · ${formatDuration(t.delete_after_seconds||MESSAGER_DEFAULT_DELETE_AFTER)}后删`:'';
+  const batchInfo=`每批 ${Number(t.batch_size||10)} 条 · 句间 ${t.interval_min_seconds}–${t.interval_max_seconds}s · 批休 ${formatDuration(t.rest_min_seconds||300)}–${formatDuration(t.rest_max_seconds||600)}${delText}`;
   const winSummary=winEnabled?`<p class="small-note">时段：${wins.map(w=>`${w.start_time}–${w.end_time} (${Number(w.count||0)}条${w.daily_enabled?'·每日':''})`).join('，')}</p>`:'';
   const toggleBtn=winEnabled?button('toggle-messager-daily',anyDaily?'关闭每日定时':'开启每日定时',{kind:'small',disabled:active,extra:`data-id="${esc(t.id)}"`}):'';
   return `<article class="messager-preset-card">
@@ -523,14 +571,14 @@ export function messagerView(state){
  const risk=evaluateMessagerRisk(draft,state.messager,state.cfg||state.draft,state.status);
  const visibleOk=state.status?.browser?.visible_available!==false;
  const zone=state.status?.automation?.settings?.timezone||'Asia/Hong_Kong';
- const hasRuntime=Boolean(mergedRuntime&&(mergedRuntime.run_id||mergedRuntime.status!=='idle'));
+ const hasRuntime=Boolean(mergedRuntime&&(mergedRuntime.run_id||mergedRuntime.status!=='idle'||(mergedRuntime.pending_deletes||[]).length>0||Number(mergedRuntime.pending_delete_count||0)>0));
  const selectedQuick=quickGroups.find(g=>String(g.chat)===String(draft.chat)&&String(g.topic_id||'')===String(draft.topic_id||''))?String(draft.chat)+'::'+String(draft.topic_id||''):'';
  const restInputsDisabled=msgActive||!risk.needRest;
  const checkinHint=risk.checkinSchedule.enabled
   ?`结束早于开始视为跨零点至次日；须避开每日签到（${risk.checkinSchedule.time}）前后 30 分钟（${risk.checkinSchedule.avoid_start}–${risk.checkinSchedule.avoid_end}）`
   :'结束时间早于开始时间视为跨零点至次日；各时间段设定条数合计须 ≤ 计划总发送条数。';
 
- return `<div class="page-heading"><div><h1>群聊定量发言</h1><p class="subtitle">统一按分批间隔定量发送，并可选开启一个或多个每日 / 指定时间段分配发送条数，自动避让每日定时签到前后 30 分钟。</p></div><div class="actions">${draft.id&&!msgActive?button('new-messager-draft','新建草稿',{disabled:busy}):''}${button('save-messager-preset','保存为常用预设',{disabled:msgActive||busy||risk.hasViolations})}${msgActive?`${isPaused?button('resume-messager','继续发言',{primary:true,iconName:'play',disabled:busy}):button('pause-messager','暂停发言',{disabled:isStopping||busy})}${button('stop-messager','停止发言任务',{kind:'danger',iconName:'stop',disabled:isStopping})}`:button('start-messager','立即启动发送',{primary:true,iconName:'play',disabled:busy||!risk.ok||state.messagerTopicsLoading})}</div></div>
+ return `<div class="page-heading"><div><h1>群聊定量发言</h1><p class="subtitle">统一按分批间隔定量发送，支持连贯段落拆句分开发送、设定延时防误删撤回与多时间段调度，自动避让每日定时签到前后 30 分钟。</p></div><div class="actions">${draft.id&&!msgActive?button('new-messager-draft','新建草稿',{disabled:busy}):''}${button('save-messager-preset','保存为常用预设',{disabled:msgActive||busy||risk.hasViolations})}${msgActive?`${isPaused?button('resume-messager','继续发言',{primary:true,iconName:'play',disabled:busy}):button('pause-messager','暂停发言',{disabled:isStopping||busy})}${button('stop-messager','停止发言任务',{kind:'danger',iconName:'stop',disabled:isStopping})}`:button('start-messager','立即启动发送',{primary:true,iconName:'play',disabled:busy||!risk.ok||state.messagerTopicsLoading})}</div></div>
  <section id="messager-runtime-card" class="panel messager-runtime-card" ${hasRuntime?'':'hidden'}>${hasRuntime?messagerRuntimeCardHtml(mergedRuntime,zone,state.status?.server_time):''}</section>
  <div class="automation-grid">
   <section class="panel">
@@ -542,8 +590,8 @@ export function messagerView(state){
     <div class="field span-full"><span>目标群聊 ID 或 @用户名</span><div class="actions"><input id="messager-chat" data-messager="chat" value="${esc(draft.chat||'')}" placeholder="例如：-1001234567890" aria-label="目标群聊 ID 或 @用户名" style="flex:1 1 160px;min-width:0" ${msgActive?'disabled':''}>${button('messager-open-chooser','从会话列表选择',{disabled:msgActive||busy||!draft.account})}${button('messager-probe-target',state.messagerProbe?.loading?'正在检查…':'只读检查此群',{kind:'small',iconName:'shield',disabled:msgActive||busy||state.messagerProbe?.loading||!draft.account||!String(draft.chat||'').trim()})}</div><div id="messager-probe-result">${messagerTargetProbeHtml(state.messagerProbe)}</div></div>
     ${field('群名称备注',`<input id="messager-title" data-messager="title" value="${esc(draft.title||'')}" placeholder="自动填入或自定义" aria-label="群名称备注" ${msgActive?'disabled':''}>`)}
     <div id="messager-topics-wrap" class="messager-topics-wrap">${messagerTopicsFieldHtml(draft,{loading:state.messagerTopicsLoading,error:state.messagerTopicsError,data:state.messagerTopics})}</div>
-    <div class="field span-full"><div class="messager-corpus-head"><span>自定义发言内容池 · 一行一条</span><div class="actions"><span class="small-note messager-corpus-stats">候选 <strong id="messager-corpus-count">${risk.messageCount}</strong> 条 · 唯一 <strong id="messager-corpus-unique">${risk.uniqueCount}</strong> 条</span>${button('messager-generate-corpus','生成日常语料',{kind:'small ghost',disabled:msgActive})}${button('messager-clean-corpus','去重清理',{kind:'small ghost',disabled:msgActive})}${button('messager-import-txt','导入 .txt',{kind:'small ghost',disabled:msgActive})}</div></div><input id="messager-txt-file" type="file" accept=".txt,text/plain" class="file-import" ${msgActive?'disabled':''}><textarea id="messager-messages" data-messager="messagesText" rows="6" aria-label="自定义发言内容" placeholder="每行填写一条消息；可手动编写、导入 .txt 或点击右上角「生成日常语料」自动填充生活化中文短句（最多 300 条、单条 ≤ 500 字）" ${msgActive?'disabled':''}>${esc(draft.messagesText||'')}</textarea><small>系统自动过滤空白行；随机模式下使用洗牌袋机制，不会连续发送完全相同的内容。</small></div>
-    <fieldset class="account-scope span-full"><legend>抽取顺序</legend><div class="actions"><label class="check-label"><input type="radio" name="messager-order" data-messager="order" value="random" ${draft.order!=='sequential'?'checked':''} ${msgActive?'disabled':''}>随机洗牌（相邻不重复）</label><label class="check-label"><input type="radio" name="messager-order" data-messager="order" value="sequential" ${draft.order==='sequential'?'checked':''} ${msgActive?'disabled':''}>按列表顺序循环</label></div></fieldset>
+    <div class="field span-full"><div class="messager-corpus-head"><span>自定义发言内容池 · 一行一条</span><div class="actions"><span class="small-note messager-corpus-stats">候选 <strong id="messager-corpus-count">${risk.messageCount}</strong> 条 · 唯一 <strong id="messager-corpus-unique">${risk.uniqueCount}</strong> 条</span>${button('messager-generate-corpus','生成连贯语料',{kind:'small ghost',disabled:msgActive})}${button('messager-split-coherent','长文拆句',{kind:'small ghost',disabled:msgActive})}${button('messager-clean-corpus','去重清理',{kind:'small ghost',disabled:msgActive})}${button('messager-import-txt','导入 .txt',{kind:'small ghost',disabled:msgActive})}</div></div><input id="messager-txt-file" type="file" accept=".txt,text/plain" class="file-import" ${msgActive?'disabled':''}><textarea id="messager-messages" data-messager="messagesText" rows="6" aria-label="自定义发言内容" placeholder="可手动编写连贯短句（每行一条）、粘贴一段完整长文后点击「长文拆句」自动分句，或点击「生成连贯语料」自动填入成套日常话题段落（最多 300 条、单条 ≤ 500 字）" ${msgActive?'disabled':''}>${esc(draft.messagesText||'')}</textarea><small>系统自动过滤空白行；点击「生成连贯语料」或「长文拆句」会自动切换为按列表顺序发送，像真人聊天一样顺着往下发。</small></div>
+    <fieldset class="account-scope span-full"><legend>抽取顺序</legend><div class="actions"><label class="check-label"><input type="radio" name="messager-order" data-messager="order" value="random" ${draft.order!=='sequential'?'checked':''} ${msgActive?'disabled':''}>随机洗牌（相邻不重复）</label><label class="check-label"><input type="radio" name="messager-order" data-messager="order" value="sequential" ${draft.order==='sequential'?'checked':''} ${msgActive?'disabled':''}>按列表顺序循环（推荐连贯文字分开发送）</label></div></fieldset>
    </div>
   </section>
   <section class="panel">
@@ -567,6 +615,16 @@ export function messagerView(state){
       </div>
       <div id="messager-windows-list" class="messager-windows-list">${messagerWindowsListHtml(draft,state.openPicker,msgActive)}</div>
       <p class="small-note">${esc(checkinHint)}</p>
+     </div>
+    </div>
+
+    <div class="span-full messager-delete-box">
+     <label class="check-label"><input id="messager-delete-enabled" type="checkbox" data-messager="delete_after_enabled" ${draft.delete_after_enabled?'checked':''} ${msgActive?'disabled':''}>发送后定时自动删除已发文字（防留痕 · 严格核对本人消息 ID 与原文，绝不误删）</label>
+     <div class="messager-delete-body" data-messager-delete-body ${draft.delete_after_enabled?'':'hidden'}>
+      <div class="messager-delete-row">
+       ${field(`发送后保留秒数（${MESSAGER_MIN_DELETE_AFTER}–${MESSAGER_MAX_DELETE_AFTER}）`,`<input id="messager-delete-seconds" type="number" min="${MESSAGER_MIN_DELETE_AFTER}" max="${MESSAGER_MAX_DELETE_AFTER}" data-messager="delete_after_seconds" value="${esc(draft.delete_after_seconds)}" aria-label="发送后删除保留秒数" ${msgActive?'disabled':''}>`,'仅删除本轮成功取得服务器正式 ID 且正文完全匹配的本人消息')}
+       <div class="field"><span>常用保留时长快捷设置</span><div class="actions">${DELETE_AFTER_PRESETS.map(([sec,label])=>button('messager-delete-preset',label,{kind:'small',disabled:msgActive,extra:`data-sec="${sec}"`})).join('')}</div></div>
+      </div>
      </div>
     </div>
 

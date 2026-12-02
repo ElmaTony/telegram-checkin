@@ -11,7 +11,7 @@
   <p>No API ID or API Hash required — includes a local web console, daily scheduler, read-only evidence recheck, lossless draft recovery, and WeChat (ServerChan) summaries.</p>
 
   <p>
-    <a href="#installation"><strong>Download v1.4.3</strong></a> ·
+    <a href="#installation"><strong>Download v1.4.4</strong></a> ·
     <a href="#key-features">Key Features</a> ·
     <a href="#screenshots">Screenshots</a> ·
     <a href="#quick-start">Quick Start</a> ·
@@ -44,7 +44,7 @@
 | **Six Check-in Methods & Multi-Step Flows** | Supports text, command, button-only, command + multi-level buttons, image + text, image-only, chained actions, randomized messages, `{n}` / `X` numeric wildcards, and **shared check-in groups** with primary-first propagation. |
 | **Evidence-Based Anti-Resend** | Monitors bot replies, modal popups, non-modal toasts, and inline button edits to distinguish **Success**, **Unconfirmed**, and **Failed**. Already-sent or uncertain targets use read-only recheck before any resend. |
 | **Lossless Draft Preservation** | Backs up and clears existing Telegram drafts before sending, then restores them to the exact account, chat, and topic on completion, failure, or cancellation; keeps a local backup with a warning if safe restoration cannot be verified. |
-| **Anti-Flood Group Messager** | Sends custom multi-line message pools (up to `300` lines, with deduplication, `.txt` import, and one-click generation from a built-in `300`-line casual Chinese corpus) across standard groups or forum topics using unified batch-and-rest pacing (`≥ 3s` sentence interval, configurable batch size, and inter-batch cooldown), plus an optional **Daily / Scheduled Time Windows** toggle supporting multiple non-overlapping windows whose per-window quotas are included in the main total count and follow the same batch/rest rules; reuses one browser per batch with lossless draft protection, uses non-adjacent shuffle-bag selection, halts immediately on frozen/muted/slow-mode/Flood signals, and enforces `≥ 30` minute separation around scheduled daily check-ins. |
+| **Anti-Flood Group Messager** | Features `65` coherent multi-line conversational story blocks (`325` unique lines) and a one-click **Split Coherent Text** (`长文拆句`) tool that auto-switches to sequential pacing for natural line-by-line chat flow; adds configurable delayed auto-delete (`5–86400s`) protected by **8-layer identity and exact-text locks** (positive integer server ID, outgoing-only, no media attachments, exact body match, per-message right-click confirmation, and DeleteForAll toggle); supports unified batch/rest pacing, up to `12` non-overlapping daily windows, forum-topic isolation from pinned-banner interference, transient pre-send auto-reconnect, lossless draft protection, `≥ 30` min daily check-in separation, and immediate restriction circuit-breakers. |
 | **Daily Scheduler & WeChat Summary** | Runs an independent daily schedule in any IANA timezone (with custom time picker, searchable 400+ IANA timezone picker, account scoping, headless execution, and same-day catch-up), sending a consolidated **ServerChan** summary when each round finishes. |
 | **Modern Light & Night Workbench** | Built-in Telegram Sky light and night palette with run preview, live stage progress, validated config import/export, date-grouped history, drill-down statistics, and auto-following log viewer. |
 

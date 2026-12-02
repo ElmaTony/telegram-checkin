@@ -343,10 +343,14 @@ class WebEngine:
 
     _CHAT_VIEW_JS = r"""(options = {}) => {
             options ||= {};
-            const visible = el => el && el.checkVisibility() && !el.closest('.bubbles, .chatlist-container, ul.chatlist, .sidebar-right, .topics-slider');
-            const titles = [...document.querySelectorAll('.chat-info .peer-title, .topbar .peer-title')].filter(visible);
+            const clean = v => String(v || '').replace(/[\uE000-\uF8FF\u200b-\u200f\uFEFF]/g, '').replace(/\s+/g, ' ').trim();
+            const activeChats = [...document.querySelectorAll('.chat.active')].filter(c => c.checkVisibility());
+            const root = activeChats.find(c => c.querySelector('.chat-info .peer-title')?.checkVisibility()) || activeChats[activeChats.length - 1] || document;
+            const visible = el => el && el.checkVisibility() && !el.closest('.pinned-message, .pinned-container, .reply, .bubbles, .chatlist-container, ul.chatlist, .sidebar-right, .topics-slider');
+            const infoTitles = [...root.querySelectorAll('.chat-info .peer-title, .topbar .chat-info .peer-title')].filter(visible);
+            const titles = infoTitles.length ? infoTitles : [...root.querySelectorAll('.topbar .peer-title')].filter(visible);
             const title = titles.find(el => el.hasAttribute('data-thread-id')) || titles.find(el => el.getAttribute('data-peer-id')) || titles[0];
-            const inputs = [...document.querySelectorAll('[contenteditable="true"][data-peer-id]')].filter(visible);
+            const inputs = [...root.querySelectorAll('[contenteditable="true"][data-peer-id]')].filter(visible);
             const composer = inputs[0];
             const pid = title?.getAttribute('data-peer-id') || composer?.getAttribute('data-peer-id');
             const inputPid = composer && composer.getAttribute('data-peer-id');
@@ -354,10 +358,11 @@ class WebEngine:
             const inputThread = composer?.getAttribute('data-thread-id');
             const normThread = v => (v && v !== '0') ? v : null;
             const info = !title ? {} : {pid: inputPid && inputPid !== pid ? null : pid,
-                title: title.textContent.trim(), username: title.getAttribute('data-username') || '',
+                title: clean(title.textContent), username: title.getAttribute('data-username') || '',
                 composer_peer: inputPid, topic_id: normThread(thread), composer_topic_id: normThread(inputThread)};
             if (normThread(inputThread) && normThread(thread) !== normThread(inputThread)) info.pid = null;
             if (!options.peer) return info;
+            const wantTitle = clean(options.title);
             const rows = [];
             for (const pane of document.querySelectorAll('.topics-slider .topics-container')) {
                 if (!pane.checkVisibility()) continue;
@@ -366,8 +371,8 @@ class WebEngine:
                 for (const row of pane.querySelectorAll('a[data-peer-id][data-thread-id]')) {
                     if (!row.checkVisibility() || row.getAttribute('data-peer-id') !== options.peer) continue;
                     if (row.getAttribute('data-thread-id') === '0') continue;
-                    const name = row.querySelector('.row-title .peer-title')?.textContent.trim();
-                    if (name === options.title) rows.push(row);
+                    const name = clean(row.querySelector('.row-title .peer-title')?.textContent);
+                    if (name === wantTitle) rows.push(row);
                 }
             }
             const matches = [...new Set(rows.map(row => row.getAttribute('data-thread-id')))];
@@ -380,6 +385,18 @@ class WebEngine:
 
     async def _opened_peer(self):
         return (await self.opened_chat_info()).get("pid")
+
+    async def _has_open_topic_pane(self, peer):
+        try:
+            return await self.page.evaluate(r"""peer => [...document.querySelectorAll('.topics-slider .topics-container')].some(pane => {
+                if (!pane.checkVisibility()) return false;
+                const r = pane.getBoundingClientRect();
+                if (!r.width || !r.height) return false;
+                const header = pane.querySelector('.sidebar-header__title .peer-title[data-peer-id], .sidebar-header .peer-title[data-peer-id]');
+                return header?.getAttribute('data-peer-id') === String(peer);
+            })""", str(peer))
+        except Exception:
+            return False
 
     async def _wait_opened(self, ref, timeout=6):
         ref = str(ref).strip().lstrip("#")
@@ -401,9 +418,10 @@ class WebEngine:
         if not self._expected_peer or str(actual) != str(self._expected_peer):
             raise RuntimeError(f"目标会话核对失败：配置 {self._expected_peer or self._mids_chat}，当前 {actual or '无'}；未发送")
         if self._expected_topic:
-            actual_topic = info.get('title', '')
-            if actual_topic.strip() != self._expected_topic.strip():
-                raise RuntimeError(f"话题核对失败：配置「{self._expected_topic}」，当前「{actual_topic}」；未发送")
+            actual_topic = clean_title(info.get('title', ''))
+            expected_topic = clean_title(self._expected_topic) or str(self._expected_topic).strip()
+            if actual_topic != expected_topic:
+                raise RuntimeError(f"话题核对失败：配置「{self._expected_topic}」，当前「{info.get('title', '')}」；未发送")
             composer_peer = info.get('composer_peer')
             if not self._expected_topic_id or info.get('topic_id') != self._expected_topic_id or ((need_comp or composer_peer is not None) and composer_peer != str(self._expected_peer)):
                 raise RuntimeError(f"话题 ID 核对失败：配置 {self._expected_topic_id or '未解析'}，当前 {info.get('topic_id') or '无'}；未发送")
@@ -631,7 +649,7 @@ class WebEngine:
         except Exception:
             pass
 
-    async def _open_by_search(self, name, want_num=None):
+    async def _open_by_search(self, name, want_num=None, *, allow_topic_pane=False):
         """Search by title, but select only a visible result with the exact peer ID."""
         if want_num is None:
             return False
@@ -670,9 +688,12 @@ class WebEngine:
                             row = handle.as_element()
                             if row is not None:
                                 await row.click(timeout=1500)
-                                if await self._wait_opened(ref, timeout=2):
-                                    matched = True
-                                    return True
+                                wait_end = time.monotonic() + 2.0
+                                while time.monotonic() < wait_end:
+                                    if str(await self._opened_peer()) == ref or (allow_topic_pane and await self._has_open_topic_pane(ref)):
+                                        matched = True
+                                        return True
+                                    await asyncio.sleep(0.12)
                         finally:
                             await handle.dispose()
                         await asyncio.sleep(.15)
@@ -694,11 +715,14 @@ class WebEngine:
 
     async def _enter_topic(self, topic, timeout=5):
         """Resolve within the exact forum, click once by thread ID, verify live chrome."""
-        peer, topic = str(self._expected_peer), str(topic).strip()
+        peer = str(self._expected_peer)
+        raw_topic = str(topic).strip()
+        topic_norm = clean_title(raw_topic) or raw_topic
         deadline, started = time.monotonic() + timeout, time.monotonic()
         configured = self._configured_topic_id
-        cached = configured or self._topic_ids.get(peer, {}).get(topic)
-        options = {'peer':peer,'title':topic,'id':cached,'require_composer':bool(self._require_composer)}
+        peer_cache = self._topic_ids.get(peer, {})
+        cached = configured or peer_cache.get(raw_topic) or peer_cache.get(topic_norm)
+        options = {'peer':peer,'title':topic_norm,'id':cached,'require_composer':bool(self._require_composer)}
         state_js = """options => {
             const state = (""" + self._CHAT_VIEW_JS + """)(options);
             const info = state.info;
@@ -716,26 +740,30 @@ class WebEngine:
                 info.topic_id===options.id ? info : false;
         }"""
         scroll_topic_js = r"""({peer, title, configured, reset=false}) => {
+            const clean = v => String(v || '').replace(/[\uE000-\uF8FF\u200b-\u200f\uFEFF]/g, '').replace(/\s+/g, ' ').trim();
+            const wantTitle = clean(title);
             const pane = [...document.querySelectorAll('.topics-slider .topics-container')].find(p => p.checkVisibility() &&
                 p.querySelector('.sidebar-header__title .peer-title[data-peer-id], .sidebar-header .peer-title[data-peer-id]')?.getAttribute('data-peer-id') === peer);
             if (!pane) return null;
             const sc = pane.querySelector('.scrollable-y');
             if (sc && reset) sc.scrollTop = 0;
             const matches = [];
+            let totalRows = 0;
             for (const row of pane.querySelectorAll('a[data-peer-id][data-thread-id]')) {
                 if (!row.checkVisibility() || row.getAttribute('data-peer-id') !== peer) continue;
                 const tid = row.getAttribute('data-thread-id');
                 if (!tid || tid === '0') continue;
-                const name = row.querySelector('.row-title .peer-title')?.textContent.trim();
-                if (name === title) matches.push(tid);
+                totalRows += 1;
+                const name = clean(row.querySelector('.row-title .peer-title')?.textContent);
+                if (name === wantTitle) matches.push(tid);
             }
             let moved = false;
-            if (sc && !(configured && matches.includes(configured))) {
+            if (sc && totalRows > 0 && !(configured && matches.includes(configured))) {
                 const before = sc.scrollTop;
                 sc.scrollTop += Math.max(120, Math.floor(sc.clientHeight * 0.8));
                 moved = sc.scrollTop > before;
             }
-            return {matches: [...new Set(matches)], moved};
+            return {matches: [...new Set(matches)], totalRows, moved};
         }"""
         try:
             handle = await self.page.wait_for_function(state_js, arg=options, timeout=max(1,int(timeout*1000)), polling='raf')
@@ -744,18 +772,26 @@ class WebEngine:
             info = state['info']
             comp_peer = info.get('composer_peer')
             comp_ok = (comp_peer == peer) if self._require_composer else (comp_peer is None or comp_peer == peer)
-            if (info.get('pid') == peer and comp_ok and info.get('title') == topic
+            if (info.get('pid') == peer and comp_ok and info.get('title') == topic_norm
                     and info.get('topic_id') and (not cached or info['topic_id'] == cached)):
-                self._remember_topic(peer, topic, info['topic_id'])
+                self._remember_topic(peer, raw_topic, info['topic_id'])
                 via = 'already_open'
             else:
                 all_matches = list(dict.fromkeys(state.get('matches', [])))
+                saw_rows = bool(all_matches)
                 if state.get('has_pane') and (not all_matches or (configured and configured not in all_matches)):
+                    empty_deadline = min(deadline, time.monotonic() + 2.5)
                     steps = 0
                     while time.monotonic() < deadline and steps < 40:
-                        scan = await self.page.evaluate(scroll_topic_js, {'peer': peer, 'title': topic, 'configured': configured, 'reset': steps == 0})
+                        scan = await self.page.evaluate(scroll_topic_js, {'peer': peer, 'title': topic_norm, 'configured': configured, 'reset': steps == 0})
                         if not scan:
                             break
+                        if scan.get('totalRows', 0) == 0:
+                            if time.monotonic() < empty_deadline:
+                                await asyncio.sleep(0.1)
+                                continue
+                            break
+                        saw_rows = True
                         for tid in scan['matches']:
                             if tid not in all_matches:
                                 all_matches.append(tid)
@@ -768,19 +804,21 @@ class WebEngine:
                 if configured:
                     all_matches = [thread for thread in all_matches if thread == configured]
                     if not all_matches and info.get('topic_id') != configured:
-                        raise TopicSelectionError('所选话题 ID 已不可用或名称已改变，请在规则中重新选择话题；未发送')
+                        if saw_rows:
+                            raise TopicSelectionError('所选话题 ID 已不可用或名称已改变，请在规则中重新选择话题；未发送')
+                        return False
                 if len(all_matches) > 1:
-                    raise TopicSelectionError(f'目标群内存在多个同名话题「{topic}」，已停止选择以避免误发')
+                    raise TopicSelectionError(f'目标群内存在多个同名话题「{raw_topic}」，已停止选择以避免误发')
                 if not all_matches:
                     return False
                 thread = all_matches[0]
                 # Re-resolve the same identity if Telegram re-renders its virtual list.
                 row = self.page.locator(f'.topics-slider .topics-container a[data-peer-id="{peer}"][data-thread-id="{thread}"]:visible').first
                 if not await row.count():
-                    await self.page.evaluate(scroll_topic_js, {'peer': peer, 'title': topic, 'configured': thread, 'reset': True})
+                    await self.page.evaluate(scroll_topic_js, {'peer': peer, 'title': topic_norm, 'configured': thread, 'reset': True})
                     steps = 0
                     while time.monotonic() < deadline and steps < 40 and not await row.count():
-                        scan = await self.page.evaluate(scroll_topic_js, {'peer': peer, 'title': topic, 'configured': thread, 'reset': False})
+                        scan = await self.page.evaluate(scroll_topic_js, {'peer': peer, 'title': topic_norm, 'configured': thread, 'reset': False})
                         if not scan or not scan['moved']:
                             break
                         steps += 1
@@ -789,16 +827,16 @@ class WebEngine:
                 remaining = max(1,int((deadline-time.monotonic())*1000))
                 handle = await self.page.wait_for_function(opened_js, arg={**options,'id':thread}, timeout=remaining, polling='raf')
                 await handle.dispose()
-                self._remember_topic(peer, topic, thread)
+                self._remember_topic(peer, raw_topic, thread)
                 via = 'exact_thread'
-            self.last_topic_selection = {'peer':peer,'topic':topic,'topic_id':self._expected_topic_id,
+            self.last_topic_selection = {'peer':peer,'topic':raw_topic,'topic_id':self._expected_topic_id,
                                          'via':via,'seconds':round(time.monotonic()-started,3)}
-            log.info('话题已核对「%s」ID=%s，%.3f 秒', topic, self._expected_topic_id, time.monotonic()-started)
+            log.info('话题已核对「%s」ID=%s，%.3f 秒', raw_topic, self._expected_topic_id, time.monotonic()-started)
             return True
         except TopicSelectionError:
             raise
         except Exception as error:
-            log.debug('话题「%s」在预算内未就绪：%s', topic, error)
+            log.debug('话题「%s」在预算内未就绪：%s', raw_topic, error)
             return False
 
     async def _current_topic(self):
@@ -1008,44 +1046,56 @@ class WebEngine:
                 await self._close_search_panel(clear_input=not matched)
         target_ref = str(self._expected_peer or ref)
         if topic:
+            topic_clean = clean_title(topic) or str(topic).strip()
             info = await self.opened_chat_info()
-            if info.get('pid') == self._expected_peer and info.get('title') == str(topic).strip() and info.get('topic_id'):
+            if info.get('pid') == self._expected_peer and clean_title(info.get('title', '')) == topic_clean and info.get('topic_id'):
                 if await ready(.2):
                     return
-            state = await self.page.evaluate(self._CHAT_VIEW_JS, {'peer':self._expected_peer,'title':str(topic).strip()})
+            state = await self.page.evaluate(self._CHAT_VIEW_JS, {'peer':self._expected_peer,'title':topic_clean})
             if state['matches'] and await ready(5):
                 return
+            peer_cache = self._topic_ids.get(target_ref, {})
+            direct_tid = self._configured_topic_id or peer_cache.get(str(topic).strip()) or peer_cache.get(topic_clean)
+            if direct_tid:
+                await self.page.evaluate("h => { location.hash = h; }", f"{target_ref}?thread={direct_tid}")
+                if await ready(2.2):
+                    return
         elif str(await self._opened_peer()) == str(self._expected_peer):
             if await ready(.2):
                 return
         await self._close_topic_panel()
-        if not topic and await self._open_visible_chat(self._expected_peer) and await ready(2):
+        if await self._open_visible_chat(self._expected_peer) and await ready(4 if topic else 2):
             return
         if topic and folder and await self._open_via_folder(target_ref, folder, topic):
             await self.assert_destination()
             return
         await self.page.evaluate("h => { location.hash = h; }", target_ref)
-        if await ready(1.2):
+        if await ready(2.0 if topic else 1.2):
             return
         if folder and not topic and await self._open_via_folder(target_ref, folder, topic) and await ready(2):
             return
-        if title and self._expected_peer and await self._open_by_search(str(title), int(self._expected_peer)) and await ready(3):
+        if title and self._expected_peer and await self._open_by_search(str(title), int(self._expected_peer), **({'allow_topic_pane': True} if topic else {})) and await ready(4 if topic else 3):
             return
         item = await self._scroll_find(target_ref, time.monotonic() + 3)
         if item is not None:
             try:
                 await self._close_topic_panel()
                 await item.click(timeout=2500)
-                if await ready(3):
+                if await ready(4 if topic else 3):
                     return
             except (TopicSelectionError, AccountFrozenError, ChatRestrictedError):
                 raise
             except Exception as error:
                 log.debug('列表定位失败，改用重载恢复：%s', error)
         await self.page.reload(wait_until="domcontentloaded", timeout=12000)
+        if topic and (self._configured_topic_id or self._topic_ids.get(target_ref, {}).get(str(topic).strip())):
+            peer_cache = self._topic_ids.get(target_ref, {})
+            direct_tid = self._configured_topic_id or peer_cache.get(str(topic).strip()) or peer_cache.get(clean_title(topic))
+            if direct_tid:
+                await self.page.evaluate("h => { location.hash = h; }", f"{target_ref}?thread={direct_tid}")
         if await ready(5):
             return
-        if title and self._expected_peer and await self._open_by_search(str(title), int(self._expected_peer)) and await ready(3):
+        if title and self._expected_peer and await self._open_by_search(str(title), int(self._expected_peer), **({'allow_topic_pane': True} if topic else {})) and await ready(4 if topic else 3):
             return
         # A route can finish rendering just after a fallback exhausts its budget.
         # Recheck both the composer and destination before reporting a failure.
@@ -1965,20 +2015,20 @@ class WebEngine:
         const has_unread_divider=[...root.querySelectorAll('.bubbles .is-unread, .bubbles .unread-divider')].some(e=>visible(e,true));
         const empty=[...root.querySelectorAll('.bubbles-inner.no-messages')].some(e=>visible(e,true));
         const has_inner=[...root.querySelectorAll('.bubbles-inner')].some(e=>visible(e,true));
-        const has_loader=[...root.querySelectorAll('.bubbles .preloader, .bubbles .bubbles-loading, .bubbles .preloader-container')].some(e=>visible(e,true));
+        const has_loader=[...root.querySelectorAll('.bubbles .preloader, .bubbles .bubbles-loading, .bubbles .preloader-container')].some(e=>!e.closest('.bubble')&&visible(e,true));
         let scrolled=false;
-        const viewport=pane?.querySelector('.bubbles-scrollable');
-        const at_bottom=!viewport||(viewport.scrollTop>=0&&viewport.scrollTop+viewport.clientHeight>=viewport.scrollHeight-20);
+        const viewport=pane?.querySelector('.bubbles-scrollable')||(pane?.classList?.contains('scrollable-y')?pane:null);
+        const at_bottom=!viewport||(viewport.scrollTop>=0&&viewport.scrollTop+viewport.clientHeight>=viewport.scrollHeight-48);
         const initial_loading=!!viewport&&!bubble&&!empty&&viewport.scrollHeight<=viewport.clientHeight+10;
-        if(align&&(!bubble||(pending&&!button))&&viewport&&viewport.scrollTop>=0&&viewport.scrollTop+viewport.clientHeight<viewport.scrollHeight-20){
+        if(align&&(!bubble||(pending&&!button))&&viewport&&viewport.scrollTop>=0&&viewport.scrollTop+viewport.clientHeight<viewport.scrollHeight-48){
             const before=viewport.scrollTop;viewport.scrollTop=viewport.scrollHeight;scrolled=Math.abs(viewport.scrollTop-before)>1;
         }
-        if(!pending&&bubble&&viewport&&viewport.scrollTop>=0&&viewport.scrollTop+viewport.clientHeight<viewport.scrollHeight-20){
+        if(!pending&&bubble&&viewport&&viewport.scrollTop>=0&&viewport.scrollTop+viewport.clientHeight<viewport.scrollHeight-48){
             const before=viewport.scrollTop;viewport.scrollTop=viewport.scrollHeight;scrolled||=Math.abs(viewport.scrollTop-before)>1;
         }
         if(!owner&&!pending&&bubble){
             for(let el=bubble.parentElement;el&&el!==document.body;el=el.parentElement){
-                if(el.scrollHeight>el.clientHeight+10&&el.scrollTop>=0&&el.scrollTop+el.clientHeight<el.scrollHeight-20){
+                if(el.scrollHeight>el.clientHeight+10&&el.scrollTop>=0&&el.scrollTop+el.clientHeight<el.scrollHeight-48){
                     const before=el.scrollTop;el.scrollTop=el.scrollHeight;scrolled||=Math.abs(el.scrollTop-before)>1;
                 }
             }
@@ -2029,7 +2079,8 @@ class WebEngine:
             )
             effective_jump=bool(state['has_jump'] and not stale_jump_class)
             settled_inner=bool(state.get('has_inner') and not state.get('has_loader') and (current-started)>=1.2)
-            if (state['ready'] or settled_inner or str(self._expected_peer).isdigit()) and not waiting_initial and not waiting_unread and not waiting_stale and not effective_jump and not state['scrolled']:
+            busy_group_converged=bool(state.get('ready') and not state.get('has_loader') and attempts>=3 and (current-started)>=2.5 and not effective_jump)
+            if (state['ready'] or settled_inner or str(self._expected_peer).isdigit()) and not waiting_initial and not waiting_unread and not waiting_stale and not effective_jump and (not state['scrolled'] or busy_group_converged):
                 settled=settled or current
                 if current-settled>=.15:
                     await self.assert_destination()
@@ -2213,12 +2264,18 @@ class WebEngine:
             return empty
         return {'sent_mids':sorted(ids), 'evidence':replies, 'source':'account_mention_reply', 'account_peer':own}
 
-    async def snapshot_incoming(self, mode="after"):
+    async def snapshot_incoming(self, mode="after", *, scroll=True):
         self.send_started_at = None
         self.send_started_monotonic = None
         await self.assert_destination()
-        await self._scroll_chat_bottom()
-        await asyncio.sleep(.12)
+        if scroll:
+            await self._scroll_chat_bottom()
+            await asyncio.sleep(.12)
+        else:
+            try:
+                await self.page.evaluate(self._LATEST_VIEW_JS, {"peer": str(self._expected_peer), "align": True})
+            except Exception:
+                pass
         data = await self.page.evaluate(self._IN_COLLECT_JS, {"peer": str(self._expected_peer), "reset": True})
         baseline = {"seen": sorted({str(it["mid"]) for it in data.get("items", [])}), "versions": {},
                     "cutoff": time.time(), "peer": str(self._expected_peer)}
@@ -2359,12 +2416,13 @@ class WebEngine:
             return False
 
     _TOPICS_JS = r"""({peer,scroll=false}) => {
+        const clean=v=>String(v||'').replace(/[\uE000-\uF8FF\u200b-\u200f\uFEFF]/g,'').replace(/\s+/g,' ').trim();
         const visible=e=>{if(!e?.checkVisibility())return false;const r=e.getBoundingClientRect();return r.right>0&&r.left<innerWidth&&r.bottom>0&&r.top<innerHeight};
         const pane=[...document.querySelectorAll('.topics-slider .topics-container')].find(p=>visible(p)&&
             p.querySelector('.sidebar-header .peer-title[data-peer-id], .sidebar-header__title .peer-title[data-peer-id]')?.getAttribute('data-peer-id')===peer);
         if(!pane)return null;
         const items=[...pane.querySelectorAll('a[data-peer-id][data-thread-id]')].filter(e=>e.dataset.peerId===peer&&/^[1-9]\d*$/.test(e.dataset.threadId)).map(e=>({
-            id:e.dataset.threadId,title:e.querySelector('.row-title .peer-title')?.textContent.trim()||'',
+            id:e.dataset.threadId,title:clean(e.querySelector('.row-title .peer-title')?.textContent),
             closed:!!e.querySelector('.topic-closed, .tgico-lock')
         })).filter(e=>e.title);
         const sc=pane.querySelector('.scrollable-y');let moved=false;
@@ -2398,7 +2456,7 @@ class WebEngine:
                 if folder:await self._open_folder(folder)
                 row=await self._scroll_find(peer,time.monotonic()+5)
                 if row is not None:await row.click(timeout=2500)
-                elif title:await self._open_by_search(str(title),int(peer))
+                elif title:await self._open_by_search(str(title),int(peer),allow_topic_pane=True)
                 handle=await self.page.wait_for_function(ready_js,arg=peer,timeout=6000)
             current=await handle.json_value();await handle.dispose()
         if not current['is_forum']:
@@ -2522,6 +2580,353 @@ class WebEngine:
             raise RuntimeError('Telegram 会话列表尚未加载完成，请刷新重试。')
         return result
 
+    _DELETE_PREFLIGHT_JS = r"""(peer) => {
+        const visible = el => {
+            if (!el) return false;
+            if (typeof el.checkVisibility === 'function' && !el.checkVisibility()) return false;
+            const r = el.getBoundingClientRect ? el.getBoundingClientRect() : {width: 0, height: 0};
+            return r.width > 0 || r.height > 0 || el.offsetParent !== null;
+        };
+        const activeChats = [...document.querySelectorAll('.chat.active')].filter(visible);
+        const root = (peer && activeChats.find(c =>
+            c.querySelector(`.peer-title[data-peer-id="${peer}"], [data-peer-id="${peer}"]`)
+        )) || activeChats[0] || document;
+        const hasMenu = [...document.querySelectorAll('.btn-menu.contextmenu, .btn-menu.active')].some(visible);
+        const isSelecting = [...root.querySelectorAll('.selection-container, .selection-wrapper, .bubbles.is-selecting')].some(visible);
+        const isEditing = [...root.querySelectorAll('.chat-input .btn-send.edit, .chat-input button.edit')].some(visible);
+        const hasBlockingPopup = [...document.querySelectorAll('.popup.active, .popup-confirmation, .popup-delete-chat, .popup-delete-megagroup-messages')].some(visible);
+        return {hasMenu, isSelecting, isEditing, hasBlockingPopup};
+    }"""
+
+    _PREPARE_DELETE_BUBBLE_JS = r"""({peer, mid, expectedText, sentTs, token}) => {
+        const norm = v => String(v || '').replace(/[\u200b-\u200f\uFEFF\uE000-\uF8FF]/g, '').replace(/\s+/g, ' ').trim();
+        const visible = el => {
+            if (!el) return false;
+            if (typeof el.checkVisibility === 'function' && !el.checkVisibility()) return false;
+            const r = el.getBoundingClientRect ? el.getBoundingClientRect() : {width: 0, height: 0};
+            return r.width > 0 || r.height > 0 || el.offsetParent !== null;
+        };
+        const activeChats = [...document.querySelectorAll('.chat.active')].filter(visible);
+        const root = (peer && activeChats.find(c =>
+            c.querySelector(`.peer-title[data-peer-id="${peer}"], [data-peer-id="${peer}"]`)
+        )) || activeChats[0] || document;
+        document.querySelectorAll('[data-checkin-del-target]').forEach(el => el.removeAttribute('data-checkin-del-target'));
+        const allBubbles = [...root.querySelectorAll(`.bubbles .bubble[data-mid="${CSS.escape(String(mid))}"]`)].filter(b => {
+            if (!visible(b)) return false;
+            const bp = b.dataset.peerId;
+            return !bp || !peer || bp === String(peer);
+        });
+        const pane = [...root.querySelectorAll('.bubbles')].find(visible);
+        const hasLoader = [...root.querySelectorAll('.bubbles .preloader, .bubbles .bubbles-loading, .bubbles .preloader-container')].some(e => !e.closest('.bubble') && visible(e));
+        const chatReady = !!(pane && !hasLoader && (root.querySelector('.bubbles-inner') || root.querySelector('.bubble[data-mid]') || root.querySelector('.no-messages')));
+        if (!allBubbles.length) return {found: false, chatReady};
+        if (allBubbles.length > 1) return {found: true, match: false, reason: '存在多个同 ID 气泡，安全拒绝删除'};
+        const b = allBubbles[0];
+        if (!b.classList.contains('is-out')) return {found: true, match: false, reason: '目标气泡非本人发出（缺少 is-out），绝对禁止删除'};
+        if (b.classList.contains('is-sending') || b.classList.contains('is-error') || b.classList.contains('is-forwarded')) {
+            return {found: true, match: false, reason: '目标气泡处于发送中/错误/转发状态，安全拒绝删除'};
+        }
+        if (b.querySelector('.attachment, media-photo, media-video, audio-element, poll-element, .document-container, .document')) {
+            return {found: true, match: false, reason: '目标气泡包含附件或媒体组件，与纯文本记录不符'};
+        }
+        const ts = Number(b.dataset.timestamp || 0);
+        if (sentTs !== null && sentTs !== undefined && ts > 0 && Math.abs(ts - Number(sentTs)) > 600) {
+            return {found: true, match: false, reason: '目标气泡时间戳与发送记录偏差过大'};
+        }
+        const hadTimeNode = !!b.querySelector('.time');
+        const message = b.querySelector('.message');
+        const rawBody = message?.querySelector('[data-message-text-source]') || message;
+        let text = '';
+        if (rawBody) {
+            const clone = rawBody.cloneNode(true);
+            clone.querySelectorAll('br').forEach(br => br.replaceWith('\n'));
+            clone.querySelectorAll('img[alt]').forEach(img => img.replaceWith(img.alt));
+            clone.querySelectorAll('.time, .reactions, reactions-element, .reply-markup').forEach(n => n.remove());
+            text = clone.textContent || '';
+        } else {
+            const clone = b.cloneNode(true);
+            clone.querySelectorAll('br').forEach(br => br.replaceWith('\n'));
+            clone.querySelectorAll('img[alt]').forEach(img => img.replaceWith(img.alt));
+            clone.querySelectorAll('.time, .reactions, reactions-element, .reply-markup, .reply, .name, .bubble-name, .avatar, .peer-title').forEach(n => n.remove());
+            text = clone.textContent || '';
+        }
+        let extracted = String(text || '').replace(/[\u200b-\u200f\uFEFF\uE000-\uF8FF]/g, '').trim();
+        if (!hadTimeNode) extracted = extracted.replace(/(?:\s*(?:edited|已编辑))?(?:\s*\d{1,2}:\d{2}(?:\s*[AP]M)?){1,2}\s*$/i, '').trim();
+        const actualNorm = norm(extracted);
+        if (actualNorm !== expectedText) {
+            return {found: true, match: false, reason: `气泡正文与发送记录不一致（期望「${expectedText.slice(0, 30)}」，实际「${actualNorm.slice(0, 30)}」）`};
+        }
+        b.scrollIntoView({block: 'center'});
+        b.setAttribute('data-checkin-del-target', token);
+        return {found: true, match: true};
+    }"""
+
+    _FIND_DELETE_MENU_JS = r"""(token) => {
+        const norm = v => String(v || '').replace(/[\u200b-\u200f\uFEFF\uE000-\uF8FF]/g, '').replace(/\s+/g, ' ').trim();
+        const visible = el => {
+            if (!el) return false;
+            if (typeof el.checkVisibility === 'function' && !el.checkVisibility()) return false;
+            const r = el.getBoundingClientRect ? el.getBoundingClientRect() : {width: 0, height: 0};
+            return r.width > 0 || r.height > 0 || el.offsetParent !== null;
+        };
+        const menus = [...document.querySelectorAll('.btn-menu.contextmenu, .btn-menu.active')].filter(visible);
+        if (!menus.length) return {ready: false};
+        if (menus.length > 1) return {ready: true, ok: false, reason: '存在多个上下文菜单，安全中止'};
+        const openOwners = [...document.querySelectorAll('.bubble.menu-open, .chatlist-chat.menu-open')];
+        if (openOwners.some(el => el.getAttribute('data-checkin-del-target') !== token)) {
+            return {ready: true, ok: false, reason: '右键菜单未绑定到目标气泡，安全中止'};
+        }
+        const menu = menus[0];
+        const items = [...menu.querySelectorAll('.btn-menu-item')].filter(el => visible(el) && !el.disabled && el.getAttribute('aria-disabled') !== 'true');
+        const isDelItem = el => {
+            const t = norm(el.innerText || el.textContent || '');
+            if (!t || /all|chat|history|clear|全部|所有|清空|对话|会话/i.test(t)) return false;
+            const exactText = /^(?:delete|删除|刪除|撤回)(?:\s+message)?$/i.test(t);
+            const hasDanger = el.classList.contains('danger') || el.classList.contains('is-danger');
+            const hasIcon = !!el.querySelector('.tgico-delete, [class*="delete"]');
+            return (exactText && (hasDanger || hasIcon || items.filter(x => /^(?:delete|删除|刪除)$/i.test(norm(x.innerText || x.textContent))).length === 1))
+                || (hasDanger && hasIcon && /delete|删除|刪除/i.test(t));
+        };
+        const matches = items.filter(isDelItem);
+        if (matches.length !== 1) {
+            return {ready: true, ok: false, reason: `上下文菜单中删除项不唯一（命中 ${matches.length} 项），安全中止`};
+        }
+        return {ready: true, ok: true, el: matches[0]};
+    }"""
+
+    _INSPECT_DELETE_POPUP_JS = r"""() => {
+        const norm = v => String(v || '').replace(/[\u200b-\u200f\uFEFF\uE000-\uF8FF]/g, '').replace(/\s+/g, ' ').trim();
+        const visible = el => {
+            if (!el) return false;
+            if (typeof el.checkVisibility === 'function' && !el.checkVisibility()) return false;
+            const r = el.getBoundingClientRect ? el.getBoundingClientRect() : {width: 0, height: 0};
+            return r.width > 0 || r.height > 0 || el.offsetParent !== null;
+        };
+        const mega = [...document.querySelectorAll('.popup-delete-megagroup-messages')].some(visible);
+        if (mega) return {ready: true, ok: false, reason: '检测到群管删除他人消息弹窗，安全中止'};
+        const popups = [...document.querySelectorAll('.popup.popup-delete-chat')].filter(visible);
+        if (!popups.length) {
+            const anyPopup = [...document.querySelectorAll('.popup.active, .popup-confirmation')].some(visible);
+            if (anyPopup) return {ready: true, ok: false, reason: '弹出框类型非单条撤回确认框，安全中止'};
+            return {ready: false};
+        }
+        if (popups.length > 1) return {ready: true, ok: false, reason: '存在多个删除弹窗，安全中止'};
+        const popup = popups[0];
+        const bodyTxt = norm(popup.innerText || '');
+        if (/(?:^|\s)([2-9]\d*|\d{2,})\s*(?:messages?|条消息|則訊息)/i.test(bodyTxt)) {
+            return {ready: true, ok: false, reason: '删除确认框包含多条消息提示，安全中止'};
+        }
+        const checkboxes = [...popup.querySelectorAll('input[type="checkbox"]')];
+        if (checkboxes.length > 1) {
+            return {ready: true, ok: false, reason: '删除弹窗存在多余复选框，安全中止'};
+        }
+        let checkTarget = null;
+        if (checkboxes.length === 1) {
+            const cb = checkboxes[0];
+            const row = cb.closest('.popup-peer-checkbox-row, label, .checkbox-field') || cb.parentElement;
+            const rowTxt = norm(row?.innerText || '');
+            if (/ban|report|spam|封禁|举报|禁言/i.test(rowTxt)) {
+                return {ready: true, ok: false, reason: '删除弹窗包含封禁或举报选项，安全中止'};
+            }
+            if (!cb.checked) {
+                checkTarget = cb.closest('.checkbox-field, label') || cb;
+            }
+        }
+        const dangerBtns = [...popup.querySelectorAll('.popup-buttons button, .popup-footer button')].filter(btn => {
+            if (!visible(btn) || btn.disabled) return false;
+            const t = norm(btn.innerText || btn.textContent || '');
+            if (/cancel|取消/i.test(t)) return false;
+            return btn.classList.contains('danger') || btn.classList.contains('is-danger');
+        });
+        if (dangerBtns.length !== 1) {
+            return {ready: true, ok: false, reason: `删除弹窗确认按钮不唯一（命中 ${dangerBtns.length} 个），安全中止`};
+        }
+        return {ready: true, ok: true, checkTarget, confirmBtn: dangerBtns[0]};
+    }"""
+
+    async def delete_own_message(self, mid, expected_text, *, sent_ts=None, allow_hash_jump=True):
+        """Delete one verified outgoing text message with 8-layer identity/content safety locks."""
+        mid_str = str(mid or '').strip()
+        if not (mid_str.isdigit() and int(mid_str) > 0):
+            return {'ok': False, 'status': 'skipped_mismatch', 'reason': '仅支持纯正整数正式消息 ID，拒绝临时或无效 ID'}
+        expected_norm = _normalize_msg_text(expected_text)
+        if not expected_norm:
+            return {'ok': False, 'status': 'skipped_mismatch', 'reason': '缺少消息原文指纹，拒绝删除'}
+
+        await self.assert_destination(require_composer=False)
+        peer_str = str(self._expected_peer or '').strip()
+        topic_id_str = str(self._expected_topic_id or '').strip()
+
+        pre = await self.page.evaluate(self._DELETE_PREFLIGHT_JS, peer_str)
+        if pre.get('hasMenu'):
+            try:
+                await self.page.keyboard.press('Escape')
+                await asyncio.sleep(0.15)
+            except Exception:
+                pass
+        if pre.get('isSelecting'):
+            try:
+                await self.page.keyboard.press('Escape')
+                await asyncio.sleep(0.15)
+            except Exception:
+                pass
+            pre = await self.page.evaluate(self._DELETE_PREFLIGHT_JS, peer_str)
+            if pre.get('isSelecting'):
+                return {'ok': False, 'status': 'skipped_mismatch', 'reason': '会话处于多选状态，为防误删已安全跳过'}
+        if pre.get('isEditing'):
+            return {'ok': False, 'status': 'skipped_mismatch', 'reason': '输入框处于编辑消息状态，已安全跳过'}
+        if pre.get('hasBlockingPopup'):
+            return {'ok': False, 'status': 'skipped_mismatch', 'reason': '页面存在未关闭确认弹窗，已安全跳过'}
+
+        token = uuid.uuid4().hex[:12]
+        jumped = False
+        try:
+            prep_args = {
+                'peer': peer_str,
+                'mid': mid_str,
+                'expectedText': expected_norm,
+                'sentTs': float(sent_ts) if sent_ts is not None else None,
+                'token': token,
+            }
+            prep = await self.page.evaluate(self._PREPARE_DELETE_BUBBLE_JS, prep_args)
+            if not prep.get('found'):
+                if not allow_hash_jump:
+                    return {'ok': False, 'status': 'not_in_view', 'reason': '目标气泡当前未在屏幕视口，留待批外跳转清理'}
+                jumped = True
+                route = f"{peer_str}?message={mid_str}" + (f"&thread={topic_id_str}" if topic_id_str else "")
+                await self.page.evaluate('r => { location.hash = r; }', route)
+                jump_deadline = time.monotonic() + 3.5
+                while time.monotonic() < jump_deadline:
+                    await self.assert_destination(require_composer=False)
+                    prep = await self.page.evaluate(self._PREPARE_DELETE_BUBBLE_JS, prep_args)
+                    if prep.get('found'):
+                        break
+                    await asyncio.sleep(0.15)
+                if not prep.get('found'):
+                    if prep.get('chatReady'):
+                        return {'ok': True, 'status': 'already_gone', 'reason': '消息已不存在，安全跳过'}
+                    return {'ok': False, 'status': 'error', 'reason': '未能定位待删除消息所在列表，暂缓重试'}
+
+            if not prep.get('match'):
+                return {'ok': False, 'status': 'skipped_mismatch', 'reason': prep.get('reason') or '气泡核验不一致，安全拒绝删除'}
+
+            await asyncio.sleep(0.05)
+            target_sel = f'[data-checkin-del-target="{token}"]'
+            click_target = None
+            for sub in (f'{target_sel} .bubble-content', f'{target_sel} .message', target_sel):
+                loc = self.page.locator(sub).first
+                if await loc.count() and await loc.is_visible():
+                    click_target = loc
+                    break
+            if click_target is None:
+                return {'ok': False, 'status': 'error', 'reason': '目标气泡不可见，暂缓重试'}
+
+            await click_target.click(button='right', timeout=2000)
+
+            menu_deadline = time.monotonic() + 2.0
+            menu_res = None
+            while time.monotonic() < menu_deadline:
+                handle = await self.page.evaluate_handle(self._FIND_DELETE_MENU_JS, token)
+                try:
+                    info = await handle.evaluate('v => ({ready: v.ready, ok: v.ok, reason: v.reason || ""})')
+                    if info.get('ready'):
+                        if not info.get('ok'):
+                            try:
+                                await self.page.keyboard.press('Escape')
+                            except Exception:
+                                pass
+                            return {'ok': False, 'status': 'skipped_mismatch', 'reason': info.get('reason') or '菜单校验未通过，安全中止'}
+                        el_prop = await handle.get_property('el')
+                        try:
+                            del_item = el_prop.as_element()
+                            if del_item is None:
+                                return {'ok': False, 'status': 'error', 'reason': '未能取得删除菜单项句柄'}
+                            await del_item.click(timeout=1500)
+                        finally:
+                            await el_prop.dispose()
+                        menu_res = True
+                        break
+                finally:
+                    await handle.dispose()
+                await asyncio.sleep(0.08)
+
+            if not menu_res:
+                try:
+                    await self.page.keyboard.press('Escape')
+                except Exception:
+                    pass
+                return {'ok': False, 'status': 'skipped_mismatch', 'reason': '右键删除菜单未弹出或未找到单条删除选项，安全中止'}
+
+            popup_deadline = time.monotonic() + 2.5
+            confirmed = False
+            while time.monotonic() < popup_deadline:
+                handle = await self.page.evaluate_handle(self._INSPECT_DELETE_POPUP_JS)
+                try:
+                    info = await handle.evaluate('v => ({ready: v.ready, ok: v.ok, reason: v.reason || ""})')
+                    if info.get('ready'):
+                        if not info.get('ok'):
+                            try:
+                                await self.page.keyboard.press('Escape')
+                            except Exception:
+                                pass
+                            return {'ok': False, 'status': 'skipped_mismatch', 'reason': info.get('reason') or '删除弹窗校验未通过，安全中止'}
+                        cb_prop = await handle.get_property('checkTarget')
+                        try:
+                            cb_el = cb_prop.as_element()
+                            if cb_el is not None:
+                                await cb_el.click(timeout=1200)
+                        finally:
+                            await cb_prop.dispose()
+                        btn_prop = await handle.get_property('confirmBtn')
+                        try:
+                            confirm_btn = btn_prop.as_element()
+                            if confirm_btn is None:
+                                return {'ok': False, 'status': 'error', 'reason': '未能取得删除确认按钮句柄'}
+                            await confirm_btn.click(timeout=1500)
+                        finally:
+                            await btn_prop.dispose()
+                        confirmed = True
+                        break
+                finally:
+                    await handle.dispose()
+                await asyncio.sleep(0.08)
+
+            if not confirmed:
+                try:
+                    await self.page.keyboard.press('Escape')
+                except Exception:
+                    pass
+                return {'ok': False, 'status': 'error', 'reason': '删除确认弹窗超时未出现，已安全取消'}
+
+            gone_deadline = time.monotonic() + 4.0
+            while time.monotonic() < gone_deadline:
+                gone = await self.page.evaluate(r"""tok => {
+                    const el = document.querySelector(`[data-checkin-del-target="${tok}"]`);
+                    if (!el) return true;
+                    return typeof el.checkVisibility === 'function' ? !el.checkVisibility() : false;
+                }""", token)
+                if gone:
+                    log.info('[%s] 已安全删除本人消息 mid=%s', self.name, mid_str)
+                    return {'ok': True, 'status': 'deleted', 'reason': ''}
+                await asyncio.sleep(0.1)
+
+            return {'ok': False, 'status': 'error', 'reason': '已点击删除但气泡未在预期时间内消失'}
+        finally:
+            try:
+                await self.page.evaluate(r"""tok => {
+                    document.querySelectorAll(`[data-checkin-del-target="${tok}"]`).forEach(el => el.removeAttribute('data-checkin-del-target'));
+                }""", token)
+            except Exception:
+                pass
+            if jumped:
+                try:
+                    await self.page.evaluate(self._LATEST_VIEW_JS, {'peer': peer_str, 'align': True})
+                except Exception:
+                    pass
+
+
+def _normalize_msg_text(value):
+    return ' '.join(re.sub(r'[\u200b-\u200f\uFEFF\uE000-\uF8FF]', '', str(value or '')).split()).strip()
 
 
 def random_delay(lo, hi):
