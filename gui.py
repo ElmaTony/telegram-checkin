@@ -371,28 +371,36 @@ def api_status():
 def api_automation_get():
     cfg = read_cfg()
     payload = MESSAGER.get_payload(cfg)
-    messager_windows = [
-        {
-            'id': t.get('id', ''),
-            'name': t.get('name') or t.get('title') or t.get('chat') or '',
-            'start_time': t.get('start_time', ''),
-            'end_time': t.get('end_time', ''),
-            'daily_enabled': True,
-        }
-        for t in payload.get('tasks', [])
-        if isinstance(t, dict) and t.get('mode') == 'window' and t.get('daily_enabled')
-    ]
+    messager_windows = []
+    for t in payload.get('tasks', []):
+        if not isinstance(t, dict):
+            continue
+        label = t.get('name') or t.get('title') or t.get('chat') or ''
+        for w in messager.iter_daily_windows(t):
+            messager_windows.append({
+                'id': f"{t.get('id', '')}::{w.get('id', '')}",
+                'name': label,
+                'start_time': w.get('start_time', ''),
+                'end_time': w.get('end_time', ''),
+                'daily_enabled': True,
+            })
     rt_state = payload.get('state') or {}
     rt_task = rt_state.get('task') or {}
-    if rt_state.get('status') in messager.ACTIVE_STATUSES and rt_task.get('mode') == 'window':
-        messager_windows.append({
-            'id': rt_task.get('id', ''),
-            'name': rt_task.get('name') or rt_task.get('title') or rt_task.get('chat') or '当前活动任务',
-            'start_time': rt_task.get('start_time', ''),
-            'end_time': rt_task.get('end_time', ''),
-            'daily_enabled': bool(rt_task.get('daily_enabled')),
-            'active_run': True,
-        })
+    rt_enabled = rt_task.get('windows_enabled', rt_task.get('mode') == 'window')
+    if rt_state.get('status') in messager.ACTIVE_STATUSES and rt_enabled:
+        rt_label = rt_task.get('name') or rt_task.get('title') or rt_task.get('chat') or '当前活动任务'
+        rt_wins = rt_task.get('windows') if isinstance(rt_task.get('windows'), list) and rt_task.get('windows') else [rt_task]
+        for w in rt_wins:
+            if not isinstance(w, dict) or not w.get('start_time') or not w.get('end_time'):
+                continue
+            messager_windows.append({
+                'id': f"{rt_task.get('id', '')}::{w.get('id', 'active')}",
+                'name': rt_label,
+                'start_time': w.get('start_time', ''),
+                'end_time': w.get('end_time', ''),
+                'daily_enabled': bool(w.get('daily_enabled', rt_task.get('daily_enabled'))),
+                'active_run': True,
+            })
     return jsonify(ok=True, **scheduler.describe(cfg), notifications=cfg.get('notifications', {}),
                    key=notifications.key_status(), notification=notifications.last_status(), revision=revision(cfg),
                    active=bool(SCHEDULER and SCHEDULER.active), service_error=SCHEDULER.error if SCHEDULER else '',

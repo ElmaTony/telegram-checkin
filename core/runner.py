@@ -12,6 +12,7 @@ from datetime import datetime
 from pathlib import Path
 
 from . import BASE_DIR
+from .config import clean_title
 from .history import append_history
 from .locks import FileLock
 from .logic import (click_steps, delay_range, group_actions, infer_method,
@@ -24,12 +25,7 @@ log = logging.getLogger('checkin')
 ACTIVITY = {'act': '', 'accounts': {}}
 CAPTURE = {'items': [], 'window': 0}
 PROBE = {'running': False, 'progress': '', 'result': None, 'started': ''}
-_TITLE_JUNK = re.compile(r'[\uE000-\uF8FF\u200b-\u200f\uFEFF]')
 _LAUNCH_SEM = ContextVar('checkin_launch_sem', default=None)
-
-
-def clean_title(value):
-    return ' '.join(_TITLE_JUNK.sub('', value or '').split()).strip()
 
 
 def order_chain_members(members):

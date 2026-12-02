@@ -1,7 +1,7 @@
 import {api,download,notify,copy,esc,icon,button,pages,flatten,keyOf,methods,option,range,words,normalizeValue,actionsOf,lines,formatTime,isRunnableTodo} from './core.js';
 import {accountsView,groupEditor,historyView,statsView,logsView} from './views.js';
 import {automationView,parseTimeParts,renderTimezoneList,tzOffset,timePopoverHtml,timezonePopoverHtml,findCheckinScheduleConflict} from './automation.js';
-import {messagerView,createMessagerDraft,evaluateMessagerRisk,parseMessagerMessages,cleanMessagerMessages,messagerPrecheckHtml,messagerTopicsFieldHtml,messagerRuntimeCardHtml,messagerPresetsHtml,messagerTargetProbeHtml} from './messager.js';
+import {messagerView,createMessagerDraft,evaluateMessagerRisk,parseMessagerMessages,cleanMessagerMessages,messagerPrecheckHtml,messagerTopicsFieldHtml,messagerRuntimeCardHtml,messagerPresetsHtml,messagerTargetProbeHtml,messagerWindowsListHtml,messagerWindowsSummaryText,nextWindowSuggestion,resolveCheckinSchedule,generateMessagerCorpus,MESSAGER_MAX_WINDOWS,MESSAGER_MAX_TOTAL} from './messager.js';
 import {workbench} from './workbench.js';
 
 const main=document.querySelector('#main'),modal=document.querySelector('#modal'),chooser=document.querySelector('#chooser');
@@ -230,6 +230,15 @@ async function loadMessager(resetDraft=false){
  }
 }
 function buildMessagerPayload(draft){
+ const winEnabled=Boolean(draft.windows_enabled);
+ const rawWins=Array.isArray(draft.windows)?draft.windows:[];
+ const windows=rawWins.map((w,idx)=>({
+  id:String(w?.id||`win-${idx+1}`).trim()||`win-${idx+1}`,
+  start_time:String(w?.start_time||'20:00').trim(),
+  end_time:String(w?.end_time||'22:00').trim(),
+  count:Number(w?.count),
+  daily_enabled:Boolean(w?.daily_enabled),
+ }));
  return {
   ...(draft.id?{id:draft.id}:{}),
   name:String(draft.name||'').trim()||String(draft.title||draft.chat||'').trim(),
@@ -242,18 +251,36 @@ function buildMessagerPayload(draft){
   topic_id:String(draft.topic_id||'').trim(),
   messages:parseMessagerMessages(draft.messagesText),
   order:draft.order==='sequential'?'sequential':'random',
-  mode:draft.mode==='window'?'window':'interval',
+  mode:winEnabled?'window':'interval',
+  windows_enabled:winEnabled,
+  windows,
   total_count:Number(draft.total_count),
   interval_min_seconds:Number(draft.interval_min_seconds),
   interval_max_seconds:Number(draft.interval_max_seconds),
   batch_size:Number(draft.batch_size||10),
   rest_min_seconds:Number(draft.rest_min_seconds||300),
   rest_max_seconds:Number(draft.rest_max_seconds||600),
-  start_time:String(draft.start_time||'20:00').trim(),
-  end_time:String(draft.end_time||'22:00').trim(),
-  daily_enabled:Boolean(draft.mode==='window'&&draft.daily_enabled),
+  start_time:windows[0]?.start_time||String(draft.start_time||'20:00').trim(),
+  end_time:windows[0]?.end_time||String(draft.end_time||'22:00').trim(),
+  daily_enabled:Boolean(winEnabled&&windows.some(w=>w.daily_enabled)),
   show_browser:Boolean(draft.show_browser),
  };
+}
+function parseMessagerWinPicker(kind){
+ const m=/^messager-win-(start|end)-(\d+)$/.exec(String(kind||''));
+ if(!m)return null;
+ return {field:m[1]==='start'?'start_time':'end_time',index:Number(m[2]),inputSel:`#${kind}`};
+}
+function renderMessagerWindowsOnly(){
+ if(state.page!=='messager'||!state.messagerDraft)return;
+ const draft=state.messagerDraft;
+ const live=state.status?.messager,rt=state.messager?.state;
+ const msgActive=Boolean(live?.active||['running','waiting','waiting_checkin','paused','stopping'].includes(rt?.status));
+ const bodyEl=main.querySelector('[data-messager-windows-body]');
+ if(bodyEl)bodyEl.hidden=!draft.windows_enabled;
+ const listEl=main.querySelector('#messager-windows-list');
+ if(listEl)listEl.innerHTML=messagerWindowsListHtml(draft,state.openPicker,msgActive);
+ syncMessagerPrecheck();
 }
 function renderMessagerProbeOnly(){
  const box=main.querySelector('#messager-probe-result');
@@ -284,6 +311,8 @@ function syncMessagerPrecheck(){
  const countEl=main.querySelector('#messager-corpus-count'),uniqEl=main.querySelector('#messager-corpus-unique');
  if(countEl)countEl.textContent=String(risk.messageCount);
  if(uniqEl)uniqEl.textContent=String(risk.uniqueCount);
+ const winSummaryEl=main.querySelector('#messager-windows-summary');
+ if(winSummaryEl)winSummaryEl.textContent=messagerWindowsSummaryText(state.messagerDraft);
  const live=state.status?.messager,rt=state.messager?.state;
  const msgActive=Boolean(live?.active||['running','waiting','waiting_checkin','paused','stopping'].includes(rt?.status));
  const busy=Boolean(state.status?.busy);
@@ -298,6 +327,10 @@ function syncMessagerPrecheck(){
  if(rMin)rMin.disabled=restDisabled;
  if(rMax)rMax.disabled=restDisabled;
  main.querySelectorAll('[data-action="messager-rest-preset"]').forEach(btn=>btn.disabled=restDisabled);
+ const syncBtn=main.querySelector('[data-action="messager-sync-total"]');
+ if(syncBtn)syncBtn.disabled=msgActive||risk.windowSum<1||risk.windowSum>MESSAGER_MAX_TOTAL;
+ const addWinBtn=main.querySelector('[data-action="messager-add-window"]');
+ if(addWinBtn)addWinBtn.disabled=msgActive||(state.messagerDraft.windows||[]).length>=MESSAGER_MAX_WINDOWS;
 }
 function renderMessagerTopicsOnly(){
  const wrap=main.querySelector('#messager-topics-wrap');
@@ -454,6 +487,12 @@ function openPickerDom(kind,focusSearch=false){
   if(!state.messagerDraft)return;
   const val=kind==='messager-start'?state.messagerDraft.start_time:state.messagerDraft.end_time;
   html=timePopoverHtml(val);
+ }else if(parseMessagerWinPicker(kind)){
+  if(!state.messagerDraft)return;
+  const spec=parseMessagerWinPicker(kind);
+  const win=(state.messagerDraft.windows||[])[spec.index];
+  if(!win)return;
+  html=timePopoverHtml(win[spec.field]||'20:00');
  }else return;
  state.openPicker=kind;
  wrap.classList.add('is-open');
@@ -472,7 +511,8 @@ function togglePicker(kind){
  else openPickerDom(kind,kind==='timezone');
 }
 function syncTimePickerDom(value,pickerKind=state.openPicker||'time'){
- const inputSel=pickerKind==='messager-start'?'#messager-start-time':pickerKind==='messager-end'?'#messager-end-time':'#schedule-time';
+ const winSpec=parseMessagerWinPicker(pickerKind);
+ const inputSel=winSpec?winSpec.inputSel:(pickerKind==='messager-start'?'#messager-start-time':pickerKind==='messager-end'?'#messager-end-time':'#schedule-time');
  const inputEl=main.querySelector(inputSel);
  if(inputEl)inputEl.value=value;
  const scope=main.querySelector(`.picker-wrap[data-picker="${pickerKind}"]`)||main;
@@ -709,6 +749,17 @@ async function onAction(el){
   }
   return;
  }
+ if(el.dataset.action==='messager-generate-corpus'){
+  const draft=state.messagerDraft;if(!draft)return;
+  const target=Math.max(60,Math.min(MESSAGER_MAX_TOTAL,Number(draft.total_count)||60));
+  const res=generateMessagerCorpus(draft.messagesText,target);
+  draft.messagesText=res.text;
+  const ta=main.querySelector('#messager-messages');
+  if(ta)ta.value=res.text;
+  syncMessagerPrecheck();
+  notify(res.replacedPlaceholder?`已替换测试占位行并生成 ${res.count} 条日常中文语料`:`已扩充生成共 ${res.count} 条日常中文语料`);
+  return;
+ }
  if(el.dataset.action==='messager-clean-corpus'){
   const draft=state.messagerDraft;if(!draft)return;
   const cleaned=cleanMessagerMessages(draft.messagesText);
@@ -720,6 +771,38 @@ async function onAction(el){
   return;
  }
  if(el.dataset.action==='messager-import-txt'){main.querySelector('#messager-txt-file')?.click();return;}
+ if(el.dataset.action==='messager-add-window'){
+  const draft=state.messagerDraft;if(!draft)return;
+  draft.windows??=[];
+  if(draft.windows.length>=MESSAGER_MAX_WINDOWS)throw new Error(`最多允许配置 ${MESSAGER_MAX_WINDOWS} 个时间段`);
+  const sch=resolveCheckinSchedule(state.messager,state.cfg||state.draft,state.status);
+  draft.windows.push(nextWindowSuggestion(draft.windows,draft.total_count,sch));
+  state.openPicker=null;
+  renderMessagerWindowsOnly();
+  return;
+ }
+ if(el.dataset.action==='messager-remove-window'){
+  const draft=state.messagerDraft;if(!draft||!Array.isArray(draft.windows)||draft.windows.length<=1)return;
+  const idx=Number(el.dataset.winIndex);
+  if(Number.isInteger(idx)&&idx>=0&&idx<draft.windows.length){
+   draft.windows.splice(idx,1);
+   state.openPicker=null;
+   renderMessagerWindowsOnly();
+  }
+  return;
+ }
+ if(el.dataset.action==='messager-sync-total'){
+  const draft=state.messagerDraft;if(!draft)return;
+  const risk=evaluateMessagerRisk(draft,state.messager,state.cfg||state.draft,state.status);
+  if(risk.windowSum>=1&&risk.windowSum<=MESSAGER_MAX_TOTAL){
+   draft.total_count=risk.windowSum;
+   const totalEl=main.querySelector('#messager-total');
+   if(totalEl)totalEl.value=String(risk.windowSum);
+   syncMessagerPrecheck();
+   notify(`已将计划总发送条数同步为 ${risk.windowSum} 条`);
+  }
+  return;
+ }
  if(el.dataset.action==='messager-interval-preset'){
   const lo=Number(el.dataset.lo),hi=Number(el.dataset.hi);
   state.messagerDraft.interval_min_seconds=lo;state.messagerDraft.interval_max_seconds=hi;
@@ -763,12 +846,18 @@ async function onAction(el){
   const list=copy(state.messager?.tasks||[]);
   const target=list.find(t=>t.id===el.dataset.id);
   if(!target)throw new Error('找不到该预设');
-  target.daily_enabled=!target.daily_enabled;
+  const wins=Array.isArray(target.windows)&&target.windows.length?target.windows:null;
+  const nextDaily=wins?!wins.some(w=>w.daily_enabled):!target.daily_enabled;
+  if(wins)wins.forEach(w=>{w.daily_enabled=nextDaily;});
+  target.daily_enabled=nextDaily;
   const res=await api('/api/messager/tasks',{tasks:list});
   state.messager=res;
-  if(state.messagerDraft?.id===target.id)state.messagerDraft.daily_enabled=Boolean(target.daily_enabled);
+  if(state.messagerDraft?.id===target.id){
+   state.messagerDraft.daily_enabled=nextDaily;
+   if(Array.isArray(state.messagerDraft.windows))state.messagerDraft.windows.forEach(w=>{w.daily_enabled=nextDaily;});
+  }
   if(state.page==='messager')render();
-  notify(target.daily_enabled?'已开启此方案每日定时时间段自动发送':'已关闭此方案每日定时自动发送');
+  notify(nextDaily?'已开启此方案每日定时时间段自动发送':'已关闭此方案每日定时自动发送');
   return;
  }
  if(el.dataset.action==='load-messager-preset'){
@@ -807,10 +896,11 @@ async function onAction(el){
   const draft=state.messagerDraft,risk=evaluateMessagerRisk(draft,state.messager,state.cfg||state.draft,state.status);
   if(!risk.ok)throw new Error(risk.errors[0]);
   const needRest=Number(draft.batch_size)<Number(draft.total_count);
-  const restPart=draft.mode!=='window'&&needRest?`；批间休息 ${draft.rest_min_seconds}–${draft.rest_max_seconds} 秒`:'';
-  const modeDesc=draft.mode==='window'
-   ?`${draft.daily_enabled?'每日 ':''}指定时间段 ${draft.start_time}–${draft.end_time} 分批发送 ${draft.total_count} 条（每批最多 ${draft.batch_size} 条，句间 ${draft.interval_min_seconds}–${draft.interval_max_seconds} 秒）`
-   :`按句间 ${draft.interval_min_seconds}–${draft.interval_max_seconds} 秒分批发送（每批 ${draft.batch_size} 条）共 ${draft.total_count} 条${restPart}`;
+  const restPart=needRest?`；批间休息 ${draft.rest_min_seconds}–${draft.rest_max_seconds} 秒`:'';
+  const winDesc=draft.windows_enabled&&Array.isArray(draft.windows)&&draft.windows.length
+   ?`；指定时段：${draft.windows.map(w=>`${w.daily_enabled?'每日 ':''}${w.start_time}–${w.end_time}（${w.count} 条）`).join('、')}${risk.immediateCount>0?`（余 ${risk.immediateCount} 条立即发送）`:''}`
+   :'';
+  const modeDesc=`按句间 ${draft.interval_min_seconds}–${draft.interval_max_seconds} 秒分批发送（每批 ${draft.batch_size} 条）共 ${draft.total_count} 条${restPart}${winDesc}`;
   showModal(`<h2>确认启动群聊定量发言？</h2><p class="muted">本任务将按预设分批节奏向群聊发送自定义内容。</p><div class="plan-list"><p><strong>发送账号</strong>：${esc(draft.account)}</p><p><strong>目标群聊</strong>：${esc(draft.title||draft.chat)}${draft.topic?` · 话题「${esc(draft.topic)}」`:''}</p><p><strong>发送计划</strong>：${esc(modeDesc)}</p><p><strong>今日已发</strong>：${risk.todaySent} 条 · <strong>候选语料</strong>：共 ${risk.messageCount} 条（${draft.order==='sequential'?'按顺序循环':'随机洗牌 · 相邻不重复'}）</p></div><div class="evidence-block draft-warning"><div class="eyebrow">防风控与错峰保护</div><p class="small-note">句间基础间隔 ≥3 秒；发送前后自动保护并恢复原会话草稿；若逢每日定时签到前后 30 分钟或检测到冻结、禁言、慢速、Flood 提示立即暂停避让或熔断。</p></div><div class="dialog-actions">${button('close-modal','返回检查')}${button('confirm-start-messager','确认启动',{primary:true,iconName:'play'})}</div>`,'确认启动群聊发言');
   return;
  }
@@ -853,6 +943,12 @@ async function onAction(el){
  if(el.dataset.action==='close-picker'){closePickerDom();return;}
  if(el.dataset.action==='pick-time'){
   const pickerKind=el.closest('.picker-wrap')?.dataset.picker||state.openPicker||'time';
+  const winSpec=parseMessagerWinPicker(pickerKind);
+  if(winSpec){
+   const win=(state.messagerDraft?.windows||[])[winSpec.index];
+   if(win)win[winSpec.field]=el.dataset.time;
+   syncTimePickerDom(el.dataset.time,pickerKind);closePickerDom();syncMessagerPrecheck();return;
+  }
   if(pickerKind==='messager-start'||pickerKind==='messager-end'){
    if(pickerKind==='messager-start')state.messagerDraft.start_time=el.dataset.time;
    else state.messagerDraft.end_time=el.dataset.time;
@@ -863,6 +959,17 @@ async function onAction(el){
  }
  if(el.dataset.action==='pick-hour'||el.dataset.action==='pick-minute'){
   const pickerKind=el.closest('.picker-wrap')?.dataset.picker||state.openPicker||'time';
+  const winSpec=parseMessagerWinPicker(pickerKind);
+  if(winSpec){
+   const win=(state.messagerDraft?.windows||[])[winSpec.index];
+   if(win){
+    const parts=parseTimeParts(win[winSpec.field]);
+    const next=el.dataset.action==='pick-hour'?`${el.dataset.hour}:${parts.minute}`:`${parts.hour}:${el.dataset.minute}`;
+    win[winSpec.field]=next;
+    syncTimePickerDom(next,pickerKind);syncMessagerPrecheck();
+   }
+   return;
+  }
   if(pickerKind==='messager-start'||pickerKind==='messager-end'){
    const cur=pickerKind==='messager-start'?state.messagerDraft.start_time:state.messagerDraft.end_time;
    const parts=parseTimeParts(cur);
@@ -1094,6 +1201,8 @@ document.addEventListener('click',event=>{
  if(event.target.id==='schedule-timezone'&&state.openPicker!=='timezone'){openPickerDom('timezone',false);return;}
  if(event.target.id==='messager-start-time'&&!event.target.disabled&&state.openPicker!=='messager-start'){openPickerDom('messager-start',false);return;}
  if(event.target.id==='messager-end-time'&&!event.target.disabled&&state.openPicker!=='messager-end'){openPickerDom('messager-end',false);return;}
+ const winSpecFocus=parseMessagerWinPicker(event.target.id);
+ if(winSpecFocus&&!event.target.disabled&&state.openPicker!==event.target.id){openPickerDom(event.target.id,false);return;}
  const el=event.target.closest('button');if(!el||el.disabled)return;
  if(el.dataset.page){
   if(event.ctrlKey||event.metaKey){window.open('#'+el.dataset.page,'_blank');return;}
@@ -1150,7 +1259,7 @@ document.addEventListener('keydown',event=>{
 });
 document.addEventListener('focusout',event=>{
  const el=event.target;
- if(el?.id==='schedule-time'||el?.id==='messager-start-time'||el?.id==='messager-end-time'){
+ if(el?.id==='schedule-time'||el?.id==='messager-start-time'||el?.id==='messager-end-time'||parseMessagerWinPicker(el?.id)){
   const m=/^(\d{1,2}):(\d{1,2})$/.exec(el.value.trim());
   if(m){
    const h=Number(m[1]),min=Number(m[2]);
@@ -1158,7 +1267,12 @@ document.addEventListener('focusout',event=>{
     const pad=`${String(h).padStart(2,'0')}:${String(min).padStart(2,'0')}`;
     if(pad!==el.value){
      el.value=pad;
-     if(el.id==='schedule-time'){state.automationDraft.schedule.time=pad;syncTimePickerDom(pad,'time');markAutomationDirty();}
+     const winSpec=parseMessagerWinPicker(el.id);
+     if(winSpec){
+      const win=(state.messagerDraft?.windows||[])[winSpec.index];
+      if(win)win[winSpec.field]=pad;
+      syncTimePickerDom(pad,el.id);syncMessagerPrecheck();
+     }else if(el.id==='schedule-time'){state.automationDraft.schedule.time=pad;syncTimePickerDom(pad,'time');markAutomationDirty();}
      else if(el.id==='messager-start-time'){state.messagerDraft.start_time=pad;syncTimePickerDom(pad,'messager-start');syncMessagerPrecheck();}
      else {state.messagerDraft.end_time=pad;syncTimePickerDom(pad,'messager-end');syncMessagerPrecheck();}
     }
@@ -1226,25 +1340,42 @@ document.addEventListener('input',event=>{
  if(el.dataset.actionField){const key=el.dataset.actionField;const action=state.editor.actions[Number(el.dataset.index)];action[key]=['image','button_message'].includes(key)||key==='click_button'&&action.method==='button_only'?el.value:normalizeValue(el.value);}
  if(el.dataset.messager&&state.messagerDraft){
   const key=el.dataset.messager;
-  if(el.type==='checkbox')state.messagerDraft[key]=el.checked;
-  else if(el.type==='radio'){
-   if(el.checked){
-    state.messagerDraft[key]=el.value;
-    if(key==='mode'){
-     main.querySelectorAll('[data-messager-mode-panel]').forEach(p=>p.hidden=p.dataset.messagerModePanel!==el.value);
+  if(el.type==='checkbox'){
+   state.messagerDraft[key]=el.checked;
+   if(key==='windows_enabled'){
+    state.messagerDraft.mode=el.checked?'window':'interval';
+    if(el.checked&&!(state.messagerDraft.windows||[]).length){
+     state.messagerDraft.windows=[{id:'win-1',start_time:'20:00',end_time:'22:00',count:Number(state.messagerDraft.total_count)||30,daily_enabled:false}];
     }
+    state.openPicker=null;
+    renderMessagerWindowsOnly();
+    return;
    }
+  }else if(el.type==='radio'){
+   if(el.checked)state.messagerDraft[key]=el.value;
   }else if(el.type==='number'){
    state.messagerDraft[key]=el.value===''?'':Number(el.value);
   }else if(key==='account'){
    return;
   }else{
    state.messagerDraft[key]=el.value;
-   if((key==='start_time'&&state.openPicker==='messager-start')||(key==='end_time'&&state.openPicker==='messager-end'))syncTimePickerDom(el.value,state.openPicker);
    if(key==='chat'){
     state.messagerDraft.topic='';state.messagerDraft.topic_id='';state.messagerDraft.is_forum=false;
     state.messagerTopics=null;state.messagerTopicsError='';state.messagerTopicReq=null;state.messagerTopicsLoading=false;
     state.messagerProbe=null;renderMessagerProbeOnly();
+   }
+  }
+  syncMessagerPrecheck();
+ }
+ if(el.dataset.messagerWin&&state.messagerDraft){
+  const idx=Number(el.dataset.winIndex),key=el.dataset.messagerWin;
+  const win=(state.messagerDraft.windows||[])[idx];
+  if(win){
+   if(el.type==='checkbox')win[key]=el.checked;
+   else if(el.type==='number')win[key]=el.value===''?'':Number(el.value);
+   else{
+    win[key]=el.value;
+    if((key==='start_time'||key==='end_time')&&state.openPicker===el.id)syncTimePickerDom(el.value,el.id);
    }
   }
   syncMessagerPrecheck();
@@ -1272,7 +1403,11 @@ document.addEventListener('change',event=>{
   if(!g)return;
   Object.assign(state.messagerDraft,{chat:String(g.chat),title:g.title||'',folder:g.folder||'',is_forum:Boolean(g.is_forum||g.topic),topic:g.topic||'',topic_id:g.topic_id||''});
   state.messagerTopics=null;state.messagerTopicsError='';state.messagerProbe=null;
-  render();return;
+  render();
+  if(state.messagerDraft.is_forum&&String(g.chat).startsWith('-')&&!state.messagerDraft.topic_id){
+   loadMessagerTopics(false).catch(e=>notify(e.message,true));
+  }
+  return;
  }
  if(el.hasAttribute('data-messager-topic-choice')&&state.messagerDraft){
   const t=state.messagerTopics?.topics?.find(item=>item.id===el.value);

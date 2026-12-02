@@ -198,6 +198,98 @@ class MessagerValidationTests(unittest.TestCase):
         self.assertIsNone(d_stop)
         self.assertIn('10 秒', stop_reason)
 
+        # Multi-batch within a time window uses rest_min..rest_max and safely caps near window end
+        t_win_batch = _valid_task(
+            windows_enabled=True, total_count=6, batch_size=2,
+            interval_min_seconds=5, interval_max_seconds=10,
+            rest_min_seconds=120, rest_max_seconds=180,
+        )
+        w_rest, r_tag = messager.compute_next_delay(t_win_batch, 2, 1000.0, window_end_ts=3000.0, rng=rng, segment_total=6)
+        self.assertEqual(r_tag, 'rest_break')
+        self.assertTrue(120.0 <= w_rest <= 180.0)
+        w_tight, tight_tag = messager.compute_next_delay(t_win_batch, 2, 1000.0, window_end_ts=1040.0, rng=rng, segment_total=6)
+        self.assertEqual(tight_tag, 'rest_break')
+        self.assertTrue(5.0 <= w_tight <= 25.0)
+
+    def test_multi_window_validation_overlap_sum_and_checkin_conflict(self):
+        cfg_on = copy.deepcopy(CFG_BASE)
+        cfg_on['schedule']['enabled'] = True
+        cfg_on['schedule']['time'] = '09:00'
+
+        # Valid multi-window configuration with immediate remainder (5 + 6 = 11 <= 15)
+        task_ok, bounds = messager.validate_messager_task(
+            _valid_task(
+                total_count=15,
+                windows_enabled=True,
+                windows=[
+                    {'id': 'w1', 'start_time': '10:00', 'end_time': '11:00', 'count': 5, 'daily_enabled': True},
+                    {'id': 'w2', 'start_time': '22:00', 'end_time': '01:00', 'count': 6, 'daily_enabled': False},
+                ],
+            ),
+            cfg_on,
+            now_dt=datetime(2026, 12, 2, 8, 0, 0, tzinfo=ZoneInfo('Asia/Hong_Kong')),
+            for_start=True,
+        )
+        self.assertTrue(task_ok['windows_enabled'])
+        self.assertTrue(task_ok['daily_enabled'])
+        self.assertEqual([seg['kind'] for seg in bounds['segments']], ['immediate', 'window', 'window'])
+        self.assertEqual([seg['count'] for seg in bounds['segments']], [4, 5, 6])
+
+        # Sum of window counts > total_count is rejected
+        with self.assertRaisesRegex(ValueError, '不能超过按分批间隔定量发送的计划总条数'):
+            messager.validate_messager_task(
+                _valid_task(
+                    total_count=10,
+                    windows_enabled=True,
+                    windows=[
+                        {'id': 'w1', 'start_time': '10:00', 'end_time': '11:00', 'count': 6, 'daily_enabled': False},
+                        {'id': 'w2', 'start_time': '14:00', 'end_time': '15:00', 'count': 6, 'daily_enabled': False},
+                    ],
+                ),
+                cfg_on,
+            )
+
+        # Overlapping windows (including cross-midnight) are rejected
+        with self.assertRaisesRegex(ValueError, '存在重叠'):
+            messager.validate_messager_task(
+                _valid_task(
+                    total_count=10,
+                    windows_enabled=True,
+                    windows=[
+                        {'id': 'w1', 'start_time': '23:00', 'end_time': '01:30', 'count': 4, 'daily_enabled': False},
+                        {'id': 'w2', 'start_time': '01:00', 'end_time': '02:00', 'count': 4, 'daily_enabled': False},
+                    ],
+                ),
+                cfg_on,
+            )
+
+        # Second window conflicting with check-in 30-min buffer is rejected
+        with self.assertRaisesRegex(ValueError, '至少间隔 30 分钟'):
+            messager.validate_messager_task(
+                _valid_task(
+                    total_count=10,
+                    windows_enabled=True,
+                    windows=[
+                        {'id': 'w1', 'start_time': '10:00', 'end_time': '11:00', 'count': 4, 'daily_enabled': True},
+                        {'id': 'w2', 'start_time': '08:15', 'end_time': '08:45', 'count': 4, 'daily_enabled': True},
+                    ],
+                ),
+                cfg_on,
+            )
+
+        # Disabled windows_enabled keeps draft safely without blocking check-in schedule
+        draft_off, _ = messager.validate_messager_task(
+            _valid_task(
+                total_count=10,
+                windows_enabled=False,
+                windows=[{'id': 'w1', 'start_time': '08:45', 'end_time': '09:15', 'count': 5, 'daily_enabled': True}],
+            ),
+            cfg_on,
+        )
+        self.assertFalse(draft_off['windows_enabled'])
+        self.assertFalse(draft_off['daily_enabled'])
+        self.assertEqual(messager.iter_daily_windows(draft_off), [])
+
 
 class FakeEngine:
     def __init__(self, script):
@@ -465,6 +557,90 @@ class MessagerServiceTests(unittest.IsolatedAsyncioTestCase):
         # Second tick on the same day does NOT re-trigger
         with patch.object(messager, 'local_now', return_value=datetime(2026, 12, 1, 21, 0, 0, tzinfo=tz)):
             self.assertFalse(svc.scheduler_tick(loop, visible_ok=False))
+
+    async def test_multi_window_segmented_run_and_scheduler_resilience(self):
+        tz = ZoneInfo('Asia/Hong_Kong')
+        script = {'calls': [], 'sent': [], 'events': []}
+
+        async def fast_sleep(_):
+            await asyncio.sleep(0)
+
+        svc = messager.MessagerService(
+            lambda: self.cfg, lambda: False,
+            base_dir=self.root,
+            engine_factory=lambda acc, cfg: FakeEngine(script),
+            sleep_fn=fast_sleep, post_send_settle=0.0,
+        )
+        # Multi-window task: 2 windows summing to 3 out of total_count=5 -> 2 immediate + 2 in win1 + 1 in win2
+        with patch.object(messager, 'local_now', return_value=datetime(2026, 12, 2, 10, 0, 0, tzinfo=tz)):
+            svc.start(
+                _valid_task(
+                    id='multi-run',
+                    total_count=5,
+                    batch_size=2,
+                    order='sequential',
+                    windows_enabled=True,
+                    windows=[
+                        {'id': 'w1', 'start_time': '11:00', 'end_time': '12:00', 'count': 2, 'daily_enabled': False},
+                        {'id': 'w2', 'start_time': '15:00', 'end_time': '16:00', 'count': 1, 'daily_enabled': False},
+                    ],
+                ),
+                self.cfg, asyncio.get_running_loop(), visible_ok=False,
+            )
+            for _ in range(120):
+                if not svc.active:
+                    break
+                await asyncio.sleep(0.01)
+        self.assertEqual(svc.summary()['status'], 'completed')
+        self.assertEqual(svc.summary()['sent_count'], 5)
+        self.assertEqual(len(script['sent']), 5)
+
+        # Scheduler: first task misses remaining time, must NOT block second preset from triggering
+        script_sched = {'calls': [], 'sent': [], 'events': []}
+        svc2 = messager.MessagerService(
+            lambda: self.cfg, lambda: False,
+            base_dir=self.root,
+            engine_factory=lambda acc, cfg: FakeEngine(script_sched),
+            sleep_fn=fast_sleep, post_send_settle=0.0,
+        )
+        svc2.save_tasks([
+            _valid_task(
+                id='missed-one',
+                total_count=20,
+                interval_min_seconds=10,
+                interval_max_seconds=10,
+                windows_enabled=True,
+                windows=[{'id': 'wm', 'start_time': '14:00', 'end_time': '14:05', 'count': 20, 'daily_enabled': True}],
+            ),
+            _valid_task(
+                id='valid-two',
+                total_count=5,
+                batch_size=3,
+                order='sequential',
+                windows_enabled=True,
+                windows=[
+                    {'id': 'wa', 'start_time': '14:00', 'end_time': '16:00', 'count': 3, 'daily_enabled': True},
+                    {'id': 'wb', 'start_time': '18:00', 'end_time': '20:00', 'count': 3 - 1, 'daily_enabled': True},
+                ],
+            ),
+        ], self.cfg)
+        # Pre-seed 3 already sent today for valid-two -> rem_quota = 5 - 3 = 2 (caps wa from 3 down to 2)
+        with svc2._lock:
+            svc2._state.setdefault('task_daily_counts', {})['2026-12-02'] = {'valid-two': 3}
+            svc2._save_state()
+
+        loop = asyncio.get_running_loop()
+        with patch.object(messager, 'local_now', return_value=datetime(2026, 12, 2, 14, 4, 0, tzinfo=tz)):
+            self.assertTrue(svc2.scheduler_tick(loop, visible_ok=False))
+            for _ in range(120):
+                if not svc2.active:
+                    break
+                await asyncio.sleep(0.01)
+        self.assertEqual(svc2.summary()['status'], 'completed')
+        self.assertEqual(len(script_sched['sent']), 2)
+        runs = svc2.get_payload(self.cfg)['daily_runs']
+        self.assertEqual(runs.get('missed-one::wm', {}).get('status'), 'missed_window')
+        self.assertEqual(runs.get('valid-two::wa', {}).get('status'), 'started')
 
     async def test_load_runtime_state_converges_stale_running_on_restart(self):
         for stale_status in ('waiting', 'paused'):

@@ -13,7 +13,7 @@ from datetime import datetime, time as dt_time, timedelta
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from . import BASE_DIR as CORE_BASE_DIR
-from .config import normalize_config, validate_config
+from .config import clean_title, normalize_config, validate_config
 from .locks import FileLock
 from .storage import atomic_write
 from .timeutil import now as local_now, reset_timezone, set_timezone
@@ -32,6 +32,7 @@ REST_MIN_FLOOR = 10
 DEFAULT_REST_MIN = 300
 DEFAULT_REST_MAX = 600
 MAX_REST_SECONDS = 86400
+MAX_WINDOWS = 12
 CROSS_RUN_JITTER_RANGE = (1.0, 4.0)
 CHECKIN_BUFFER_MINUTES = 30
 MAX_MESSAGE_LENGTH = 500
@@ -86,6 +87,59 @@ def _hhmm_to_minutes(hhmm):
 def _minutes_to_hhmm(total_minutes):
     val = int(total_minutes) % 1440
     return f'{val // 60:02d}:{val % 60:02d}'
+
+
+def _window_segments_24h(start_hhmm, end_hhmm):
+    s = _hhmm_to_minutes(start_hhmm)
+    e = _hhmm_to_minutes(end_hhmm)
+    if s < e:
+        return [(s, e)]
+    if s > e:
+        return [(s, 1440), (0, e)]
+    return [(0, 1440)]
+
+
+def windows_overlap(start1, end1, start2, end2):
+    """Return True if two daily HH:MM time windows (supporting cross-midnight) overlap."""
+    for a1, b1 in _window_segments_24h(start1, end1):
+        for a2, b2 in _window_segments_24h(start2, end2):
+            if max(a1, a2) < min(b1, b2):
+                return True
+    return False
+
+
+def iter_daily_windows(task):
+    """Yield enabled daily time window dicts from either multi-window or legacy single-window tasks."""
+    if not isinstance(task, dict):
+        return []
+    win_enabled = task.get('windows_enabled')
+    if win_enabled is None:
+        win_enabled = (task.get('mode') == 'window')
+    if not win_enabled:
+        return []
+    raw_windows = task.get('windows')
+    if isinstance(raw_windows, list) and raw_windows:
+        out = []
+        for idx, item in enumerate(raw_windows, 1):
+            if not isinstance(item, dict) or not item.get('daily_enabled'):
+                continue
+            out.append({
+                'id': str(item.get('id') or f'win-{idx}').strip() or f'win-{idx}',
+                'start_time': str(item.get('start_time') or '').strip(),
+                'end_time': str(item.get('end_time') or '').strip(),
+                'count': item.get('count'),
+                'daily_enabled': True,
+            })
+        return out
+    if task.get('daily_enabled'):
+        return [{
+            'id': 'win-1',
+            'start_time': str(task.get('start_time') or '').strip(),
+            'end_time': str(task.get('end_time') or '').strip(),
+            'count': task.get('total_count'),
+            'daily_enabled': True,
+        }]
+    return []
 
 
 def forbidden_checkin_band(checkin_hhmm, buffer_minutes=CHECKIN_BUFFER_MINUTES):
@@ -275,7 +329,7 @@ def validate_messager_task(raw, cfg=None, *, now_dt=None, for_start=False, requi
     chat = str(raw.get('chat') or '').strip().lstrip('#')
     if not _CHAT_RE.fullmatch(chat):
         raise ValueError('请输入有效的数字会话 ID 或 @用户名')
-    title = str(raw.get('title') or '').strip()[:120]
+    title = clean_title(raw.get('title') or '')[:120]
     folder = str(raw.get('folder') or '').strip()[:64]
     is_forum = bool(raw.get('is_forum'))
     topic = str(raw.get('topic') or '').strip()
@@ -293,9 +347,16 @@ def validate_messager_task(raw, cfg=None, *, now_dt=None, for_start=False, requi
     if order not in ('random', 'sequential'):
         raise ValueError('内容发送顺序只能为 random（随机洗牌）或 sequential（按顺序）')
 
-    mode = str(raw.get('mode') or 'interval').strip()
-    if mode not in ('interval', 'window'):
+    raw_mode = raw.get('mode')
+    if raw_mode is not None and str(raw_mode).strip() not in ('interval', 'window'):
         raise ValueError('发送模式只能为 interval（分批间隔）或 window（指定时间段）')
+    if 'windows_enabled' in raw and raw.get('windows_enabled') is not None:
+        if not isinstance(raw.get('windows_enabled'), bool):
+            raise ValueError('windows_enabled 必须是布尔值')
+        windows_enabled = bool(raw.get('windows_enabled'))
+    else:
+        windows_enabled = str(raw_mode or 'interval').strip() == 'window'
+    mode = 'window' if windows_enabled else 'interval'
 
     total_count = _parse_int(raw.get('total_count'), '总发送条数', 1, MAX_TOTAL_COUNT)
 
@@ -361,7 +422,61 @@ def validate_messager_task(raw, cfg=None, *, now_dt=None, for_start=False, requi
     if not isinstance(raw_daily_enabled, bool):
         raise ValueError('daily_enabled 必须是布尔值')
 
-    name = str(raw.get('name') or '').strip()[:80] or (title or chat)
+    raw_windows = raw.get('windows')
+    if raw_windows is not None and not isinstance(raw_windows, list):
+        raise ValueError('时间段配置必须是数组')
+
+    if raw_windows is None:
+        raw_windows_list = [{
+            'id': 'win-1',
+            'start_time': raw.get('start_time', '20:00'),
+            'end_time': raw.get('end_time', '22:00'),
+            'count': total_count,
+            'daily_enabled': raw_daily_enabled,
+        }]
+    else:
+        raw_windows_list = raw_windows
+
+    if windows_enabled and not raw_windows_list:
+        raise ValueError('启用「每日 / 指定时间段定量发送」后请至少添加 1 个时间段')
+    if len(raw_windows_list) > MAX_WINDOWS:
+        raise ValueError(f'最多允许配置 {MAX_WINDOWS} 个时间段')
+
+    windows = []
+    seen_wids = set()
+    for idx, item in enumerate(raw_windows_list, 1):
+        if not isinstance(item, dict):
+            raise ValueError(f'第 {idx} 个时间段配置必须是对象')
+        wid = str(item.get('id') or '').strip() or f'win-{idx}'
+        if wid in seen_wids:
+            wid = f'win-{idx}-{uuid.uuid4().hex[:6]}'
+        seen_wids.add(wid)
+        raw_daily = item.get('daily_enabled', False)
+        if not isinstance(raw_daily, bool):
+            raise ValueError(f'第 {idx} 个时间段的 daily_enabled 必须是布尔值')
+        if windows_enabled:
+            w_start = _parse_hhmm(item.get('start_time', '20:00'), f'第 {idx} 个时间段的开始时间')
+            w_end = _parse_hhmm(item.get('end_time', '22:00'), f'第 {idx} 个时间段的结束时间')
+            if w_start == w_end:
+                raise ValueError(f'第 {idx} 个时间段的开始时间与结束时间不能相同')
+            w_count = _parse_int(item.get('count', total_count), f'第 {idx} 个时间段的发送条数', 1, MAX_TOTAL_COUNT)
+        else:
+            s_cand = str(item.get('start_time') or '20:00').strip()
+            e_cand = str(item.get('end_time') or '22:00').strip()
+            w_start = s_cand if _HHMM_RE.fullmatch(s_cand) else '20:00'
+            w_end = e_cand if _HHMM_RE.fullmatch(e_cand) else '22:00'
+            w_count = max(1, min(total_count, _safe_int(item.get('count'), total_count)))
+        windows.append({
+            'id': wid,
+            'start_time': w_start,
+            'end_time': w_end,
+            'count': w_count,
+            'daily_enabled': bool(raw_daily),
+        })
+
+    first_start = windows[0]['start_time'] if windows else str(raw.get('start_time') or '20:00')
+    first_end = windows[0]['end_time'] if windows else str(raw.get('end_time') or '22:00')
+    name = clean_title(raw.get('name') or '')[:80] or (title or chat)
     result = {
         'id': task_id,
         'name': name,
@@ -375,6 +490,8 @@ def validate_messager_task(raw, cfg=None, *, now_dt=None, for_start=False, requi
         'messages': messages,
         'order': order,
         'mode': mode,
+        'windows_enabled': windows_enabled,
+        'windows': windows,
         'total_count': total_count,
         'interval_min_seconds': lo,
         'interval_max_seconds': hi,
@@ -382,12 +499,14 @@ def validate_messager_task(raw, cfg=None, *, now_dt=None, for_start=False, requi
         'rest_every': rest_every,
         'rest_min_seconds': rest_min,
         'rest_max_seconds': rest_max,
-        'daily_enabled': bool(raw_daily_enabled and mode == 'window'),
+        'start_time': first_start,
+        'end_time': first_end,
+        'daily_enabled': bool(windows_enabled and any(w['daily_enabled'] for w in windows)),
         'show_browser': show_browser,
     }
 
     sch_info = checkin_schedule_info(cfg)
-    if mode == 'interval':
+    if not windows_enabled:
         ref_now = (now_dt or local_now(cfg)) if for_start else None
         if for_start and sch_info['enabled']:
             wait_sec = checkin_buffer_wait_seconds(cfg, now_dt=ref_now)
@@ -396,48 +515,98 @@ def validate_messager_task(raw, cfg=None, *, now_dt=None, for_start=False, requi
                     f"当前处于每日定时签到（{sch_info['time']}）前后 {CHECKIN_BUFFER_MINUTES} 分钟保护期"
                     f"（请避开 {sch_info['avoid_start']}–{sch_info['avoid_end']}）"
                 )
-        result.update(
-            start_time=str(raw.get('start_time') or '20:00'),
-            end_time=str(raw.get('end_time') or '22:00'),
-            daily_enabled=False,
-        )
-        return result, {'window_start': None, 'window_end': None}
+        return result, {
+            'window_start': None,
+            'window_end': None,
+            'segments': [{'kind': 'immediate', 'count': total_count, 'window_start': None, 'window_end': None}],
+        }
 
-    start_time = _parse_hhmm(raw.get('start_time', '20:00'), '开始时间')
-    end_time = _parse_hhmm(raw.get('end_time', '22:00'), '结束时间')
+    window_sum = sum(w['count'] for w in windows)
+    if window_sum > total_count:
+        raise ValueError(
+            f'各时间段设定发送条数合计（{window_sum} 条）不能超过按分批间隔定量发送的计划总条数（{total_count} 条）'
+        )
+    for idx in range(len(windows)):
+        for jdx in range(idx + 1, len(windows)):
+            w1, w2 = windows[idx], windows[jdx]
+            if windows_overlap(w1['start_time'], w1['end_time'], w2['start_time'], w2['end_time']):
+                raise ValueError(
+                    f"第 {idx + 1} 个时间段（{w1['start_time']}–{w1['end_time']}）与"
+                    f"第 {jdx + 1} 个时间段（{w2['start_time']}–{w2['end_time']}）存在重叠，请调整"
+                )
     if sch_info['enabled']:
-        gap = window_checkin_gap_minutes(start_time, end_time, sch_info['time'])
-        if gap < CHECKIN_BUFFER_MINUTES:
+        for idx, w in enumerate(windows, 1):
+            gap = window_checkin_gap_minutes(w['start_time'], w['end_time'], sch_info['time'])
+            if gap < CHECKIN_BUFFER_MINUTES:
+                prefix = f'第 {idx} 个' if len(windows) > 1 else '群聊发言'
+                raise ValueError(
+                    f"当前已启用每日定时签到（{sch_info['time']}），{prefix}时间段"
+                    f"（{w['start_time']}–{w['end_time']}）须与签到时间至少间隔 {CHECKIN_BUFFER_MINUTES} 分钟"
+                    f"（当前相差 {gap} 分钟，请避开 {sch_info['avoid_start']}–{sch_info['avoid_end']}）"
+                )
+
+    eff_min_gap = float(lo)
+    for idx, w in enumerate(windows, 1):
+        total_window_sec, _, _ = compute_window_bounds(w['start_time'], w['end_time'], None)
+        max_safe = int(total_window_sec // eff_min_gap) + 1
+        if w['count'] > 1 and (w['count'] - 1) * eff_min_gap > total_window_sec:
             raise ValueError(
-                f"当前已启用每日定时签到（{sch_info['time']}），群聊发言时间段须与签到时间至少间隔 "
-                f"{CHECKIN_BUFFER_MINUTES} 分钟（当前相差 {gap} 分钟，请避开 {sch_info['avoid_start']}–{sch_info['avoid_end']}）"
+                f"时间段 {w['start_time']}–{w['end_time']} 在句间 ≥{lo} 秒间隔下最多可发送 {max_safe} 条"
+                f"（当前设定 {w['count']} 条），请调短句间间隔或减少该时段条数"
             )
 
-    ref_now = (now_dt or local_now(cfg)) if for_start else None
-    total_window_sec, active_start, active_end = compute_window_bounds(start_time, end_time, ref_now)
-    eff_min_gap = float(lo)
-    max_safe = int(total_window_sec // eff_min_gap) + 1
-    if total_count > 1 and (total_count - 1) * eff_min_gap > total_window_sec:
-        raise ValueError(
-            f'时间段 {start_time}–{end_time} 在句间 ≥{lo} 秒间隔下最多可发送 {max_safe} 条'
-            f'（当前设定 {total_count} 条），请调短句间间隔或减少总条数'
-        )
-    if for_start:
+    if not for_start:
+        return result, {'window_start': None, 'window_end': None, 'segments': []}
+
+    ref_now = now_dt or local_now(cfg)
+    immediate_count = total_count - window_sum
+    segments = []
+    if immediate_count > 0:
+        if sch_info['enabled']:
+            wait_sec = checkin_buffer_wait_seconds(cfg, now_dt=ref_now)
+            if wait_sec > 0:
+                raise ValueError(
+                    f"当前处于每日定时签到（{sch_info['time']}）前后 {CHECKIN_BUFFER_MINUTES} 分钟保护期"
+                    f"（请避开 {sch_info['avoid_start']}–{sch_info['avoid_end']}），暂无法立即发送剩余 {immediate_count} 条"
+                )
+        segments.append({'kind': 'immediate', 'count': immediate_count, 'window_start': None, 'window_end': None})
+
+    win_segments = []
+    ended_errors = []
+    for w in windows:
+        try:
+            _, active_start, active_end = compute_window_bounds(w['start_time'], w['end_time'], ref_now)
+        except ValueError as err:
+            if len(windows) == 1 and immediate_count == 0:
+                raise
+            ended_errors.append(str(err))
+            continue
         effective_sec = (active_end - active_start).total_seconds()
         if effective_sec < 5:
-            raise ValueError(f'当前时间段（{start_time}–{end_time}）剩余时间不足以开始发送')
-        if total_count > 1 and (total_count - 1) * eff_min_gap > effective_sec:
+            raise ValueError(f"当前时间段（{w['start_time']}–{w['end_time']}）剩余时间不足以开始发送")
+        if w['count'] > 1 and (w['count'] - 1) * eff_min_gap > effective_sec:
             max_rem = int(effective_sec // eff_min_gap) + 1
             raise ValueError(
-                f'当前时间段剩余有效时间仅够按 ≥{lo} 秒间隔最多发送 {max_rem} 条'
-                f'（当前设定 {total_count} 条），请减少条数或延后结束时间'
+                f"当前时间段剩余有效时间仅够按 ≥{lo} 秒间隔最多发送 {max_rem} 条"
+                f"（当前设定 {w['count']} 条），请减少条数或延后结束时间"
             )
-    result.update(
-        start_time=start_time,
-        end_time=end_time,
-        daily_enabled=bool(raw_daily_enabled),
-    )
-    return result, {'window_start': active_start, 'window_end': active_end}
+        win_segments.append({
+            'kind': 'window',
+            'window': w,
+            'count': w['count'],
+            'window_start': active_start,
+            'window_end': active_end,
+        })
+    win_segments.sort(key=lambda seg: seg['window_start'])
+    segments.extend(win_segments)
+    if not segments:
+        raise ValueError(ended_errors[0] if ended_errors else '今日设定的全部时间段均已结束，请调整时间段')
+    first_win = win_segments[0] if win_segments else None
+    return result, {
+        'window_start': first_win['window_start'] if first_win else None,
+        'window_end': first_win['window_end'] if first_win else None,
+        'segments': segments,
+    }
 
 
 class MessageDeck:
@@ -476,9 +645,10 @@ def _intra_delay(lo, hi, rng):
     return round(max(float(MIN_INTERVAL_SECONDS), rng.uniform(lo, hi)), 2)
 
 
-def compute_next_delay(task, sent_count, now_ts, window_end_ts=None, *, rng=random):
+def compute_next_delay(task, sent_count, now_ts, window_end_ts=None, *, rng=random, segment_total=None):
     """Return (delay_seconds, mode_tag) or (None, stop_reason) enforcing >=MIN_INTERVAL_SECONDS floor."""
-    remaining = int(task['total_count']) - int(sent_count)
+    eff_total = int(segment_total if segment_total is not None else task['total_count'])
+    remaining = eff_total - int(sent_count)
     if remaining <= 0:
         return None, 'completed'
     lo = max(float(MIN_INTERVAL_SECONDS), float(_safe_int(task.get('interval_min_seconds'), DEFAULT_INTERVAL_MIN)))
@@ -486,45 +656,49 @@ def compute_next_delay(task, sent_count, now_ts, window_end_ts=None, *, rng=rand
     batch_size = max(1, min(MAX_BATCH_SIZE, _safe_int(task.get('batch_size'), 1)))
     is_batch_boundary = sent_count > 0 and sent_count % batch_size == 0
 
-    if task['mode'] == 'interval':
+    def _rest_duration():
+        r_lo = max(float(REST_MIN_FLOOR), float(_safe_int(task.get('rest_min_seconds'), DEFAULT_REST_MIN)))
+        r_hi = max(r_lo, float(_safe_int(task.get('rest_max_seconds'), DEFAULT_REST_MAX)))
+        return _intra_delay(r_lo, r_hi, rng) if r_hi == r_lo else rng.uniform(r_lo, r_hi)
+
+    if window_end_ts is None:
         if batch_size > 1:
             if not is_batch_boundary:
                 return _intra_delay(lo, hi, rng), 'interval'
-            r_lo = max(float(REST_MIN_FLOOR), float(_safe_int(task.get('rest_min_seconds'), DEFAULT_REST_MIN)))
-            r_hi = max(r_lo, float(_safe_int(task.get('rest_max_seconds'), DEFAULT_REST_MAX)))
-            delay = _intra_delay(r_lo, r_hi, rng) if r_hi == r_lo else rng.uniform(r_lo, r_hi)
-            return round(max(lo, float(REST_MIN_FLOOR), delay), 2), 'rest_break'
+            return round(max(lo, float(REST_MIN_FLOOR), _rest_duration()), 2), 'rest_break'
 
         # Single-message mode (batch_size == 1): optional periodic rest every N sends.
         delay = _intra_delay(lo, hi, rng)
         rest_every = _safe_int(task.get('rest_every'), 0)
         if rest_every > 0 and sent_count > 0 and sent_count % rest_every == 0:
-            r_lo = max(float(REST_MIN_FLOOR), float(_safe_int(task.get('rest_min_seconds'), DEFAULT_REST_MIN)))
-            r_hi = max(r_lo, float(_safe_int(task.get('rest_max_seconds'), DEFAULT_REST_MAX)))
-            rest_delay = rng.uniform(r_lo, r_hi)
-            return round(max(float(MIN_INTERVAL_SECONDS), delay, rest_delay), 2), 'rest_break'
+            return round(max(float(MIN_INTERVAL_SECONDS), delay, _rest_duration()), 2), 'rest_break'
         return delay, 'interval'
 
-    if window_end_ts is None:
-        raise ValueError('window 模式缺少结束时间边界')
     rem_sec = float(window_end_ts) - float(now_ts)
     if rem_sec < lo:
         return None, f'已到达或接近时间段结束，无法满足 ≥{int(lo)} 秒间隔，已自动停止剩余发送'
 
     if batch_size > 1 and not is_batch_boundary:
-        rem_batches_after = math.ceil(max(0, remaining - batch_size) / batch_size)
         min_future = max(0, remaining - 1) * lo
         max_this = max(lo, rem_sec - min_future)
-        if rem_batches_after == 0:
-            return round(max(lo, min(max_this, _intra_delay(lo, hi, rng))), 2), 'interval'
         return round(max(lo, min(max_this, _intra_delay(lo, hi, rng))), 2), 'interval'
 
     rem_batches = max(1, math.ceil(remaining / batch_size))
     intra_count = max(0, remaining - rem_batches)
-    avg_msg = (lo + hi) / 2.0
     min_future_intra = intra_count * lo
     min_future_inter = max(0, rem_batches - 1) * lo
     max_this_rest = max(lo, rem_sec - min_future_intra - min_future_inter)
+
+    if batch_size > 1 and is_batch_boundary:
+        desired = max(lo, float(REST_MIN_FLOOR), _rest_duration())
+        return round(max(lo, min(max_this_rest, desired)), 2), 'rest_break'
+
+    rest_every = _safe_int(task.get('rest_every'), 0)
+    if rest_every > 0 and sent_count > 0 and sent_count % rest_every == 0:
+        desired = max(lo, float(REST_MIN_FLOOR), _rest_duration())
+        return round(max(lo, min(max_this_rest, desired)), 2), 'rest_break'
+
+    avg_msg = (lo + hi) / 2.0
     avail_for_rests = max(rem_batches * lo, rem_sec - intra_count * avg_msg)
     base_rest = avail_for_rests / (rem_batches + 0.25)
     jittered = base_rest * rng.uniform(0.75, 1.25)
@@ -568,6 +742,7 @@ def default_runtime_state():
         'last_sent_by_account': {},
         'last_sent_by_target': {},
         'daily_counts': {},
+        'task_daily_counts': {},
         'daily_runs': {},
     }
 
@@ -576,10 +751,12 @@ def _normalize_ledger(raw, today_str=None):
     acc_map = raw.get('last_sent_by_account')
     tgt_map = raw.get('last_sent_by_target')
     daily_map = raw.get('daily_counts')
+    task_daily_map = raw.get('task_daily_counts')
     runs_map = raw.get('daily_runs')
     clean_acc = {str(k): float(v) for k, v in acc_map.items() if isinstance(v, (int, float))} if isinstance(acc_map, dict) else {}
     clean_tgt = {str(k): float(v) for k, v in tgt_map.items() if isinstance(v, (int, float))} if isinstance(tgt_map, dict) else {}
     clean_daily = {}
+    clean_task_daily = {}
     clean_runs = {}
     cutoff_str = None
     if today_str:
@@ -587,15 +764,16 @@ def _normalize_ledger(raw, today_str=None):
             cutoff_str = (datetime.strptime(today_str, '%Y-%m-%d') - timedelta(days=6)).strftime('%Y-%m-%d')
         except ValueError:
             cutoff_str = None
-    if isinstance(daily_map, dict):
-        for day, counts in daily_map.items():
-            day_s = str(day)
-            if cutoff_str and day_s < cutoff_str:
-                continue
-            if isinstance(counts, dict):
-                day_clean = {str(k): int(v) for k, v in counts.items() if isinstance(v, (int, float)) and not isinstance(v, bool) and int(v) > 0}
-                if day_clean:
-                    clean_daily[day_s] = day_clean
+    for src, dst in ((daily_map, clean_daily), (task_daily_map, clean_task_daily)):
+        if isinstance(src, dict):
+            for day, counts in src.items():
+                day_s = str(day)
+                if cutoff_str and day_s < cutoff_str:
+                    continue
+                if isinstance(counts, dict):
+                    day_clean = {str(k): int(v) for k, v in counts.items() if isinstance(v, (int, float)) and not isinstance(v, bool) and int(v) > 0}
+                    if day_clean:
+                        dst[day_s] = day_clean
     if isinstance(runs_map, dict):
         for tid, rec in runs_map.items():
             if not isinstance(rec, dict) or not isinstance(rec.get('last_date'), str):
@@ -607,6 +785,7 @@ def _normalize_ledger(raw, today_str=None):
         'last_sent_by_account': clean_acc,
         'last_sent_by_target': clean_tgt,
         'daily_counts': clean_daily,
+        'task_daily_counts': clean_task_daily,
         'daily_runs': clean_runs,
     }
 
@@ -670,6 +849,7 @@ class MessagerService:
         self._task = None
         self._loop = None
         self._window_end_ts = None
+        self._segment_end_sent = None
         self._stop_requested = False
         self._pause_requested = False
         self._sending_now = False
@@ -698,7 +878,7 @@ class MessagerService:
             return floor_sec - elapsed
         return 0.0
 
-    def _record_sent_ledger(self, account, chat, cfg):
+    def _record_sent_ledger(self, account, chat, cfg, task_id=None):
         now_dt = local_now(cfg)
         now_ts = now_dt.timestamp()
         today_str = now_dt.strftime('%Y-%m-%d')
@@ -709,6 +889,9 @@ class MessagerService:
             ledger['last_sent_by_target'][tkey] = now_ts
             day_bucket = ledger['daily_counts'].setdefault(today_str, {})
             day_bucket[tkey] = int(day_bucket.get(tkey) or 0) + 1
+            if task_id:
+                task_bucket = ledger['task_daily_counts'].setdefault(today_str, {})
+                task_bucket[str(task_id)] = int(task_bucket.get(str(task_id)) or 0) + 1
             self._state.update(ledger)
 
     @property
@@ -745,6 +928,7 @@ class MessagerService:
                 'target_name': task.get('title') or task.get('chat', ''),
                 'topic': task.get('topic', ''),
                 'mode': task.get('mode', ''),
+                'windows_enabled': bool(task.get('windows_enabled', task.get('mode') == 'window')),
                 'daily_enabled': bool(task.get('daily_enabled')),
                 'next_send_at': s.get('next_send_at'),
                 'started_at': s.get('started_at'),
@@ -781,6 +965,7 @@ class MessagerService:
                     'default_rest_min': DEFAULT_REST_MIN,
                     'default_rest_max': DEFAULT_REST_MAX,
                     'max_rest_seconds': MAX_REST_SECONDS,
+                    'max_windows': MAX_WINDOWS,
                     'checkin_buffer_minutes': CHECKIN_BUFFER_MINUTES,
                     'max_message_length': MAX_MESSAGE_LENGTH,
                     'max_messages_pool': MAX_MESSAGES_POOL,
@@ -794,22 +979,29 @@ class MessagerService:
             return
         with self._lock:
             tasks = load_tasks(cfg, base_dir=self._base_dir)
-            candidates = [
-                t for t in tasks
-                if isinstance(t, dict) and t.get('mode') == 'window' and bool(t.get('daily_enabled'))
-            ]
+            windows_to_check = []
+            for t in tasks:
+                label = t.get('name') or t.get('title') or t.get('chat') or '群聊发言方案'
+                for w in iter_daily_windows(t):
+                    windows_to_check.append((label, w['start_time'], w['end_time']))
             if self._state.get('status') in ACTIVE_STATUSES:
                 rt_task = self._state.get('task') or {}
-                if rt_task.get('mode') == 'window' and rt_task.get('start_time') and rt_task.get('end_time'):
-                    candidates.append(rt_task)
-        for task in candidates:
-            start_t = str(task.get('start_time') or '').strip()
-            end_t = str(task.get('end_time') or '').strip()
+                label = rt_task.get('name') or rt_task.get('title') or rt_task.get('chat') or '当前活动发言'
+                rt_wins = rt_task.get('windows')
+                rt_enabled = rt_task.get('windows_enabled', rt_task.get('mode') == 'window')
+                if rt_enabled and isinstance(rt_wins, list) and rt_wins:
+                    for w in rt_wins:
+                        if isinstance(w, dict) and w.get('start_time') and w.get('end_time'):
+                            windows_to_check.append((label, w['start_time'], w['end_time']))
+                elif rt_enabled and rt_task.get('start_time') and rt_task.get('end_time'):
+                    windows_to_check.append((label, rt_task['start_time'], rt_task['end_time']))
+        for label, raw_s, raw_e in windows_to_check:
+            start_t = str(raw_s or '').strip()
+            end_t = str(raw_e or '').strip()
             if not (_HHMM_RE.fullmatch(start_t) and _HHMM_RE.fullmatch(end_t)):
                 continue
             gap = window_checkin_gap_minutes(start_t, end_t, info['time'])
             if gap < CHECKIN_BUFFER_MINUTES:
-                label = task.get('name') or task.get('title') or task.get('chat') or '群聊发言方案'
                 raise ValueError(
                     f"每日定时签到时间（{info['time']}）与已启用的群聊发言时间段「{label}」"
                     f"（{start_t}–{end_t}）间隔不足 {CHECKIN_BUFFER_MINUTES} 分钟（当前相差 {gap} 分钟），请先调整其中一方"
@@ -830,14 +1022,24 @@ class MessagerService:
             normalized.append(clean)
         with self._lock:
             save_tasks_file(normalized, base_dir=self._base_dir)
+            keep_ids = {t['id'] for t in normalized}
+            state_changed = False
             runs = self._state.get('daily_runs')
             if isinstance(runs, dict):
-                keep_ids = {t['id'] for t in normalized}
-                removed = [tid for tid in runs if tid not in keep_ids]
+                removed = [key for key in runs if key.split('::', 1)[0] not in keep_ids]
                 if removed:
-                    for tid in removed:
-                        runs.pop(tid, None)
-                    self._save_state()
+                    for key in removed:
+                        runs.pop(key, None)
+                    state_changed = True
+            task_daily = self._state.get('task_daily_counts')
+            if isinstance(task_daily, dict):
+                for bucket in task_daily.values():
+                    if isinstance(bucket, dict):
+                        for tid in [k for k in bucket if k not in keep_ids]:
+                            bucket.pop(tid, None)
+                            state_changed = True
+            if state_changed:
+                self._save_state()
         return self.get_payload(cfg)
 
     def rename_account(self, old_name, new_name):
@@ -909,10 +1111,17 @@ class MessagerService:
                             state_changed = True
             runs_map = self._state.get('daily_runs')
             if isinstance(runs_map, dict):
-                for tid in list(runs_map.keys()):
-                    if tid not in keep_ids:
-                        runs_map.pop(tid, None)
+                for key in list(runs_map.keys()):
+                    if key.split('::', 1)[0] not in keep_ids:
+                        runs_map.pop(key, None)
                         state_changed = True
+            task_daily = self._state.get('task_daily_counts')
+            if isinstance(task_daily, dict):
+                for bucket in task_daily.values():
+                    if isinstance(bucket, dict):
+                        for tid in [k for k in bucket if k not in keep_ids]:
+                            bucket.pop(tid, None)
+                            state_changed = True
             if state_changed:
                 self._save_state()
 
@@ -940,6 +1149,7 @@ class MessagerService:
             self._stop_requested = False
             self._pause_requested = False
             self._window_end_ts = None
+            self._segment_end_sent = None
             self._task = None
             self._state.update(
                 status=status,
@@ -951,12 +1161,43 @@ class MessagerService:
             )
             self._save_state()
 
-    def start(self, raw_task, cfg, loop, *, visible_ok=True, scheduled_anchor=None):
+    def start(self, raw_task, cfg, loop, *, visible_ok=True, scheduled_anchor=None, scheduled_run_key=None, scheduled_window=None):
         if loop is None or not loop.is_running():
             raise RuntimeError('后台事件循环尚未就绪，请稍后重试')
         now_dt = local_now(cfg)
         today_str = now_dt.strftime('%Y-%m-%d')
-        task, bounds = validate_messager_task(raw_task, cfg, now_dt=now_dt, for_start=True)
+        if scheduled_window is not None:
+            task, _ = validate_messager_task(raw_task, cfg, now_dt=now_dt, for_start=False)
+            win_count = min(int(scheduled_window['count']), int(task['total_count']))
+            _, active_start, active_end = compute_window_bounds(
+                scheduled_window['start_time'], scheduled_window['end_time'], now_dt
+            )
+            eff_sec = (active_end - active_start).total_seconds()
+            eff_min = float(task['interval_min_seconds'])
+            if eff_sec < 5 or (win_count > 1 and (win_count - 1) * eff_min > eff_sec):
+                raise ValueError('当前时间段剩余有效时间不足以完成本时段定时发送')
+            bounds = {
+                'window_start': active_start,
+                'window_end': active_end,
+                'segments': [{
+                    'kind': 'window',
+                    'window': scheduled_window,
+                    'count': win_count,
+                    'window_start': active_start,
+                    'window_end': active_end,
+                }],
+            }
+            planned_total = win_count
+        else:
+            task, bounds = validate_messager_task(raw_task, cfg, now_dt=now_dt, for_start=True)
+            segments = bounds.get('segments') or [{
+                'kind': 'window' if bounds.get('window_end') is not None else 'immediate',
+                'count': task['total_count'],
+                'window_start': bounds.get('window_start'),
+                'window_end': bounds.get('window_end'),
+            }]
+            bounds['segments'] = segments
+            planned_total = sum(int(s['count']) for s in segments)
         task['show_browser'] = bool(task['show_browser'] and visible_ok)
         account_obj = next((a for a in cfg.get('accounts', []) if a.get('name') == task['account']), None)
         if account_obj is None:
@@ -969,17 +1210,20 @@ class MessagerService:
                 raise RuntimeError('已有群聊发言任务正在运行，请先停止当前任务')
             ledger = self._ledger_copy(today_str=today_str)
             eff_min = float(task['interval_min_seconds'])
-            if task['mode'] == 'window' and bounds.get('window_end') is not None:
+            seg0 = bounds['segments'][0]
+            if seg0['kind'] == 'window' and seg0.get('window_end') is not None:
                 need_cd = self._cross_run_cooldown_needed(task['account'], task['chat'], now_dt.timestamp(), min_gap=eff_min)
-                if need_cd > 0:
-                    eff_after_cd = (bounds['window_end'] - now_dt).total_seconds() - need_cd
-                    if eff_after_cd < 5 or (task['total_count'] > 1 and (task['total_count'] - 1) * eff_min > eff_after_cd):
+                wait_before_start = max(0.0, (seg0['window_start'] - now_dt).total_seconds())
+                rem_cd = max(0.0, need_cd - wait_before_start)
+                if rem_cd > 0:
+                    eff_after_cd = (seg0['window_end'] - max(now_dt, seg0['window_start'])).total_seconds() - rem_cd
+                    if eff_after_cd < 5 or (seg0['count'] > 1 and (seg0['count'] - 1) * eff_min > eff_after_cd):
                         raise ValueError(
                             f'距上次发言尚需等待 {int(round(need_cd))} 秒间隔，'
-                            f'计入冷却后当前时间段剩余时间不足以按 ≥{int(eff_min)} 秒发送 {task["total_count"]} 条'
+                            f'计入冷却后当前时间段剩余时间不足以按 ≥{int(eff_min)} 秒发送 {seg0["count"]} 条'
                         )
             if scheduled_anchor:
-                ledger['daily_runs'][task['id']] = {
+                ledger['daily_runs'][scheduled_run_key or task['id']] = {
                     'last_date': scheduled_anchor,
                     'run_id': run_id,
                     'started_at': now_dt.isoformat(timespec='seconds'),
@@ -989,14 +1233,15 @@ class MessagerService:
             self._pause_requested = False
             self._sending_now = False
             self._loop = loop
-            self._window_end_ts = bounds['window_end'].timestamp() if bounds.get('window_end') is not None else None
+            self._window_end_ts = seg0['window_end'].timestamp() if seg0.get('window_end') is not None else None
+            self._segment_end_sent = int(seg0['count'])
             self._state = {
                 'run_id': run_id,
                 'status': 'running',
                 'phase': '准备启动定时发言任务' if scheduled_anchor else '准备启动发言任务',
                 'task': copy.deepcopy(task),
                 'sent_count': 0,
-                'total_count': task['total_count'],
+                'total_count': planned_total,
                 'started_at': now_dt.isoformat(timespec='seconds'),
                 'ended_at': None,
                 'next_send_at': None,
@@ -1031,13 +1276,14 @@ class MessagerService:
         return run_id
 
     def scheduler_tick(self, loop, *, visible_ok=True):
-        """Check enabled daily_window presets and durably start at most one due window per calendar anchor day."""
+        """Check enabled daily windows and durably start at most one due window per calendar anchor day."""
         if loop is None or not loop.is_running():
             return False
         cfg = self._safe_cfg()
         if validate_config(cfg):
             return False
         now_dt = local_now(cfg)
+        today_str = now_dt.strftime('%Y-%m-%d')
         if checkin_buffer_wait_seconds(cfg, now_dt=now_dt) > 0:
             return False
         with self._lock:
@@ -1045,44 +1291,75 @@ class MessagerService:
                 return False
             tasks = load_tasks(cfg, base_dir=self._base_dir)
             daily_runs = dict(self._state.get('daily_runs') or {})
+            task_daily = dict((self._state.get('task_daily_counts') or {}).get(today_str) or {})
         for raw_task in tasks:
-            if not isinstance(raw_task, dict) or raw_task.get('mode') != 'window' or not raw_task.get('daily_enabled'):
+            if not isinstance(raw_task, dict):
+                continue
+            daily_windows = iter_daily_windows(raw_task)
+            if not daily_windows:
                 continue
             try:
                 task, _ = validate_messager_task(raw_task, cfg, for_start=False)
-                anchor_date, _, win_end = active_window_for_now(task['start_time'], task['end_time'], now_dt)
             except ValueError as err:
                 log.warning('[群聊定时发言] 跳过冲突预设「%s」：%s', raw_task.get('name') or raw_task.get('chat'), err)
                 continue
-            if not anchor_date:
+            validated_windows = {w['id']: w for w in task.get('windows') or [] if w.get('daily_enabled')}
+            if not validated_windows:
                 continue
-            claimed = daily_runs.get(task['id']) or {}
-            if claimed.get('last_date', '') >= anchor_date:
-                continue
-            eff_sec = (win_end - now_dt).total_seconds()
-            eff_min = float(task['interval_min_seconds'])
-            if eff_sec < 5 or (task['total_count'] > 1 and (task['total_count'] - 1) * eff_min > eff_sec):
-                # Record today's missed slot so repeated ticks do not spam warnings or partially mis-fire.
-                with self._lock:
-                    runs = self._state.setdefault('daily_runs', {})
-                    runs[task['id']] = {
-                        'last_date': anchor_date,
-                        'status': 'missed_window',
-                        'started_at': now_dt.isoformat(timespec='seconds'),
-                    }
-                    self._save_state()
-                log.warning(
-                    '[群聊定时发言] 预设「%s」今日时间段（%s–%s）剩余时间不足以完成 %d 条发送，今日不再自动补发',
-                    task['name'], task['start_time'], task['end_time'], task['total_count'],
-                )
-                return False
-            try:
-                self.start(task, cfg, loop, visible_ok=visible_ok, scheduled_anchor=anchor_date)
-                log.info('[群聊定时发言] 已触发每日时段任务「%s」（%s–%s）', task['name'], task['start_time'], task['end_time'])
-                return True
-            except Exception as err:
-                log.warning('[群聊定时发言] 启动预设「%s」未完成：%s', task['name'], err)
-                return False
+            sent_today_task = int(task_daily.get(task['id']) or 0)
+            rem_quota = max(0, int(task['total_count']) - sent_today_task)
+            for idx, win in enumerate(validated_windows.values()):
+                try:
+                    anchor_date, _, win_end = active_window_for_now(win['start_time'], win['end_time'], now_dt)
+                except ValueError:
+                    continue
+                if not anchor_date:
+                    continue
+                run_key = f"{task['id']}::{win['id']}"
+                claimed = daily_runs.get(run_key) or (daily_runs.get(task['id']) if len(validated_windows) == 1 else None) or {}
+                if claimed.get('last_date', '') >= anchor_date:
+                    continue
+                if rem_quota <= 0:
+                    with self._lock:
+                        runs = self._state.setdefault('daily_runs', {})
+                        runs[run_key] = {
+                            'last_date': anchor_date,
+                            'status': 'quota_reached',
+                            'started_at': now_dt.isoformat(timespec='seconds'),
+                        }
+                        self._save_state()
+                    continue
+                target_here = min(int(win['count']), rem_quota)
+                eff_sec = (win_end - now_dt).total_seconds()
+                eff_min = float(task['interval_min_seconds'])
+                if eff_sec < 5 or (target_here > 1 and (target_here - 1) * eff_min > eff_sec):
+                    with self._lock:
+                        runs = self._state.setdefault('daily_runs', {})
+                        runs[run_key] = {
+                            'last_date': anchor_date,
+                            'status': 'missed_window',
+                            'started_at': now_dt.isoformat(timespec='seconds'),
+                        }
+                        self._save_state()
+                    log.warning(
+                        '[群聊定时发言] 预设「%s」今日时间段（%s–%s）剩余时间不足以完成 %d 条发送，今日不再自动补发',
+                        task['name'], win['start_time'], win['end_time'], target_here,
+                    )
+                    continue
+                try:
+                    win_spec = {**win, 'count': target_here}
+                    self.start(
+                        task, cfg, loop,
+                        visible_ok=visible_ok,
+                        scheduled_anchor=anchor_date,
+                        scheduled_run_key=run_key,
+                        scheduled_window=win_spec,
+                    )
+                    log.info('[群聊定时发言] 已触发每日时段任务「%s」（%s–%s · %d 条）', task['name'], win['start_time'], win['end_time'], target_here)
+                    return True
+                except Exception as err:
+                    log.warning('[群聊定时发言] 启动预设「%s」时段（%s–%s）未完成：%s', task['name'], win['start_time'], win['end_time'], err)
+                    continue
         return False
 
     async def run_scheduler(self, loop=None, *, poll_interval=10.0, visible_ok_fn=None):
@@ -1137,17 +1414,14 @@ class MessagerService:
             if status != 'paused' and not self._pause_requested:
                 raise RuntimeError('当前发言任务未处于暂停状态')
             task = self._state.get('task') or {}
-            if task.get('mode') == 'window':
+            if self._window_end_ts is not None:
                 eff_cfg = cfg if cfg is not None else self._safe_cfg()
                 now_dt = local_now(eff_cfg)
                 sent_now = int(self._state.get('sent_count') or 0)
-                rem_count = max(0, int(task.get('total_count') or 0) - sent_now)
+                seg_end = self._segment_end_sent if self._segment_end_sent is not None else int(self._state.get('total_count') or task.get('total_count') or 0)
+                rem_count = max(0, seg_end - sent_now)
                 eff_min = float(max(MIN_INTERVAL_SECONDS, _safe_int(task.get('interval_min_seconds'), DEFAULT_INTERVAL_MIN)))
-                if self._window_end_ts is not None:
-                    eff_sec = float(self._window_end_ts) - now_dt.timestamp()
-                else:
-                    _, _, win_end = compute_window_bounds(task['start_time'], task['end_time'], now_dt)
-                    eff_sec = (win_end - now_dt).total_seconds()
+                eff_sec = float(self._window_end_ts) - now_dt.timestamp()
                 if eff_sec < 5:
                     raise ValueError('当前设定时间段已结束或即将结束，无法继续；请停止任务后调整')
                 if rem_count > 1 and (rem_count - 1) * eff_min > eff_sec:
@@ -1432,7 +1706,7 @@ class MessagerService:
                     raise RuntimeError('系统执行锁正被其他任务占用，无法开启本批发言')
                 await self._sleep(0.25)
 
-    async def _send_batch(self, task, deck, sent_so_far, window_end_ts):
+    async def _send_batch(self, task, deck, sent_so_far, window_end_ts, *, seg_sent=0, seg_total=None, global_total=None):
         """Send up to batch_size messages in one browser session while atomically protecting any draft."""
         from web_engine import AccountFrozenError, ChatRestrictedError, TopicSelectionError
         cfg = self._safe_cfg()
@@ -1443,8 +1717,9 @@ class MessagerService:
         run_cfg['web_headless'] = not task.get('show_browser', False)
 
         batch_limit = max(1, min(MAX_BATCH_SIZE, _safe_int(task.get('batch_size'), 1)))
-        target_total = int(task['total_count'])
-        max_here = min(batch_limit, max(0, target_total - sent_so_far))
+        seg_target = int(seg_total if seg_total is not None else task['total_count'])
+        target_total = int(global_total if global_total is not None else task['total_count'])
+        max_here = min(batch_limit, max(0, seg_target - seg_sent))
         if max_here <= 0:
             return 0, None
 
@@ -1483,10 +1758,11 @@ class MessagerService:
                     if idx_in_batch > 0:
                         delay, tag = compute_next_delay(
                             task,
-                            sent_so_far + sent_in_batch,
+                            seg_sent + sent_in_batch,
                             local_now(self._safe_cfg()).timestamp(),
                             window_end_ts,
                             rng=self._rng,
+                            segment_total=seg_target,
                         )
                         if delay is None:
                             stop_after_batch_reason = tag
@@ -1554,7 +1830,7 @@ class MessagerService:
                     with self._lock:
                         self._state['sent_count'] = sent_so_far + sent_in_batch
                         self._append_log(entry)
-                        self._record_sent_ledger(task['account'], task['chat'], cfg_after)
+                        self._record_sent_ledger(task['account'], task['chat'], cfg_after, task_id=task.get('id'))
                         stop_now = self._stop_requested
                         pause_now = self._pause_requested
                         self._save_state()
@@ -1564,7 +1840,7 @@ class MessagerService:
                     )
                     if stop_now or pause_now:
                         break
-                    if sent_so_far + sent_in_batch < target_total:
+                    if (seg_sent + sent_in_batch) < seg_target and (sent_so_far + sent_in_batch) < target_total:
                         if self._is_checkin_busy() or checkin_buffer_wait_seconds(cfg_after) > 0:
                             break
 
@@ -1587,75 +1863,96 @@ class MessagerService:
 
     async def _run_loop(self, run_id, task, bounds):
         deck = MessageDeck(task['messages'], order=task['order'], rng=self._rng)
-        window_start = bounds.get('window_start')
-        window_end = bounds.get('window_end')
-        window_end_ts = window_end.timestamp() if window_end is not None else None
+        segments = bounds.get('segments') or [{
+            'kind': 'window' if bounds.get('window_end') is not None else 'immediate',
+            'count': int(task['total_count']),
+            'window_start': bounds.get('window_start'),
+            'window_end': bounds.get('window_end'),
+        }]
+        planned_total = sum(int(seg['count']) for seg in segments)
         cfg = self._safe_cfg()
         try:
             with self._lock:
                 if self._stop_requested:
                     raise asyncio.CancelledError()
-            if task['mode'] == 'window' and window_start is not None:
-                now_ts = local_now(cfg).timestamp()
-                wait_start = window_start.timestamp() - now_ts
-                eff_min = float(max(MIN_INTERVAL_SECONDS, task['interval_min_seconds']))
-                slack = (window_end_ts - window_start.timestamp()) - max(0, task['total_count'] - 1) * eff_min
-                if wait_start > 0:
-                    start_jitter = self._rng.uniform(0.0, min(20.0, slack * 0.25)) if slack >= 20.0 else 0.0
-                    await self._sleep_cancellable(wait_start + start_jitter, phase_prefix='等待到达设定开始时间')
-
             sent = 0
-            while sent < task['total_count']:
-                await self._wait_if_paused()
+            for seg in segments:
+                seg_total = int(seg['count'])
+                if seg_total <= 0:
+                    continue
+                window_start = seg.get('window_start')
+                window_end = seg.get('window_end')
+                window_end_ts = window_end.timestamp() if window_end is not None else None
                 with self._lock:
-                    if self._stop_requested:
-                        raise asyncio.CancelledError()
-                await self._yield_for_checkin()
-                if sent == 0:
+                    self._window_end_ts = window_end_ts
+                    self._segment_end_sent = sent + seg_total
+                if seg['kind'] == 'window' and window_start is not None:
                     cfg = self._safe_cfg()
+                    now_ts = local_now(cfg).timestamp()
+                    wait_start = window_start.timestamp() - now_ts
                     eff_min = float(max(MIN_INTERVAL_SECONDS, task['interval_min_seconds']))
-                    need_cd = self._cross_run_cooldown_needed(task['account'], task['chat'], local_now(cfg).timestamp(), min_gap=eff_min)
-                    if need_cd > 0:
-                        wait_sec = round(need_cd + self._rng.uniform(*CROSS_RUN_JITTER_RANGE), 2)
-                        await self._sleep_cancellable(wait_sec, phase_prefix='距上次发言时间较近，执行短冷却等待')
-                if window_end_ts is not None:
-                    cfg = self._safe_cfg()
-                    if local_now(cfg).timestamp() >= window_end_ts:
-                        raise RiskHaltError('已到达设定时间段结束边界，已安全停止剩余发送')
+                    slack = (window_end_ts - window_start.timestamp()) - max(0, seg_total - 1) * eff_min
+                    if wait_start > 0:
+                        start_jitter = self._rng.uniform(0.0, min(20.0, slack * 0.25)) if slack >= 20.0 else 0.0
+                        await self._sleep_cancellable(wait_start + start_jitter, phase_prefix='等待到达设定开始时间')
 
-                batch_sent, batch_stop_reason = await self._send_batch(task, deck, sent, window_end_ts)
-                sent += batch_sent
-                cfg_after = self._safe_cfg()
-                with self._lock:
-                    stop_now = self._stop_requested
-                    pause_now = self._pause_requested
-                if stop_now:
-                    self._finish_locked('stopped', f'已手动停止（已安全完成 {sent} / {task["total_count"]} 条）', cfg=cfg_after)
-                    return
-                if batch_stop_reason:
-                    self._finish_locked('halted_risk', batch_stop_reason, batch_stop_reason, cfg=cfg_after)
-                    log.warning('[群聊发言] %s（已完成 %d / %d）', batch_stop_reason, sent, task['total_count'])
-                    return
-                if pause_now:
+                seg_sent = 0
+                while seg_sent < seg_total:
                     await self._wait_if_paused()
-                if sent >= task['total_count']:
-                    break
-                if self._is_checkin_busy() or checkin_buffer_wait_seconds(cfg_after) > 0:
+                    with self._lock:
+                        if self._stop_requested:
+                            raise asyncio.CancelledError()
                     await self._yield_for_checkin()
-                    cfg_after = self._safe_cfg()
+                    if seg_sent == 0:
+                        cfg = self._safe_cfg()
+                        eff_min = float(max(MIN_INTERVAL_SECONDS, task['interval_min_seconds']))
+                        need_cd = self._cross_run_cooldown_needed(task['account'], task['chat'], local_now(cfg).timestamp(), min_gap=eff_min)
+                        if need_cd > 0:
+                            wait_sec = round(need_cd + self._rng.uniform(*CROSS_RUN_JITTER_RANGE), 2)
+                            await self._sleep_cancellable(wait_sec, phase_prefix='距上次发言时间较近，执行短冷却等待')
+                    if window_end_ts is not None:
+                        cfg = self._safe_cfg()
+                        if local_now(cfg).timestamp() >= window_end_ts:
+                            raise RiskHaltError('已到达设定时间段结束边界，已安全停止剩余发送')
 
-                delay, tag = compute_next_delay(
-                    task, sent, local_now(cfg_after).timestamp(), window_end_ts, rng=self._rng
-                )
-                if delay is None:
-                    self._finish_locked('halted_risk', tag, tag, cfg=cfg_after)
-                    log.warning('[群聊发言] %s（已完成 %d / %d）', tag, sent, task['total_count'])
-                    return
-                prefixes = {
-                    'rest_break': '本批已发完 · 批间自然休息中',
-                    'window': '时间段分批均匀等待中',
-                }
-                await self._sleep_cancellable(delay, phase_prefix=prefixes.get(tag, '等待下批安全发送'))
+                    batch_sent, batch_stop_reason = await self._send_batch(
+                        task, deck, sent, window_end_ts,
+                        seg_sent=seg_sent, seg_total=seg_total, global_total=planned_total,
+                    )
+                    sent += batch_sent
+                    seg_sent += batch_sent
+                    cfg_after = self._safe_cfg()
+                    with self._lock:
+                        stop_now = self._stop_requested
+                        pause_now = self._pause_requested
+                    if stop_now:
+                        self._finish_locked('stopped', f'已手动停止（已安全完成 {sent} / {planned_total} 条）', cfg=cfg_after)
+                        return
+                    if batch_stop_reason:
+                        self._finish_locked('halted_risk', batch_stop_reason, batch_stop_reason, cfg=cfg_after)
+                        log.warning('[群聊发言] %s（已完成 %d / %d）', batch_stop_reason, sent, planned_total)
+                        return
+                    if pause_now:
+                        await self._wait_if_paused()
+                    if seg_sent >= seg_total:
+                        break
+                    if self._is_checkin_busy() or checkin_buffer_wait_seconds(cfg_after) > 0:
+                        await self._yield_for_checkin()
+                        cfg_after = self._safe_cfg()
+
+                    delay, tag = compute_next_delay(
+                        task, seg_sent, local_now(cfg_after).timestamp(), window_end_ts,
+                        rng=self._rng, segment_total=seg_total,
+                    )
+                    if delay is None:
+                        self._finish_locked('halted_risk', tag, tag, cfg=cfg_after)
+                        log.warning('[群聊发言] %s（已完成 %d / %d）', tag, sent, planned_total)
+                        return
+                    prefixes = {
+                        'rest_break': '本批已发完 · 批间自然休息中',
+                        'window': '时间段分批均匀等待中',
+                    }
+                    await self._sleep_cancellable(delay, phase_prefix=prefixes.get(tag, '等待下批安全发送'))
             self._finish_locked('completed', f'已完成全部 {sent} 条消息发送', cfg=self._safe_cfg())
         except asyncio.CancelledError:
             with self._lock:

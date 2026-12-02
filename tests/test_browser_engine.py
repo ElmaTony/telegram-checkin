@@ -1892,5 +1892,64 @@ class EngineDOMTests(_SharedChromiumTestCase):
                 await self.engine.send_text('/checkin')
         self.assertEqual((await composer.inner_text()).strip(), '')
 
+    async def test_scroll_chat_bottom_ignores_mention_jump_and_recovers_stale_bottom_class(self):
+        self.engine._expected_peer = self.engine._mids_chat = '-100777'
+        now = int(time.time())
+        await self.page.set_content(f'''
+          <div class="chat active is-go-down-visible">
+            <div class="chat-info"><span class="peer-title" data-peer-id="-100777">Group</span></div>
+            <div class="bubbles">
+              <div class="bubbles-scrollable" style="height:120px;overflow:auto">
+                <div class="bubbles-inner" style="height:100px">
+                  <div class="bubble is-in" data-mid="10" data-peer-id="-100777" data-timestamp="{now}">hi</div>
+                </div>
+              </div>
+              <button type="button" class="bubbles-go-down bubbles-go-down-mention" style="width:32px;height:32px">@</button>
+            </div>
+            <div class="chat-input">
+              <div contenteditable="true" class="input-message-input" data-peer-id="-100777"></div>
+            </div>
+          </div>
+        ''')
+        await self.engine._scroll_chat_bottom()
+        # Even with a persistent visible non-mention go-down button while already scrolled to bottom,
+        # stale_jump_class settles within ~2s instead of timing out at 18s.
+        await self.page.evaluate('''() => {
+            const btn = document.querySelector('button.bubbles-go-down');
+            btn.className = 'bubbles-go-down';
+            btn.textContent = 'v';
+        }''')
+        await self.engine._scroll_chat_bottom()
+
+    async def test_dialog_list_and_search_strip_pua_glyphs_and_click_active_send_btn(self):
+        self.engine._expected_peer = self.engine._mids_chat = '888'
+        await self.page.set_content('''
+          <ul class="chatlist">
+            <li class="chatlist-chat" data-peer-id="-100888">
+              <span class="peer-title">Demo Group\ueb34</span>
+            </li>
+          </ul>
+          <div class="chat">
+            <div class="chat-info"><span class="peer-title" data-peer-id="777">Other</span></div>
+            <div class="chat-input">
+              <div contenteditable="true" class="input-message-input" data-peer-id="777"></div>
+              <button type="button" class="btn-send send" onclick="window.wrongClick=(window.wrongClick||0)+1">Send</button>
+            </div>
+          </div>
+          <div class="chat active">
+            <div class="chat-info"><span class="peer-title" data-peer-id="888">Target</span></div>
+            <div class="chat-input">
+              <div contenteditable="true" class="input-message-input" data-peer-id="888"></div>
+              <button type="button" class="btn-send send" onclick="window.rightClick=(window.rightClick||0)+1">Send</button>
+            </div>
+          </div>
+        ''')
+        data = await self.page.evaluate(self.engine._DIALOG_LIST_JS, {})
+        self.assertEqual(data['items'][0]['title'], 'Demo Group')
+        clicked = await self.engine._click_send_button()
+        self.assertTrue(clicked)
+        self.assertEqual(await self.page.evaluate('window.rightClick || 0'), 1)
+        self.assertEqual(await self.page.evaluate('window.wrongClick || 0'), 0)
+
 
 if __name__=='__main__': unittest.main()
