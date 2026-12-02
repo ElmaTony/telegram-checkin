@@ -144,9 +144,36 @@ async def main():
                 status['messager'].update(active=True, paused=False, status='waiting', next_send_at='1970-01-01T00:18:40Z', phase='已恢复发言任务，继续准备发送…')
                 return await route.fulfill(json={'ok': True, 'active': True, 'paused': False, 'status': 'waiting'})
             if url.path == '/api/messager/stop':
-                messager_data['state'].update(status='stopped', next_send_at=None, phase='已手动停止（已完成 1 / 250 条）', stop_reason='已手动停止')
-                status['messager'].update(active=False, paused=False, status='stopped', next_send_at=None, phase='已手动停止（已完成 1 / 250 条）')
+                messager_data['state'].update(
+                    status='stopped',
+                    next_send_at=None,
+                    phase='已手动停止（已完成 1 / 270 条）',
+                    stop_reason='已手动停止',
+                    pending_delete_count=2,
+                    pending_deletes=[
+                        {'id': 'd1', 'mid': '881', 'text': 'test1'},
+                        {'id': 'd2', 'mid': '882', 'text': 'test2'},
+                    ],
+                )
+                status['messager'].update(
+                    active=False, paused=False, status='stopped', next_send_at=None,
+                    phase='已手动停止（已完成 1 / 270 条）', pending_delete_count=2,
+                )
                 return await route.fulfill(json={'ok': True, 'active': False, 'status': 'stopped'})
+            if url.path == '/api/messager/cleanup':
+                messager_data['state'].update(
+                    status='completed', deleted_count=2, pending_delete_count=0, pending_deletes=[],
+                    phase='待删消息清理完成：已安全删除 2 条',
+                )
+                status['messager'].update(
+                    active=False, paused=False, status='completed', deleted_count=2, pending_delete_count=0,
+                    phase='待删消息清理完成：已安全删除 2 条',
+                )
+                return await route.fulfill(status=202, json={'ok': True, 'run_id': 'cleanup-1'})
+            if url.path == '/api/messager/clear_deletes':
+                messager_data['state'].update(pending_delete_count=0, pending_deletes=[])
+                status['messager'].update(pending_delete_count=0)
+                return await route.fulfill(json=messager_data)
             raise AssertionError('Unexpected POST: ' + url.path)
 
         if url.path == '/api/config':
@@ -192,13 +219,22 @@ async def main():
         await page.get_by_role('button', name='只读检查此群', exact=True).click()
         await page.get_by_text('只读检查通过', exact=False).wait_for()
 
-        # Fill placeholder digits, click 生成日常语料, verify replacement + >= 60 items + > 5 Han chars per line
+        # Fill placeholder digits, click 生成连贯语料, verify replacement + >= 60 items + > 5 Han chars per line + sequential order
         await page.locator('#messager-messages').fill('1111111111111111111')
-        await page.get_by_role('button', name='生成日常语料', exact=True).click()
+        await page.get_by_role('button', name='生成连贯语料', exact=True).click()
         gen_text = await page.locator('#messager-messages').input_value()
         gen_lines = [line.strip() for line in gen_text.splitlines() if line.strip()]
         assert len(gen_lines) >= 60 and all(len(re.findall(r'[\u4e00-\u9fff]', line)) >= 6 for line in gen_lines), len(gen_lines)
         assert '1111111111111111111' not in gen_lines
+        assert await page.locator('input[name="messager-order"][value="sequential"]').is_checked()
+
+        # Test smart splitting a coherent paragraph via 长文拆句
+        await page.locator('#messager-messages').fill('昨晚下班顺路买了点水果回家。店里的橙子切开特别多汁甜脆，挑对摊位果然不踩雷！明天打算再多买两斤带去办公室分给同事尝尝。')
+        await page.get_by_role('button', name='长文拆句', exact=True).click()
+        split_text = await page.locator('#messager-messages').input_value()
+        split_lines = [line.strip() for line in split_text.splitlines() if line.strip()]
+        assert len(split_lines) >= 3, split_lines
+        assert await page.locator('input[name="messager-order"][value="sequential"]').is_checked()
 
         # Also test corpus deduplication
         await page.locator('#messager-messages').fill('早上好各位\n\n早上好各位\n今天天气不错\n祝大家顺顺利利')
@@ -252,6 +288,12 @@ async def main():
         await page.locator('.messager-window-card').nth(1).get_by_role('checkbox', name='每日自动触发').check()
         assert await page.get_by_text('节奏与安全校验通过', exact=True).is_visible()
 
+        # Enable safe delayed auto-delete and pick 1 分钟 (60s) preset
+        await page.locator('#messager-delete-enabled').check()
+        assert await page.locator('#messager-delete-seconds').is_visible()
+        await page.locator('.messager-delete-box').get_by_role('button', name='1 分钟', exact=True).click()
+        assert await page.locator('#messager-delete-seconds').input_value() == '60'
+
         # Save daily multi-window preset, toggle daily auto off/on, and duplicate preset
         await page.locator('#messager-name').fill('晚间水群方案')
         await page.get_by_role('button', name='保存为常用预设', exact=True).click()
@@ -266,10 +308,12 @@ async def main():
         await page.evaluate('document.querySelector("#notifications").replaceChildren()')
         await page.screenshot(path=str(OUT / 'messager-desktop.png'), full_page=True)
 
-        # Start -> Pause -> Resume -> Stop lifecycle
+        # Start -> Pause -> Resume -> Stop -> Pending delete manual cleanup lifecycle
         await page.get_by_role('button', name='立即启动发送', exact=True).click()
         await page.get_by_role('heading', name='确认启动群聊定量发言？', exact=True).wait_for()
         await page.get_by_role('button', name='确认启动', exact=True).click()
+        start_post = next(p['body'] for p in posts if p['path'] == '/api/messager/start')
+        assert start_post['delete_after_enabled'] is True and start_post['delete_after_seconds'] == 60, start_post
         await page.locator('#messager-runtime-card').wait_for(state='visible')
         await page.get_by_text('距离下次动作：约 2 分', exact=False).wait_for()
 
@@ -280,6 +324,9 @@ async def main():
 
         await main_action(page, '停止发言任务')
         await page.locator('#messager-runtime-card .status-badge').filter(has_text='已手动停止').wait_for()
+        await page.get_by_role('button', name='立即清理待删消息（2 条）', exact=True).click()
+        await page.locator('#messager-runtime-card').get_by_text('已删 2', exact=False).wait_for()
+        assert any(p['path'] == '/api/messager/cleanup' for p in posts)
 
         # Simulate halted_risk state update via status poll
         messager_data['state'].update(status='halted_risk', risk_error='检测到慢速模式限制', phase='风控/异常熔断已停止')

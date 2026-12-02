@@ -14,9 +14,21 @@ from tools.package_release import source_files, SECRETS
 
 
 def _builtin_corpus_messages(root=ROOT):
+    pat=re.compile(r"^\s*'([^'\r\n]+)',\s*$",re.M)
+    items=set()
     path=root/'static/corpus.js'
-    if not path.is_file():return set()
-    return {m.strip() for m in re.findall(r"^\s*'([^'\r\n]+)',\s*$",path.read_text(encoding='utf-8'),re.M) if m.strip()}
+    if path.is_file():
+        items.update(m.strip() for m in pat.findall(path.read_text(encoding='utf-8')) if m.strip())
+    if (root/'.git').exists():
+        out=subprocess.run(['git','rev-list','--objects','HEAD','--','static/corpus.js'],cwd=root,capture_output=True,text=True)
+        if out.returncode==0:
+            for row in out.stdout.splitlines():
+                parts=row.split(' ',1)
+                if len(parts)==2 and parts[1]=='static/corpus.js':
+                    blob=subprocess.run(['git','cat-file','-p',parts[0]],cwd=root,capture_output=True)
+                    if blob.returncode==0:
+                        items.update(m.strip() for m in pat.findall(blob.stdout.decode('utf-8',errors='ignore')) if m.strip())
+    return items
 
 
 def private_values(root=ROOT):

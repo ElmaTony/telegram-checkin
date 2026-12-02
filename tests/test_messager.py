@@ -290,6 +290,28 @@ class MessagerValidationTests(unittest.TestCase):
         self.assertFalse(draft_off['daily_enabled'])
         self.assertEqual(messager.iter_daily_windows(draft_off), [])
 
+    def test_validates_delete_after_settings(self):
+        for bad in (0, 1, 4, -3, 86401):
+            with self.subTest(bad=bad), self.assertRaisesRegex(ValueError, '发送后删除保留秒数'):
+                messager.validate_messager_task(
+                    _valid_task(delete_after_enabled=True, delete_after_seconds=bad),
+                    CFG_BASE,
+                )
+        for sec in (5, 60, 86400):
+            with self.subTest(sec=sec):
+                ok_task, _ = messager.validate_messager_task(
+                    _valid_task(delete_after_enabled=True, delete_after_seconds=sec),
+                    CFG_BASE,
+                )
+                self.assertTrue(ok_task['delete_after_enabled'])
+                self.assertEqual(ok_task['delete_after_seconds'], sec)
+        disabled_task, _ = messager.validate_messager_task(
+            _valid_task(delete_after_enabled=False, delete_after_seconds=2),
+            CFG_BASE,
+        )
+        self.assertFalse(disabled_task['delete_after_enabled'])
+        self.assertEqual(disabled_task['delete_after_seconds'], 5)
+
 
 class FakeEngine:
     def __init__(self, script):
@@ -311,9 +333,17 @@ class FakeEngine:
 
     async def open_chat(self, chat, title=None, topic=None, folder=None, topic_id=None, require_composer=True):
         self.script['calls'].append({'chat': chat, 'topic': topic, 'topic_id': topic_id, 'require_composer': require_composer})
+        exc_seq = self.script.get('open_exc_seq')
+        if exc_seq:
+            exc = exc_seq.pop(0)
+            if exc is not None:
+                raise exc()
         exc = self.script.get('open_exc')
         if exc:
             raise exc()
+
+    async def assert_destination(self, *, require_composer=True):
+        return True
 
     async def _scroll_chat_bottom(self):
         self.script['events'].append('scroll')
@@ -323,7 +353,7 @@ class FakeEngine:
             return self.script.get('pre_risk')
         return self.script.get('post_risk')
 
-    async def snapshot_incoming(self, mode='reply_only'):
+    async def snapshot_incoming(self, mode='reply_only', scroll=True):
         self.script['events'].append(('snapshot', mode))
         return {'peer': '-100101', 'cutoff': time.time(), 'seen': []}
 
@@ -346,6 +376,17 @@ class FakeEngine:
             self.last_sent_mids.add('901.0001')
         else:
             self.last_sent_mids.add(str(900 + len(self.script['sent'])))
+
+    async def delete_own_message(self, mid, expected_text, *, sent_ts=None, allow_hash_jump=True):
+        self.script.setdefault('deleted', []).append({
+            'mid': str(mid),
+            'text': expected_text,
+            'allow_hash_jump': bool(allow_hash_jump),
+        })
+        handler = self.script.get('delete_handler')
+        if handler:
+            return handler(mid, expected_text, allow_hash_jump)
+        return {'ok': True, 'status': 'deleted', 'reason': ''}
 
     async def close(self):
         self.closed = True
@@ -738,6 +779,109 @@ class MessagerServiceTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(svc_pr.summary()['status'], 'completed')
         self.assertEqual(len(pause_script['sent']), 2)
 
+    async def test_scheduled_delete_after_send_and_transient_retry_without_false_halt(self):
+        async def fast_sleep(_):
+            await asyncio.sleep(0)
+
+        # 1) Auto-delete enabled: all 3 messages verified by official mid + exact text and deleted
+        del_script = {'calls': [], 'sent': [], 'events': [], 'deleted': []}
+        svc_del = messager.MessagerService(
+            lambda: self.cfg, lambda: False,
+            base_dir=self.root,
+            engine_factory=lambda acc, cfg: FakeEngine(del_script),
+            sleep_fn=fast_sleep,
+            post_send_settle=0.0,
+            pre_send_settle=(0.0, 0.0),
+            rng=random.Random(7),
+        )
+        svc_del.start(
+            _valid_task(
+                total_count=3, batch_size=2, order='sequential',
+                interval_min_seconds=6, interval_max_seconds=8,
+                rest_min_seconds=12, rest_max_seconds=15,
+                delete_after_enabled=True, delete_after_seconds=5,
+            ),
+            self.cfg, asyncio.get_running_loop(), visible_ok=False,
+        )
+        for _ in range(150):
+            if not svc_del.active:
+                break
+            await asyncio.sleep(0.01)
+        sum_del = svc_del.summary()
+        self.assertEqual(sum_del['status'], 'completed')
+        self.assertEqual(sum_del['sent_count'], 3)
+        self.assertEqual(sum_del['deleted_count'], 3)
+        self.assertEqual(sum_del['pending_delete_count'], 0)
+        self.assertEqual([(d['mid'], d['text']) for d in del_script['deleted']], [
+            ('901', '早上好'),
+            ('902', '大家今天忙吗'),
+            ('903', '欢迎交流'),
+        ])
+        logs_del = svc_del.get_payload(self.cfg)['state']['logs']
+        self.assertEqual([item.get('delete_status') for item in logs_del], ['deleted', 'deleted', 'deleted'])
+
+        # 2) Mismatch protection never retries destructively and removes mismatch from pending queue
+        mismatch_script = {
+            'calls': [], 'sent': [], 'events': [], 'deleted': [],
+            'delete_handler': lambda mid, txt, jump: {'ok': False, 'status': 'skipped_mismatch', 'reason': '原文偏差'} if str(mid) == '902' else {'ok': True, 'status': 'deleted', 'reason': ''},
+        }
+        svc_mm = messager.MessagerService(
+            lambda: self.cfg, lambda: False,
+            base_dir=self.root,
+            engine_factory=lambda acc, cfg: FakeEngine(mismatch_script),
+            sleep_fn=fast_sleep, post_send_settle=0.0, pre_send_settle=(0.0, 0.0),
+        )
+        svc_mm.start(
+            _valid_task(
+                account='TesterB', chat='-100201', title='Another Group',
+                total_count=2, batch_size=2, order='sequential',
+                interval_min_seconds=5, interval_max_seconds=6,
+                delete_after_enabled=True, delete_after_seconds=5,
+            ),
+            self.cfg, asyncio.get_running_loop(), visible_ok=False,
+        )
+        for _ in range(150):
+            if not svc_mm.active:
+                break
+            await asyncio.sleep(0.01)
+        sum_mm = svc_mm.summary()
+        self.assertEqual(sum_mm['status'], 'completed')
+        self.assertEqual(sum_mm['deleted_count'], 1)
+        self.assertEqual(sum_mm['pending_delete_count'], 0)
+        logs_mm = svc_mm.get_payload(self.cfg)['state']['logs']
+        self.assertEqual([item.get('delete_status') for item in logs_mm], ['deleted', 'skipped_mismatch'])
+
+        # 3) Pre-send transient open_chat errors retry cleanly without losing count or duplicating
+        retry_script = {
+            'calls': [], 'sent': [], 'events': [],
+            'open_exc_seq': [
+                lambda: RuntimeError('无法同步到最新消息'),
+                lambda: RuntimeError('话题抽屉临时未响应'),
+                None,
+            ],
+        }
+        svc_retry = messager.MessagerService(
+            lambda: self.cfg, lambda: False,
+            base_dir=self.root,
+            engine_factory=lambda acc, cfg: FakeEngine(retry_script),
+            sleep_fn=fast_sleep, post_send_settle=0.0, pre_send_settle=(0.0, 0.0),
+        )
+        svc_retry.start(
+            _valid_task(
+                account='TesterB', chat='-100201', title='Another Group',
+                total_count=2, batch_size=2, order='sequential',
+                interval_min_seconds=5, interval_max_seconds=6,
+            ),
+            self.cfg, asyncio.get_running_loop(), visible_ok=False,
+        )
+        for _ in range(150):
+            if not svc_retry.active:
+                break
+            await asyncio.sleep(0.01)
+        self.assertEqual(svc_retry.summary()['status'], 'completed')
+        self.assertEqual(svc_retry.summary()['sent_count'], 2)
+        self.assertEqual(len(retry_script['sent']), 2)
+
 
 class MessagerApiAndRunnerTests(unittest.TestCase):
     def setUp(self):
@@ -912,6 +1056,60 @@ class MessagerApiAndRunnerTests(unittest.TestCase):
             self.assertEqual(rec['confirm'], 'failed')
             self.assertFalse(rec['sent'])
             self.assertIn('冻结', rec['error'])
+
+    def test_cleanup_and_clear_deletes_routes(self):
+        bad_del = self.client.post('/api/messager/start', json=_valid_task(delete_after_enabled=True, delete_after_seconds=2))
+        self.assertEqual(bad_del.status_code, 400)
+        self.assertIn('保留秒数', bad_del.get_json()['error'])
+
+        with self.svc._lock:
+            self.svc._state['pending_deletes'] = [
+                {
+                    'id': 'del-1', 'mid': '881', 'text': '晚上买点水果吃',
+                    'sent_ts': time.time() - 30, 'due_ts': time.time() - 5,
+                    'account': 'TesterA', 'chat': '-100101', 'title': 'Demo Group',
+                    'folder': '', 'is_forum': False, 'topic': '', 'topic_id': '',
+                    'index': 1, 'attempts': 0,
+                },
+                {
+                    'id': 'del-2', 'mid': '882', 'text': '准备出门散步',
+                    'sent_ts': time.time() - 20, 'due_ts': time.time() - 1,
+                    'account': 'TesterA', 'chat': '-100101', 'title': 'Demo Group',
+                    'folder': '', 'is_forum': False, 'topic': '', 'topic_id': '',
+                    'index': 2, 'attempts': 0,
+                },
+            ]
+            self.svc._save_state()
+
+        before = self.client.get('/api/messager').get_json()
+        self.assertEqual(len(before['state']['pending_deletes']), 2)
+        self.assertEqual(self.client.get('/api/status').get_json()['messager']['pending_delete_count'], 2)
+
+        cl = self.client.post('/api/messager/cleanup', json={})
+        self.assertEqual(cl.status_code, 202)
+        for _ in range(100):
+            if not self.svc.active:
+                break
+            time.sleep(0.02)
+        after_cl = self.client.get('/api/messager').get_json()
+        self.assertEqual(after_cl['state']['pending_deletes'], [])
+        self.assertEqual(after_cl['state']['deleted_count'], 2)
+        self.assertEqual([d['mid'] for d in self.svc_script['deleted']], ['881', '882'])
+
+        with self.svc._lock:
+            self.svc._state['pending_deletes'] = [
+                {
+                    'id': 'del-3', 'mid': '883', 'text': '测试清空',
+                    'sent_ts': time.time(), 'due_ts': time.time() + 60,
+                    'account': 'TesterA', 'chat': '-100101', 'title': 'Demo Group',
+                    'folder': '', 'is_forum': False, 'topic': '', 'topic_id': '',
+                    'index': 3, 'attempts': 0,
+                },
+            ]
+            self.svc._save_state()
+        cleared = self.client.post('/api/messager/clear_deletes', json={})
+        self.assertEqual(cleared.status_code, 200)
+        self.assertEqual(cleared.get_json()['state']['pending_deletes'], [])
 
 
 if __name__ == '__main__':

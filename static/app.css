@@ -2015,7 +2015,7 @@ button.stats-row:hover {
   justify-content: space-between;
   gap: 8px;
 }
-.messager-corpus-head .actions { align-items: center; gap: 6px; }
+.messager-corpus-head .actions { align-items: center; flex-wrap: wrap; gap: 6px; }
 .messager-corpus-stats { font-variant-numeric: tabular-nums; }
 .messager-probe-box {
   margin-top: 8px;
@@ -2072,6 +2072,35 @@ button.stats-row:hover {
   grid-template-columns: repeat(3, minmax(0, 1fr));
   gap: 10px 12px;
 }
+.messager-delete-box {
+  display: grid;
+  gap: 10px;
+  padding: 13px 14px;
+  border: 1px solid var(--line);
+  border-radius: var(--r-md);
+  background: var(--soft);
+}
+.messager-delete-body[hidden] { display: none; }
+.messager-delete-body { display: grid; gap: 10px; }
+.messager-delete-row {
+  display: grid;
+  grid-template-columns: minmax(150px, 220px) minmax(0, 1fr);
+  align-items: end;
+  gap: 10px 12px;
+}
+.messager-runtime-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px 12px;
+  margin-top: 8px;
+  padding: 9px 12px;
+  border: 1px solid var(--line);
+  border-radius: var(--r-sm);
+  background: var(--soft);
+}
+.messager-runtime-actions .actions { flex-wrap: wrap; gap: 6px; }
 
 /* ==========================================================================
    Dialogs, Chooser & Top-Layer Toasts
@@ -2344,6 +2373,7 @@ dialog > p, dialog form > p { margin-bottom: 18px; }
   .messager-preset-grid { grid-template-columns: 1fr; }
   .messager-window-fields { grid-template-columns: 1fr; }
   .messager-windows-toolbar { align-items: flex-start; }
+  .messager-delete-row { grid-template-columns: 1fr; }
 
   .overview-summary { margin-bottom: 16px; }
   .summary { grid-template-columns: repeat(2, minmax(0, 1fr)); }

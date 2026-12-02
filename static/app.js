@@ -1,7 +1,7 @@
 import {api,download,notify,copy,esc,icon,button,pages,flatten,keyOf,methods,option,range,words,normalizeValue,actionsOf,lines,formatTime,isRunnableTodo} from './core.js';
 import {accountsView,groupEditor,historyView,statsView,logsView} from './views.js';
 import {automationView,parseTimeParts,renderTimezoneList,tzOffset,timePopoverHtml,timezonePopoverHtml,findCheckinScheduleConflict} from './automation.js';
-import {messagerView,createMessagerDraft,evaluateMessagerRisk,parseMessagerMessages,cleanMessagerMessages,messagerPrecheckHtml,messagerTopicsFieldHtml,messagerRuntimeCardHtml,messagerPresetsHtml,messagerTargetProbeHtml,messagerWindowsListHtml,messagerWindowsSummaryText,nextWindowSuggestion,resolveCheckinSchedule,generateMessagerCorpus,MESSAGER_MAX_WINDOWS,MESSAGER_MAX_TOTAL} from './messager.js';
+import {messagerView,createMessagerDraft,evaluateMessagerRisk,parseMessagerMessages,cleanMessagerMessages,messagerPrecheckHtml,messagerTopicsFieldHtml,messagerRuntimeCardHtml,messagerPresetsHtml,messagerTargetProbeHtml,messagerWindowsListHtml,messagerWindowsSummaryText,nextWindowSuggestion,resolveCheckinSchedule,generateMessagerCorpus,splitCoherentText,MESSAGER_DEFAULT_DELETE_AFTER,MESSAGER_MAX_WINDOWS,MESSAGER_MAX_TOTAL} from './messager.js';
 import {workbench} from './workbench.js';
 
 const main=document.querySelector('#main'),modal=document.querySelector('#modal'),chooser=document.querySelector('#chooser');
@@ -263,6 +263,8 @@ function buildMessagerPayload(draft){
   start_time:windows[0]?.start_time||String(draft.start_time||'20:00').trim(),
   end_time:windows[0]?.end_time||String(draft.end_time||'22:00').trim(),
   daily_enabled:Boolean(winEnabled&&windows.some(w=>w.daily_enabled)),
+  delete_after_enabled:Boolean(draft.delete_after_enabled),
+  delete_after_seconds:Number(draft.delete_after_seconds||MESSAGER_DEFAULT_DELETE_AFTER),
   show_browser:Boolean(draft.show_browser),
  };
 }
@@ -291,7 +293,8 @@ function renderMessagerRuntimeCard(){
  if(!card||!state.messager)return;
  const live=state.status?.messager,rt=state.messager.state;
  const merged=live?.run_id&&live.run_id===rt?.run_id?{...rt,...live,logs:rt?.logs||[]}:(live?.active?{...rt,...live}:rt);
- const has=Boolean(merged&&(merged.run_id||merged.status!=='idle'));
+ const pendingCount=Number(merged?.pending_delete_count??(merged?.pending_deletes||[]).length??0);
+ const has=Boolean(merged&&(merged.run_id||merged.status!=='idle'||pendingCount>0));
  card.hidden=!has;
  if(!has){card.innerHTML='';return;}
  const logsOpen=Boolean(card.querySelector('.messager-logs')?.open);
@@ -348,7 +351,9 @@ function syncMessagerRuntime(){
   loadMessager(false).then(()=>{if(state.page==='messager')render();}).catch(()=>{});
   return;
  }
- if(live&&rt&&(live.run_id!==rt.run_id||live.sent_count!==rt.sent_count||live.status!==rt.status)&&!messagerFetching){
+ const rtPendingCount=Number(rt?.pending_delete_count??(rt?.pending_deletes||[]).length??0);
+ const livePendingCount=Number(live?.pending_delete_count??rtPendingCount);
+ if(live&&rt&&(live.run_id!==rt.run_id||live.sent_count!==rt.sent_count||live.status!==rt.status||Number(live.deleted_count||0)!==Number(rt.deleted_count||0)||livePendingCount!==rtPendingCount)&&!messagerFetching){
   const statusChanged=live.status!==rt.status;
   messagerFetching=true;
   loadMessager(false).then(()=>{if(state.page==='messager'){if(statusChanged)render();else renderMessagerRuntimeCard();}}).catch(()=>{}).finally(()=>{messagerFetching=false;});
@@ -754,10 +759,25 @@ async function onAction(el){
   const target=Math.max(60,Math.min(MESSAGER_MAX_TOTAL,Number(draft.total_count)||60));
   const res=generateMessagerCorpus(draft.messagesText,target);
   draft.messagesText=res.text;
+  draft.order='sequential';
   const ta=main.querySelector('#messager-messages');
   if(ta)ta.value=res.text;
+  main.querySelectorAll('input[name="messager-order"]').forEach(r=>{r.checked=r.value==='sequential';});
   syncMessagerPrecheck();
-  notify(res.replacedPlaceholder?`已替换测试占位行并生成 ${res.count} 条日常中文语料`:`已扩充生成共 ${res.count} 条日常中文语料`);
+  notify(res.replacedPlaceholder?`已替换占位内容并生成 ${res.count} 条连贯日常语料（已切换为顺序发送）`:`已生成共 ${res.count} 条连贯日常语料（已切换为顺序发送）`);
+  return;
+ }
+ if(el.dataset.action==='messager-split-coherent'){
+  const draft=state.messagerDraft;if(!draft)return;
+  const res=splitCoherentText(draft.messagesText);
+  if(!res.count){notify('请先在文本框中粘贴或输入一段文字，再点击长文拆句',true);return;}
+  draft.messagesText=res.text;
+  draft.order='sequential';
+  const ta=main.querySelector('#messager-messages');
+  if(ta)ta.value=res.text;
+  main.querySelectorAll('input[name="messager-order"]').forEach(r=>{r.checked=r.value==='sequential';});
+  syncMessagerPrecheck();
+  notify(`已按连贯语义拆分为 ${res.count} 条短句，并切换为按列表顺序发送${res.truncated?'（超出 300 条部分已截断）':''}`);
   return;
  }
  if(el.dataset.action==='messager-clean-corpus'){
@@ -821,6 +841,14 @@ async function onAction(el){
   syncMessagerPrecheck();
   return;
  }
+ if(el.dataset.action==='messager-delete-preset'){
+  const sec=Number(el.dataset.sec);
+  state.messagerDraft.delete_after_seconds=sec;
+  const input=main.querySelector('#messager-delete-seconds');
+  if(input)input.value=String(sec);
+  syncMessagerPrecheck();
+  return;
+ }
  if(el.dataset.action==='new-messager-draft'){
   state.messagerDraft=createMessagerDraft(state.cfg||state.draft,state.status,null);
   state.messagerTopics=null;state.messagerTopicsError='';state.messagerProbe=null;state.openPicker=null;
@@ -866,6 +894,9 @@ async function onAction(el){
   state.messagerDraft=createMessagerDraft(state.cfg||state.draft,state.status,item);
   state.messagerTopics=null;state.messagerTopicsError='';state.messagerProbe=null;state.openPicker=null;
   render();notify('已载入发言预设');
+  if(state.messagerDraft.is_forum&&String(state.messagerDraft.chat||'').startsWith('-')&&!state.messagerDraft.topic_id){
+   loadMessagerTopics(false).catch(()=>{});
+  }
   return;
  }
  if(el.dataset.action==='duplicate-messager-preset'){
@@ -900,7 +931,8 @@ async function onAction(el){
   const winDesc=draft.windows_enabled&&Array.isArray(draft.windows)&&draft.windows.length
    ?`；指定时段：${draft.windows.map(w=>`${w.daily_enabled?'每日 ':''}${w.start_time}–${w.end_time}（${w.count} 条）`).join('、')}${risk.immediateCount>0?`（余 ${risk.immediateCount} 条立即发送）`:''}`
    :'';
-  const modeDesc=`按句间 ${draft.interval_min_seconds}–${draft.interval_max_seconds} 秒分批发送（每批 ${draft.batch_size} 条）共 ${draft.total_count} 条${restPart}${winDesc}`;
+  const delDesc=draft.delete_after_enabled?`；每条发出约 ${draft.delete_after_seconds} 秒后核对本人消息 ID 与原文自动撤回`:'';
+  const modeDesc=`按句间 ${draft.interval_min_seconds}–${draft.interval_max_seconds} 秒分批发送（每批 ${draft.batch_size} 条）共 ${draft.total_count} 条${restPart}${winDesc}${delDesc}`;
   showModal(`<h2>确认启动群聊定量发言？</h2><p class="muted">本任务将按预设分批节奏向群聊发送自定义内容。</p><div class="plan-list"><p><strong>发送账号</strong>：${esc(draft.account)}</p><p><strong>目标群聊</strong>：${esc(draft.title||draft.chat)}${draft.topic?` · 话题「${esc(draft.topic)}」`:''}</p><p><strong>发送计划</strong>：${esc(modeDesc)}</p><p><strong>今日已发</strong>：${risk.todaySent} 条 · <strong>候选语料</strong>：共 ${risk.messageCount} 条（${draft.order==='sequential'?'按顺序循环':'随机洗牌 · 相邻不重复'}）</p></div><div class="evidence-block draft-warning"><div class="eyebrow">防风控与错峰保护</div><p class="small-note">句间基础间隔 ≥3 秒；发送前后自动保护并恢复原会话草稿；若逢每日定时签到前后 30 分钟或检测到冻结、禁言、慢速、Flood 提示立即暂停避让或熔断。</p></div><div class="dialog-actions">${button('close-modal','返回检查')}${button('confirm-start-messager','确认启动',{primary:true,iconName:'play'})}</div>`,'确认启动群聊发言');
   return;
  }
@@ -931,6 +963,21 @@ async function onAction(el){
   await Promise.all([refreshStatus(),loadMessager(false)]);
   if(state.page==='messager')render();
   notify('已请求停止群聊发言任务');
+  return;
+ }
+ if(el.dataset.action==='cleanup-messager-deletes'){
+  await api('/api/messager/cleanup',{});
+  await Promise.all([refreshStatus(),loadMessager(false)]);
+  if(state.page==='messager')render();
+  notify('已启动待删消息安全清理任务');
+  return;
+ }
+ if(el.dataset.action==='clear-messager-deletes'){
+  const res=await api('/api/messager/clear_deletes',{});
+  state.messager=res;
+  await refreshStatus();
+  if(state.page==='messager')render();
+  notify('已忽略并清空待删消息记录');
   return;
  }
  if(el.dataset.action==='save-automation'){state.openPicker=null;return saveAutomation();}
@@ -1194,7 +1241,7 @@ async function onAction(el){
  if(action==='import-config')document.querySelector('#config-file').click();
 }
 
-const inFlightActions=new Set(['save-config','save-automation','confirm-run','confirm-probe','recheck-all','confirm-delete','confirm-clear-session','cancel','login','history-prev','history-next','save-messager-preset','duplicate-messager-preset','toggle-messager-daily','confirm-start-messager','pause-messager','resume-messager','stop-messager','messager-probe-target']);
+const inFlightActions=new Set(['save-config','save-automation','confirm-run','confirm-probe','recheck-all','confirm-delete','confirm-clear-session','cancel','login','history-prev','history-next','save-messager-preset','duplicate-messager-preset','toggle-messager-daily','confirm-start-messager','pause-messager','resume-messager','stop-messager','cleanup-messager-deletes','clear-messager-deletes','messager-probe-target']);
 document.addEventListener('click',event=>{
  if(state.openPicker&&!event.target.closest('.picker-wrap'))closePickerDom();
  if(event.target.id==='schedule-time'&&state.openPicker!=='time'){openPickerDom('time',false);return;}
@@ -1351,6 +1398,12 @@ document.addEventListener('input',event=>{
     renderMessagerWindowsOnly();
     return;
    }
+   if(key==='delete_after_enabled'){
+    const delBody=main.querySelector('[data-messager-delete-body]');
+    if(delBody)delBody.hidden=!el.checked;
+    syncMessagerPrecheck();
+    return;
+   }
   }else if(el.type==='radio'){
    if(el.checked)state.messagerDraft[key]=el.value;
   }else if(el.type==='number'){
@@ -1404,7 +1457,7 @@ document.addEventListener('change',event=>{
   Object.assign(state.messagerDraft,{chat:String(g.chat),title:g.title||'',folder:g.folder||'',is_forum:Boolean(g.is_forum||g.topic),topic:g.topic||'',topic_id:g.topic_id||''});
   state.messagerTopics=null;state.messagerTopicsError='';state.messagerProbe=null;
   render();
-  if(state.messagerDraft.is_forum&&String(g.chat).startsWith('-')&&!state.messagerDraft.topic_id){
+  if(String(g.chat).startsWith('-')&&((state.messagerDraft.is_forum&&!state.messagerDraft.topic_id)||(g.is_forum===undefined&&!g.topic))){
    loadMessagerTopics(false).catch(e=>notify(e.message,true));
   }
   return;
