@@ -3,6 +3,7 @@ import asyncio
 import copy
 import json
 import os
+import re
 import sys
 from pathlib import Path
 from urllib.parse import parse_qs, urlparse
@@ -63,6 +64,7 @@ async def main():
             'max_batch_size': 300,
             'rest_min_floor': 10,
             'max_rest_seconds': 86400,
+            'max_windows': 12,
             'checkin_buffer_minutes': 30,
         },
     }
@@ -179,8 +181,9 @@ async def main():
         await page.goto(BASE_URL + '/#messager')
         await page.get_by_role('heading', name='群聊定量发言', exact=True).wait_for()
 
-        # Verify daily_limit input is completely removed
+        # Verify daily_limit input is completely removed and base batch-rest fields are always visible
         assert await page.locator('#messager-daily-limit').count() == 0
+        assert await page.locator('#messager-rest-min').is_visible()
 
         # Select from chooser (forum chat + required topic) and run read-only target precheck
         await page.get_by_role('button', name='从会话列表选择', exact=True).click()
@@ -189,7 +192,15 @@ async def main():
         await page.get_by_role('button', name='只读检查此群', exact=True).click()
         await page.get_by_text('只读检查通过', exact=False).wait_for()
 
-        # Fill custom messages with duplicates, test deduplicate tool & live stats
+        # Fill placeholder digits, click 生成日常语料, verify replacement + >= 60 items + > 5 Han chars per line
+        await page.locator('#messager-messages').fill('1111111111111111111')
+        await page.get_by_role('button', name='生成日常语料', exact=True).click()
+        gen_text = await page.locator('#messager-messages').input_value()
+        gen_lines = [line.strip() for line in gen_text.splitlines() if line.strip()]
+        assert len(gen_lines) >= 60 and all(len(re.findall(r'[\u4e00-\u9fff]', line)) >= 6 for line in gen_lines), len(gen_lines)
+        assert '1111111111111111111' not in gen_lines
+
+        # Also test corpus deduplication
         await page.locator('#messager-messages').fill('早上好各位\n\n早上好各位\n今天天气不错\n祝大家顺顺利利')
         assert await page.locator('#messager-corpus-count').text_content() == '4'
         assert await page.locator('#messager-corpus-unique').text_content() == '3'
@@ -205,7 +216,7 @@ async def main():
         await page.wait_for_timeout(1500)
         assert await page.locator('#messager-interval-min').input_value() == '1'
 
-        # Apply fast sentence preset (5-15s) and inter-batch rest preset (5-10 min), and set total_count = 250 (<= 300)
+        # Apply fast sentence preset (5-15s), set total_count = 250, apply rest preset (5-10 min)
         await page.get_by_role('button', name='5–15 秒', exact=True).click()
         assert await page.locator('#messager-interval-min').input_value() == '5'
         await page.locator('#messager-total').fill('250')
@@ -213,26 +224,39 @@ async def main():
         assert await page.locator('#messager-rest-min').input_value() == '300'
         assert await page.get_by_text('节奏与安全校验通过', exact=True).is_visible()
 
-        # Switch to daily/window mode: verify 30-minute conflict check against 09:00 check-in
-        await page.get_by_role('radio', name='每日 / 指定时间段定量发送', exact=True).check()
-        await page.locator('#messager-start-time').fill('08:40')
-        await page.locator('#messager-end-time').fill('10:00')
+        # Enable optional daily/time-window block and add a second time window
+        await page.locator('#messager-windows-enabled').check()
+        await page.locator('#messager-win-start-0').fill('08:40')
+        await page.locator('#messager-win-end-0').fill('10:00')
         await page.get_by_text('至少间隔 30 分钟', exact=False).wait_for()
         assert await page.get_by_role('button', name='立即启动发送', exact=True).is_disabled()
 
-        # Pick safe evening window 20:00 - 22:00 and enable daily auto trigger
-        await page.get_by_role('button', name='选择开始时间（HH:MM）', exact=True).click()
+        # Pick safe evening window 20:00 - 22:00 via custom picker
+        await page.get_by_role('button', name='选择时间段 1 开始时间（HH:MM）', exact=True).click()
         await page.locator('[data-action="pick-hour"][data-hour="20"]').click()
         await page.locator('[data-action="pick-minute"][data-minute="00"]').click()
         await page.locator('[data-action="close-picker"]').click()
-        await page.locator('#messager-end-time').fill('22:00')
-        await page.locator('#messager-daily-enabled').check()
+        await page.locator('#messager-win-end-0').fill('22:00')
+        await page.locator('#messager-win-count-0').fill('150')
+
+        # Add second time window and verify sum > total_count blocks, then sync total_count
+        await page.get_by_role('button', name='+ 添加时间段', exact=True).click()
+        await page.locator('#messager-win-start-1').wait_for()
+        await page.locator('#messager-win-start-1').fill('12:00')
+        await page.locator('#messager-win-end-1').fill('14:00')
+        await page.locator('#messager-win-count-1').fill('120')
+        await page.get_by_text('不能超过按分批间隔定量发送的计划总条数', exact=False).wait_for()
+        await page.get_by_role('button', name='总条数同步为时段合计', exact=True).click()
+        assert await page.locator('#messager-total').input_value() == '270'
+        await page.locator('.messager-window-card').nth(0).get_by_role('checkbox', name='每日自动触发').check()
+        await page.locator('.messager-window-card').nth(1).get_by_role('checkbox', name='每日自动触发').check()
         assert await page.get_by_text('节奏与安全校验通过', exact=True).is_visible()
 
-        # Save daily preset, toggle daily auto off/on, and duplicate preset
+        # Save daily multi-window preset, toggle daily auto off/on, and duplicate preset
         await page.locator('#messager-name').fill('晚间水群方案')
         await page.get_by_role('button', name='保存为常用预设', exact=True).click()
         await page.locator('.messager-preset-card').filter(has_text='晚间水群方案').wait_for()
+        await page.locator('.messager-preset-card').filter(has_text='2 个时段').wait_for()
         await page.locator('.messager-preset-card').first.get_by_role('button', name='关闭每日定时', exact=True).click()
         await page.locator('.messager-preset-card').first.get_by_role('button', name='开启每日定时', exact=True).wait_for()
         await page.locator('.messager-preset-card').first.get_by_role('button', name='开启每日定时', exact=True).click()
@@ -281,10 +305,10 @@ async def main():
         'js_errors': errors,
         'writes_intercepted': len(posts),
         'checks': [
-            'daily_limit_removed', 'forum_chooser', 'target_probe', 'corpus_dedup',
-            'risk_block_below_3s', 'total_250_batch_rest_presets', 'window_checkin_30m_conflict',
-            'daily_window_toggle', 'preset_save_duplicate', 'start_pause_resume_stop',
-            'halted_risk_banner', 'responsive_320px', 'dark_theme',
+            'daily_limit_removed', 'forum_chooser', 'target_probe', 'corpus_generate_6plus_han', 'corpus_dedup',
+            'risk_block_below_3s', 'total_batch_rest_always_visible', 'optional_multi_windows_add_sync',
+            'window_checkin_30m_conflict', 'daily_window_toggle', 'preset_save_duplicate',
+            'start_pause_resume_stop', 'halted_risk_banner', 'responsive_320px', 'dark_theme',
         ],
     }
     (OUT / 'results.json').write_text(json.dumps(result, ensure_ascii=False, indent=2), encoding='utf-8')

@@ -10,6 +10,12 @@ from .logic import VALID_METHODS, button_message_ref, click_steps, infer_method
 
 CONFIG_PATH = BASE_DIR / "config.yaml"
 _DEVICES = {"CON", "CONIN$", "CONOUT$", "PRN", "AUX", "NUL", *(f"COM{i}" for i in range(1, 10)), *(f"LPT{i}" for i in range(1, 10))}
+_TITLE_JUNK = re.compile(r'[\uE000-\uF8FF\u200b-\u200f\uFEFF]')
+
+
+def clean_title(value):
+    """Strip Telegram private-use icon glyphs and collapse extra whitespace in chat titles."""
+    return ' '.join(_TITLE_JUNK.sub('', str(value or '')).split()).strip()
 
 
 def safe_name(name):
@@ -194,7 +200,9 @@ def normalize_config(cfg):
                 continue
             if group.get("chat") is not None:
                 group["chat"] = str(group["chat"]).strip().lstrip("#")
-            for key in ("title", "folder", "share_group"):
+            if isinstance(group.get("title"), str):
+                group["title"] = clean_title(group["title"])
+            for key in ("folder", "share_group"):
                 if isinstance(group.get(key), str):
                     group[key] = group[key].strip()
             if "share_group" in group and not group["share_group"]:

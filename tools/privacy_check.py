@@ -13,8 +13,14 @@ sys.path.insert(0,str(ROOT))
 from tools.package_release import source_files, SECRETS
 
 
+def _builtin_corpus_messages(root=ROOT):
+    path=root/'static/corpus.js'
+    if not path.is_file():return set()
+    return {m.strip() for m in re.findall(r"^\s*'([^'\r\n]+)',\s*$",path.read_text(encoding='utf-8'),re.M) if m.strip()}
+
+
 def private_values(root=ROOT):
-    values=set()
+    values=set();builtin_messages=_builtin_corpus_messages(root)
     if (root/'config.yaml').is_file():
         cfg=yaml.safe_load((root/'config.yaml').read_text(encoding='utf-8')) or {}
         for account in cfg.get('accounts',[]):
@@ -38,7 +44,7 @@ def private_values(root=ROOT):
             for key in ('account','chat','title','topic','name'):
                 if task.get(key):values.add(str(task[key]))
             for msg in (task.get('messages') or []):
-                if isinstance(msg,str) and msg.strip():values.add(msg.strip())
+                if isinstance(msg,str) and msg.strip() and msg.strip() not in builtin_messages:values.add(msg.strip())
     return [value.encode() for value in values if len(value)>=4]
 
 

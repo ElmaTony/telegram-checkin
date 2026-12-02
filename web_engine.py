@@ -26,7 +26,7 @@ from pathlib import Path
 from zoneinfo import ZoneInfo
 
 from playwright.async_api import TimeoutError as PlaywrightTimeoutError, async_playwright
-from core.config import safe_name
+from core.config import clean_title, safe_name
 from core.logic import button_message_ref
 from core.locks import FileLock
 from core.storage import atomic_write
@@ -637,7 +637,7 @@ class WebEngine:
             return False
         await self._close_topic_panel()
         ref = str(want_num)
-        bare = str(name).replace('【', '').replace('】', '').strip()
+        bare = clean_title(name).replace('【', '').replace('】', '').strip()
         primary = bare
         for sep in ('|', '｜', ' - ', '：', ':', '（', '('):
             if sep in primary:
@@ -1294,19 +1294,36 @@ class WebEngine:
         except Exception:
             return False
         target = None
+        best_score = 0
+        peer = str(self._expected_peer) if self._expected_peer is not None else ''
         try:
             for control in controls:
                 try:
-                    valid = await control.evaluate("""el => {
-                        if (!el.checkVisibility()) return false;
-                        if (el.disabled || el.getAttribute('aria-disabled') === 'true') return false;
+                    score = await control.evaluate("""(el, peer) => {
+                        if (!el.checkVisibility()) return 0;
+                        if (el.disabled || el.getAttribute('aria-disabled') === 'true') return 0;
                         const cls = el.classList;
-                        return !cls.contains('record') && !cls.contains('edit') && !cls.contains('schedule') && !cls.contains('scheduled');
-                    }""")
+                        if (cls.contains('record') || cls.contains('edit') || cls.contains('schedule') || cls.contains('scheduled')) return 0;
+                        const chat = el.closest('.chat');
+                        if (!chat) return 1;
+                        if (!chat.classList.contains('active') || !chat.checkVisibility()) return 0;
+                        if (peer) {
+                            const titlePeer = chat.querySelector('.peer-title[data-peer-id]')?.getAttribute('data-peer-id') || '';
+                            if (titlePeer === peer) return 3;
+                            if (titlePeer && titlePeer !== peer) return 0;
+                            const inputPeer = chat.querySelector('[data-peer-id]')?.getAttribute('data-peer-id') || '';
+                            if (inputPeer === peer) return 3;
+                            if (inputPeer && inputPeer !== peer) return 0;
+                        }
+                        return 2;
+                    }""", peer)
                 except Exception:
-                    valid = False
-                if valid and target is None:
+                    score = 0
+                if isinstance(score, int) and score > best_score:
+                    if target is not None:
+                        await target.dispose()
                     target = control
+                    best_score = score
                 else:
                     await control.dispose()
             if target is None:
@@ -1931,7 +1948,7 @@ class WebEngine:
         };
         const activeChats=[...document.querySelectorAll('.chat.active')].filter(c=>visible(c,true));
         const root=activeChats.find(c=>c.querySelector('.peer-title')?.dataset?.peerId===peer)||activeChats[0]||document;
-        const rawButtons=[...root.querySelectorAll('button.bubbles-go-down')].filter(b=>visible(b)&&!b.disabled);
+        const rawButtons=[...root.querySelectorAll('button.bubbles-go-down:not(.bubbles-go-down-mention):not([class*="mention"]):not([class*="reaction"])')].filter(b=>visible(b)&&!b.disabled);
         const button=rawButtons.find(b=>{
             const r=b.getBoundingClientRect(),top=document.elementFromPoint(r.left+r.width/2,r.top+r.height/2);
             return top===b||b.contains(top);
@@ -2002,7 +2019,14 @@ class WebEngine:
             elif stuck_since is not None and (current-stuck_since)>=1.2 and state.get('has_raw_button') and attempts<10 and (current-last_click)>=.8:
                 if await self.page.evaluate(self._LATEST_VIEW_JS,{'peer':str(self._expected_peer),'forceClick':True}):
                     attempts+=1;last_click=current
-            stale_jump_class=bool(stuck_since is not None and (current-stuck_since)>=1.2 and not state.get('has_raw_button') and state.get('at_bottom'))
+            stale_jump_class=bool(
+                state.get('at_bottom') and not state.get('has_loader') and (
+                    (stuck_since is not None and (current-stuck_since)>=1.2 and (
+                        not state.get('has_raw_button') or attempts>=2 or (current-stuck_since)>=2.0
+                    ))
+                    or (attempts>=3 and (current-last_click)>=1.2)
+                )
+            )
             effective_jump=bool(state['has_jump'] and not stale_jump_class)
             settled_inner=bool(state.get('has_inner') and not state.get('has_loader') and (current-started)>=1.2)
             if (state['ready'] or settled_inner or str(self._expected_peer).isdigit()) and not waiting_initial and not waiting_unread and not waiting_stale and not effective_jump and not state['scrolled']:
@@ -2421,7 +2445,7 @@ class WebEngine:
             .flatMap(el => [...el.querySelectorAll('.chatlist-chat[data-peer-id]')]).map(row => ({
             pid: row.dataset.peerId,
             is_forum: row.classList.contains('is-forum') || !!row.querySelector('.is-forum'),
-            title: row.querySelector('.user-title, .peer-title')?.textContent.trim() || ''
+            title: (row.querySelector('.user-title, .peer-title')?.textContent || '').replace(/[\uE000-\uF8FF\u200b-\u200f\uFEFF]/g, '').replace(/\s+/g, ' ').trim()
         }));
         const atEnd = current >= bottom - 2;
         const next = advance && scroller && items.length ? Math.min(bottom, current + Math.max(1, Math.floor(scroller.clientHeight * .8))) : current;

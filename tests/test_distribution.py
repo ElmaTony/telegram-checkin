@@ -304,5 +304,28 @@ class DistributionTests(unittest.TestCase):
                 write(**extra)
                 with self.assertRaises(ValueError):validate_artifact(archive,'1.2.0','windows-x64','source-commit')
 
+    def test_readme_download_version_matches_version_file(self):
+        version=(ROOT/'VERSION').read_text(encoding='utf-8').strip()
+        zh=(ROOT/'README.md').read_text(encoding='utf-8')
+        en=(ROOT/'README_EN.md').read_text(encoding='utf-8')
+        self.assertIn(f'下载 v{version}', zh)
+        self.assertIn(f'Download v{version}', en)
+
+    def test_privacy_scan_allows_builtin_corpus_in_local_messager_preset_but_blocks_custom_messages(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root=Path(directory)
+            (root/'static').mkdir()
+            (root/'data').mkdir()
+            builtin='大家早上好呀，新的一天继续加油'
+            custom='CustomPrivateMessagerLine'
+            (root/'static'/'corpus.js').write_text(f"export const MESSAGER_CORPUS_POOL = [\n '{builtin}',\n];\n",encoding='utf-8')
+            (root/'data'/'messager.json').write_text(json.dumps({'tasks':[{'account':'FixturePrivateAcct','messages':[builtin,custom]}]},ensure_ascii=False),encoding='utf-8')
+            (root/'README.md').write_text('Anonymous fixture',encoding='utf-8')
+            subprocess.run(['git','init',str(root)],check=True,capture_output=True)
+            self.assertTrue(privacy_check.check(root)['passed'])
+            (root/'README.md').write_text(custom,encoding='utf-8')
+            with self.assertRaisesRegex(RuntimeError,'private identifier or key detected'):
+                privacy_check.check(root)
+
 
 if __name__=='__main__':unittest.main()
