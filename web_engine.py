@@ -1194,6 +1194,124 @@ class WebEngine:
         except Exception:
             return ""
 
+    async def _dismiss_transient_overlays(self):
+        """Clear leftover Telegram context-menu overlays or single-delete popups before interacting."""
+        if not self.page or not hasattr(self.page, 'evaluate'):
+            return False
+        try:
+            state = await self.page.evaluate(r"""() => {
+                const vis = el => {
+                    if (!el) return false;
+                    if (typeof el.checkVisibility === 'function' && !el.checkVisibility()) return false;
+                    const r = el.getBoundingClientRect ? el.getBoundingClientRect() : {width: 0, height: 0};
+                    return r.width > 0 || r.height > 0 || el.offsetParent !== null;
+                };
+                return {
+                    hasMenu: [...document.querySelectorAll('.btn-menu.contextmenu, .btn-menu.active, .btn-menu-overlay')].some(vis),
+                    hasDelPopup: [...document.querySelectorAll('.popup.popup-delete-chat')].some(vis),
+                };
+            }""")
+        except Exception:
+            return False
+        if not isinstance(state, dict) or (not state.get('hasMenu') and not state.get('hasDelPopup')):
+            return False
+        try:
+            if hasattr(self.page, 'keyboard'):
+                await self.page.keyboard.press('Escape')
+                await asyncio.sleep(0.12)
+        except Exception:
+            pass
+        try:
+            await self.page.evaluate(r"""() => {
+                const vis = el => {
+                    if (!el) return false;
+                    if (typeof el.checkVisibility === 'function' && !el.checkVisibility()) return false;
+                    const r = el.getBoundingClientRect ? el.getBoundingClientRect() : {width: 0, height: 0};
+                    return r.width > 0 || r.height > 0 || el.offsetParent !== null;
+                };
+                for (const popup of document.querySelectorAll('.popup.popup-delete-chat')) {
+                    if (!vis(popup)) continue;
+                    const safeCancel = [...popup.querySelectorAll('button, .popup-close')].find(btn => {
+                        if (!vis(btn) || btn.disabled) return false;
+                        if (btn.classList.contains('danger') || btn.classList.contains('is-danger')) return false;
+                        const txt = String(btn.innerText || btn.textContent || '').trim();
+                        return btn.classList.contains('popup-close') || /cancel|取消|关闭|close/i.test(txt);
+                    });
+                    if (safeCancel) safeCancel.click();
+                }
+                const otherBlockingPopup = [...document.querySelectorAll('.popup.active, .popup-confirmation')].some(
+                    p => vis(p) && !p.classList.contains('popup-delete-chat')
+                );
+                if (!otherBlockingPopup) {
+                    for (const ov of document.querySelectorAll('.btn-menu-overlay')) {
+                        if (vis(ov)) {
+                            try { ov.click(); } catch {}
+                        }
+                    }
+                }
+            }""")
+            await asyncio.sleep(0.08)
+            await self.page.evaluate(r"""() => {
+                const vis = el => {
+                    if (!el) return false;
+                    if (typeof el.checkVisibility === 'function' && !el.checkVisibility()) return false;
+                    const r = el.getBoundingClientRect ? el.getBoundingClientRect() : {width: 0, height: 0};
+                    return r.width > 0 || r.height > 0 || el.offsetParent !== null;
+                };
+                const otherBlockingPopup = [...document.querySelectorAll('.popup.active, .popup-confirmation')].some(
+                    p => vis(p) && !p.classList.contains('popup-delete-chat')
+                );
+                if (otherBlockingPopup) return;
+                document.querySelectorAll('.bubble.menu-open, .chatlist-chat.menu-open').forEach(el => el.classList.remove('menu-open'));
+                document.querySelectorAll('.btn-menu.contextmenu, .btn-menu.active').forEach(el => {
+                    if (vis(el)) el.remove();
+                });
+                document.querySelectorAll('.btn-menu-overlay').forEach(ov => {
+                    if (vis(ov)) ov.remove();
+                });
+            }""")
+        except Exception:
+            pass
+        return True
+
+    async def _focus_composer(self, composer=None, timeout=4000):
+        """Focus the message composer safely, clearing transient overlays and avoiding 30s hang."""
+        if composer is None:
+            composer = await self._first(SEL_COMPOSER, timeout=timeout)
+        await self._dismiss_transient_overlays()
+        click_timeout = min(2500, max(500, int(timeout)))
+        try:
+            await composer.click(timeout=click_timeout)
+            return composer
+        except Exception as first_err:
+            await self._dismiss_transient_overlays()
+            try:
+                await composer.click(timeout=1800)
+                return composer
+            except Exception:
+                await self.assert_destination(require_composer=True)
+                if hasattr(composer, 'focus') and hasattr(composer, 'evaluate'):
+                    try:
+                        await composer.focus()
+                        focused = await composer.evaluate(r"""el => {
+                            if (el && typeof el.focus === 'function') el.focus();
+                            try {
+                                const sel = window.getSelection();
+                                const range = document.createRange();
+                                range.selectNodeContents(el);
+                                range.collapse(false);
+                                sel.removeAllRanges();
+                                sel.addRange(range);
+                            } catch {}
+                            const act = document.activeElement;
+                            return !!(act && (act === el || el.contains(act)));
+                        }""")
+                        if focused:
+                            return composer
+                    except Exception:
+                        pass
+                raise first_err
+
     @asynccontextmanager
     async def preserve_draft(self):
         """Suspend this peer/topic's draft, then restore it without sending it."""
@@ -1214,8 +1332,9 @@ class WebEngine:
                         await self.assert_destination()
                         cur = (await composer.inner_text()).strip()
                         cur_atoms = await composer.locator('img,custom-emoji-element,[data-type="mention"]').count()
-                        if cur and not cur_atoms and (cur == auto or auto.startswith(cur)):
-                            await composer.click()
+                        cur_norm, auto_norm = _normalize_msg_text(cur), _normalize_msg_text(auto)
+                        if cur_norm and not cur_atoms and (cur_norm == auto_norm or auto_norm.startswith(cur_norm)):
+                            await self._focus_composer(composer)
                             await composer.press('ControlOrMeta+A')
                             await composer.press('Backspace')
                     except Exception:
@@ -1226,7 +1345,7 @@ class WebEngine:
         backup = self.profile / 'checkin-drafts' / (uuid.uuid4().hex + '.json')
         atomic_write(backup, json.dumps(record, ensure_ascii=False, indent=2))
         try:
-            await composer.click()
+            await self._focus_composer(composer)
             await composer.press('ControlOrMeta+A')
             await composer.press('Backspace')
             remain_atoms = await composer.locator('img,custom-emoji-element,[data-type="mention"]').count()
@@ -1255,11 +1374,12 @@ class WebEngine:
                     return
                 auto = str(self._automation_text or '').strip()
                 cur = current.strip()
-                is_auto_residue = bool(auto and cur and not current_atoms and (cur == auto or auto.startswith(cur)))
+                cur_norm, auto_norm = _normalize_msg_text(cur), _normalize_msg_text(auto)
+                is_auto_residue = bool(auto_norm and cur_norm and not current_atoms and (cur_norm == auto_norm or auto_norm.startswith(cur_norm)))
                 if not is_auto_residue:
                     raise RuntimeError('输入框出现了新的草稿，已保留现有内容')
-                await composer.click();await composer.press('ControlOrMeta+A');await composer.press('Backspace')
-            await composer.click()
+                await self._focus_composer(composer);await composer.press('ControlOrMeta+A');await composer.press('Backspace')
+            await self._focus_composer(composer)
             # Let Telegram's editor parse the same HTML/plain-text clipboard payload.
             await composer.evaluate("""(el,record)=>{
                 const data=new DataTransfer();data.setData('text/html',record.html);data.setData('text/plain',record.text);
@@ -1473,8 +1593,7 @@ class WebEngine:
             raise RuntimeError("目标输入框已有草稿，已保留草稿并停止发送")
         self._automation_text = str(text)
         self._dispatch_attempted = False
-        composer = await self._first(SEL_COMPOSER)
-        await composer.click()
+        composer = await self._focus_composer()
         pre_mid = await self._last_out_mid()
         for index, line in enumerate(str(text).split("\n")):
             if index:
@@ -1516,7 +1635,7 @@ class WebEngine:
             capture_since = time.time()
             try:
                 if cur_text and cur_text != str(text).strip() and hasattr(composer, 'press'):
-                    await composer.click()
+                    await self._focus_composer(composer)
                     await composer.press('ControlOrMeta+A')
                     await composer.press('Backspace')
                     for index, line in enumerate(str(text).split("\n")):
@@ -1524,6 +1643,7 @@ class WebEngine:
                             await self.page.keyboard.press("Shift+Enter")
                         await self.page.keyboard.type(line, delay=random_delay(15, 35))
                 elif hasattr(composer, 'focus'):
+                    await self._dismiss_transient_overlays()
                     await composer.focus()
                 _mark_dispatched()
                 await self.page.keyboard.press("Enter")
@@ -2901,6 +3021,30 @@ class WebEngine:
             if click_target is None:
                 return {'ok': False, 'status': 'error', 'reason': '目标气泡不可见，暂缓重试'}
 
+            async def _safe_click_rechecked(el, js_fn, js_arg, prop_name, *, timeout=1500, allow_none=False):
+                try:
+                    await el.click(timeout=timeout)
+                    return
+                except Exception as click_err:
+                    recheck = await self.page.evaluate_handle(js_fn, js_arg) if js_arg is not None else await self.page.evaluate_handle(js_fn)
+                    try:
+                        reinfo = await recheck.evaluate('v => ({ready: v.ready, ok: v.ok})')
+                        if not (reinfo.get('ready') and reinfo.get('ok')):
+                            raise click_err
+                        re_prop = await recheck.get_property(prop_name)
+                        try:
+                            re_el = re_prop.as_element()
+                            if re_el is None:
+                                if allow_none:
+                                    return
+                                raise click_err
+                            await re_el.evaluate('node => node.click()')
+                        finally:
+                            await re_prop.dispose()
+                    finally:
+                        await recheck.dispose()
+
+            await self._dismiss_transient_overlays()
             await click_target.click(button='right', timeout=2000)
 
             menu_deadline = time.monotonic() + 2.0
@@ -2921,7 +3065,7 @@ class WebEngine:
                             del_item = el_prop.as_element()
                             if del_item is None:
                                 return {'ok': False, 'status': 'error', 'reason': '未能取得删除菜单项句柄'}
-                            await del_item.click(timeout=1500)
+                            await _safe_click_rechecked(del_item, self._FIND_DELETE_MENU_JS, token, 'el', timeout=1500)
                         finally:
                             await el_prop.dispose()
                         menu_res = True
@@ -2954,7 +3098,7 @@ class WebEngine:
                         try:
                             cb_el = cb_prop.as_element()
                             if cb_el is not None:
-                                await cb_el.click(timeout=1200)
+                                await _safe_click_rechecked(cb_el, self._INSPECT_DELETE_POPUP_JS, None, 'checkTarget', timeout=1200, allow_none=True)
                         finally:
                             await cb_prop.dispose()
                         btn_prop = await handle.get_property('confirmBtn')
@@ -2962,7 +3106,7 @@ class WebEngine:
                             confirm_btn = btn_prop.as_element()
                             if confirm_btn is None:
                                 return {'ok': False, 'status': 'error', 'reason': '未能取得删除确认按钮句柄'}
-                            await confirm_btn.click(timeout=1500)
+                            await _safe_click_rechecked(confirm_btn, self._INSPECT_DELETE_POPUP_JS, None, 'confirmBtn', timeout=1500)
                         finally:
                             await btn_prop.dispose()
                         confirmed = True
@@ -2992,6 +3136,10 @@ class WebEngine:
 
             return {'ok': False, 'status': 'error', 'reason': '已点击删除但气泡未在预期时间内消失'}
         finally:
+            try:
+                await self._dismiss_transient_overlays()
+            except Exception:
+                pass
             try:
                 await self.page.evaluate(r"""tok => {
                     document.querySelectorAll(`[data-checkin-del-target="${tok}"]`).forEach(el => el.removeAttribute('data-checkin-del-target'));

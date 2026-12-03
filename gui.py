@@ -14,6 +14,9 @@ import secrets
 import shutil
 import subprocess
 import threading
+import urllib.error
+import urllib.parse
+import urllib.request
 import uuid
 import webbrowser
 from collections import Counter, deque
@@ -293,9 +296,22 @@ def file_error(error):
     return jsonify(ok=False, error=f'本地文件操作未完成：{error}'), 503
 
 
+def _app_version():
+    try:
+        return (RESOURCE_DIR / 'VERSION').read_text(encoding='utf-8').strip()
+    except OSError:
+        return ''
+
+
 @app.get('/')
 def index():
-    return Response(GUI_HTML.read_bytes(), mimetype='text/html')
+    html = GUI_HTML.read_text(encoding='utf-8')
+    ver = _app_version()
+    if ver:
+        qver = urllib.parse.quote(ver, safe='')
+        html = html.replace('href="/static/app.css"', f'href="/static/app.css?v={qver}"')
+        html = html.replace('src="/static/app.js"', f'src="/static/app.js?v={qver}"')
+    return Response(html, mimetype='text/html')
 
 
 @app.get('/favicon.ico')
@@ -377,6 +393,7 @@ def api_status():
         progress_snapshot = copy.deepcopy(ACTIVITY.get('accounts', {}))
         probe_snapshot = copy.deepcopy(PROBE)
     return jsonify(accounts=accounts, today=today, busy=busy, activity=activity_act,
+                   version=_app_version(),
                    browser={'visible_available': visible_browser_available()}, server_time=local_now(cfg).timestamp(),
                    progress=progress_snapshot, job=job_snapshot, cfg_error=cfg_error, probe=probe_snapshot,
                    automation={**scheduler.describe(cfg), 'active': bool(SCHEDULER and SCHEDULER.active),
@@ -1228,15 +1245,43 @@ def api_messager_start():
         normalize_config(cfg)
         if data.get('preset_id'):
             show_browser = data.get('show_browser')
+            ignore_windows = data.get('ignore_windows', False)
+            if not isinstance(ignore_windows, bool):
+                raise ValueError('ignore_windows 必须是布尔值')
             run_id = MESSAGER.start_preset(
                 data.get('preset_id'),
                 cfg,
                 BOT['loop'],
                 visible_ok=visible_browser_available(),
                 show_browser=show_browser,
+                ignore_windows=ignore_windows,
             )
         else:
             run_id = MESSAGER.start(data, cfg, BOT['loop'], visible_ok=visible_browser_available())
+    return jsonify(ok=True, run_id=run_id), 202
+
+
+@app.post('/api/messager/continue')
+def api_messager_continue():
+    data = body()
+    show_browser = data.get('show_browser')
+    if show_browser is not None and not isinstance(show_browser, bool):
+        raise ValueError('show_browser 必须是布尔值')
+    with _lock:
+        _refresh_login()
+        if BOT['busy'] or BOT['scanning']:
+            raise RuntimeError('当前正在执行签到或扫描任务，请等待完成后再继续群聊发言')
+        cfg = read_cfg()
+        error = validate_config(cfg)
+        if error:
+            raise ValueError(error)
+        normalize_config(cfg)
+        run_id = MESSAGER.continue_unfinished(
+            cfg,
+            BOT['loop'],
+            visible_ok=visible_browser_available(),
+            show_browser=show_browser,
+        )
     return jsonify(ok=True, run_id=run_id), 202
 
 
@@ -1365,9 +1410,25 @@ def _security_headers(response):
     response.headers.setdefault('X-Content-Type-Options', 'nosniff')
     response.headers.setdefault('X-Frame-Options', 'DENY')
     response.headers.setdefault('Referrer-Policy', 'no-referrer')
-    if request.path.startswith('/api/') or request.path == '/':
+    if request.path.startswith('/api/') or request.path.startswith('/static/') or request.path == '/':
         response.headers['Cache-Control'] = 'no-store'
     return response
+
+
+def _probe_existing_gui(host, port, token):
+    probe_host = '127.0.0.1' if host in ('0.0.0.0', '::', '::0', '') else host
+    if ':' in probe_host and not probe_host.startswith('['):
+        probe_host = f'[{probe_host}]'
+    headers = {'X-Token': token} if token else {}
+    req = urllib.request.Request(f'http://{probe_host}:{port}/api/status', headers=headers)
+    try:
+        with urllib.request.urlopen(req, timeout=2.0) as resp:
+            payload = json.loads(resp.read().decode('utf-8'))
+        if isinstance(payload, dict) and 'accounts' in payload and 'messager' in payload:
+            return {'is_gui': True, 'version': str(payload.get('version') or '')}
+    except Exception:
+        pass
+    return {'is_gui': False, 'version': ''}
 
 
 def run():
@@ -1378,6 +1439,27 @@ def run():
     if host not in ('127.0.0.1', 'localhost', '::1') and not token:
         raise ValueError('监听非本机地址前必须设置 CHECKIN_GUI_TOKEN 或 gui_token')
     _RUNTIME_LISTEN.update(host=host, token=token)
+    url = f'http://{host}:{port}'
+    from waitress import create_server
+    try:
+        server = create_server(app, host=host, port=port, threads=8)
+    except OSError as bind_err:
+        cur_ver = _app_version()
+        existing = _probe_existing_gui(host, port, token)
+        if existing['is_gui'] and cur_ver and existing['version'] == cur_ver:
+            log.info('本地控制台 v%s 已在 %s 运行', cur_ver, url)
+            if os.environ.get('CHECKIN_NO_BROWSER') != '1':
+                webbrowser.open(url)
+            return
+        if existing['is_gui']:
+            old_desc = f"v{existing['version']}" if existing['version'] else '早期旧版本'
+            log.error(
+                '端口 %s 已被 %s 控制台占用（当前代码为 v%s）。为避免浏览器连入旧版本界面，未打开网页；请先关闭旧进程后再启动。',
+                port, old_desc, cur_ver or '未知',
+            )
+        else:
+            log.error('端口 %s 已被其他进程占用，无法启动控制台：%s', port, bind_err)
+        raise SystemExit(1) from None
     BOT['loop'] = asyncio.new_event_loop()
     BOT['stopping'] = False
     SCHEDULER = scheduler.DailyScheduler(read_cfg, _submit_scheduled)
@@ -1391,13 +1473,11 @@ def run():
         ])
         BOT['loop'].run_forever()
     threading.Thread(target=background, daemon=True).start()
-    url = f'http://{host}:{port}'
     log.info('控制台地址：%s', url)
     if os.environ.get('CHECKIN_NO_BROWSER') != '1':
         threading.Timer(1, lambda: webbrowser.open(url)).start()
-    from waitress import serve
     try:
-        serve(app, host=host, port=port, threads=8)
+        server.run()
     finally:
         with _lock:
             proc = BOT.get('login_process')

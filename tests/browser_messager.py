@@ -181,6 +181,8 @@ async def main():
                     next_send_at=None,
                     phase='已手动停止（已完成 1 / 270 条）',
                     stop_reason='已手动停止',
+                    can_continue=True,
+                    remaining_count=269,
                     pending_delete_count=2,
                     pending_deletes=[
                         {'id': 'd1', 'mid': '881', 'text': 'test1'},
@@ -189,9 +191,29 @@ async def main():
                 )
                 status['messager'].update(
                     active=False, paused=False, status='stopped', next_send_at=None,
+                    can_continue=True, remaining_count=269,
                     phase='已手动停止（已完成 1 / 270 条）', pending_delete_count=2,
                 )
                 return await route.fulfill(json={'ok': True, 'active': False, 'status': 'stopped'})
+            if url.path == '/api/messager/continue':
+                messager_data['state'].update(
+                    run_id='run-cont-1',
+                    status='waiting',
+                    sent_count=2,
+                    total_count=270,
+                    can_continue=False,
+                    remaining_count=0,
+                    next_send_at='1970-01-01T00:18:40Z',
+                    phase='断点续发（从第 2 / 270 条继续，剩余 269 条）',
+                    pending_delete_count=2,
+                )
+                status['messager'].update(
+                    run_id='run-cont-1', active=True, paused=False, status='waiting',
+                    sent_count=2, total_count=270, can_continue=False, remaining_count=0,
+                    next_send_at='1970-01-01T00:18:40Z',
+                    phase='断点续发（从第 2 / 270 条继续，剩余 269 条）', pending_delete_count=2,
+                )
+                return await route.fulfill(status=202, json={'ok': True, 'run_id': 'run-cont-1'})
             if url.path == '/api/messager/cleanup':
                 messager_data['state'].update(
                     status='completed', deleted_count=2, pending_delete_count=0, pending_deletes=[],
@@ -273,11 +295,15 @@ async def main():
         assert len(split_lines) >= 3, split_lines
         assert await page.locator('input[name="messager-order"][value="sequential"]').is_checked()
 
-        # Also test corpus deduplication
+        # Verify clear corpus button wipes textarea and recalculates count cleanly
         await page.locator('#messager-messages').fill('早上好各位\n\n早上好各位\n今天天气不错\n祝大家顺顺利利')
         assert await page.locator('#messager-corpus-count').text_content() == '4'
         assert await page.locator('#messager-corpus-unique').text_content() == '3'
         await page.get_by_role('button', name='去重清理', exact=True).click()
+        assert await page.locator('#messager-corpus-count').text_content() == '3'
+        await page.get_by_role('button', name='清空', exact=True).click()
+        assert await page.locator('#messager-corpus-count').text_content() == '0'
+        await page.locator('#messager-messages').fill('早上好各位\n今天天气不错\n祝大家顺顺利利')
         assert await page.locator('#messager-corpus-count').text_content() == '3'
 
         # Trigger below-3s risk block
@@ -312,12 +338,17 @@ async def main():
         await page.locator('#messager-win-end-0').fill('22:00')
         await page.locator('#messager-win-count-0').fill('150')
 
-        # Add second time window and verify sum > total_count blocks, then sync total_count
+        # Add second time window: verify >300 auto-raises total_count cleanly, then manual total lower triggers sync test
         await page.get_by_role('button', name='+ 添加时间段', exact=True).click()
         await page.locator('#messager-win-start-1').wait_for()
         await page.locator('#messager-win-start-1').fill('12:00')
         await page.locator('#messager-win-end-1').fill('14:00')
+        await page.locator('#messager-win-count-1').fill('450')
+        assert await page.locator('#messager-total').input_value() == '600'
+        await page.get_by_text('节奏与官方风控校验通过', exact=True).wait_for()
+
         await page.locator('#messager-win-count-1').fill('120')
+        await page.locator('#messager-total').fill('200')
         await page.get_by_text('不能超过按分批间隔定量发送的计划总条数', exact=False).wait_for()
         await page.get_by_role('button', name='总条数同步为时段合计', exact=True).click()
         assert await page.locator('#messager-total').input_value() == '270'
@@ -353,6 +384,11 @@ async def main():
         await page.locator('.messager-checkin-surface').get_by_role('button', name='编辑方案', exact=True).last.click()
         await page.get_by_role('heading', name='群聊定量发言', exact=True).wait_for()
         assert await page.locator('#messager-name').input_value() == '晚间水群方案'
+        assert await page.locator('#messager-dirty-tag').is_hidden()
+        await page.locator('#messager-total').fill('280')
+        await page.locator('#messager-dirty-tag').wait_for(state='visible')
+        await page.locator('#messager-total').fill('270')
+        assert await page.locator('#messager-dirty-tag').is_hidden()
 
         await page.evaluate('document.querySelector("#notifications").replaceChildren()')
         await page.screenshot(path=str(OUT / 'messager-desktop.png'), full_page=True)
@@ -371,6 +407,11 @@ async def main():
         await main_action(page, '继续发言')
         await page.locator('#messager-runtime-card .status-badge').filter(has_text='批间休息等待中').wait_for()
 
+        await main_action(page, '停止发言任务')
+        await page.locator('#messager-runtime-card .status-badge').filter(has_text='已手动停止').wait_for()
+        await page.get_by_role('button', name='继续发送剩余 269 条', exact=True).click()
+        await page.locator('#messager-runtime-card .status-badge').filter(has_text='批间休息等待中').wait_for()
+        assert any(p['path'] == '/api/messager/continue' for p in posts)
         await main_action(page, '停止发言任务')
         await page.locator('#messager-runtime-card .status-badge').filter(has_text='已手动停止').wait_for()
         await page.get_by_role('button', name='立即清理待删消息（2 条）', exact=True).click()

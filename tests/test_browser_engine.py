@@ -2198,5 +2198,146 @@ class EngineDOMTests(_SharedChromiumTestCase):
         self.assertNotIn('-100302.001', self.engine.last_sent_mids)
         self.assertIn('FLOOD_WAIT_10', str(ctx.exception))
 
+    async def test_send_text_and_preserve_draft_dismiss_leftover_btn_menu_overlay(self):
+        self.engine._expected_peer = self.engine._mids_chat = '-100303'
+        self.engine.last_sent_mids.clear()
+        await self.page.set_content('''
+          <div class="chat active">
+            <div class="chat-info"><span class="peer-title" data-peer-id="-100303">OverlayGroup</span></div>
+            <div class="bubbles"><div class="bubbles-inner no-messages"></div></div>
+            <div class="chat-input">
+              <div class="chat-input-container">
+                <div contenteditable="true" class="input-message-input" data-peer-id="-100303">原有草稿内容</div>
+              </div>
+              <button type="button" class="btn-send send" aria-label="Send">Send</button>
+            </div>
+          </div>
+          <div class="btn-menu-overlay" style="position:fixed;inset:0;z-index:999"></div>
+          <div class="btn-menu contextmenu active" style="position:fixed;top:20px;left:20px;z-index:1000">
+            <button type="button" class="btn-menu-item danger" onclick="window.dangerClicked=true">Delete All</button>
+          </div>
+          <script>
+            window.dangerClicked = false;
+            window.sentPayloads = [];
+            document.addEventListener('keydown', e => {
+              if (e.key === 'Escape') {
+                document.querySelectorAll('.btn-menu, .btn-menu-overlay').forEach(el => el.remove());
+              }
+            });
+            const composer = document.querySelector('[contenteditable]');
+            document.querySelector('.btn-send.send').onclick = () => {
+              const txt = composer.innerText.trim();
+              if (!txt) return;
+              window.sentPayloads.push(txt);
+              composer.innerText = '';
+              const b = document.createElement('div');
+              b.className = 'bubble is-out';
+              b.dataset.mid = '910';
+              b.dataset.peerId = '-100303';
+              b.dataset.timestamp = String(Math.floor(Date.now() / 1000));
+              b.innerHTML = `<span class="message">${txt}</span>`;
+              document.querySelector('.bubbles-inner').append(b);
+            };
+          </script>
+        ''')
+        await self.engine.snapshot_incoming()
+        started = time.monotonic()
+        async with self.engine.preserve_draft():
+            # Overlay blocking before preserve_draft was dismissed without clicking .danger
+            self.assertEqual(await self.page.locator('.btn-menu-overlay:visible').count(), 0)
+            self.assertFalse(await self.page.evaluate('window.dangerClicked'))
+            # Simulate a leftover contextmenu overlay reappearing right before send_text
+            await self.page.evaluate('''() => {
+                const ov = document.createElement('div');
+                ov.className = 'btn-menu-overlay';
+                ov.style.cssText = 'position:fixed;inset:0;z-index:999';
+                document.body.append(ov);
+            }''')
+            await self.engine.send_text('测试防遮罩发言')
+        elapsed = time.monotonic() - started
+        self.assertLess(elapsed, 6.0)
+        self.assertIsNone(self.engine.last_draft_warning)
+        self.assertEqual(await self.page.evaluate('window.sentPayloads'), ['测试防遮罩发言'])
+        self.assertEqual(await self.page.evaluate('document.querySelector("[contenteditable]").innerText.trim()'), '原有草稿内容')
+        self.assertFalse(await self.page.evaluate('window.dangerClicked'))
+        self.assertEqual(await self.page.locator('.btn-menu-overlay:visible').count(), 0)
+
+    async def test_delete_own_message_cleans_overlay_on_error_and_falls_back_when_click_times_out(self):
+        self.engine._expected_peer = self.engine._mids_chat = '-100304'
+        now = int(time.time())
+        await self.page.set_content(f'''
+          <div class="chat active">
+            <div class="topbar"><div class="chat-info"><span class="peer-title" data-peer-id="-100304">OverlayDelGroup</span></div></div>
+            <div class="bubbles"><div class="bubbles-inner">
+              <div class="bubble is-out" data-mid="891" data-peer-id="-100304" data-timestamp="{now}"><div class="bubble-content"><span class="message">多删除项中止<span class="time">12:01</span></span></div></div>
+              <div class="bubble is-out" data-mid="892" data-peer-id="-100304" data-timestamp="{now}"><div class="bubble-content"><span class="message">抖动兜底删除<span class="time">12:02</span></span></div></div>
+            </div></div>
+            <div class="chat-input"><div contenteditable="true" class="input-message-input" data-peer-id="-100304"></div></div>
+          </div>
+          <script>
+            window.deletedMids = [];
+            document.querySelectorAll('.bubble').forEach(bubble => {{
+              bubble.addEventListener('contextmenu', e => {{
+                e.preventDefault();
+                bubble.classList.add('menu-open');
+                const ov = document.createElement('div');
+                ov.className = 'btn-menu-overlay';
+                ov.style.cssText = 'position:fixed;inset:0;z-index:999';
+                ov.onclick = () => {{
+                  ov.remove();
+                  document.querySelectorAll('.btn-menu').forEach(m => m.remove());
+                  bubble.classList.remove('menu-open');
+                }};
+                const menu = document.createElement('div');
+                menu.className = 'btn-menu contextmenu active';
+                if (bubble.dataset.mid === '891') {{
+                  // Deliberately render 2 Delete buttons to fail uniqueness lock without pressing Escape handler
+                  menu.innerHTML = '<button type="button" class="btn-menu-item danger">Delete</button><button type="button" class="btn-menu-item danger">Delete</button>';
+                }} else {{
+                  menu.innerHTML = '<button type="button" class="btn-menu-item danger"><span class="tgico-delete"></span>Delete</button>';
+                  menu.querySelector('button').onclick = () => {{
+                    ov.remove();
+                    menu.remove();
+                    bubble.classList.remove('menu-open');
+                    const popup = document.createElement('div');
+                    popup.className = 'popup popup-peer popup-delete-chat active';
+                    popup.innerHTML = '<p>Delete selected message?</p><div class="popup-buttons"><button type="button" class="popup-button btn danger">Delete</button></div>';
+                    popup.querySelector('.popup-button.danger').onclick = () => {{
+                      window.deletedMids.push(bubble.dataset.mid);
+                      popup.remove();
+                      bubble.remove();
+                    }};
+                    document.body.append(popup);
+                  }};
+                }}
+                document.body.append(ov, menu);
+              }});
+            }});
+          </script>
+        ''')
+        # 1) Aborting delete_own_message must dismiss .btn-menu-overlay in finally even if Escape doesn't remove it
+        r_abort = await self.engine.delete_own_message('891', '多删除项中止', sent_ts=now)
+        self.assertFalse(r_abort['ok'])
+        self.assertEqual(r_abort['status'], 'skipped_mismatch')
+        self.assertEqual(await self.page.locator('.btn-menu-overlay:visible').count(), 0)
+        self.assertEqual(await self.page.locator('.btn-menu.active:visible').count(), 0)
+
+        # 2) Simulated click stability timeout on ElementHandle falls back safely after recheck
+        from playwright.async_api import TimeoutError as PlaywrightTimeoutError
+        orig_click = ElementHandle.click
+
+        async def _flaky_click(handle_self, *args, **kwargs):
+            cls_name = await handle_self.evaluate('n => n.className || ""')
+            if 'btn-menu-item' in cls_name or 'popup-button' in cls_name:
+                raise PlaywrightTimeoutError('waiting for element to be stable')
+            return await orig_click(handle_self, *args, **kwargs)
+
+        with patch.object(ElementHandle, 'click', new=_flaky_click):
+            r_ok = await self.engine.delete_own_message('892', '抖动兜底删除', sent_ts=now)
+        self.assertTrue(r_ok['ok'])
+        self.assertEqual(r_ok['status'], 'deleted')
+        self.assertEqual(await self.page.evaluate('window.deletedMids'), ['892'])
+        self.assertEqual(await self.page.locator('.btn-menu-overlay:visible').count(), 0)
+
 
 if __name__=='__main__': unittest.main()

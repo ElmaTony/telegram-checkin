@@ -1,7 +1,7 @@
 import {api,download,notify,copy,esc,icon,button,pages,flatten,keyOf,methods,option,range,words,normalizeValue,actionsOf,lines,formatTime,isRunnableTodo} from './core.js';
 import {accountsView,groupEditor,historyView,statsView,logsView} from './views.js';
 import {automationView,parseTimeParts,renderTimezoneList,tzOffset,timePopoverHtml,timezonePopoverHtml,findCheckinScheduleConflict} from './automation.js';
-import {messagerView,createMessagerDraft,evaluateMessagerRisk,parseMessagerMessages,cleanMessagerMessages,messagerPrecheckHtml,messagerTopicsFieldHtml,messagerRuntimeCardHtml,messagerPresetsHtml,messagerTargetProbeHtml,messagerWindowsListHtml,messagerWindowsSummaryText,nextWindowSuggestion,resolveCheckinSchedule,generateMessagerCorpus,splitCoherentText,MESSAGER_DEFAULT_DELETE_AFTER,MESSAGER_MAX_WINDOWS,MESSAGER_MAX_TOTAL,MESSAGER_MAX_POOL} from './messager.js';
+import {messagerView,createMessagerDraft,evaluateMessagerRisk,parseMessagerMessages,cleanMessagerMessages,messagerPrecheckHtml,messagerTopicsFieldHtml,messagerRuntimeCardHtml,messagerPresetsHtml,messagerTargetProbeHtml,messagerWindowsListHtml,messagerWindowsSummaryText,nextWindowSuggestion,resolveCheckinSchedule,generateMessagerCorpus,splitCoherentText,inspectWindowStatusForNow,isMessagerDraftDirty,MESSAGER_DEFAULT_DELETE_AFTER,MESSAGER_MAX_WINDOWS,MESSAGER_MAX_TOTAL,MESSAGER_MAX_POOL} from './messager.js';
 import {workbench} from './workbench.js';
 
 const main=document.querySelector('#main'),modal=document.querySelector('#modal'),chooser=document.querySelector('#chooser');
@@ -134,12 +134,13 @@ function banner(){
   el.className='job-banner '+(m.status==='paused'?'is-warn':'is-running');
   const title=m.status==='paused'?'群聊发言已暂停':'群聊发言进行中';
   el.innerHTML=`<div class="job-head"><span>${title} · ${esc(m.account)} → ${esc(m.target_name||m.chat)}${m.topic?` (${esc(m.topic)})`:''} · ${Number(m.sent_count||0)}/${Number(m.total_count||0)} · ${esc(m.phase||'请稍候')}</span><div class="actions">${state.page!=='messager'?button('go-messager','查看发言进度',{kind:'small',iconName:'send'}):''}${m.status==='paused'?button('resume-messager','继续发言',{kind:'small',primary:true,iconName:'play'}):button('pause-messager','暂停发言',{kind:'small',disabled:m.status==='stopping'})}${button('stop-messager','停止发言',{kind:'small',iconName:'stop',disabled:m.status==='stopping'})}</div></div>`;
- }else if(state.status?.messager?.status==='halted_risk'&&state.status.messager.run_id){
-  const m=state.status.messager,mKey='messager-risk:'+m.run_id;
+ }else if(['halted_risk','failed','interrupted'].includes(state.status?.messager?.status)&&state.status.messager.run_id){
+  const m=state.status.messager,mKey=`messager-issue:${m.status}:${m.run_id}`;
   if(state.dismissedJobKey===mKey){el.hidden=true;return;}
   el.hidden=false;
   el.className='job-banner is-error';
-  el.innerHTML=`<div class="job-head"><span>群聊发言已触发风控熔断停止：${esc(m.risk_error||m.stop_reason||'请检查 Telegram')}</span><div class="actions">${state.page!=='messager'?button('go-messager','查看详情',{kind:'small'}):''}${button('dismiss-messager-banner','',{kind:'small ghost icon-only',iconName:'close',extra:'aria-label="关闭提示" title="关闭提示"'})}</div></div>`;
+  const msgPrefix=m.status==='halted_risk'?'群聊发言已触发风控熔断停止：':m.status==='interrupted'?'群聊发言任务因服务重启已中断：':'群聊发言执行异常停止：';
+  el.innerHTML=`<div class="job-head"><span>${msgPrefix}${esc(m.risk_error||m.stop_reason||m.phase||'请查看详情')}</span><div class="actions">${state.page!=='messager'?button('go-messager','查看详情',{kind:'small'}):''}${button('dismiss-messager-banner','',{kind:'small ghost icon-only',iconName:'close',extra:'aria-label="关闭提示" title="关闭提示"'})}</div></div>`;
  }else{
   el.hidden=true;
   el.className='job-banner';
@@ -156,7 +157,8 @@ async function refreshStatus(){
   const changed=content(data)!==content(state.status);
   const previous=state.status?.job;
   state.status=data;
-  document.querySelector('#connection').textContent='服务已连接';
+  const verTag=data.version?' · v'+data.version:'';
+  document.querySelector('#connection').textContent='服务已连接'+verTag;
   document.querySelector('.connection-dot').classList.remove('offline');
   const runtimeEl=document.querySelector('#sidebar-runtime');
   if(runtimeEl){
@@ -348,8 +350,10 @@ function syncMessagerPrecheck(){
  if(rMin)rMin.disabled=restDisabled;
  if(rMax)rMax.disabled=restDisabled;
  main.querySelectorAll('[data-action="messager-rest-preset"]').forEach(btn=>btn.disabled=restDisabled);
+ const dirtyTag=main.querySelector('#messager-dirty-tag');
+ if(dirtyTag)dirtyTag.hidden=!isMessagerDraftDirty(state.messagerDraft,state.messager?.tasks||[]);
  const syncBtn=main.querySelector('[data-action="messager-sync-total"]');
- if(syncBtn)syncBtn.disabled=msgActive||risk.windowSum<1||risk.windowSum>MESSAGER_MAX_TOTAL;
+ if(syncBtn)syncBtn.disabled=msgActive||risk.windowSum<1||risk.windowSum>risk.maxTotal;
  const addWinBtn=main.querySelector('[data-action="messager-add-window"]');
  if(addWinBtn)addWinBtn.disabled=msgActive||(state.messagerDraft.windows||[]).length>=MESSAGER_MAX_WINDOWS;
 }
@@ -761,7 +765,26 @@ async function removeAccount(index){
  showModal(`<h2>删除账号与本地登录会话？</h2><p class="muted">将删除「${esc(account.name)}」的配置、今日状态及本地登录会话。以后使用需要重新扫码。</p><div class="dialog-actions">${button('close-modal','保留账号')}${button('confirm-delete','删除账号与会话',{kind:'danger'})}</div>`,'删除账号');
 }
 
-function messagerStartModalHtml(src,todaySent=0,isPreset=false){
+function messagerClockContext(){
+ const zone=state.status?.automation?.settings?.timezone||'Asia/Hong_Kong';
+ const nowMs=state.status?.server_time?state.status.server_time*1000+Math.max(0,Date.now()-(state.statusReceivedAt||Date.now())):Date.now();
+ return {zone,nowMs};
+}
+async function saveCurrentMessagerPreset(){
+ const draft=state.messagerDraft,risk=evaluateMessagerRisk(draft,state.messager,state.cfg||state.draft,state.status);
+ if(!risk.ok)throw new Error(risk.errors[0]);
+ const item=buildMessagerPayload(draft);
+ const list=[...(state.messager?.tasks||[])];
+ const idx=item.id?list.findIndex(t=>t.id===item.id):-1;
+ if(idx>=0)list[idx]=item;else list.unshift(item);
+ const res=await api('/api/messager/tasks',{tasks:list});
+ state.messager=res;
+ const savedItem=idx>=0?res.tasks[idx]:res.tasks[0];
+ if(savedItem?.id)draft.id=savedItem.id;
+ return {item,savedId:savedItem?.id||draft.id||''};
+}
+
+function messagerStartModalHtml(src,todaySent=0,isPreset=false,{zone='Asia/Hong_Kong',nowMs=Date.now(),draftDirty=false}={}){
  const batch=Number(src.batch_size||10),total=Number(src.total_count||0);
  const needRest=batch<total;
  const restPart=needRest?`；批间休息 ${src.rest_min_seconds}–${src.rest_max_seconds} 秒`:'';
@@ -775,7 +798,16 @@ function messagerStartModalHtml(src,todaySent=0,isPreset=false){
  const modeDesc=`按句间 ${src.interval_min_seconds}–${src.interval_max_seconds} 秒分批发送（每批 ${batch} 条）共 ${total} 条${restPart}${winDesc}${delDesc}`;
  const msgCount=Array.isArray(src.messages)?src.messages.length:parseMessagerMessages(src.messagesText).length;
  const heading=isPreset?`确认运行预设「${esc(src.name||src.title||src.chat)}」？`:'确认启动群聊定量发言？';
- return `<h2>${heading}</h2><p class="muted">本任务将按预设分批节奏向群聊发送自定义内容。</p><div class="plan-list"><p><strong>发送账号</strong>：${esc(src.account)}</p><p><strong>目标群聊</strong>：${esc(src.title||src.chat)}${src.topic?` · 话题「${esc(src.topic)}」`:''}</p><p><strong>发送计划</strong>：${esc(modeDesc)}</p><p><strong>今日已发</strong>：${todaySent} 条 · <strong>候选语料</strong>：共 ${msgCount} 条（${src.order==='sequential'?'按顺序循环':'随机洗牌 · 相邻不重复'}）</p></div><div class="evidence-block draft-warning"><div class="eyebrow">Telegram 官方风控与慢速适配</div><p class="small-note">句间基础间隔 ≥3 秒；发送前后自动备份并无损恢复原会话草稿；遇群聊慢速模式会自动等待冷却后继续，遇每日签到自动避让或续接，若触发 Telegram 官方 FROZEN / PEER_FLOOD / 连续或长时 FLOOD_WAIT / 禁言则安全熔断。</p></div><div class="dialog-actions">${button('close-modal','返回检查')}${button('confirm-start-messager','确认启动',{primary:true,iconName:'play'})}</div>`;
+ const winStatus=wins.length?inspectWindowStatusForNow(wins,zone,nowMs):null;
+ const winBypassHtml=wins.length
+  ?(winStatus.ended.length
+   ?`<div class="dialog-error">提示：今日已有 ${winStatus.ended.length} 个时间段（${esc(winStatus.ended.map(w=>`${w.start_time}–${w.end_time}`).join('、'))}）已过结束时间（涉及 ${winStatus.endedCountSum} 条）${winStatus.allEnded?'，当前已无法按设定时间段启动。':'，未勾选下方选项时将跳过已过时段。'}</div><label class="check-label"><input type="checkbox" id="messager-ignore-windows" checked>忽略今日已过时间段限制，按分批间隔立即发送全部 ${total} 条（不改动预设的每日定时配置）</label>`
+   :`<label class="check-label"><input type="checkbox" id="messager-ignore-windows">跳过时间段等待，本次按分批间隔立即发送全部 ${total} 条</label>`)
+  :'';
+ const dirtySaveHtml=draftDirty
+  ?`<label class="check-label"><input type="checkbox" id="messager-save-before-start" checked>启动前同步保存当前修改到预设</label>`
+  :'';
+ return `<h2>${heading}</h2><p class="muted">本任务将按预设分批节奏向群聊发送自定义内容。</p><div class="plan-list"><p><strong>发送账号</strong>：${esc(src.account)}</p><p><strong>目标群聊</strong>：${esc(src.title||src.chat)}${src.topic?` · 话题「${esc(src.topic)}」`:''}</p><p><strong>发送计划</strong>：${esc(modeDesc)}</p><p><strong>今日已发</strong>：${todaySent} 条 · <strong>候选语料</strong>：共 ${msgCount} 条（${src.order==='sequential'?'按顺序循环':'随机洗牌 · 相邻不重复'}）</p></div>${winBypassHtml}${dirtySaveHtml}<div class="evidence-block draft-warning"><div class="eyebrow">Telegram 官方风控与慢速适配</div><p class="small-note">句间基础间隔 ≥3 秒；发送前后自动备份并无损恢复原会话草稿；遇群聊慢速模式会自动等待冷却后继续，遇每日签到自动避让或续接，若触发 Telegram 官方 FROZEN / PEER_FLOOD / 连续或长时 FLOOD_WAIT / 禁言则安全熔断。</p></div><div class="dialog-actions">${button('close-modal','返回检查')}${button('confirm-start-messager','确认启动',{primary:true,iconName:'play'})}</div>`;
 }
 
 async function onAction(el){
@@ -791,7 +823,7 @@ async function onAction(el){
   if(state.page==='messager'){await loadMessager(false);render();return;}
   return navigate('messager');
  }
- if(el.dataset.action==='dismiss-messager-banner'){state.dismissedJobKey='messager-risk:'+(state.status?.messager?.run_id||'');banner();return;}
+ if(el.dataset.action==='dismiss-messager-banner'){const m=state.status?.messager;state.dismissedJobKey=m?`messager-issue:${m.status}:${m.run_id||''}`:'';banner();return;}
  if(el.dataset.action==='dismiss-banner'){state.dismissedJobKey=bannerKeyOf(state.status);banner();return;}
  if(el.dataset.action==='go-automation')return navigate('automation');
  if(el.dataset.action==='messager-load-topics'){await loadMessagerTopics(true);return;}
@@ -812,7 +844,9 @@ async function onAction(el){
  }
  if(el.dataset.action==='messager-generate-corpus'){
   const draft=state.messagerDraft;if(!draft)return;
-  const target=Math.max(60,Math.min(MESSAGER_MAX_POOL,Number(draft.total_count)||60));
+  const maxPool=Number(state.messager?.guardrails?.max_messages_pool)||MESSAGER_MAX_POOL;
+  const beforeCount=parseMessagerMessages(draft.messagesText).length;
+  const target=Math.max(60,Math.min(maxPool,Number(draft.total_count)||60));
   const res=generateMessagerCorpus(draft.messagesText,target);
   draft.messagesText=res.text;
   draft.order='sequential';
@@ -820,7 +854,8 @@ async function onAction(el){
   if(ta)ta.value=res.text;
   main.querySelectorAll('input[name="messager-order"]').forEach(r=>{r.checked=r.value==='sequential';});
   syncMessagerPrecheck();
-  notify(res.replacedPlaceholder?`已替换占位内容并生成 ${res.count} 条连贯日常语料（已切换为顺序发送）`:`已生成共 ${res.count} 条连贯日常语料（已切换为顺序发送）`);
+  const added=res.replacedPlaceholder?res.count:Math.max(0,res.count-beforeCount);
+  notify(res.replacedPlaceholder?`已替换占位内容并生成 ${res.count} 条连贯日常语料（已切换为顺序发送）`:added>0?`已新增 ${added} 条连贯日常语料，当前共 ${res.count} 条（已切换为顺序发送）`:`语料池已包含全部 ${res.count} 条内置连贯语料（已切换为顺序发送）`);
   return;
  }
  if(el.dataset.action==='messager-split-coherent'){
@@ -844,6 +879,15 @@ async function onAction(el){
   if(ta)ta.value=cleaned.text;
   syncMessagerPrecheck();
   notify(cleaned.removedCount>0?`已移除 ${cleaned.removedCount} 条重复或空行，保留 ${cleaned.afterCount} 条唯一语料`:`当前 ${cleaned.afterCount} 条语料无重复`);
+  return;
+ }
+ if(el.dataset.action==='messager-clear-corpus'){
+  const draft=state.messagerDraft;if(!draft)return;
+  draft.messagesText='';
+  const ta=main.querySelector('#messager-messages');
+  if(ta)ta.value='';
+  syncMessagerPrecheck();
+  notify('已清空发言内容池');
   return;
  }
  if(el.dataset.action==='messager-import-txt'){main.querySelector('#messager-txt-file')?.click();return;}
@@ -912,16 +956,7 @@ async function onAction(el){
   return;
  }
  if(el.dataset.action==='save-messager-preset'){
-  const draft=state.messagerDraft,risk=evaluateMessagerRisk(draft,state.messager,state.cfg||state.draft,state.status);
-  if(!risk.ok)throw new Error(risk.errors[0]);
-  const item=buildMessagerPayload(draft);
-  const list=[...(state.messager?.tasks||[])];
-  const idx=item.id?list.findIndex(t=>t.id===item.id):-1;
-  if(idx>=0)list[idx]=item;else list.unshift(item);
-  const res=await api('/api/messager/tasks',{tasks:list});
-  state.messager=res;
-  const savedItem=idx>=0?res.tasks[idx]:res.tasks[0];
-  if(savedItem?.id)draft.id=savedItem.id;
+  const {item}=await saveCurrentMessagerPreset();
   await refreshStatus();
   if(state.page==='messager')render();
   notify(item.daily_enabled?'已保存并开启每日定时发言方案':'已保存为常用发言预设');
@@ -1002,26 +1037,43 @@ async function onAction(el){
   if(!item)throw new Error('找不到该预设');
   const summaryItem=(state.status?.messager?.tasks_summary||[]).find(x=>x.id===item.id);
   const sentToday=Number((state.messager?.today_task_counts||{})[item.id]??summaryItem?.today_sent??0);
+  const editingDirty=Boolean(state.messagerDraft?.id===item.id&&isMessagerDraftDirty(state.messagerDraft,state.messager?.tasks||[]));
   state.pendingStartPresetId=item.id;
-  showModal(messagerStartModalHtml(item,sentToday,true),'确认启动预设发言');
+  showModal(messagerStartModalHtml(editingDirty?state.messagerDraft:item,sentToday,true,{...messagerClockContext(),draftDirty:editingDirty}),'确认启动预设发言');
   return;
  }
  if(el.dataset.action==='start-messager'){
   if(state.status?.busy)throw new Error('当前正在执行签到或扫描任务，请等待结束');
   const draft=state.messagerDraft,risk=evaluateMessagerRisk(draft,state.messager,state.cfg||state.draft,state.status);
   if(!risk.ok)throw new Error(risk.errors[0]);
+  const draftDirty=isMessagerDraftDirty(draft,state.messager?.tasks||[]);
   state.pendingStartPresetId=null;
-  showModal(messagerStartModalHtml(draft,risk.todaySent,false),'确认启动群聊发言');
+  showModal(messagerStartModalHtml(draft,risk.todaySent,false,{...messagerClockContext(),draftDirty}),'确认启动群聊发言');
   return;
  }
  if(el.dataset.action==='confirm-start-messager'){
-  const presetId=state.pendingStartPresetId;
+  let presetId=state.pendingStartPresetId;
+  const ignoreWindows=Boolean(document.querySelector('#messager-ignore-windows')?.checked);
+  const saveBeforeStart=Boolean(document.querySelector('#messager-save-before-start')?.checked);
   state.pendingStartPresetId=null;
-  const payload=presetId?{preset_id:presetId}:buildMessagerPayload(state.messagerDraft);
+  if(saveBeforeStart&&state.messagerDraft){
+   const {savedId}=await saveCurrentMessagerPreset();
+   if(presetId&&savedId)presetId=savedId;
+  }
+  const payload=presetId
+   ?{preset_id:presetId,...(ignoreWindows?{ignore_windows:true}:{})}
+   :{...buildMessagerPayload(state.messagerDraft),...(ignoreWindows?{ignore_windows:true}:{})};
   closeModal();
   await api('/api/messager/start',payload);
   await Promise.all([refreshStatus(),loadMessager(false)]);
   render();notify('群聊发言任务已启动');
+  return;
+ }
+ if(el.dataset.action==='continue-messager'){
+  if(state.status?.busy)throw new Error('当前正在执行签到或扫描任务，请等待结束');
+  await api('/api/messager/continue',{});
+  await Promise.all([refreshStatus(),loadMessager(false)]);
+  render();notify('已从断点接续发送剩余消息');
   return;
  }
  if(el.dataset.action==='run-checkin-messager'){
@@ -1329,7 +1381,7 @@ async function onAction(el){
  if(action==='import-config')document.querySelector('#config-file').click();
 }
 
-const inFlightActions=new Set(['save-config','save-automation','confirm-run','confirm-probe','recheck-all','confirm-delete','confirm-clear-session','cancel','login','history-prev','history-next','save-messager-preset','duplicate-messager-preset','toggle-messager-daily','toggle-messager-checkin','run-messager-preset','run-checkin-messager','confirm-start-messager','pause-messager','resume-messager','stop-messager','cleanup-messager-deletes','clear-messager-deletes','messager-probe-target']);
+const inFlightActions=new Set(['save-config','save-automation','confirm-run','confirm-probe','recheck-all','confirm-delete','confirm-clear-session','cancel','login','history-prev','history-next','save-messager-preset','duplicate-messager-preset','toggle-messager-daily','toggle-messager-checkin','run-messager-preset','run-checkin-messager','confirm-start-messager','continue-messager','pause-messager','resume-messager','stop-messager','cleanup-messager-deletes','clear-messager-deletes','messager-probe-target']);
 document.addEventListener('click',event=>{
  if(state.openPicker&&!event.target.closest('.picker-wrap'))closePickerDom();
  if(event.target.id==='schedule-time'&&state.openPicker!=='time'){openPickerDom('time',false);return;}
@@ -1513,8 +1565,18 @@ document.addEventListener('input',event=>{
   const win=(state.messagerDraft.windows||[])[idx];
   if(win){
    if(el.type==='checkbox')win[key]=el.checked;
-   else if(el.type==='number')win[key]=el.value===''?'':Number(el.value);
-   else{
+   else if(el.type==='number'){
+    win[key]=el.value===''?'':Number(el.value);
+    if(key==='count'&&Number.isInteger(win[key])&&win[key]>=1){
+     const maxTotal=Number(state.messager?.guardrails?.max_total_count)||MESSAGER_MAX_TOTAL;
+     const winSum=(state.messagerDraft.windows||[]).reduce((acc,w)=>acc+(Number.isInteger(Number(w?.count))&&String(w?.count)!==''?Number(w.count):0),0);
+     if(winSum>(Number(state.messagerDraft.total_count)||0)&&winSum<=maxTotal){
+      state.messagerDraft.total_count=winSum;
+      const totalEl=main.querySelector('#messager-total');
+      if(totalEl)totalEl.value=String(winSum);
+     }
+    }
+   }else{
     win[key]=el.value;
     if((key==='start_time'||key==='end_time')&&state.openPicker===el.id)syncTimePickerDom(el.value,el.id);
    }

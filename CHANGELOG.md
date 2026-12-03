@@ -1,5 +1,18 @@
 # 更新记录
 
+## 1.4.7 — 2026-12-03
+
+- 修复**自动撤回弹层遮罩拦截输入框与定时撤回细节缺陷**（`web_engine.py`、`core/messager.py`）：
+  - 新增 `_dismiss_transient_overlays()` 与 `_focus_composer()`：在专注输入框、`preserve_draft()` / `_restore_draft()` 及右键删帖流程前后主动关闭残留的 `.btn-menu-overlay`、`.btn-menu.contextmenu` 与多余删除确认框（绝不触碰 `.danger` 按钮），并增加短超时重聚焦兜底，彻底解决删除菜单残留遮罩导致 `Locator.click: Timeout 30000ms exceeded` 中断问题。
+  - 完善 `delete_own_message()`：`finally` 收尾无条件清理 `.btn-menu-overlay` 遮罩；新增 `_safe_click_rechecked()` 在群聊滚动导致常规点击短暂不稳定超时后重新核验八重删除锁并完成点击；多行未发残留文字检测同步升级为归一化全文对比。
+- 修复**旧进程/旧缓存 300 条上限混淆、时段总条数联动与已过时段扣减问题**（`gui.py`、`core/messager.py`、`static/messager.js`、`static/app.js`）：
+  - `gui.py` 改为先绑定监听端口再开启浏览器与后台调度，若端口已被旧版服务占用则给出明确版本号冲突提示而不误开旧界面；`/api/status` 暴露服务端版本号，`/` 注入 `?v=` 静态资源版本参数且 `/static/*` 附加 `Cache-Control: no-store` 防浏览器长期缓存旧脚本。
+  - 修复群聊发言页面中修改时段条数超出当前总条数时直接报错阻塞的问题，改为自动同步抬升计划总条数（`≤ 5000`）；`validate_messager_task()` 支持在时段末尾晚启动时平滑截断剩余容量，并在手动启动弹窗提供默认勾选的「忽略今日已过时间段限制，按分批间隔立即发送全部 N 条（`ignore_windows`）」选项，避免按今日全部配额立即续发时被已过时段扣减条数。
+- 完善**断点续发、批边界对齐、批内防重删与界面反馈**（`core/messager.py`、`gui.py`、`static/messager.js`、`static/app.js`）：
+  - 新增 `POST /api/messager/continue` 与 `MessagerService.continue_unfinished()`：任务手动停止、异常失败或重启中断后（`0 < sent_count < total_count`）支持在运行卡片一键「继续发送剩余 N 条」无缝衔接已发进度与顺序语料。
+  - 为 `MessageDeck` 增加 `rewind()` 栈保证发送前瞬时重试不丢句/不跳句；`_send_batch()` 对齐 `batch_size` 边界并禁止在打开的浏览器与 `round.lock` 内睡眠 `rest_break`；批内 `not_in_view` 待删消息同批仅尝试一次，批末草稿恢复后对 `≤ 15s` 到期消息就地撤回减少冷启次数；`cleanup_pending_deletes()` 改为累加既有 `deleted_count`。
+  - 新增已载入预设「修改未保存」提示、语料库「清空」快捷按钮及异常/中断全局工作台横幅提醒。
+
 ## 1.4.6 — 2026-12-03
 
 - 大幅提升**群聊发言抗中断稳定性并对齐 Telegram 官方风控**（`core/messager.py`、`web_engine.py`）：
