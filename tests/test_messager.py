@@ -157,14 +157,41 @@ class MessagerValidationTests(unittest.TestCase):
             )
 
         tz = ZoneInfo('Asia/Hong_Kong')
-        now_dt = datetime(2026, 12, 1, 9, 4, 0, tzinfo=tz)  # 60s left -> max 13 at 5s
-        with self.assertRaisesRegex(ValueError, '最多发送 13 条'):
+        now_dt = datetime(2026, 12, 1, 9, 4, 0, tzinfo=tz)  # 60s left -> smoothly capped to 13 at 5s
+        task_cap, bounds_cap = messager.validate_messager_task(
+            _valid_task(mode='window', start_time='09:00', end_time='09:05', total_count=14, interval_min_seconds=5, interval_max_seconds=10),
+            CFG_BASE,
+            now_dt=now_dt,
+            for_start=True,
+        )
+        self.assertEqual(task_cap['total_count'], 14)
+        self.assertEqual([s['count'] for s in bounds_cap['segments']], [13])
+
+        # Fewer than 5s remaining in single active window still rejects cleanly
+        with self.assertRaisesRegex(ValueError, '结束|剩余时间'):
             messager.validate_messager_task(
                 _valid_task(mode='window', start_time='09:00', end_time='09:05', total_count=14, interval_min_seconds=5, interval_max_seconds=10),
                 CFG_BASE,
-                now_dt=now_dt,
+                now_dt=datetime(2026, 12, 1, 9, 4, 58, tzinfo=tz),
                 for_start=True,
             )
+
+        # ignore_windows=True runs full total_count immediately even when all daily windows have ended today
+        ended_dt = datetime(2026, 12, 1, 20, 0, 0, tzinfo=tz)
+        ended_task = _valid_task(
+            total_count=20,
+            windows_enabled=True,
+            windows=[{'id': 'w_ended', 'start_time': '09:00', 'end_time': '10:00', 'count': 20, 'daily_enabled': True}],
+        )
+        with self.assertRaisesRegex(ValueError, '已结束'):
+            messager.validate_messager_task(ended_task, CFG_BASE, now_dt=ended_dt, for_start=True)
+        ok_ignored, bounds_ignored = messager.validate_messager_task(
+            ended_task, CFG_BASE, now_dt=ended_dt, for_start=True, ignore_windows=True,
+        )
+        self.assertEqual(ok_ignored['total_count'], 20)
+        self.assertEqual(len(bounds_ignored['segments']), 1)
+        self.assertEqual(bounds_ignored['segments'][0]['kind'], 'immediate')
+        self.assertEqual(bounds_ignored['segments'][0]['count'], 20)
 
         # Cross-midnight anchor consistency: 23:30 on Dec 1 and 00:30 on Dec 2 share anchor 2026-12-01
         a1, _, e1 = messager.active_window_for_now('23:00', '01:00', datetime(2026, 12, 1, 23, 30, 0, tzinfo=tz))
@@ -988,6 +1015,125 @@ class MessagerServiceTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(svc_retry.summary()['sent_count'], 2)
         self.assertEqual(len(retry_script['sent']), 2)
 
+    async def test_batch_boundary_alignment_rewind_and_intra_delete_optimizations(self):
+        # 1) MessageDeck rewind & start_index preserve sequential continuity
+        deck = messager.MessageDeck(['句1', '句2', '句3'], order='sequential')
+        self.assertEqual(deck.next(), '句1')
+        deck.rewind('句1')
+        self.assertEqual([deck.next(), deck.next(), deck.next()], ['句1', '句2', '句3'])
+        deck2 = messager.MessageDeck(['句1', '句2', '句3'], order='sequential', start_index=2)
+        self.assertEqual([deck2.next(), deck2.next()], ['句3', '句1'])
+
+        # 2) Pre-send retry after mid-batch interruption realigns batch boundary & never sleeps rest_break inside open browser
+        def _transient_send_err():
+            err = RuntimeError('临时点击重试')
+            setattr(err, 'sent', False)
+            return err
+
+        open_browsers = {'active': False}
+        sleeps_recorded = []
+
+        class TrackingEngine(FakeEngine):
+            async def launch(self):
+                open_browsers['active'] = True
+                await super().launch()
+
+            async def close(self):
+                open_browsers['active'] = False
+                await super().close()
+
+        async def track_sleep(sec):
+            sleeps_recorded.append((float(sec), open_browsers['active']))
+            await asyncio.sleep(0)
+
+        align_script = {
+            'calls': [], 'sent': [], 'events': [],
+            'send_exc_seq': [None, _transient_send_err],
+        }
+        svc_align = messager.MessagerService(
+            lambda: self.cfg, lambda: False,
+            base_dir=self.root / 'align',
+            engine_factory=lambda acc, cfg: TrackingEngine(align_script),
+            sleep_fn=track_sleep,
+            post_send_settle=0.0,
+            pre_send_settle=(0.0, 0.0),
+            rng=random.Random(11),
+        )
+        svc_align.start(
+            _valid_task(
+                total_count=6, batch_size=3, order='sequential',
+                interval_min_seconds=5, interval_max_seconds=5,
+                rest_min_seconds=300, rest_max_seconds=300,
+            ),
+            self.cfg, asyncio.get_running_loop(), visible_ok=False,
+        )
+        for _ in range(200):
+            if not svc_align.active:
+                break
+            await asyncio.sleep(0.01)
+        self.assertEqual(svc_align.summary()['status'], 'completed')
+        self.assertEqual(svc_align.summary()['sent_count'], 6)
+        logged_texts = [item['text'] for item in svc_align.get_payload(self.cfg)['state']['logs']]
+        self.assertEqual(logged_texts, ['早上好', '大家今天忙吗', '欢迎交流', '早上好', '大家今天忙吗', '欢迎交流'])
+        # Never sleep a long inter-batch rest (>= 200s) while browser session is still open
+        self.assertFalse(any(sec >= 200.0 and is_open for sec, is_open in sleeps_recorded), sleeps_recorded)
+        # Inter-batch rest ran cleanly outside browser between batch 1 (3) and batch 2 (6)
+        self.assertTrue(any(sec >= 299.0 and not is_open for sec, is_open in sleeps_recorded), sleeps_recorded)
+
+        # 3) Intra-batch not_in_view skips repeated DOM scans + post-batch short wait (<=15s) deletes in-place without extra browser launch
+        async def fast_sleep_del(_):
+            await asyncio.sleep(0)
+
+        offscreen_calls = []
+
+        def _del_handler(mid, txt, allow_jump):
+            if str(mid) == '700':
+                offscreen_calls.append(bool(allow_jump))
+                if not allow_jump:
+                    return {'ok': False, 'status': 'not_in_view', 'reason': 'scrolled off'}
+            return {'ok': True, 'status': 'deleted', 'reason': ''}
+
+        del_opt_script = {'calls': [], 'sent': [], 'events': [], 'deleted': [], 'delete_handler': _del_handler}
+        svc_opt = messager.MessagerService(
+            lambda: self.cfg, lambda: False,
+            base_dir=self.root / 'delopt',
+            engine_factory=lambda acc, cfg: FakeEngine(del_opt_script),
+            sleep_fn=fast_sleep_del,
+            post_send_settle=0.0,
+            pre_send_settle=(0.0, 0.0),
+            rng=random.Random(13),
+        )
+        now_w = svc_opt._wall_ts()
+        svc_opt._state['pending_deletes'] = [{
+            'id': 'pre-off', 'mid': '700', 'text': '历史待删消息',
+            'sent_ts': now_w - 10, 'due_ts': now_w + 2.0,
+            'account': 'TesterA', 'chat': '-100101', 'title': 'Demo Group',
+            'folder': '', 'is_forum': False, 'topic': '', 'topic_id': '',
+            'index': 0, 'attempts': 0,
+        }]
+        svc_opt._save_state()
+        svc_opt.start(
+            _valid_task(
+                total_count=3, batch_size=3, order='sequential',
+                interval_min_seconds=8, interval_max_seconds=8,
+                delete_after_enabled=True, delete_after_seconds=5,
+            ),
+            self.cfg, asyncio.get_running_loop(), visible_ok=False,
+        )
+        for _ in range(200):
+            if not svc_opt.active:
+                break
+            await asyncio.sleep(0.01)
+        sum_opt = svc_opt.summary()
+        self.assertEqual(sum_opt['status'], 'completed')
+        self.assertEqual(sum_opt['sent_count'], 3)
+        self.assertEqual(sum_opt['deleted_count'], 4)
+        self.assertEqual(sum_opt['pending_delete_count'], 0)
+        # '700' checked at most once with allow_hash_jump=False during intra-batch gaps, then cleaned at batch end with allow_hash_jump=True
+        self.assertEqual(offscreen_calls, [False, True])
+        # Everything deleted in the single batch browser launch without cold-relaunching Chromium
+        self.assertEqual(del_opt_script['events'].count('launch'), 1)
+
 
 class MessagerApiAndRunnerTests(unittest.TestCase):
     def setUp(self):
@@ -1378,6 +1524,92 @@ class MessagerApiAndRunnerTests(unittest.TestCase):
         while self.svc.active and time.monotonic() < deadline3:
             time.sleep(0.02)
         self.assertEqual(self.svc.summary()['status'], 'completed')
+
+    def test_cleanup_accumulates_deleted_count_continue_api_and_no_cache_headers(self):
+        # 1) cleanup_pending_deletes preserves and accumulates existing deleted_count
+        self.svc_script['deleted'] = []
+        with self.svc._lock:
+            self.svc._state['deleted_count'] = 5
+            self.svc._state['pending_deletes'] = [
+                {
+                    'id': 'acc-1', 'mid': '891', 'text': '一',
+                    'sent_ts': time.time() - 30, 'due_ts': time.time() - 5,
+                    'account': 'TesterA', 'chat': '-100101', 'title': 'Demo Group',
+                    'folder': '', 'is_forum': False, 'topic': '', 'topic_id': '',
+                    'index': 1, 'attempts': 0,
+                },
+                {
+                    'id': 'acc-2', 'mid': '892', 'text': '二',
+                    'sent_ts': time.time() - 25, 'due_ts': time.time() - 2,
+                    'account': 'TesterA', 'chat': '-100101', 'title': 'Demo Group',
+                    'folder': '', 'is_forum': False, 'topic': '', 'topic_id': '',
+                    'index': 2, 'attempts': 0,
+                },
+            ]
+            self.svc._save_state()
+        r_cl = self.client.post('/api/messager/cleanup', json={})
+        self.assertEqual(r_cl.status_code, 202)
+        for _ in range(150):
+            if not self.svc.active:
+                break
+            time.sleep(0.02)
+        self.assertEqual(self.svc.summary()['status'], 'completed')
+        self.assertEqual(self.svc.summary()['deleted_count'], 7)
+
+        # 2) Breakpoint continuation via POST /api/messager/continue resumes stopped/failed task seamlessly
+        msgs = ['第一句', '第二句', '第三句', '第四句', '第五句']
+        r_start = self.client.post('/api/messager/start', json=_valid_task(
+            account='TesterA', chat='-100101', total_count=5, batch_size=1, order='sequential',
+            messages=msgs, interval_min_seconds=3, interval_max_seconds=3, rest_min_seconds=10, rest_max_seconds=10,
+        ))
+        self.assertEqual(r_start.status_code, 202)
+        for _ in range(150):
+            if self.svc.summary()['sent_count'] >= 2:
+                break
+            time.sleep(0.02)
+        r_stop = self.client.post('/api/messager/stop', json={})
+        self.assertEqual(r_stop.status_code, 200)
+        for _ in range(150):
+            if not self.svc.active:
+                break
+            time.sleep(0.02)
+        mid_sum = self.svc.summary()
+        self.assertEqual(mid_sum['status'], 'stopped')
+        sent_before = mid_sum['sent_count']
+        self.assertGreaterEqual(sent_before, 2)
+        self.assertLess(sent_before, 5)
+        self.assertTrue(mid_sum['can_continue'])
+        self.assertEqual(mid_sum['remaining_count'], 5 - sent_before)
+
+        r_cont = self.client.post('/api/messager/continue', json={'show_browser': False})
+        self.assertEqual(r_cont.status_code, 202)
+        for _ in range(250):
+            if not self.svc.active:
+                break
+            time.sleep(0.02)
+        end_sum = self.svc.summary()
+        self.assertEqual(end_sum['status'], 'completed')
+        self.assertEqual(end_sum['sent_count'], 5)
+        self.assertFalse(end_sum['can_continue'])
+        all_logs = self.client.get('/api/messager').get_json()['state']['logs']
+        self.assertEqual([item['text'] for item in all_logs[-5:]], msgs)
+
+        # 3) HTML/static no-store headers, versioned assets & /api/status.version
+        r_root = self.client.get('/')
+        self.assertEqual(r_root.status_code, 200)
+        self.assertEqual(r_root.headers.get('Cache-Control'), 'no-store')
+        html_body = r_root.get_data(as_text=True)
+        self.assertIn('/static/app.js?v=', html_body)
+        self.assertIn('/static/app.css?v=', html_body)
+        for static_path in ('/static/app.js', '/static/messager.js'):
+            r_js = self.client.get(static_path)
+            try:
+                self.assertEqual(r_js.status_code, 200)
+                self.assertEqual(r_js.headers.get('Cache-Control'), 'no-store')
+            finally:
+                r_js.close()
+        st_ver = self.client.get('/api/status').get_json().get('version')
+        self.assertEqual(st_ver, gui._app_version())
 
 
 if __name__ == '__main__':
