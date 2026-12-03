@@ -8,9 +8,10 @@ export const MESSAGER_MIN_INTERVAL = 3;
 export const MESSAGER_MAX_INTERVAL = 86400;
 export const MESSAGER_DEFAULT_INTERVAL_MIN = 5;
 export const MESSAGER_DEFAULT_INTERVAL_MAX = 15;
-export const MESSAGER_MAX_TOTAL = 300;
+export const MESSAGER_MAX_TOTAL = 5000;
 export const MESSAGER_DEFAULT_BATCH = 10;
-export const MESSAGER_MAX_BATCH = 300;
+export const MESSAGER_MAX_BATCH = 500;
+export const MESSAGER_MAX_POOL = 2000;
 export const MESSAGER_MAX_MSG_LEN = 500;
 export const MESSAGER_REST_MIN_FLOOR = 10;
 export const MESSAGER_DEFAULT_REST_MIN = 300;
@@ -164,6 +165,7 @@ export function createMessagerDraft(cfg,status,preset=null){
   show_browser:status?.browser?.visible_available!==false,
   delete_after_enabled:false,
   delete_after_seconds:MESSAGER_DEFAULT_DELETE_AFTER,
+  join_checkin:false,
  };
  if(!preset)return base;
  const total=preset.total_count??30;
@@ -189,6 +191,7 @@ export function createMessagerDraft(cfg,status,preset=null){
   daily_enabled:Boolean(winEnabled&&windows.some(w=>w.daily_enabled)),
   delete_after_enabled:Boolean(preset.delete_after_enabled),
   delete_after_seconds:preset.delete_after_seconds??MESSAGER_DEFAULT_DELETE_AFTER,
+  join_checkin:Boolean(preset.join_checkin),
  };
 }
 
@@ -251,11 +254,11 @@ export function evaluateMessagerRisk(draft,messagerPayload=null,cfg=null,status=
 
  const msgs=parseMessagerMessages(draft?.messagesText);
  if(!msgs.length)missing.push('请至少填写 1 条发言内容');
- else if(msgs.length>MESSAGER_MAX_TOTAL)violations.push(`候选发言条数不能超过 ${MESSAGER_MAX_TOTAL} 条`);
+ else if(msgs.length>MESSAGER_MAX_POOL)violations.push(`候选发言条数不能超过 ${MESSAGER_MAX_POOL} 条`);
  const over=msgs.findIndex(t=>t.length>MESSAGER_MAX_MSG_LEN);
  if(over>=0)violations.push(`第 ${over+1} 条发言超过 ${MESSAGER_MAX_MSG_LEN} 字上限`);
  if(msgs.length>=1&&new Set(msgs).size===1&&Number(draft?.total_count)>1&&draft?.order==='random'){
-  warnings.push('建议填写多条不同文案，避免重复内容刷屏引起群管理员或系统注意');
+  warnings.push('建议填写多条不同文案，避免重复文本高频发送触发 Telegram 官方风控（如 FLOOD_WAIT / 账号限制）');
  }
 
  const total=numVal(draft?.total_count);
@@ -273,6 +276,8 @@ export function evaluateMessagerRisk(draft,messagerPayload=null,cfg=null,status=
  }
  if(!Number.isInteger(batch)||batch<1||batch>MESSAGER_MAX_BATCH){
   violations.push(`每批发送条数必须在 1–${MESSAGER_MAX_BATCH} 之间`);
+ }else if(batch>50){
+  warnings.push(`单批连发 ${batch} 条较多，建议适当分批并保留批间休息以降低 Telegram 官方限流概率`);
  }
 
  const needRest=Number.isInteger(total)&&Number.isInteger(batch)&&batch<total;
@@ -377,19 +382,23 @@ export function evaluateMessagerRisk(draft,messagerPayload=null,cfg=null,status=
   warnings.push(`已启用每日 ${checkinSchedule.time} 自动签到：若任务运行进入 ${checkinSchedule.avoid_start}–${checkinSchedule.avoid_end} 将自动暂停让路`);
  }
  const errors=[...violations,...missing];
- return {ok:errors.length===0,hasViolations:violations.length>0,errors,violations,missing,warnings,estimateText,messageCount:msgs.length,uniqueCount:new Set(msgs).size,todaySent,checkinSchedule,needRest,windowsEnabled,windowSum,immediateCount,windowsCount:windows.length,deleteAfterEnabled,deleteSec};
+ const joinCheckin=Boolean(draft?.join_checkin);
+ return {ok:errors.length===0,hasViolations:violations.length>0,errors,violations,missing,warnings,estimateText,messageCount:msgs.length,uniqueCount:new Set(msgs).size,todaySent,checkinSchedule,needRest,windowsEnabled,windowSum,immediateCount,windowsCount:windows.length,deleteAfterEnabled,deleteSec,joinCheckin};
 }
 
 export function messagerPrecheckHtml(draft,visibleAvailable=true,messagerPayload=null,cfg=null,status=null){
  const risk=evaluateMessagerRisk(draft,messagerPayload,cfg,status);
  const boxClass=risk.hasViolations?'is-blocked':risk.ok?'is-safe':'is-pending';
- const heading=risk.hasViolations?'校验未通过（无法启动）':risk.ok?'节奏与安全校验通过':'请先完善目标会话与发言内容';
+ const heading=risk.hasViolations?'校验未通过（无法启动）':risk.ok?'节奏与官方风控校验通过':'请先完善目标会话与发言内容';
  const countTag=risk.todaySent>0?` · 今日已发 ${risk.todaySent} 条`:'';
  const schNote=risk.checkinSchedule.enabled
-  ?`<li>已开启每日 <strong>${esc(risk.checkinSchedule.time)}</strong> 自动签到：群聊时间段及执行过程须避开 <strong>${esc(risk.checkinSchedule.avoid_start)}–${esc(risk.checkinSchedule.avoid_end)}</strong>（前后 ≥ 30 分钟）</li>`
-  :'<li>未启用每日自动签到；若开启定时签到，群聊发言将自动让路并保留前后 30 分钟间隔</li>';
+  ?`<li>已开启每日 <strong>${esc(risk.checkinSchedule.time)}</strong> 自动签到：群聊定时时间段须避开 <strong>${esc(risk.checkinSchedule.avoid_start)}–${esc(risk.checkinSchedule.avoid_end)}</strong>（前后 ≥ 30 分钟）；关联签到执行则自动顺延接续</li>`
+  :'<li>未启用每日自动签到；若开启定时签到，关联预设会在签到完成后自动接续执行，独立定时时段自动避让前后 30 分钟</li>';
  const delNote=risk.deleteAfterEnabled&&Number.isInteger(risk.deleteSec)
   ?`<li>已开启防留痕定时删除：发出约 <strong>${esc(formatDuration(risk.deleteSec))}</strong> 后自动撤回（仅删除本轮登记正式 ID 且正文 100% 一致的本人消息，绝不误删）</li>`
+  :'';
+ const linkedNote=risk.joinCheckin
+  ?'<li>已加入「每日/手动签到任务」：将在签到工作台集中展示，并在签到完成后自动排队执行今日剩余配额</li>'
   :'';
  return `<div class="messager-precheck ${boxClass}" role="${risk.hasViolations?'alert':'status'}">
   <div class="messager-precheck-head"><strong>${heading}</strong><span>候选文案 ${risk.messageCount} 条（唯一 ${risk.uniqueCount} 条）${esc(countTag)}</span></div>
@@ -399,7 +408,9 @@ export function messagerPrecheckHtml(draft,visibleAvailable=true,messagerPayload
   <ul class="messager-guardrails">
    <li>句间基础间隔下限 <strong>≥ ${MESSAGER_MIN_INTERVAL} 秒</strong>，批内复用单一浏览器并保持发完即走，批间自动释放浏览器与执行锁</li>
    <li>每批发送前后自动备份并无损恢复原会话草稿；连贯语料建议配合「按列表顺序」分句发出</li>
-   <li>检测到账号冻结、禁言、慢速模式、Flood 弹窗或临时消息 ID 立即熔断停止</li>
+   <li>针对 Telegram 官方风控防护：遇群聊慢速模式自动等待冷却后继续；若触发 <code>FROZEN</code>、<code>PEER_FLOOD</code>、长时/连续 <code>FLOOD_WAIT</code> 或禁言立即熔断停止</li>
+   <li>若网络波动出现仅临时消息 ID 或滚屏未完全对齐，将自动重试同步而非盲目中断；已取得正式 ID 的消息照常延时撤回</li>
+   ${linkedNote}
    ${delNote}
    ${schNote}
   </ul>
@@ -414,7 +425,7 @@ export function messagerTargetProbeHtml(probeState){
  if(probeState.error)return `<div class="messager-probe-box is-bad" role="alert"><strong>只读检查未完成</strong>：${esc(probeState.error)}</div>`;
  if(!res)return '';
  if(res.ok){
-  return `<div class="messager-probe-box is-ok" role="status"><strong>只读检查通过</strong>：${esc(res.name||res.chat)}${res.topic?`（${esc(res.topic)}）`:''} 输入框正常，无禁言、冻结或慢速限制（${esc(res.elapsed??'')}s）</div>`;
+  return `<div class="messager-probe-box is-ok" role="status"><strong>只读检查通过</strong>：${esc(res.name||res.chat)}${res.topic?`（${esc(res.topic)}）`:''} 输入框正常，无账号冻结、官方限制或禁言（${esc(res.elapsed??'')}s）</div>`;
  }
  return `<div class="messager-probe-box is-bad" role="alert"><strong>只读检查拦截</strong>：${esc(res.error||'目标会话当前不可发言')}${res.elapsed!=null?`（${esc(res.elapsed)}s）`:''}</div>`;
 }
@@ -467,23 +478,27 @@ export function messagerRuntimeCardHtml(runtime,zone='Asia/Hong_Kong',serverTime
   :'';
  const targetLabel=runtime.target_name||runtime.task?.title||runtime.task?.chat||runtime.chat||'未指定目标';
  const topicLabel=runtime.topic||runtime.task?.topic||'';
+ const queuedCount=Number(runtime.queued_count||0);
+ const linkedTag=runtime.triggered_by_checkin?'<span class="tag tag-checkin">签到联动</span>':'';
+ const queueTag=queuedCount>0?`<span class="tag">后续排队 ${queuedCount} 个</span>`:'';
  const logs=(runtime.logs||[]).slice(-15).reverse();
  const pendingBar=!isActive&&pendingCount>0
   ?`<div class="messager-runtime-actions"><span class="small-note">当前仍有 <strong>${pendingCount}</strong> 条已登记正式 ID 的消息待清理（将严格核对本人消息与原文后删除）。</span><div class="actions">${button('cleanup-messager-deletes',`立即清理待删消息（${pendingCount} 条）`,{kind:'small',primary:true,iconName:'trash'})}${button('clear-messager-deletes','忽略待删记录',{kind:'small ghost'})}</div></div>`
   :'';
  return `<div class="messager-runtime-head">
    <div><div class="eyebrow">发言执行状态</div><h2>${esc(targetLabel)}${topicLabel?` · ${esc(topicLabel)}`:''}</h2></div>
-   <div class="messager-runtime-right"><span class="status-badge ${meta.cls}"><span aria-hidden="true">${meta.symbol}</span>${esc(meta.label)}</span><strong class="messager-progress-num">${sent} / ${Number(runtime.total_count||0)}${esc(delStat)}</strong></div>
+   <div class="messager-runtime-right">${linkedTag}${queueTag}<span class="status-badge ${meta.cls}"><span aria-hidden="true">${meta.symbol}</span>${esc(meta.label)}</span><strong class="messager-progress-num">${sent} / ${Number(runtime.total_count||0)}${esc(delStat)}</strong></div>
   </div>
   <div class="messager-progress-track" role="progressbar" aria-valuenow="${sent}" aria-valuemin="0" aria-valuemax="${Number(runtime.total_count||0)}"><span class="messager-progress-fill ${meta.cls}" style="width:${pct}%"></span></div>
   <p class="small-note messager-phase-line">${esc(runtime.phase||runtime.stop_reason||'准备就绪')}${countdown?` · <strong>${esc(countdown)}</strong>`:''}</p>
   ${pendingBar}
-  ${runtime.risk_error&&(runtime.status==='halted_risk'||runtime.status==='failed')?`<div class="evidence-block error-block"><div class="eyebrow">${runtime.status==='halted_risk'?'风控 / 限制熔断详情':'异常终止详情'}</div><pre>${esc(runtime.risk_error)}</pre></div>`:''}
+  ${runtime.risk_error&&(runtime.status==='halted_risk'||runtime.status==='failed')?`<div class="evidence-block error-block"><div class="eyebrow">${runtime.status==='halted_risk'?'Telegram 官方风控 / 限制熔断详情':'异常终止详情'}</div><pre>${esc(runtime.risk_error)}</pre></div>`:''}
   ${logs.length?`<details class="messager-logs"><summary>最近发送记录（${logs.length} 条）</summary><div class="messager-log-list">${logs.map(item=>{const dtag=item.delete_status?`<span class="tag">${esc(DELETE_STATUS_LABELS[item.delete_status]||item.delete_status)}</span>`:'';return `<div class="messager-log-item ${item.ok?'':'is-error'}"><span class="mono">${esc(formatTime(item.time,zone)||item.time||'')}</span><span>${item.ok?`#${item.index||''} ${esc(item.text)}`:esc(item.text)}</span>${item.mid?`<span class="muted mono">mid:${esc(item.mid)}</span>`:''}${dtag}</div>`;}).join('')}</div></details>`:''}`;
 }
 
-export function messagerPresetsHtml(tasks,active){
- if(!tasks?.length)return empty('暂无已保存的发言预设','填写上方表单后可保存为常用预设，支持一键载入或启用每日定时时段发送。');
+export function messagerPresetsHtml(tasks,active,currentDraftId='',todayTaskCounts={},queuedIds=null){
+ if(!tasks?.length)return empty('暂无已保存的发言预设','在下方表单填写目标群聊与语料后可保存为常用预设，保存后将置顶展示并支持默认载入或加入签到任务。');
+ const qSet=queuedIds instanceof Set?queuedIds:new Set(Array.isArray(queuedIds)?queuedIds:[]);
  return `<div class="messager-preset-grid">${tasks.map(t=>{
   const winEnabled=t.windows_enabled!==undefined?Boolean(t.windows_enabled):(t.mode==='window');
   const wins=winEnabled?(Array.isArray(t.windows)&&t.windows.length?t.windows:[{start_time:t.start_time,end_time:t.end_time,count:t.total_count,daily_enabled:t.daily_enabled}]):[];
@@ -494,13 +509,17 @@ export function messagerPresetsHtml(tasks,active){
   const delText=t.delete_after_enabled?` · ${formatDuration(t.delete_after_seconds||MESSAGER_DEFAULT_DELETE_AFTER)}后删`:'';
   const batchInfo=`每批 ${Number(t.batch_size||10)} 条 · 句间 ${t.interval_min_seconds}–${t.interval_max_seconds}s · 批休 ${formatDuration(t.rest_min_seconds||300)}–${formatDuration(t.rest_max_seconds||600)}${delText}`;
   const winSummary=winEnabled?`<p class="small-note">时段：${wins.map(w=>`${w.start_time}–${w.end_time} (${Number(w.count||0)}条${w.daily_enabled?'·每日':''})`).join('，')}</p>`:'';
+  const isSelected=Boolean(currentDraftId&&String(t.id||'')===String(currentDraftId));
+  const sentToday=Number((todayTaskCounts||{})[t.id]||0);
+  const remToday=Math.max(0,Number(t.total_count||0)-sentToday);
+  const isQueued=qSet.has(t.id);
   const toggleBtn=winEnabled?button('toggle-messager-daily',anyDaily?'关闭每日定时':'开启每日定时',{kind:'small',disabled:active,extra:`data-id="${esc(t.id)}"`}):'';
-  return `<article class="messager-preset-card">
-   <div class="messager-preset-head"><h3>${esc(t.name||t.title||t.chat)}</h3><span class="tag">${esc(tagText)}</span></div>
+  return `<article class="messager-preset-card${isSelected?' is-selected':''}" data-preset-id="${esc(t.id)}">
+   <div class="messager-preset-head"><h3>${esc(t.name||t.title||t.chat)}</h3><div class="messager-preset-tags">${isSelected?'<span class="tag tag-selected">当前编辑</span>':''}${t.join_checkin?'<span class="tag tag-checkin">已入签到</span>':''}${isQueued?'<span class="tag">待执行队列</span>':''}<span class="tag">${esc(tagText)}</span></div></div>
    <p class="small-note">${esc(t.account)} → ${esc(t.title||t.chat)}${t.topic?` (${esc(t.topic)})`:''}</p>
-   <p class="small-note">目标 ${Number(t.total_count||0)} 条 · ${esc(batchInfo)} · 候选 ${(t.messages||[]).length} 句</p>
+   <p class="small-note">目标 ${Number(t.total_count||0)} 条${sentToday>0?`（今日已发 ${sentToday} · 余 ${remToday} 条）`:''} · ${esc(batchInfo)} · 候选 ${(t.messages||[]).length} 句</p>
    ${winSummary}
-   <div class="actions">${button('load-messager-preset','载入配置',{kind:'small',disabled:active,extra:`data-id="${esc(t.id)}"`})}${toggleBtn}${button('duplicate-messager-preset','复制',{kind:'small ghost',disabled:active,extra:`data-id="${esc(t.id)}"`})}${button('delete-messager-preset','删除',{kind:'small danger',disabled:active,extra:`data-id="${esc(t.id)}"`})}</div>
+   <div class="actions">${button('run-messager-preset','立即运行',{kind:'small',primary:true,iconName:'play',disabled:active,extra:`data-id="${esc(t.id)}"`})}${button('load-messager-preset',isSelected?'已载入':'载入配置',{kind:'small',disabled:active,extra:`data-id="${esc(t.id)}"`})}${button('toggle-messager-checkin',t.join_checkin?'移出签到任务':'加入签到任务',{kind:'small',disabled:active,extra:`data-id="${esc(t.id)}"`})}${toggleBtn}${button('duplicate-messager-preset','复制',{kind:'small ghost',disabled:active,extra:`data-id="${esc(t.id)}"`})}${button('delete-messager-preset','删除',{kind:'small danger',disabled:active,extra:`data-id="${esc(t.id)}"`})}</div>
   </article>`;
  }).join('')}</div>`;
 }
@@ -578,8 +597,9 @@ export function messagerView(state){
   ?`结束早于开始视为跨零点至次日；须避开每日签到（${risk.checkinSchedule.time}）前后 30 分钟（${risk.checkinSchedule.avoid_start}–${risk.checkinSchedule.avoid_end}）`
   :'结束时间早于开始时间视为跨零点至次日；各时间段设定条数合计须 ≤ 计划总发送条数。';
 
- return `<div class="page-heading"><div><h1>群聊定量发言</h1><p class="subtitle">统一按分批间隔定量发送，支持连贯段落拆句分开发送、设定延时防误删撤回与多时间段调度，自动避让每日定时签到前后 30 分钟。</p></div><div class="actions">${draft.id&&!msgActive?button('new-messager-draft','新建草稿',{disabled:busy}):''}${button('save-messager-preset','保存为常用预设',{disabled:msgActive||busy||risk.hasViolations})}${msgActive?`${isPaused?button('resume-messager','继续发言',{primary:true,iconName:'play',disabled:busy}):button('pause-messager','暂停发言',{disabled:isStopping||busy})}${button('stop-messager','停止发言任务',{kind:'danger',iconName:'stop',disabled:isStopping})}`:button('start-messager','立即启动发送',{primary:true,iconName:'play',disabled:busy||!risk.ok||state.messagerTopicsLoading})}</div></div>
+ return `<div class="page-heading"><div><h1>群聊定量发言</h1><p class="subtitle">已保存方案置顶显示并默认载入；统一按分批间隔定量发送，支持 Telegram 官方风控防护、慢速自动等待、连贯段落拆句、延时撤回及加入每日签到任务。</p></div><div class="actions">${draft.id&&!msgActive?button('new-messager-draft','新建草稿',{disabled:busy}):''}${button('save-messager-preset','保存为常用预设',{disabled:msgActive||busy||risk.hasViolations})}${msgActive?`${isPaused?button('resume-messager','继续发言',{primary:true,iconName:'play',disabled:busy}):button('pause-messager','暂停发言',{disabled:isStopping||busy})}${button('stop-messager','停止发言任务',{kind:'danger',iconName:'stop',disabled:isStopping})}`:button('start-messager','立即启动发送',{primary:true,iconName:'play',disabled:busy||!risk.ok||state.messagerTopicsLoading})}</div></div>
  <section id="messager-runtime-card" class="panel messager-runtime-card" ${hasRuntime?'':'hidden'}>${hasRuntime?messagerRuntimeCardHtml(mergedRuntime,zone,state.status?.server_time):''}</section>
+ <section id="messager-presets-panel" class="panel messager-presets-panel"><div class="panel-heading"><div><div class="eyebrow">常用任务预设与签到联动</div><h2>已保存的群聊发言方案（${(state.messager.tasks||[]).length}）</h2></div><div class="actions"><span class="small-note">打开页面默认载入已保存方案；可一键加入签到任务或立即运行</span>${draft.id&&!msgActive?button('new-messager-draft','新建空白预设',{kind:'small ghost',disabled:busy}):''}</div></div><div id="messager-presets">${messagerPresetsHtml(state.messager.tasks||[],msgActive||busy,draft.id||'',state.messager.today_task_counts||{},liveSummary?.queued_ids||[])}</div></section>
  <div class="automation-grid">
   <section class="panel">
    <div class="panel-heading"><div><div class="eyebrow">目标会话与语料池</div><h2>发送账号与群聊内容</h2></div></div>
@@ -590,14 +610,14 @@ export function messagerView(state){
     <div class="field span-full"><span>目标群聊 ID 或 @用户名</span><div class="actions"><input id="messager-chat" data-messager="chat" value="${esc(draft.chat||'')}" placeholder="例如：-1001234567890" aria-label="目标群聊 ID 或 @用户名" style="flex:1 1 160px;min-width:0" ${msgActive?'disabled':''}>${button('messager-open-chooser','从会话列表选择',{disabled:msgActive||busy||!draft.account})}${button('messager-probe-target',state.messagerProbe?.loading?'正在检查…':'只读检查此群',{kind:'small',iconName:'shield',disabled:msgActive||busy||state.messagerProbe?.loading||!draft.account||!String(draft.chat||'').trim()})}</div><div id="messager-probe-result">${messagerTargetProbeHtml(state.messagerProbe)}</div></div>
     ${field('群名称备注',`<input id="messager-title" data-messager="title" value="${esc(draft.title||'')}" placeholder="自动填入或自定义" aria-label="群名称备注" ${msgActive?'disabled':''}>`)}
     <div id="messager-topics-wrap" class="messager-topics-wrap">${messagerTopicsFieldHtml(draft,{loading:state.messagerTopicsLoading,error:state.messagerTopicsError,data:state.messagerTopics})}</div>
-    <div class="field span-full"><div class="messager-corpus-head"><span>自定义发言内容池 · 一行一条</span><div class="actions"><span class="small-note messager-corpus-stats">候选 <strong id="messager-corpus-count">${risk.messageCount}</strong> 条 · 唯一 <strong id="messager-corpus-unique">${risk.uniqueCount}</strong> 条</span>${button('messager-generate-corpus','生成连贯语料',{kind:'small ghost',disabled:msgActive})}${button('messager-split-coherent','长文拆句',{kind:'small ghost',disabled:msgActive})}${button('messager-clean-corpus','去重清理',{kind:'small ghost',disabled:msgActive})}${button('messager-import-txt','导入 .txt',{kind:'small ghost',disabled:msgActive})}</div></div><input id="messager-txt-file" type="file" accept=".txt,text/plain" class="file-import" ${msgActive?'disabled':''}><textarea id="messager-messages" data-messager="messagesText" rows="6" aria-label="自定义发言内容" placeholder="可手动编写连贯短句（每行一条）、粘贴一段完整长文后点击「长文拆句」自动分句，或点击「生成连贯语料」自动填入成套日常话题段落（最多 300 条、单条 ≤ 500 字）" ${msgActive?'disabled':''}>${esc(draft.messagesText||'')}</textarea><small>系统自动过滤空白行；点击「生成连贯语料」或「长文拆句」会自动切换为按列表顺序发送，像真人聊天一样顺着往下发。</small></div>
+    <div class="field span-full"><div class="messager-corpus-head"><span>自定义发言内容池 · 一行一条</span><div class="actions"><span class="small-note messager-corpus-stats">候选 <strong id="messager-corpus-count">${risk.messageCount}</strong> 条 · 唯一 <strong id="messager-corpus-unique">${risk.uniqueCount}</strong> 条</span>${button('messager-generate-corpus','生成连贯语料',{kind:'small ghost',disabled:msgActive})}${button('messager-split-coherent','长文拆句',{kind:'small ghost',disabled:msgActive})}${button('messager-clean-corpus','去重清理',{kind:'small ghost',disabled:msgActive})}${button('messager-import-txt','导入 .txt',{kind:'small ghost',disabled:msgActive})}</div></div><input id="messager-txt-file" type="file" accept=".txt,text/plain" class="file-import" ${msgActive?'disabled':''}><textarea id="messager-messages" data-messager="messagesText" rows="6" aria-label="自定义发言内容" placeholder="可手动编写连贯短句（每行一条）、粘贴一段完整长文后点击「长文拆句」自动分句，或点击「生成连贯语料」自动填入成套日常话题段落（语料库最多 ${MESSAGER_MAX_POOL} 条、单条 ≤ ${MESSAGER_MAX_MSG_LEN} 字）" ${msgActive?'disabled':''}>${esc(draft.messagesText||'')}</textarea><small>系统自动过滤空白行；点击「生成连贯语料」或「长文拆句」会自动切换为按列表顺序发送，像真人聊天一样顺着往下发。</small></div>
     <fieldset class="account-scope span-full"><legend>抽取顺序</legend><div class="actions"><label class="check-label"><input type="radio" name="messager-order" data-messager="order" value="random" ${draft.order!=='sequential'?'checked':''} ${msgActive?'disabled':''}>随机洗牌（相邻不重复）</label><label class="check-label"><input type="radio" name="messager-order" data-messager="order" value="sequential" ${draft.order==='sequential'?'checked':''} ${msgActive?'disabled':''}>按列表顺序循环（推荐连贯文字分开发送）</label></div></fieldset>
    </div>
   </section>
   <section class="panel">
    <div class="panel-heading"><div><div class="eyebrow">分批节奏与时段调度</div><h2>按分批间隔定量发送</h2></div></div>
    <div class="fields">
-    ${field(`计划总发送条数（1–${MESSAGER_MAX_TOTAL}）`,`<input id="messager-total" type="number" min="1" max="${MESSAGER_MAX_TOTAL}" data-messager="total_count" value="${esc(draft.total_count)}" aria-label="计划总发送条数" ${msgActive?'disabled':''}>`,'单个群每日建议 300 条以内（含下方各指定时间段设定条数）')}
+    ${field(`计划总发送条数（1–${MESSAGER_MAX_TOTAL}）`,`<input id="messager-total" type="number" min="1" max="${MESSAGER_MAX_TOTAL}" data-messager="total_count" value="${esc(draft.total_count)}" aria-label="计划总发送条数" ${msgActive?'disabled':''}>`,`支持高数量定量任务（最高 ${MESSAGER_MAX_TOTAL} 条，含下方各时间段合计）`)}
     ${field(`每批连续发送条数（1–${MESSAGER_MAX_BATCH}）`,`<input id="messager-batch" type="number" min="1" max="${MESSAGER_MAX_BATCH}" data-messager="batch_size" value="${esc(draft.batch_size)}" aria-label="每批连续发送条数" ${msgActive?'disabled':''}>`,'同批内保持会话连发后休息并释放浏览器')}
     ${field(`句间最短秒数（≥${MESSAGER_MIN_INTERVAL}）`,`<input id="messager-interval-min" type="number" min="${MESSAGER_MIN_INTERVAL}" max="${MESSAGER_MAX_INTERVAL}" data-messager="interval_min_seconds" value="${esc(draft.interval_min_seconds)}" aria-label="句间最短秒数" ${msgActive?'disabled':''}>`,'支持几秒到十几秒发一句')}
     ${field('句间最长秒数',`<input id="messager-interval-max" type="number" min="${MESSAGER_MIN_INTERVAL}" max="${MESSAGER_MAX_INTERVAL}" data-messager="interval_max_seconds" value="${esc(draft.interval_max_seconds)}" aria-label="句间最长秒数" ${msgActive?'disabled':''}>`,'每句在最短与最长之间随机取间隔')}
@@ -628,10 +648,10 @@ export function messagerView(state){
      </div>
     </div>
 
+    <label class="check-label span-full"><input id="messager-join-checkin" type="checkbox" data-messager="join_checkin" ${draft.join_checkin?'checked':''} ${msgActive?'disabled':''}>加入签到任务（在「签到工作台」显示，并随每日定时或手动签到自动接续发送）</label>
     <label class="check-label span-full"><input id="messager-show-browser" type="checkbox" data-messager="show_browser" ${draft.show_browser&&visibleOk?'checked':''} ${msgActive||!visibleOk?'disabled':''}>显示发送过程（打开 Telegram 浏览器窗口）</label>
    </div>
    <div id="messager-precheck">${messagerPrecheckHtml(draft,visibleOk,state.messager,state.cfg||state.draft,state.status)}</div>
   </section>
- </div>
- <section class="panel"><div class="panel-heading"><div><div class="eyebrow">常用任务预设与每日定时方案</div><h2>已保存的群聊发言方案</h2></div></div><div id="messager-presets">${messagerPresetsHtml(state.messager.tasks||[],msgActive||busy)}</div></section>`;
+ </div>`;
 }

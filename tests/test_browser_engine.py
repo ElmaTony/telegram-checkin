@@ -1759,6 +1759,9 @@ class EngineDOMTests(_SharedChromiumTestCase):
         }''')
         popup_err = await self.engine.detect_send_restriction(since_ts=now, check_popups=True)
         self.assertEqual(popup_err['kind'], 'flood_or_restricted')
+        self.assertEqual(popup_err['subkind'], 'official_flood')
+        self.assertTrue(popup_err['official_risk'])
+        self.assertEqual(popup_err['wait_seconds'], 60)
         self.assertIn('FLOOD_WAIT_60', popup_err['reason'])
 
         # 5) Visible slow-mode countdown in .chat-input triggers pre-send block (since_ts=None)
@@ -1777,6 +1780,9 @@ class EngineDOMTests(_SharedChromiumTestCase):
         ''')
         slow = await self.engine.detect_send_restriction(check_popups=True)
         self.assertEqual(slow['kind'], 'slow_mode')
+        self.assertEqual(slow['subkind'], 'slow_mode')
+        self.assertFalse(slow['official_risk'])
+        self.assertEqual(slow['wait_seconds'], 298)
         self.assertIn('04:58', slow['reason'])
         self.assertIsNone(await self.engine.detect_send_restriction(since_ts=now, check_popups=True))
 

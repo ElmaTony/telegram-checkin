@@ -32,6 +32,7 @@ async def main():
         'tasks': [],
         'today': '2026-12-01',
         'today_counts': {'示例账号甲::-101': 2},
+        'today_task_counts': {},
         'daily_runs': {},
         'checkin_schedule': {
             'enabled': True,
@@ -59,9 +60,10 @@ async def main():
             'max_interval_seconds': 86400,
             'default_interval_min': 5,
             'default_interval_max': 15,
-            'max_total_count': 300,
+            'max_total_count': 5000,
             'default_batch_size': 10,
-            'max_batch_size': 300,
+            'max_batch_size': 500,
+            'max_messages_pool': 2000,
             'rest_min_floor': 10,
             'max_rest_seconds': 86400,
             'max_windows': 12,
@@ -86,7 +88,10 @@ async def main():
         'job': None,
         'probe': {},
         'automation': {'settings': cfg['schedule']},
-        'messager': {'active': False, 'paused': False, 'status': 'idle', 'sent_count': 0, 'total_count': 0, 'run_id': None},
+        'messager': {
+            'active': False, 'paused': False, 'status': 'idle', 'sent_count': 0, 'total_count': 0,
+            'run_id': None, 'task_id': '', 'queued_count': 0, 'queued_ids': [], 'tasks_summary': [],
+        },
     }
     posts = []
     errors = []
@@ -100,9 +105,32 @@ async def main():
             posts.append({'path': url.path, 'body': copy.deepcopy(body)})
             if url.path == '/api/messager/tasks':
                 messager_data['tasks'] = copy.deepcopy(body['tasks'])
-                for i, t in enumerate(messager_data['tasks'], 1):
-                    t['id'] = t.get('id') or f'preset-{i}'
+                used_ids = {t.get('id') for t in messager_data['tasks'] if t.get('id')}
+                seq = 1
+                for t in messager_data['tasks']:
+                    if not t.get('id'):
+                        while f'preset-{seq}' in used_ids:
+                            seq += 1
+                        t['id'] = f'preset-{seq}'
+                        used_ids.add(t['id'])
+                status['messager']['tasks_summary'] = [
+                    {
+                        'id': t['id'],
+                        'name': t.get('name') or t.get('title') or t.get('chat'),
+                        'account': t['account'],
+                        'chat': t['chat'],
+                        'title': t.get('title', ''),
+                        'topic': t.get('topic', ''),
+                        'total_count': int(t.get('total_count') or 0),
+                        'today_sent': int(messager_data['today_task_counts'].get(t['id']) or 0),
+                        'join_checkin': bool(t.get('join_checkin')),
+                    }
+                    for t in messager_data['tasks']
+                ]
                 return await route.fulfill(json=messager_data)
+            if url.path == '/api/messager/run_checkin_linked':
+                linked = [t for t in messager_data['tasks'] if t.get('join_checkin')]
+                return await route.fulfill(status=202, json={'ok': True, 'started': bool(linked), 'queued': len(linked), 'task_ids': [t['id'] for t in linked]})
             if url.path == '/api/messager/probe':
                 return await route.fulfill(json={
                     'ok': True,
@@ -131,6 +159,10 @@ async def main():
                 status['messager'] = {
                     'run_id': 'run-1', 'active': True, 'paused': False, 'status': 'waiting',
                     'phase': rt['phase'], 'sent_count': 1, 'total_count': body['total_count'],
+                    'task_id': body.get('id', ''),
+                    'queued_count': 0,
+                    'queued_ids': [],
+                    'tasks_summary': status['messager'].get('tasks_summary', []),
                     'account': body['account'], 'chat': body['chat'], 'target_name': body.get('title') or body['chat'],
                     'topic': body.get('topic', ''), 'next_send_at': '1970-01-01T00:18:40Z',
                 }
@@ -219,12 +251,17 @@ async def main():
         await page.get_by_role('button', name='只读检查此群', exact=True).click()
         await page.get_by_text('只读检查通过', exact=False).wait_for()
 
-        # Fill placeholder digits, click 生成连贯语料, verify replacement + >= 60 items + > 5 Han chars per line + sequential order
+        # Verify presets panel sits ABOVE .automation-grid and higher limits + 600 corpus generation work cleanly
+        presets_box = await page.locator('#messager-presets-panel').bounding_box()
+        grid_box = await page.locator('.automation-grid').bounding_box()
+        assert presets_box and grid_box and presets_box['y'] < grid_box['y'], (presets_box, grid_box)
+
+        await page.locator('#messager-total').fill('1200')
         await page.locator('#messager-messages').fill('1111111111111111111')
         await page.get_by_role('button', name='生成连贯语料', exact=True).click()
         gen_text = await page.locator('#messager-messages').input_value()
         gen_lines = [line.strip() for line in gen_text.splitlines() if line.strip()]
-        assert len(gen_lines) >= 60 and all(len(re.findall(r'[\u4e00-\u9fff]', line)) >= 6 for line in gen_lines), len(gen_lines)
+        assert len(gen_lines) == 600 and all(len(re.findall(r'[\u4e00-\u9fff]', line)) >= 6 for line in gen_lines), len(gen_lines)
         assert '1111111111111111111' not in gen_lines
         assert await page.locator('input[name="messager-order"][value="sequential"]').is_checked()
 
@@ -258,7 +295,7 @@ async def main():
         await page.locator('#messager-total').fill('250')
         await page.get_by_role('button', name='5–10 分钟', exact=True).click()
         assert await page.locator('#messager-rest-min').input_value() == '300'
-        assert await page.get_by_text('节奏与安全校验通过', exact=True).is_visible()
+        assert await page.get_by_text('节奏与官方风控校验通过', exact=True).is_visible()
 
         # Enable optional daily/time-window block and add a second time window
         await page.locator('#messager-windows-enabled').check()
@@ -286,15 +323,16 @@ async def main():
         assert await page.locator('#messager-total').input_value() == '270'
         await page.locator('.messager-window-card').nth(0).get_by_role('checkbox', name='每日自动触发').check()
         await page.locator('.messager-window-card').nth(1).get_by_role('checkbox', name='每日自动触发').check()
-        assert await page.get_by_text('节奏与安全校验通过', exact=True).is_visible()
+        assert await page.get_by_text('节奏与官方风控校验通过', exact=True).is_visible()
 
-        # Enable safe delayed auto-delete and pick 1 分钟 (60s) preset
+        # Enable safe delayed auto-delete and pick 1 分钟 (60s) preset, and join check-in tasks
         await page.locator('#messager-delete-enabled').check()
         assert await page.locator('#messager-delete-seconds').is_visible()
         await page.locator('.messager-delete-box').get_by_role('button', name='1 分钟', exact=True).click()
         assert await page.locator('#messager-delete-seconds').input_value() == '60'
+        await page.locator('#messager-join-checkin').check()
 
-        # Save daily multi-window preset, toggle daily auto off/on, and duplicate preset
+        # Save daily multi-window preset, toggle daily auto off/on, duplicate, and verify overview linked card + default load
         await page.locator('#messager-name').fill('晚间水群方案')
         await page.get_by_role('button', name='保存为常用预设', exact=True).click()
         await page.locator('.messager-preset-card').filter(has_text='晚间水群方案').wait_for()
@@ -304,6 +342,17 @@ async def main():
         await page.locator('.messager-preset-card').first.get_by_role('button', name='开启每日定时', exact=True).click()
         await page.locator('.messager-preset-card').first.get_by_role('button', name='复制', exact=True).click()
         await page.locator('.messager-preset-card').filter(has_text='晚间水群方案（副本）').wait_for()
+
+        # Verify default preset loads automatically on page reload & overview shows linked messager card
+        await page.reload()
+        await page.get_by_role('heading', name='群聊定量发言', exact=True).wait_for()
+        assert await page.locator('#messager-name').input_value() == '晚间水群方案（副本）'
+
+        await page.get_by_role('button', name='签到工作台', exact=True).click()
+        await page.locator('.messager-checkin-surface').get_by_text('晚间水群方案', exact=False).first.wait_for()
+        await page.locator('.messager-checkin-surface').get_by_role('button', name='编辑方案', exact=True).last.click()
+        await page.get_by_role('heading', name='群聊定量发言', exact=True).wait_for()
+        assert await page.locator('#messager-name').input_value() == '晚间水群方案'
 
         await page.evaluate('document.querySelector("#notifications").replaceChildren()')
         await page.screenshot(path=str(OUT / 'messager-desktop.png'), full_page=True)
@@ -344,6 +393,13 @@ async def main():
         await page.set_viewport_size({'width': 1440, 'height': 1020})
         await page.get_by_role('combobox', name='外观', exact=True).select_option('dark')
         await page.screenshot(path=str(OUT / 'messager-dark.png'), full_page=True)
+        await page.get_by_role('button', name='签到工作台', exact=True).click()
+        await page.locator('.messager-checkin-surface').wait_for()
+        for width in (1024, 390, 320):
+            await page.set_viewport_size({'width': width, 'height': 950})
+            await page.wait_for_timeout(80)
+            bounds = await page.evaluate('''()=>({width:innerWidth,scroll:document.documentElement.scrollWidth,buttons:[...document.querySelectorAll('main button,.sidebar button')].filter(el=>el.getBoundingClientRect().width && el.getBoundingClientRect().right>innerWidth+1).length})''')
+            assert bounds['scroll'] <= width + 1 and bounds['buttons'] == 0, bounds
         await browser.close()
 
     assert not errors, errors

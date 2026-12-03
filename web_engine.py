@@ -782,6 +782,7 @@ class WebEngine:
                 if state.get('has_pane') and (not all_matches or (configured and configured not in all_matches)):
                     empty_deadline = min(deadline, time.monotonic() + 2.5)
                     steps = 0
+                    stalled_end = 0
                     while time.monotonic() < deadline and steps < 40:
                         scan = await self.page.evaluate(scroll_topic_js, {'peer': peer, 'title': topic_norm, 'configured': configured, 'reset': steps == 0})
                         if not scan:
@@ -798,7 +799,13 @@ class WebEngine:
                         if configured and configured in all_matches:
                             break
                         if not scan['moved']:
+                            if configured and stalled_end < 3 and time.monotonic() + 0.12 < deadline:
+                                stalled_end += 1
+                                steps += 1
+                                await asyncio.sleep(0.12)
+                                continue
                             break
+                        stalled_end = 0
                         steps += 1
                         await asyncio.sleep(0.08)
                 if configured:
@@ -947,12 +954,43 @@ class WebEngine:
         return {hasEditable, composerBanner, slowModeText, hasSendError, popups};
     }"""
 
-    _FROZEN_RE = re.compile(r'冻结|frozen|suspended', re.IGNORECASE)
-    _RESTRICTION_POPUP_RE = re.compile(
-        r'FLOOD[_\s]*WAIT|Too Many Requests|slow\s*mode|慢速模式|禁言|限制发言|发言权限|'
-        r'无法发送|sending messages is restricted|banned|冻结|frozen|suspended',
+    _FROZEN_RE = re.compile(r'冻结|frozen|suspended|USER_DEACTIVATED', re.IGNORECASE)
+    _OFFICIAL_FLOOD_RE = re.compile(
+        r'PEER_FLOOD|Too Many Requests|FLOOD[_\s]*WAIT|双向联系人|mutual contacts|发送过于频繁|垃圾信息',
         re.IGNORECASE,
     )
+    _SLOW_MODE_POPUP_RE = re.compile(r'slow\s*mode|慢速模式', re.IGNORECASE)
+    _RESTRICTION_POPUP_RE = re.compile(
+        r'FLOOD[_\s]*WAIT|PEER_FLOOD|Too Many Requests|slow\s*mode|慢速模式|禁言|限制发言|发言权限|'
+        r'无法发送|sending messages is restricted|banned|冻结|frozen|suspended|USER_DEACTIVATED|'
+        r'双向联系人|mutual contacts|发送过于频繁|垃圾信息',
+        re.IGNORECASE,
+    )
+
+    @staticmethod
+    def _parse_wait_seconds(text):
+        raw = str(text or '').strip()
+        if not raw:
+            return None
+        if m := re.search(r'\b(\d{1,2}):(\d{2}):(\d{2})\b', raw):
+            total = int(m.group(1)) * 3600 + int(m.group(2)) * 60 + int(m.group(3))
+            return total if total > 0 else None
+        if m := re.search(r'\b(\d{1,2}):(\d{2})\b', raw):
+            total = int(m.group(1)) * 60 + int(m.group(2))
+            return total if total > 0 else None
+        if m := re.search(r'FLOOD[_\s]*WAIT[_\s:]*(\d+)', raw, re.IGNORECASE):
+            val = int(m.group(1))
+            return val if val > 0 else None
+        if m := re.search(r'wait\s+(?:of\s+)?(\d+)\s*(?:seconds?|s)\b', raw, re.IGNORECASE):
+            val = int(m.group(1))
+            return val if val > 0 else None
+        if m := re.search(r'(\d+)\s*(?:seconds?|sec|s|秒)\b', raw, re.IGNORECASE):
+            val = int(m.group(1))
+            return val if val > 0 else None
+        if m := re.search(r'(\d+)\s*(?:minutes?|min|m|分钟|分)', raw, re.IGNORECASE):
+            val = int(m.group(1)) * 60
+            return val if val > 0 else None
+        return None
 
     async def detect_send_restriction(self, *, since_ts=None, check_popups=False):
         """Detect frozen account banner, restricted composer, active slow mode, outgoing error bubble, or flood popup."""
@@ -971,19 +1009,38 @@ class WebEngine:
         banner = str(data.get('composerBanner') or '').strip()
         if banner:
             if self._FROZEN_RE.search(banner):
-                return {'kind': 'frozen', 'reason': f'账号已被冻结（{banner}）'}
-            return {'kind': 'restricted', 'reason': f'当前会话不可发言（{banner}）'}
+                return {'kind': 'frozen', 'official_risk': True, 'subkind': 'frozen', 'wait_seconds': None, 'reason': f'账号已被冻结（{banner}）'}
+            return {'kind': 'restricted', 'official_risk': False, 'subkind': 'group_restricted', 'wait_seconds': None, 'reason': f'当前会话不可发言（{banner}）'}
         slow_timer = str(data.get('slowModeText') or '').strip()
         if since_ts is None and slow_timer:
-            return {'kind': 'slow_mode', 'reason': f'群聊当前处于慢速模式冷却中（{slow_timer}）'}
+            return {
+                'kind': 'slow_mode',
+                'official_risk': False,
+                'subkind': 'slow_mode',
+                'wait_seconds': self._parse_wait_seconds(slow_timer),
+                'reason': f'群聊当前处于慢速模式冷却中（{slow_timer}）',
+            }
         for popup in data.get('popups') or []:
             text = str(popup or '').strip()
             if text and self._RESTRICTION_POPUP_RE.search(text):
                 if self._FROZEN_RE.search(text):
-                    return {'kind': 'frozen', 'reason': f'账号已被冻结（{text}）'}
-                return {'kind': 'flood_or_restricted', 'reason': f'触发风控或发言限制提示（{text}）'}
+                    return {'kind': 'frozen', 'official_risk': True, 'subkind': 'frozen', 'wait_seconds': None, 'reason': f'账号已被冻结（{text}）'}
+                wait_sec = self._parse_wait_seconds(text)
+                if self._SLOW_MODE_POPUP_RE.search(text) and not re.search(r'FLOOD[_\s]*WAIT|PEER_FLOOD', text, re.IGNORECASE):
+                    return {'kind': 'slow_mode', 'official_risk': False, 'subkind': 'slow_mode', 'wait_seconds': wait_sec, 'reason': f'群聊处于慢速模式限制（{text}）'}
+                if self._OFFICIAL_FLOOD_RE.search(text):
+                    return {'kind': 'flood_or_restricted', 'official_risk': True, 'subkind': 'official_flood', 'wait_seconds': wait_sec, 'reason': f'触发 Telegram 官方频控/限制（{text}）'}
+                return {'kind': 'flood_or_restricted', 'official_risk': False, 'subkind': 'group_restricted', 'wait_seconds': wait_sec, 'reason': f'触发群聊发言限制提示（{text}）'}
         if data.get('hasSendError'):
-            return {'kind': 'send_error', 'reason': '消息气泡出现发送失败标记（is-error），可能触发慢速模式或发言限制'}
+            if slow_timer:
+                return {
+                    'kind': 'send_error',
+                    'official_risk': False,
+                    'subkind': 'slow_mode',
+                    'wait_seconds': self._parse_wait_seconds(slow_timer),
+                    'reason': f'群聊处于慢速模式冷却中（{slow_timer}），本条未能发出',
+                }
+            return {'kind': 'send_error', 'official_risk': False, 'subkind': 'send_error', 'wait_seconds': None, 'reason': '消息气泡出现发送失败标记（is-error），可能触发慢速模式或发言限制'}
         return None
 
     async def _navigate(self, ref, title, topic, folder, require_composer=True):
@@ -1058,7 +1115,7 @@ class WebEngine:
             direct_tid = self._configured_topic_id or peer_cache.get(str(topic).strip()) or peer_cache.get(topic_clean)
             if direct_tid:
                 await self.page.evaluate("h => { location.hash = h; }", f"{target_ref}?thread={direct_tid}")
-                if await ready(2.2):
+                if await ready(4.0):
                     return
         elif str(await self._opened_peer()) == str(self._expected_peer):
             if await ready(.2):
@@ -2664,13 +2721,13 @@ class WebEngine:
             const clone = rawBody.cloneNode(true);
             clone.querySelectorAll('br').forEach(br => br.replaceWith('\n'));
             clone.querySelectorAll('img[alt]').forEach(img => img.replaceWith(img.alt));
-            clone.querySelectorAll('.time, .reactions, reactions-element, .reply-markup').forEach(n => n.remove());
+            clone.querySelectorAll('.time, .time-inner, .reactions, reactions-element, .reply-markup, .reply, .name, .bubble-name, .avatar, .peer-title, .webpage, .post-views').forEach(n => n.remove());
             text = clone.textContent || '';
         } else {
             const clone = b.cloneNode(true);
             clone.querySelectorAll('br').forEach(br => br.replaceWith('\n'));
             clone.querySelectorAll('img[alt]').forEach(img => img.replaceWith(img.alt));
-            clone.querySelectorAll('.time, .reactions, reactions-element, .reply-markup, .reply, .name, .bubble-name, .avatar, .peer-title').forEach(n => n.remove());
+            clone.querySelectorAll('.time, .time-inner, .reactions, reactions-element, .reply-markup, .reply, .name, .bubble-name, .avatar, .peer-title, .webpage, .post-views').forEach(n => n.remove());
             text = clone.textContent || '';
         }
         let extracted = String(text || '').replace(/[\u200b-\u200f\uFEFF\uE000-\uF8FF]/g, '').trim();
@@ -2921,7 +2978,7 @@ class WebEngine:
                     pass
                 return {'ok': False, 'status': 'error', 'reason': '删除确认弹窗超时未出现，已安全取消'}
 
-            gone_deadline = time.monotonic() + 4.0
+            gone_deadline = time.monotonic() + 5.5
             while time.monotonic() < gone_deadline:
                 gone = await self.page.evaluate(r"""tok => {
                     const el = document.querySelector(`[data-checkin-del-target="${tok}"]`);

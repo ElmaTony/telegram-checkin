@@ -66,20 +66,22 @@ def _valid_task(**overrides):
 
 
 class MessagerValidationTests(unittest.TestCase):
-    def test_validates_fast_intervals_batches_300_cap_and_no_daily_limit_block(self):
+    def test_validates_fast_intervals_batches_high_caps_and_no_daily_limit_block(self):
         for bad in (0, 1, 2, -5):
             with self.subTest(bad=bad), self.assertRaisesRegex(ValueError, '3 秒'):
                 messager.validate_messager_task(_valid_task(interval_min_seconds=bad, interval_max_seconds=15), CFG_BASE)
         with self.assertRaisesRegex(ValueError, '不能小于最小间隔'):
             messager.validate_messager_task(_valid_task(interval_min_seconds=20, interval_max_seconds=10), CFG_BASE)
-        with self.assertRaisesRegex(ValueError, '1 到 300'):
-            messager.validate_messager_task(_valid_task(batch_size=301), CFG_BASE)
+        with self.assertRaisesRegex(ValueError, '1 到 500'):
+            messager.validate_messager_task(_valid_task(batch_size=501), CFG_BASE)
         with self.assertRaisesRegex(ValueError, '非空发言内容'):
             messager.validate_messager_task(_valid_task(messages='  \n  '), CFG_BASE)
         with self.assertRaisesRegex(ValueError, '500 字'):
             messager.validate_messager_task(_valid_task(messages=['a' * 501]), CFG_BASE)
-        with self.assertRaisesRegex(ValueError, '1 到 300'):
-            messager.validate_messager_task(_valid_task(total_count=301), CFG_BASE)
+        with self.assertRaisesRegex(ValueError, '1 到 5000'):
+            messager.validate_messager_task(_valid_task(total_count=5001), CFG_BASE)
+        with self.assertRaisesRegex(ValueError, '2000 条'):
+            messager.validate_messager_task(_valid_task(messages=[f'msg-{i}' for i in range(2001)]), CFG_BASE)
         with self.assertRaisesRegex(ValueError, '话题'):
             messager.validate_messager_task(_valid_task(is_forum=True, topic='', topic_id=''), CFG_BASE)
         with self.assertRaisesRegex(ValueError, '批间休息最短时长'):
@@ -87,10 +89,18 @@ class MessagerValidationTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, '批间休息最长时长'):
             messager.validate_messager_task(_valid_task(rest_min_seconds=300, rest_max_seconds=200), CFG_BASE)
 
-        # Up to 300 messages per day/run is accepted and legacy daily_limit field is ignored without blocking.
-        task, _ = messager.validate_messager_task(_valid_task(total_count=300, batch_size=25, daily_limit=50), CFG_BASE)
-        self.assertEqual(task['total_count'], 300)
-        self.assertEqual(task['batch_size'], 25)
+        # Up to 5000 messages, 500 batch_size, 2000 corpus pool, and join_checkin are accepted cleanly.
+        task, _ = messager.validate_messager_task(
+            _valid_task(
+                total_count=5000, batch_size=500, daily_limit=50, join_checkin=True,
+                messages=[f'第{i}条交流文案内容' for i in range(1200)],
+            ),
+            CFG_BASE,
+        )
+        self.assertEqual(task['total_count'], 5000)
+        self.assertEqual(task['batch_size'], 500)
+        self.assertTrue(task['join_checkin'])
+        self.assertEqual(len(task['messages']), 1200)
         self.assertNotIn('daily_limit', task)
 
         # Fast 3-second minimum works cleanly
@@ -347,11 +357,23 @@ class FakeEngine:
 
     async def _scroll_chat_bottom(self):
         self.script['events'].append('scroll')
+        exc = self.script.get('scroll_exc')
+        if exc:
+            raise exc()
 
     async def detect_send_restriction(self, *, since_ts=None, check_popups=False):
         if since_ts is None:
+            seq = self.script.get('pre_risk_seq')
+            if seq:
+                return seq.pop(0)
             return self.script.get('pre_risk')
+        seq = self.script.get('post_risk_seq')
+        if seq:
+            return seq.pop(0)
         return self.script.get('post_risk')
+
+    async def _composer_text(self):
+        return str(self.script.get('composer_text', ''))
 
     async def snapshot_incoming(self, mode='reply_only', scroll=True):
         self.script['events'].append(('snapshot', mode))
@@ -369,6 +391,11 @@ class FakeEngine:
 
     async def send_text(self, text):
         self.script['sent'].append(text)
+        err_seq = self.script.get('send_exc_seq')
+        if err_seq:
+            err = err_seq.pop(0)
+            if err is not None:
+                raise err()
         err = self.script.get('send_exc')
         if err:
             raise err()
@@ -494,15 +521,21 @@ class MessagerServiceTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(6.0 <= delays2[0] <= 10.0)
         self.assertTrue(300.0 <= delays2[1] <= 400.0)
 
-    async def test_circuit_breaker_halts_on_restriction_temp_mid_and_draft_warning(self):
+    async def test_circuit_breaker_halts_on_official_risk_restriction_and_draft_warning(self):
         async def fast_sleep(_):
             await asyncio.sleep(0)
 
         cases = [
             ('frozen', {'open_exc': lambda: AccountFrozenError('您的账号已被冻结')}, 0, '冻结'),
-            ('restricted', {'open_exc': lambda: ChatRestrictedError('管理员开启全员禁言')}, 0, '禁言'),
-            ('post_flood', {'post_risk': {'kind': 'flood_or_restricted', 'reason': 'TOO_MANY_REQUESTS'}}, 1, 'TOO_MANY_REQUESTS'),
-            ('temp_mid', {'temp_mid_only': True}, 1, '临时消息 ID'),
+            ('restricted', {'open_exc': lambda: ChatRestrictedError('管理员开启全员禁言')}, 0, '非 Telegram 官方'),
+            ('post_flood', {'post_risk': {'kind': 'flood_or_restricted', 'subkind': 'official_flood', 'official_risk': True, 'reason': 'PEER_FLOOD'}}, 1, 'PEER_FLOOD'),
+            ('long_flood_wait', {'pre_risk': {'kind': 'flood_or_restricted', 'subkind': 'official_flood', 'official_risk': True, 'wait_seconds': 180, 'reason': 'FLOOD_WAIT_180'}}, 0, 'FLOOD_WAIT_180'),
+            ('double_short_flood', {
+                'post_risk_seq': [
+                    {'kind': 'flood_or_restricted', 'subkind': 'official_flood', 'official_risk': True, 'wait_seconds': 15, 'reason': 'FLOOD_WAIT_15'},
+                    {'kind': 'flood_or_restricted', 'subkind': 'official_flood', 'official_risk': True, 'wait_seconds': 15, 'reason': 'FLOOD_WAIT_15'},
+                ],
+            }, 2, '连续触发 Telegram 官方限流'),
             ('draft_warn', {'draft_warning': '富文本未能恢复'}, 1, '原草稿恢复'),
         ]
         for label, extra, expected_sent, expected_err in cases:
@@ -515,7 +548,7 @@ class MessagerServiceTests(unittest.IsolatedAsyncioTestCase):
                     sleep_fn=fast_sleep, post_send_settle=0.0,
                 )
                 svc.start(_valid_task(total_count=5, batch_size=1), self.cfg, asyncio.get_running_loop(), visible_ok=False)
-                for _ in range(100):
+                for _ in range(150):
                     if not svc.active:
                         break
                     await asyncio.sleep(0.01)
@@ -523,6 +556,79 @@ class MessagerServiceTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(summary['status'], 'halted_risk')
                 self.assertEqual(len(script['sent']), expected_sent)
                 self.assertIn(expected_err, summary['risk_error'])
+
+    async def test_resilience_on_temp_mid_scroll_timeout_slow_mode_and_short_flood_wait(self):
+        delays = []
+
+        async def rec_sleep(sec):
+            delays.append(sec)
+            await asyncio.sleep(0)
+
+        def _uncertain_err():
+            err = RuntimeError('未能登记新消息 ID')
+            err.sent = err.uncertain = True
+            return err
+
+        # 1) temp_mid_only & empty-composer uncertain error & scroll TimeoutError do NOT halt; auto-delete skips cleanly as no_server_mid
+        script_tm = {
+            'calls': [], 'sent': [], 'events': [],
+            'temp_mid_only': True,
+            'scroll_exc': lambda: asyncio.TimeoutError('scroll hang'),
+            'send_exc_seq': [None, _uncertain_err, None],
+            'composer_text': '',
+        }
+        svc_tm = messager.MessagerService(
+            lambda: self.cfg, lambda: False,
+            base_dir=self.root,
+            engine_factory=lambda acc, cfg: FakeEngine(script_tm),
+            sleep_fn=rec_sleep, post_send_settle=0.0, pre_send_settle=(0.0, 0.0),
+        )
+        svc_tm.start(
+            _valid_task(total_count=3, batch_size=3, order='sequential', delete_after_enabled=True, delete_after_seconds=10),
+            self.cfg, asyncio.get_running_loop(), visible_ok=False,
+        )
+        for _ in range(150):
+            if not svc_tm.active:
+                break
+            await asyncio.sleep(0.01)
+        sum_tm = svc_tm.summary()
+        self.assertEqual(sum_tm['status'], 'completed')
+        self.assertEqual(sum_tm['sent_count'], 3)
+        self.assertEqual(sum_tm['pending_delete_count'], 0)
+        logs_tm = svc_tm.get_payload(self.cfg)['state']['logs']
+        self.assertEqual([item.get('delete_status') for item in logs_tm], ['no_server_mid', 'no_server_mid', 'no_server_mid'])
+
+        # 2) slow_mode waits cooldown (wait_seconds + 2) and resumes; single short FLOOD_WAIT <=90s backs off once and resumes
+        delays_sm = []
+
+        async def sm_sleep(sec):
+            delays_sm.append(sec)
+            await asyncio.sleep(0)
+
+        script_sm = {
+            'calls': [], 'sent': [], 'events': [],
+            'pre_risk_seq': [{'kind': 'slow_mode', 'subkind': 'slow_mode', 'official_risk': False, 'wait_seconds': 25, 'reason': '慢速模式 00:25'}, None],
+            'post_risk_seq': [{'kind': 'flood_or_restricted', 'subkind': 'official_flood', 'official_risk': True, 'wait_seconds': 18, 'reason': 'FLOOD_WAIT_18'}, None],
+        }
+        svc_sm = messager.MessagerService(
+            lambda: self.cfg, lambda: False,
+            base_dir=self.root,
+            engine_factory=lambda acc, cfg: FakeEngine(script_sm),
+            sleep_fn=sm_sleep, post_send_settle=0.0, pre_send_settle=(0.0, 0.0),
+        )
+        svc_sm.start(
+            _valid_task(account='TesterB', chat='-100201', total_count=2, batch_size=2, order='sequential'),
+            self.cfg, asyncio.get_running_loop(), visible_ok=False,
+        )
+        for _ in range(150):
+            if not svc_sm.active:
+                break
+            await asyncio.sleep(0.01)
+        sum_sm = svc_sm.summary()
+        self.assertEqual(sum_sm['status'], 'completed')
+        self.assertEqual(sum_sm['sent_count'], 2)
+        self.assertIn(27.0, delays_sm)
+        self.assertTrue(any(20.0 <= d <= 32.0 for d in delays_sm), delays_sm)
 
     async def test_service_yields_to_checkin_busy_and_30min_buffer_then_stops_cleanly(self):
         script = {'calls': [], 'sent': [], 'events': []}
@@ -939,7 +1045,9 @@ class MessagerApiAndRunnerTests(unittest.TestCase):
         res = self.client.get('/api/messager')
         self.assertEqual(res.status_code, 200)
         self.assertEqual(res.get_json()['guardrails']['min_interval_seconds'], 3)
-        self.assertEqual(res.get_json()['guardrails']['max_total_count'], 300)
+        self.assertEqual(res.get_json()['guardrails']['max_total_count'], 5000)
+        self.assertEqual(res.get_json()['guardrails']['max_batch_size'], 500)
+        self.assertEqual(res.get_json()['guardrails']['max_messages_pool'], 2000)
         self.assertEqual(res.get_json()['guardrails']['checkin_buffer_minutes'], 30)
 
         # Reject < 3s via API
@@ -1209,6 +1317,67 @@ class MessagerApiAndRunnerTests(unittest.TestCase):
 
         script = {'calls': [], 'sent': [], 'events': []}
         asyncio.run(_async_checks())
+
+        # 5) Checkin-linked messager presets: enqueue serial execution & bypass checkin buffer when triggered by check-in
+        tz_hk = ZoneInfo('Asia/Hong_Kong')
+        cfg_linked = copy.deepcopy(self.cfg)
+        cfg_linked['schedule']['enabled'] = True
+        cfg_linked['schedule']['time'] = '20:00'
+        script_q = {'calls': [], 'sent': [], 'events': []}
+
+        async def fast_sleep_q(_):
+            await asyncio.sleep(0)
+
+        async def _linked_checks():
+            with patch.object(messager, 'local_now', return_value=datetime(2026, 12, 3, 20, 5, 0, tzinfo=tz_hk)):
+                self.assertGreater(messager.checkin_buffer_wait_seconds(cfg_linked, now_dt=datetime(2026, 12, 3, 20, 5, 0, tzinfo=tz_hk), base_dir=self.root / 'linked'), 0)
+                self.assertEqual(messager.checkin_buffer_wait_seconds(cfg_linked, now_dt=datetime(2026, 12, 3, 20, 5, 0, tzinfo=tz_hk), triggered_by_checkin=True, base_dir=self.root / 'linked'), 0.0)
+                svc_q = messager.MessagerService(
+                    lambda: cfg_linked, lambda: False,
+                    base_dir=self.root / 'linked',
+                    engine_factory=lambda acc, cfg: FakeEngine(script_q),
+                    sleep_fn=fast_sleep_q, post_send_settle=0.0, pre_send_settle=(0.0, 0.0),
+                )
+                svc_q.save_tasks([
+                    _valid_task(id='lnk-1', name='联动一', account='TesterA', chat='-100101', total_count=2, batch_size=2, order='sequential', join_checkin=True),
+                    _valid_task(id='lnk-2', name='联动二', account='TesterB', chat='-100201', total_count=1, batch_size=1, order='sequential', join_checkin=True),
+                    _valid_task(id='unlnk', name='未联动', account='TesterA', chat='-100101', total_count=1, batch_size=1, join_checkin=False),
+                ], cfg_linked)
+                enq = svc_q.enqueue_checkin_tasks(cfg_linked, asyncio.get_running_loop(), visible_ok=False, triggered_by_checkin=True)
+                self.assertEqual(enq['queued'], 2)
+                self.assertEqual(enq['task_ids'], ['lnk-1', 'lnk-2'])
+                for _ in range(200):
+                    if not svc_q.active and not svc_q._pending_queue:
+                        break
+                    await asyncio.sleep(0.01)
+                self.assertEqual(svc_q.summary()['status'], 'completed')
+                self.assertEqual(len(script_q['sent']), 3)
+                st_q = svc_q.get_payload(cfg_linked)
+                self.assertEqual(st_q['today_task_counts'].get('lnk-1'), 2)
+                self.assertEqual(st_q['today_task_counts'].get('lnk-2'), 1)
+                self.assertNotIn('unlnk', st_q['today_task_counts'])
+
+        asyncio.run(_linked_checks())
+
+        # 6) GUI routes: preset_id start and run_checkin_linked HTTP endpoints
+        self.svc.save_tasks([
+            _valid_task(id='api-lnk-1', name='接口联动预设', account='TesterA', chat='-100101', total_count=1, batch_size=1, join_checkin=True),
+        ], self.cfg)
+        st_api = self.client.get('/api/status').get_json()
+        self.assertTrue(any(t['id'] == 'api-lnk-1' and t['join_checkin'] for t in st_api['messager']['tasks_summary']))
+        r_linked = self.client.post('/api/messager/run_checkin_linked', json={'account': 'TesterA', 'show_browser': False})
+        self.assertEqual(r_linked.status_code, 202)
+        deadline2 = time.monotonic() + 5.0
+        while self.svc.active and time.monotonic() < deadline2:
+            time.sleep(0.02)
+        self.assertEqual(self.svc.summary()['status'], 'completed')
+        self.client.post('/api/messager/tasks', json={'tasks': [_valid_task(id='api-preset-run', account='TesterB', chat='-100201', total_count=1, batch_size=1)]})
+        r_preset = self.client.post('/api/messager/start', json={'preset_id': 'api-preset-run', 'show_browser': False})
+        self.assertEqual(r_preset.status_code, 202)
+        deadline3 = time.monotonic() + 5.0
+        while self.svc.active and time.monotonic() < deadline3:
+            time.sleep(0.02)
+        self.assertEqual(self.svc.summary()['status'], 'completed')
 
 
 if __name__ == '__main__':

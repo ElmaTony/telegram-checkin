@@ -82,11 +82,19 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--apply', action='store_true')
     args = parser.parse_args()
-    with FileLock(ROOT/'data'/'locks'/'round.lock'):
+    lock = FileLock(ROOT/'data'/'locks'/'round.lock')
+    try:
+        lock.acquire()
+    except RuntimeError:
+        lock = None
+    try:
         items = candidates()
         print(json.dumps({'apply': args.apply, 'items': [{'path':str(p.relative_to(ROOT)), 'reason':reason} for p,reason in items]}, ensure_ascii=False, indent=2))
         if args.apply:
             apply(items)
+    finally:
+        if lock is not None:
+            lock.release()
 
 
 if __name__ == '__main__':

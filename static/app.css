@@ -823,13 +823,72 @@ button.filter-chip {
 }
 .task-column { min-width: 0; }
 
-.task-surface {
+.task-surface,
+.messager-checkin-surface {
   min-width: 0;
   border: 1px solid var(--line);
   border-radius: var(--r-lg);
   overflow: hidden;
   background: var(--panel);
   box-shadow: var(--shadow-sm);
+}
+.messager-checkin-surface {
+  margin-bottom: 14px;
+}
+.messager-checkin-surface.is-empty-compact .messager-checkin-head {
+  padding: 9px 16px;
+  border-bottom: 0;
+  gap: 8px 12px;
+}
+.messager-checkin-surface.is-empty-compact .surface-title {
+  flex-wrap: wrap;
+  gap: 4px 10px;
+}
+.messager-checkin-head {
+  gap: 8px 12px;
+}
+.messager-checkin-head .actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+.messager-linked-list {
+  display: grid;
+}
+.messager-linked-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px 14px;
+  padding: 12px 18px;
+  border-bottom: 1px solid var(--line);
+}
+.messager-linked-row:last-child {
+  border-bottom: 0;
+}
+.messager-linked-main {
+  min-width: 0;
+  flex: 1 1 240px;
+  display: grid;
+  gap: 3px;
+}
+.messager-linked-title {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  font-size: 13.5px;
+  overflow-wrap: anywhere;
+}
+.messager-linked-meta {
+  overflow-wrap: anywhere;
+}
+.messager-linked-row .actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  flex-shrink: 0;
 }
 .surface-heading {
   display: flex;
@@ -1993,9 +2052,10 @@ button.stats-row:hover {
 .messager-guardrails { color: var(--muted); font-size: 11.5px; margin-top: 8px; }
 .messager-precheck.is-blocked .messager-guardrails { color: var(--muted); }
 .messager-precheck-warn { color: var(--warn); margin-top: 6px; font-weight: 500; }
+.messager-presets-panel { margin-bottom: 16px; }
 .messager-preset-grid {
   display: grid;
-  grid-template-columns: repeat(auto-fill, minmax(240px, 1fr));
+  grid-template-columns: repeat(auto-fill, minmax(260px, 1fr));
   gap: 12px;
 }
 .messager-preset-card {
@@ -2006,8 +2066,17 @@ button.stats-row:hover {
   border-radius: var(--r-md);
   background: var(--soft);
 }
+.messager-preset-card.is-selected {
+  border-color: var(--accent);
+  background: var(--accent-fill);
+  box-shadow: 0 0 0 1px var(--accent);
+}
 .messager-preset-head { display: flex; align-items: flex-start; justify-content: space-between; gap: 8px; }
 .messager-preset-head h3 { font-size: 14px; overflow-wrap: anywhere; }
+.messager-preset-tags { display: flex; flex-wrap: wrap; gap: 5px; justify-content: flex-end; }
+.tag.tag-selected { background: var(--accent-fill); color: var(--accent); border-color: var(--accent); font-weight: 600; }
+.tag.tag-checkin { background: var(--ok-fill); color: var(--ok); border-color: var(--ok); font-weight: 600; }
+.messager-preset-card .actions { display: flex; flex-wrap: wrap; gap: 6px; }
 .messager-corpus-head {
   display: flex;
   flex-wrap: wrap;
@@ -2371,6 +2440,11 @@ dialog > p, dialog form > p { margin-bottom: 18px; }
   .overview-page .page-heading > .actions button:last-child { flex: 1.45 1 auto; }
   .messager-corpus-head .actions { width: 100%; justify-content: flex-start; }
   .messager-preset-grid { grid-template-columns: 1fr; }
+  .messager-preset-head { flex-direction: column; align-items: flex-start; }
+  .messager-preset-tags { justify-content: flex-start; }
+  .messager-checkin-surface.is-empty-compact .messager-checkin-head,
+  .messager-checkin-head,
+  .messager-linked-row { padding: 11px 14px; }
   .messager-window-fields { grid-template-columns: 1fr; }
   .messager-windows-toolbar { align-items: flex-start; }
   .messager-delete-row { grid-template-columns: 1fr; }
