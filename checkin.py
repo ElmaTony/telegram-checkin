@@ -39,10 +39,11 @@ from core.config import load_config, validate_config
 from core.log import setup_logging
 from core.logic import (click_steps, group_actions, infer_method,
                         judge_replies, merge_action_results, recheck_eligible)
+from core.paths import visible_browser_available
 from core.runner import clean_title, run_probe_round, run_web_round
 from core.state import load_state
 from core.timeutil import now as local_now
-from core import scheduler, notifications
+from core import scheduler, notifications, messager
 
 log = logging.getLogger("checkin")
 
@@ -260,6 +261,45 @@ async def main(only=None):
         log.warning("有未确认或未成功的会话（已发送项请先 --recheck 只读补查，勿盲目重发）：%s", retry_map)
     else:
         log.info("本轮全部完成")
+    linked_presets = [
+        t for t in messager.load_tasks(cfg)
+        if isinstance(t, dict) and t.get('join_checkin') and (only is None or t.get('account') == only)
+    ]
+    if linked_presets:
+        msg_svc = messager.MessagerService(lambda: cfg, lambda: False)
+        try:
+            vis_ok = visible_browser_available() and not bool(cfg.get('web_headless', False))
+            show_br = False if cfg.get('web_headless', False) else None
+            enqueue_res = msg_svc.enqueue_checkin_tasks(
+                cfg,
+                asyncio.get_running_loop(),
+                accounts=[only] if only else None,
+                visible_ok=vis_ok,
+                show_browser=show_br,
+                triggered_by_checkin=True,
+            )
+            if enqueue_res.get('queued'):
+                log.info('[签到联动发言] 签到已完成，已启动 %d 个关联发言任务', enqueue_res['queued'])
+                while True:
+                    task = getattr(msg_svc, '_task', None)
+                    if task is None:
+                        if not getattr(msg_svc, '_pending_queue', None):
+                            break
+                        await asyncio.sleep(0.05)
+                        continue
+                    if task.done():
+                        if not getattr(msg_svc, '_pending_queue', None):
+                            break
+                        await asyncio.sleep(0.05)
+                        continue
+                    try:
+                        await task
+                    except asyncio.CancelledError:
+                        raise
+                    except Exception:
+                        log.exception('[签到联动发言] 关联发言任务执行异常')
+        finally:
+            await msg_svc.shutdown()
     return 1 if retry_map else 0
 
 
@@ -366,6 +406,22 @@ async def scheduled_main():
         finally:
             checkin_busy = False
             scheduler.complete(job_id, status, error, cfg)
+            if status == 'completed':
+                try:
+                    sched_headless = bool(schedule.get('headless', True))
+                    vis_ok = (not sched_headless) and visible_browser_available()
+                    enqueue_res = msg_svc.enqueue_checkin_tasks(
+                        cfg,
+                        asyncio.get_running_loop(),
+                        accounts=selected if selected else None,
+                        visible_ok=vis_ok,
+                        show_browser=False if sched_headless else None,
+                        triggered_by_checkin=True,
+                    )
+                    if enqueue_res.get('queued'):
+                        log.info('[签到联动发言] 每日定时签到已完成，已自动入队 %d 个关联发言任务', enqueue_res['queued'])
+                except Exception:
+                    log.exception('[签到联动发言] 每日定时签到后入队关联发言任务失败')
         return True
 
     log.info('每日定时服务已启动；按配置时间执行，Ctrl+C 停止')

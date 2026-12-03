@@ -11,7 +11,7 @@
   <p>No API ID or API Hash required — includes a local web console, daily scheduler, read-only evidence recheck, lossless draft recovery, and WeChat (ServerChan) summaries.</p>
 
   <p>
-    <a href="#installation"><strong>Download v1.4.5</strong></a> ·
+    <a href="#installation"><strong>Download v1.4.6</strong></a> ·
     <a href="#key-features">Key Features</a> ·
     <a href="#screenshots">Screenshots</a> ·
     <a href="#quick-start">Quick Start</a> ·
@@ -44,7 +44,7 @@
 | **Six Check-in Methods & Multi-Step Flows** | Supports text, command, button-only, command + multi-level buttons, image + text, image-only, chained actions, randomized messages, `{n}` / `X` numeric wildcards, and **shared check-in groups** with primary-first propagation. |
 | **Evidence-Based Anti-Resend** | Monitors bot replies, modal popups, non-modal toasts, and inline button edits to distinguish **Success**, **Unconfirmed**, and **Failed**. Already-sent or uncertain targets use read-only recheck before any resend. |
 | **Lossless Draft Preservation** | Backs up and clears existing Telegram drafts before sending, then restores them to the exact account, chat, and topic on completion, failure, or cancellation; keeps a local backup with a warning if safe restoration cannot be verified. |
-| **Anti-Flood Group Messager** | Features `65` coherent multi-line conversational story blocks (`325` unique lines) and a one-click **Split Coherent Text** (`长文拆句`) tool that auto-switches to sequential pacing for natural line-by-line chat flow; adds configurable delayed auto-delete (`5–86400s`) protected by **8-layer identity and exact-text locks** (positive integer server ID, outgoing-only, no media attachments, exact body match, per-message right-click confirmation, and DeleteForAll toggle); supports unified batch/rest pacing, up to `12` non-overlapping daily windows, forum-topic isolation from pinned-banner interference, transient pre-send auto-reconnect, lossless draft protection, `≥ 30` min daily check-in separation, and immediate restriction circuit-breakers. |
+| **Anti-Flood Group Messager** | Saved presets appear at the **top of the Messager page and auto-load by default**, with optional **Join Check-in Task** linking to display on the Workbench and auto-run serially after manual or daily check-in rounds; raises limits to `5000` messages, `500`-message batches, and `2000` corpus lines (`120` built-in coherent story blocks / `600` unique lines plus **Split Coherent Text**); aligns rate-limit breakers with **Telegram official limits** — auto-waiting through group slow-mode cooldowns, backing off once on short official `FLOOD_WAIT`, halting safely on `FROZEN`/`PEER_FLOOD`/repeated floods, gracefully tolerating temporary message IDs and scroll sync lag without false aborts, and supporting 8-lock delayed auto-delete (`5–86400s`). |
 | **Daily Scheduler & WeChat Summary** | Runs an independent daily schedule in any IANA timezone (with custom time picker, searchable 400+ IANA timezone picker, account scoping, headless execution, and same-day catch-up), sending a consolidated **ServerChan** summary when each round finishes. |
 | **Modern Light & Night Workbench** | Built-in Telegram Sky light and night palette with run preview, live stage progress, validated config import/export, date-grouped history, drill-down statistics, and auto-following log viewer. |
 
@@ -160,7 +160,7 @@ On Linux, use `playwright install --with-deps chromium` to install system browse
 | **Failed** | Navigation, topic lookup, sending, or button interaction failed; inspect the details first. |
 
 - **Lossless Draft Recovery**: Existing drafts are backed up and cleared before sending, and restored afterward on success, failure, or cancellation; if safe restoration cannot be verified, the local backup is preserved with an explicit alert.
-- **Anti-Resend & Risk Circuit-Breakers**: Already-sent or uncertain chats are never blindly re-sent, single-chat manual retries skip WeChat notifications to preserve daily push quotas, an interrupted scheduled run will not re-trigger on the same day, frozen accounts or restricted chats halt remaining sends immediately, and group chat messaging strictly refuses intervals below `3` seconds or windows within `30` minutes of daily check-ins.
+- **Anti-Resend & Risk Circuit-Breakers**: Already-sent or uncertain chats are never blindly re-sent, single-chat manual retries skip WeChat notifications to preserve daily push quotas, an interrupted scheduled run will not re-trigger on the same day, group slow-mode waits cooldown and resumes automatically while official Telegram restrictions (`FROZEN`, `PEER_FLOOD`, long/repeated `FLOOD_WAIT`) or restricted chats halt sends safely, and group chat messaging enforces ≥ `3`-second intervals and `30`-minute separation for standalone daily windows.
 
 ### Data Directory & Upgrades
 

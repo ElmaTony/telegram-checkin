@@ -45,7 +45,7 @@ app.json.ensure_ascii = False
 log = logging.getLogger('checkin')
 BOT = {'loop': None, 'busy': False, 'scanning': False, 'cfg_error': None, 'task': None,
        'cancel_requested': False, 'login_process': None, 'job': None}
-TRIGGER = {'event': threading.Event(), 'only': None, 'chats': None, 'chats_by_account': None, 'mode': 'checkin', 'notify': True}
+TRIGGER = {'event': threading.Event(), 'only': None, 'chats': None, 'chats_by_account': None, 'mode': 'checkin', 'notify': True, 'run_messager': True}
 _lock = threading.RLock()
 _test_push_lock = threading.Lock()
 SCHEDULER = None
@@ -148,11 +148,12 @@ async def _submit_scheduled(cfg, current):
             job_id = _reserve('checkin', show_browser=not schedule.get('headless', True))
             BOT['job']['scheduled'] = True
             BOT['job']['notify'] = True
+            BOT['job']['run_messager'] = True
             if not scheduler.claim(cfg, job_id, current):
                 BOT['job']['scheduled'] = False
                 _release(job_id, 'cancelled')
                 return False
-            TRIGGER.update(only=None, chats=None, chats_by_account=None, mode='checkin', scheduled_accounts=schedule.get('accounts', []), notify=True)
+            TRIGGER.update(only=None, chats=None, chats_by_account=None, mode='checkin', scheduled_accounts=schedule.get('accounts', []), notify=True, run_messager=True)
             TRIGGER['event'].set()
         except BaseException:
             if job_id is not None:
@@ -188,6 +189,7 @@ async def bot_loop():
                 continue
             only, chats, chats_by_account, mode = TRIGGER['only'], TRIGGER['chats'], TRIGGER.get('chats_by_account'), TRIGGER['mode']
             should_notify = bool(TRIGGER.get('notify', True))
+            should_run_messager = bool(TRIGGER.get('run_messager', True)) and mode == 'checkin'
             job_id = BOT['job']['id']
             scheduled = bool(BOT['job'].get('scheduled'))
             scheduled_accounts = list(TRIGGER.get('scheduled_accounts') or []) if scheduled else []
@@ -226,6 +228,21 @@ async def bot_loop():
                 with _lock:
                     BOT['job']['notification'] = notification
             _release(job_id)
+            if mode == 'checkin' and should_run_messager and not BOT.get('stopping'):
+                linked_accounts = [only] if only else (scheduled_accounts if scheduled_accounts else None)
+                try:
+                    enqueue_res = MESSAGER.enqueue_checkin_tasks(
+                        cfg,
+                        BOT['loop'],
+                        accounts=linked_accounts,
+                        visible_ok=visible_browser_available(),
+                        show_browser=False if (scheduled and not BOT['job'].get('show_browser', True)) else None,
+                        triggered_by_checkin=True,
+                    )
+                    if enqueue_res.get('queued'):
+                        log.info('[签到联动发言] 签到已完成，已自动触发 %d 个关联发言任务', enqueue_res['queued'])
+                except Exception as msg_err:
+                    log.warning('[签到联动发言] 触发关联发言任务未完成：%s', msg_err)
         except asyncio.CancelledError:
             if cfg is not None and mode == 'checkin' and not BOT.get('stopping'):
                 if should_notify:
@@ -364,7 +381,7 @@ def api_status():
                    progress=progress_snapshot, job=job_snapshot, cfg_error=cfg_error, probe=probe_snapshot,
                    automation={**scheduler.describe(cfg), 'active': bool(SCHEDULER and SCHEDULER.active),
                                'service_error': SCHEDULER.error if SCHEDULER else ''}, notification=notifications.last_status(),
-                   messager=MESSAGER.summary())
+                   messager=MESSAGER.summary(cfg))
 
 
 @app.get('/api/automation')
@@ -662,6 +679,11 @@ def _queue(mode):
     if notify is not None and not isinstance(notify, bool):
         raise ValueError('notify 必须是布尔值')
     should_notify = (not (chats is not None and len(set(chats)) == 1)) if notify is None else notify
+    run_messager = data.get('run_messager')
+    if run_messager is not None and not isinstance(run_messager, bool):
+        raise ValueError('run_messager 必须是布尔值')
+    is_single_chat = bool(chats is not None and len(set(chats)) == 1)
+    should_run_messager = (mode == 'checkin' and not is_single_chat) if run_messager is None else (bool(run_messager) and mode == 'checkin')
     with _lock:
         cfg = read_cfg()
         error = validate_config(cfg)
@@ -702,7 +724,8 @@ def _queue(mode):
                     raise ValueError('当前范围内没有可安全补查的待核对会话')
         job_id = _reserve(mode, show_browser=show_browser)
         BOT['job']['notify'] = should_notify
-        TRIGGER.update(only=account, chats=chats, chats_by_account=chats_by_account, mode=mode, scheduled_accounts=[], notify=should_notify)
+        BOT['job']['run_messager'] = should_run_messager
+        TRIGGER.update(only=account, chats=chats, chats_by_account=chats_by_account, mode=mode, scheduled_accounts=[], notify=should_notify, run_messager=should_run_messager)
         TRIGGER['event'].set()
     return jsonify(ok=True, job_id=job_id), 202
 
@@ -1203,8 +1226,52 @@ def api_messager_start():
         if error:
             raise ValueError(error)
         normalize_config(cfg)
-        run_id = MESSAGER.start(data, cfg, BOT['loop'], visible_ok=visible_browser_available())
+        if data.get('preset_id'):
+            show_browser = data.get('show_browser')
+            run_id = MESSAGER.start_preset(
+                data.get('preset_id'),
+                cfg,
+                BOT['loop'],
+                visible_ok=visible_browser_available(),
+                show_browser=show_browser,
+            )
+        else:
+            run_id = MESSAGER.start(data, cfg, BOT['loop'], visible_ok=visible_browser_available())
     return jsonify(ok=True, run_id=run_id), 202
+
+
+@app.post('/api/messager/run_checkin_linked')
+def api_messager_run_checkin_linked():
+    data = body()
+    account = data.get('account')
+    if account is not None and not isinstance(account, str):
+        raise ValueError('account 必须是账号名字符串')
+    show_browser = data.get('show_browser')
+    if show_browser is not None and not isinstance(show_browser, bool):
+        raise ValueError('show_browser 必须是布尔值')
+    with _lock:
+        _refresh_login()
+        if BOT['busy'] or BOT['scanning']:
+            raise RuntimeError('当前正在执行签到或扫描任务，请等待完成后再启动群聊发言')
+        cfg = read_cfg()
+        error = validate_config(cfg)
+        if error:
+            raise ValueError(error)
+        normalize_config(cfg)
+        if account and account not in {a['name'] for a in cfg.get('accounts', [])}:
+            raise ValueError('找不到指定账号')
+        accounts_scope = [account] if account else None
+        res = MESSAGER.enqueue_checkin_tasks(
+            cfg,
+            BOT['loop'],
+            accounts=accounts_scope,
+            visible_ok=visible_browser_available(),
+            show_browser=show_browser,
+            triggered_by_checkin=False,
+        )
+        if not res.get('queued'):
+            raise ValueError('当前范围内没有待执行的签到关联发言任务（或今日配额已完成）')
+    return jsonify(ok=True, **res), 202
 
 
 @app.post('/api/messager/stop')

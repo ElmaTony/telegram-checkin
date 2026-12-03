@@ -1,5 +1,18 @@
 # 更新记录
 
+## 1.4.6 — 2026-12-03
+
+- 大幅提升**群聊发言抗中断稳定性并对齐 Telegram 官方风控**（`core/messager.py`、`web_engine.py`）：
+  - 消除实机常见误中断：网络波动仅捕获临时消息 ID 或输入框已清空的不确定提交时，不再触发 `halted_risk`，改记为已发送并在自动删除中安全标记 `no_server_mid` 跳过删帖；`_best_effort_align_bottom()` 为 `_scroll_chat_bottom()` 增加限时容错兜底，`open_chat` 阶段遇非歧义 `TopicSelectionError`、`4.0s` 直达话题定位或瞬时异常（最多 `8` 次重试）自动重连续跑；到达时间段终点平稳收敛为 `completed` 并衔接下个时段。
+  - 风控机制明确对齐 **Telegram 官方规则**：`detect_send_restriction()` 细化 `official_risk` / `subkind` / `wait_seconds`；遇群聊慢速模式（`slow_mode`）自动等待冷却结束（`+2` 秒）并续发；遇官方短时 `FLOOD_WAIT`（`≤ 90s`）首次自动退避（`+6–12s` 随机抖动）一次后恢复，长时或连续 `FLOOD_WAIT`、`PEER_FLOOD` 与账号冻结（`FROZEN`）立即熔断保护。
+  - 优化删除正文字纹提取（`_PREPARE_DELETE_BUBBLE_JS` 剥离论坛回复头、表情反应与时间角标并延长消失确认窗口至 `5.5s`）。
+- 提高**发言数量与内置语料库上限**（`core/messager.py`、`static/messager.js`、`static/corpus.js`、`static/app.js`）：
+  - 计划总条数上限提升至 `5000`、每批发送上限提升至 `500`、候选语料库上限提升至 `2000`；内置日常故事语料扩充至 `120` 组共 `600` 条互不重复长短句，同步移除前端及文档中的「300 条 / 群管理员注意」限制提示并新增官方风控提示。
+- 重构**已保存预设顶部默认展示与签到任务联动**（`static/messager.js`、`static/workbench.js`、`static/app.js`、`static/app.css`、`gui.py`、`checkin.py`、`tools/maintenance.py`）：
+  - 「已保存的群聊发言方案」置顶显示于「群聊发言」页面上方，打开页面优先默认载入已保存方案，支持选中高亮、今日进度与一键「立即运行 / 加入或移出签到任务」。
+  - 支持将群聊发言预设勾选项加入签到任务（`join_checkin`），在「签到工作台」上方独立展示「关联发言任务」列表与「执行待办发言 / 去群聊发言配置」快捷跳转；在工作台整轮/单账号确认弹窗、每日定时服务（`gui.py` / `--schedule`）及 CLI `--run` 签到完成后按序自动串行排队执行今日剩余发言配额（新增 `POST /api/messager/run_checkin_linked` 与 `preset_id` 启动参数）。
+  - `tools/maintenance.py` 改为非阻塞获取 `round.lock`，避免与运行中的工作台产生锁冲突。
+
 ## 1.4.5 — 2026-12-03
 
 - 修复**群聊定时发言状态一致性与调度健壮性**（`core/messager.py`）：
