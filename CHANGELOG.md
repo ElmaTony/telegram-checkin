@@ -1,5 +1,19 @@
 # 更新记录
 
+## 1.4.5 — 2026-12-03
+
+- 修复**群聊定时发言状态一致性与调度健壮性**（`core/messager.py`）：
+  - 移除 `save_tasks()` 中引用未定义变量 `name` 的 `pending_deletes` 误过滤代码，防止保存预设时抛出 `NameError`（`remove_account()` 仍正常清理对应账号待删项）。
+  - 为 `MessagerService` 增加跨午夜时段的 `quota_date` 归因机制，跨零点窗口（如 `23:30–01:00`）计入激活窗口的锚定日期（`anchor_date`），避免扣减次日配额。
+  - 修复 `cleanup_pending_deletes()` 触发清理时保留原有任务文案与规则，为待删短暂失败重试（`attempts < 3`）增加 `5s`/`10s` 指数退避，并保护 `probe_target()`、`_run_delete_pass()`、`_send_batch()` 的 `engine.close()` 异常不掩盖结果与锁释放。
+- 强化**发送失败快速识别、弹窗归因与安全删帖回归**（`web_engine.py`）：
+  - `_IN_COLLECT_JS` 与 `_track_sent_mid()` 检测 `.bubble.is-out.is-error` 发送失败气泡并清除失败临时 ID，即时抛出 `sent=False`、`uncertain=False` 异常，避免等待 `12` 秒超时误报未确认；`send_text()` 按需初始化弹窗监听器。
+  - `detect_send_restriction()` 优先解析具体风控/冻结弹窗文案，防止被通用 `is-error` 文案遮蔽；`delete_own_message()` 跳转历史定位收尾前增加跳回最新视图点击，正文指纹归一化补充过滤变体选择符（`\uFE0E`/`\uFE0F`）。
+- 优化**多媒体反馈等待、启动诊断与控制台细节**（`core/runner.py`、`core/diagnostics.py`、`app.py`、`gui.py`、`static/app.js`、`static/views.js`）：
+  - `image_text` 与 `image_only` 在 `reply_wait_seconds >= 1` 时同样享有 `8` 秒最短回复观察窗；`_probe_account()` 保护 `engine.close()` 异常。
+  - `diagnose()` 调用 `configure_browser_path()` 识别内置浏览器；`--doctor` 与 `--login` 优雅响应 `KeyboardInterrupt`；通知测试接口仅在最近一次成功测试后 30 秒内频控。
+  - 修复前端保存配置或删除账号后未同步刷新/映射 `automation` 与 `messager` 状态的问题，修复清空数字输入框被 `Number('')` 静默转为 `0` 的缺陷；结果详情优先展示正式服务器消息 ID。
+
 ## 1.4.4 — 2026-12-02
 
 - 升级**连贯日常语料与智能拆句**：

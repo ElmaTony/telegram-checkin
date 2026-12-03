@@ -1111,6 +1111,105 @@ class MessagerApiAndRunnerTests(unittest.TestCase):
         self.assertEqual(cleared.status_code, 200)
         self.assertEqual(cleared.get_json()['state']['pending_deletes'], [])
 
+    def test_audit_regression_guards(self):
+        tz = ZoneInfo('Asia/Hong_Kong')
+
+        # 1) save_tasks preserves pending_deletes and does not raise NameError
+        self.svc._state['pending_deletes'] = [{
+            'id': 'p0', 'mid': '500', 'text': 'keep me',
+            'account': 'TesterA', 'chat': '-100101', 'title': 'G',
+            'sent_ts': time.time() - 10, 'due_ts': time.time() + 60,
+            'index': 1, 'attempts': 0,
+        }]
+        saved_payload = self.svc.save_tasks([_valid_task(id='keep-task', account='TesterA')], self.cfg)
+        self.assertEqual(len(saved_payload['state']['pending_deletes']), 1)
+
+        # 2) cleanup_pending_deletes preserves previous task draft when it contains messages
+        self.svc._state['task'] = _valid_task(id='keep-task', account='TesterA', messages=['保留的文案'])
+        self.svc._state['pending_deletes'] = [{
+            'id': 'p1', 'mid': '501', 'text': '保留的文案',
+            'account': 'TesterA', 'chat': '-100101', 'title': 'G',
+            'sent_ts': time.time() - 30, 'due_ts': time.time() - 5,
+            'index': 1, 'attempts': 0,
+        }]
+        self.svc._save_state()
+        resp = self.client.post('/api/messager/cleanup', json={})
+        self.assertEqual(resp.status_code, 202)
+        deadline = time.monotonic() + 5.0
+        while self.svc.active and time.monotonic() < deadline:
+            time.sleep(0.02)
+        self.assertEqual(self.svc._state['task'].get('messages'), ['保留的文案'])
+
+        # 3) _apply_delete_outcome applies exponential backoff before dropping after 3 errors
+        before_wall = self.svc._wall_ts()
+        self.svc._state['pending_deletes'] = [{
+            'id': 'p2', 'mid': '502', 'text': 'retry me',
+            'account': 'TesterA', 'chat': '-100101', 'sent_ts': before_wall,
+            'due_ts': before_wall, 'index': 1, 'attempts': 0,
+        }]
+        self.svc._apply_delete_outcome('p2', '502', {'ok': False, 'status': 'error', 'reason': 'e1'})
+        first_retry = self.svc._state['pending_deletes'][0]
+        self.assertEqual(first_retry['attempts'], 1)
+        self.assertGreaterEqual(first_retry['due_ts'], before_wall + 4.9)
+
+        self.svc._apply_delete_outcome('p2', '502', {'ok': False, 'status': 'error', 'reason': 'e2'})
+        second_retry = self.svc._state['pending_deletes'][0]
+        self.assertEqual(second_retry['attempts'], 2)
+        self.assertGreaterEqual(second_retry['due_ts'], first_retry['due_ts'] + 9.9)
+
+        self.svc._apply_delete_outcome('p2', '502', {'ok': False, 'status': 'error', 'reason': 'e3'})
+        self.assertEqual(self.svc._state['pending_deletes'], [])
+
+        # 4) Cross-midnight scheduled window attributes task_daily_counts to anchor_date and probe_target survives close() failure
+        class CloseFailFakeEngine(FakeEngine):
+            async def close(self):
+                await super().close()
+                raise RuntimeError('close failed')
+
+        async def fast_sleep(_):
+            await asyncio.sleep(0)
+
+        async def _async_checks():
+            svc = messager.MessagerService(
+                lambda: self.cfg, lambda: False,
+                base_dir=self.root / 'cross_night',
+                engine_factory=lambda acc, cfg: CloseFailFakeEngine(script),
+                sleep_fn=fast_sleep, post_send_settle=0.0,
+            )
+            svc.save_tasks([
+                _valid_task(
+                    id='cross-night', account='TesterA', chat='-100101',
+                    total_count=2, batch_size=2, order='sequential',
+                    windows_enabled=True,
+                    windows=[{'id': 'wn', 'start_time': '23:30', 'end_time': '01:00', 'count': 2, 'daily_enabled': True}],
+                ),
+            ], self.cfg)
+            probe_res = await svc.probe_target({'account': 'TesterA', 'chat': '-100101'}, self.cfg)
+            self.assertTrue(probe_res['ok'])
+
+            loop = asyncio.get_running_loop()
+            with patch.object(messager, 'local_now', return_value=datetime(2026, 12, 3, 0, 10, 0, tzinfo=tz)):
+                self.assertTrue(svc.scheduler_tick(loop, visible_ok=False))
+                for _ in range(120):
+                    if not svc.active:
+                        break
+                    await asyncio.sleep(0.01)
+            counts = svc._state.get('task_daily_counts') or {}
+            self.assertEqual((counts.get('2026-12-02') or {}).get('cross-night'), 2)
+            self.assertNotIn('2026-12-03', counts)
+
+            # Next night at 23:40 has full quota on 2026-12-03
+            with patch.object(messager, 'local_now', return_value=datetime(2026, 12, 3, 23, 40, 0, tzinfo=tz)):
+                self.assertTrue(svc.scheduler_tick(loop, visible_ok=False))
+                for _ in range(120):
+                    if not svc.active:
+                        break
+                    await asyncio.sleep(0.01)
+            self.assertEqual(((svc._state.get('task_daily_counts') or {}).get('2026-12-03') or {}).get('cross-night'), 2)
+
+        script = {'calls': [], 'sent': [], 'events': []}
+        asyncio.run(_async_checks())
+
 
 if __name__ == '__main__':
     unittest.main()

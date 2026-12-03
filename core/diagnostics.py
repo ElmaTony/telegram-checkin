@@ -2,10 +2,11 @@
 import platform
 import tempfile
 from pathlib import Path
-from .paths import BASE_DIR, RESOURCE_DIR
+from .paths import BASE_DIR, RESOURCE_DIR, configure_browser_path
 
 
 async def diagnose(browser=False):
+    configure_browser_path()
     checks = []
     def add(name, ok, detail):
         checks.append({'name':name, 'ok':bool(ok), 'detail':detail})

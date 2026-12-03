@@ -335,7 +335,7 @@ async def _execute_group_actions(engine, state, name, group, cfg, lo, hi, today=
                 action['replies'] = await _watch_feedback(
                     engine, boundary, group, cfg, sent_mids=reply_target_mids,
                     started_at=getattr(engine, 'send_started_monotonic', None),
-                    min_wait=8.0 if method == 'command_button' else 0.0, **watch_extra,
+                    min_wait=8.0 if method in ('command_button', 'image_text', 'image_only') else 0.0, **watch_extra,
                 )
                 allowed_after = [m for m in getattr(engine, 'last_allowed_mids', action['sent_mids']) if m in set(outgoing_mids) or m not in {action.get('button_mid')}]
                 action['sent_mids'] = allowed_after if outgoing_mids else action['sent_mids']
@@ -820,7 +820,10 @@ async def _probe_account(account, cfg, chats=None):
     except Exception as error:
         result['error'] = str(error)
     finally:
-        await engine.close()
+        try:
+            await engine.close()
+        except Exception:
+            log.exception('[%s] 关闭校验浏览器会话失败', name)
         result['elapsed'] = round(time.monotonic() - start, 2)
     return result
 

@@ -223,6 +223,8 @@ class AutomationTests(unittest.TestCase):
 
     def test_test_endpoint_does_not_trigger_checkin_and_is_rate_limited(self):
         notifications.save_key(KEY)
+        with patch.object(notifications,'_post',return_value={'ok':False,'message':'bad gateway','error':'boom'}) as post:
+            self.assertNotEqual(self.client.post('/api/notifications/test',json={}).status_code,200)
         with patch.object(notifications,'_post',return_value={'ok':True,'message':'accepted','error':''}) as post:
             self.assertEqual(self.client.post('/api/notifications/test',json={}).status_code,200)
             self.assertEqual(self.client.post('/api/notifications/test',json={}).status_code,409)

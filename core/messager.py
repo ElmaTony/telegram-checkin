@@ -920,6 +920,7 @@ class MessagerService:
         self._loop = None
         self._window_end_ts = None
         self._segment_end_sent = None
+        self._quota_date = None
         self._stop_requested = False
         self._pause_requested = False
         self._sending_now = False
@@ -958,10 +959,11 @@ class MessagerService:
             return floor_sec - elapsed
         return 0.0
 
-    def _record_sent_ledger(self, account, chat, cfg, task_id=None):
+    def _record_sent_ledger(self, account, chat, cfg, task_id=None, *, quota_date=None):
         now_dt = local_now(cfg)
         now_ts = now_dt.timestamp()
         today_str = now_dt.strftime('%Y-%m-%d')
+        quota_key = str(quota_date or today_str)
         tkey = target_key(account, chat)
         with self._lock:
             ledger = _normalize_ledger(self._state, today_str=today_str)
@@ -970,7 +972,7 @@ class MessagerService:
             day_bucket = ledger['daily_counts'].setdefault(today_str, {})
             day_bucket[tkey] = int(day_bucket.get(tkey) or 0) + 1
             if task_id:
-                task_bucket = ledger['task_daily_counts'].setdefault(today_str, {})
+                task_bucket = ledger['task_daily_counts'].setdefault(quota_key, {})
                 task_bucket[str(task_id)] = int(task_bucket.get(str(task_id)) or 0) + 1
             self._state.update(ledger)
 
@@ -1125,12 +1127,6 @@ class MessagerService:
                         for tid in [k for k in bucket if k not in keep_ids]:
                             bucket.pop(tid, None)
                             state_changed = True
-            pending = self._state.get('pending_deletes')
-            if isinstance(pending, list):
-                kept_pending = [item for item in pending if isinstance(item, dict) and item.get('account') != name]
-                if len(kept_pending) != len(pending):
-                    self._state['pending_deletes'] = kept_pending
-                    state_changed = True
             if state_changed:
                 self._save_state()
         return self.get_payload(cfg)
@@ -1255,6 +1251,7 @@ class MessagerService:
             self._pause_requested = False
             self._window_end_ts = None
             self._segment_end_sent = None
+            self._quota_date = None
             self._task = None
             self._state.update(
                 status=status,
@@ -1340,6 +1337,7 @@ class MessagerService:
             self._loop = loop
             self._window_end_ts = seg0['window_end'].timestamp() if seg0.get('window_end') is not None else None
             self._segment_end_sent = int(seg0['count'])
+            self._quota_date = str(scheduled_anchor) if scheduled_anchor else None
             self._state = {
                 'run_id': run_id,
                 'status': 'running',
@@ -1389,7 +1387,6 @@ class MessagerService:
         if validate_config(cfg):
             return False
         now_dt = local_now(cfg)
-        today_str = now_dt.strftime('%Y-%m-%d')
         if checkin_buffer_wait_seconds(cfg, now_dt=now_dt) > 0:
             return False
         with self._lock:
@@ -1397,7 +1394,7 @@ class MessagerService:
                 return False
             tasks = load_tasks(cfg, base_dir=self._base_dir)
             daily_runs = dict(self._state.get('daily_runs') or {})
-            task_daily = dict((self._state.get('task_daily_counts') or {}).get(today_str) or {})
+            task_daily_map = copy.deepcopy(self._state.get('task_daily_counts') or {})
         for raw_task in tasks:
             if not isinstance(raw_task, dict):
                 continue
@@ -1412,8 +1409,6 @@ class MessagerService:
             validated_windows = {w['id']: w for w in task.get('windows') or [] if w.get('daily_enabled')}
             if not validated_windows:
                 continue
-            sent_today_task = int(task_daily.get(task['id']) or 0)
-            rem_quota = max(0, int(task['total_count']) - sent_today_task)
             for idx, win in enumerate(validated_windows.values()):
                 try:
                     anchor_date, _, win_end = active_window_for_now(win['start_time'], win['end_time'], now_dt)
@@ -1421,6 +1416,8 @@ class MessagerService:
                     continue
                 if not anchor_date:
                     continue
+                sent_for_anchor = int((task_daily_map.get(anchor_date) or {}).get(task['id']) or 0)
+                rem_quota = max(0, int(task['total_count']) - sent_for_anchor)
                 run_key = f"{task['id']}::{win['id']}"
                 claimed = daily_runs.get(run_key) or (daily_runs.get(task['id']) if len(validated_windows) == 1 else None) or {}
                 if claimed.get('last_date', '') >= anchor_date:
@@ -1638,6 +1635,8 @@ class MessagerService:
         finally:
             try:
                 await engine.close()
+            except Exception:
+                log.exception('[群聊发言] 关闭探测浏览器会话失败')
             finally:
                 round_lock.release()
                 reset_timezone(zone_token)
@@ -1877,8 +1876,10 @@ class MessagerService:
                     continue
                 attempts = int(item.get('attempts') or 0) + 1
                 if attempts < 3:
+                    backoff = 5 * (2 ** (attempts - 1))
                     updated = dict(item)
                     updated['attempts'] = attempts
+                    updated['due_ts'] = max(float(item.get('due_ts') or 0.0), self._wall_ts()) + backoff
                     kept.append(updated)
             self._state['pending_deletes'] = kept
             if status == 'deleted':
@@ -2005,7 +2006,10 @@ class MessagerService:
                     for it in grp_items:
                         self._apply_delete_outcome(it['id'], it['mid'], {'ok': False, 'status': 'error', 'reason': str(err)})
                 finally:
-                    await engine.close()
+                    try:
+                        await engine.close()
+                    except Exception:
+                        log.exception('[群聊发言] 关闭删帖浏览器会话失败')
         finally:
             with self._lock:
                 self._sending_now = False
@@ -2027,6 +2031,20 @@ class MessagerService:
                 raise ValueError('当前没有待删除的消息记录')
             run_id = uuid.uuid4().hex[:12]
             first = pending[0]
+            prev_task = self._state.get('task')
+            if isinstance(prev_task, dict) and prev_task.get('messages'):
+                cleanup_task = copy.deepcopy(prev_task)
+                cleanup_task['show_browser'] = bool(visible_ok)
+                cleanup_task['delete_after_enabled'] = True
+            else:
+                cleanup_task = {
+                    'account': first.get('account', ''),
+                    'chat': first.get('chat', ''),
+                    'title': first.get('title') or first.get('chat', ''),
+                    'topic': first.get('topic', ''),
+                    'show_browser': bool(visible_ok),
+                    'delete_after_enabled': True,
+                }
             self._stop_requested = False
             self._pause_requested = False
             self._sending_now = False
@@ -2035,14 +2053,7 @@ class MessagerService:
                 run_id=run_id,
                 status='running',
                 phase=f'准备核对并安全删除剩余 {len(pending)} 条消息…',
-                task={
-                    'account': first.get('account', ''),
-                    'chat': first.get('chat', ''),
-                    'title': first.get('title') or first.get('chat', ''),
-                    'topic': first.get('topic', ''),
-                    'show_browser': bool(visible_ok),
-                    'delete_after_enabled': True,
-                },
+                task=cleanup_task,
                 deleted_count=0,
                 started_at=now_dt.isoformat(timespec='seconds'),
                 ended_at=None,
@@ -2297,7 +2308,7 @@ class MessagerService:
                         self._append_log(entry)
                         if pending_item is not None:
                             self._state.setdefault('pending_deletes', []).append(pending_item)
-                        self._record_sent_ledger(task['account'], task['chat'], cfg_after, task_id=task.get('id'))
+                        self._record_sent_ledger(task['account'], task['chat'], cfg_after, task_id=task.get('id'), quota_date=self._quota_date)
                         stop_now = self._stop_requested
                         pause_now = self._pause_requested
                         self._save_state()
@@ -2338,6 +2349,8 @@ class MessagerService:
             try:
                 if engine is not None:
                     await engine.close()
+            except Exception:
+                log.exception('[群聊发言] 关闭发言浏览器会话失败')
             finally:
                 with self._lock:
                     self._sending_now = False

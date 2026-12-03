@@ -976,14 +976,14 @@ class WebEngine:
         slow_timer = str(data.get('slowModeText') or '').strip()
         if since_ts is None and slow_timer:
             return {'kind': 'slow_mode', 'reason': f'群聊当前处于慢速模式冷却中（{slow_timer}）'}
-        if data.get('hasSendError'):
-            return {'kind': 'send_error', 'reason': '消息气泡出现发送失败标记（is-error），可能触发慢速模式或发言限制'}
         for popup in data.get('popups') or []:
             text = str(popup or '').strip()
             if text and self._RESTRICTION_POPUP_RE.search(text):
                 if self._FROZEN_RE.search(text):
                     return {'kind': 'frozen', 'reason': f'账号已被冻结（{text}）'}
                 return {'kind': 'flood_or_restricted', 'reason': f'触发风控或发言限制提示（{text}）'}
+        if data.get('hasSendError'):
+            return {'kind': 'send_error', 'reason': '消息气泡出现发送失败标记（is-error），可能触发慢速模式或发言限制'}
         return None
 
     async def _navigate(self, ref, title, topic, folder, require_composer=True):
@@ -1267,6 +1267,22 @@ class WebEngine:
                               if record.get('out') and str(record['mid']) not in seen
                               and str(record['mid']) not in existing
                               and record.get('ts', 0) >= cutoff]
+                failed_mids = {str(record['mid']) for record in candidates if record.get('failed')}
+                if failed_mids:
+                    observed_ids -= failed_mids
+                    self.last_sent_mids -= failed_mids
+                    restriction = await self.detect_send_restriction(since_ts=cutoff, check_popups=True)
+                    reason = (restriction or {}).get('reason') or '消息发送失败（气泡出现发送失败标记 is-error）'
+                    kind = (restriction or {}).get('kind')
+                    if kind == 'frozen':
+                        err = AccountFrozenError(reason)
+                    elif kind == 'restricted':
+                        err = ChatRestrictedError(reason)
+                    else:
+                        err = RuntimeError(reason)
+                    err.sent = False
+                    err.uncertain = False
+                    raise err
                 if candidates:
                     observed_ids.update(str(record['mid']) for record in candidates)
                     self.last_sent_mids.update(observed_ids)
@@ -1410,6 +1426,13 @@ class WebEngine:
         await self.assert_destination(require_composer=True)
         if self.before_send:
             await self.before_send()
+
+        if hasattr(self.page, 'evaluate'):
+            try:
+                if not await self.page.evaluate('() => !!window.__checkinPopupCapture?.observer'):
+                    await self.page.evaluate(self._ARM_POPUP_CAPTURE_JS)
+            except Exception:
+                pass
 
         def _mark_dispatched():
             self._dispatch_attempted = True
@@ -2132,7 +2155,7 @@ class WebEngine:
                     }).filter(Boolean);
                     const mentions=[...new Set([...rawBody?.querySelectorAll('[data-follow], a.mention[data-peer-id], a[href^="tg://user?id="]')||[]].map(e=>e.getAttribute('data-follow')||e.getAttribute('data-peer-id')||(e.getAttribute('href')||'').replace(/^tg:\/\/user\?id=/,'')).filter(id=>/^\d+$/.test(id)))];
                     const record={mid,t,btns,rm:b.getAttribute('data-reply-to-mid'),ts:Number(b.getAttribute('data-timestamp')||0),
-                                  peer:options.peer,mentions,out:b.classList.contains('is-out'),pending:b.classList.contains('is-sending')||mid.includes('.')};
+                                  peer:options.peer,mentions,out:b.classList.contains('is-out'),pending:b.classList.contains('is-sending')||mid.includes('.'),failed:b.classList.contains('is-error')};
                     capture.records.set(mid,record);
                     if(capture.records.size>1000)capture.records.delete(capture.records.keys().next().value);
             };
@@ -2599,7 +2622,7 @@ class WebEngine:
     }"""
 
     _PREPARE_DELETE_BUBBLE_JS = r"""({peer, mid, expectedText, sentTs, token}) => {
-        const norm = v => String(v || '').replace(/[\u200b-\u200f\uFEFF\uE000-\uF8FF]/g, '').replace(/\s+/g, ' ').trim();
+        const norm = v => String(v || '').replace(/[\u200b-\u200f\uFEFF\uFE0E\uFE0F\uE000-\uF8FF]/g, '').replace(/\s+/g, ' ').trim();
         const visible = el => {
             if (!el) return false;
             if (typeof el.checkVisibility === 'function' && !el.checkVisibility()) return false;
@@ -2920,13 +2943,14 @@ class WebEngine:
                 pass
             if jumped:
                 try:
+                    await self.page.evaluate(self._LATEST_VIEW_JS, {'peer': peer_str, 'forceClick': True})
                     await self.page.evaluate(self._LATEST_VIEW_JS, {'peer': peer_str, 'align': True})
                 except Exception:
                     pass
 
 
 def _normalize_msg_text(value):
-    return ' '.join(re.sub(r'[\u200b-\u200f\uFEFF\uE000-\uF8FF]', '', str(value or '')).split()).strip()
+    return ' '.join(re.sub(r'[\u200b-\u200f\uFEFF\uFE0E\uFE0F\uE000-\uF8FF]', '', str(value or '')).split()).strip()
 
 
 def random_delay(lo, hi):
