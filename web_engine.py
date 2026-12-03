@@ -2215,7 +2215,8 @@ class WebEngine:
         const has_unread_divider=[...root.querySelectorAll('.bubbles .is-unread, .bubbles .unread-divider')].some(e=>visible(e,true));
         const empty=[...root.querySelectorAll('.bubbles-inner.no-messages')].some(e=>visible(e,true));
         const has_inner=[...root.querySelectorAll('.bubbles-inner')].some(e=>visible(e,true));
-        const has_loader=[...root.querySelectorAll('.bubbles .preloader, .bubbles .bubbles-loading, .bubbles .preloader-container')].some(e=>!e.closest('.bubble')&&visible(e,true));
+        const has_loader=[...root.querySelectorAll('.bubbles .preloader, .bubbles .bubbles-loading, .bubbles .preloader-container')].some(e=>!e.closest('.bubble')&&!e.classList.contains('backwards')&&!e.closest('.backwards')&&visible(e,true));
+        const scrolled_down=!!pane?.classList?.contains('scrolled-down');
         let scrolled=false;
         const viewport=pane?.querySelector('.bubbles-scrollable')||(pane?.classList?.contains('scrollable-y')?pane:null);
         const at_bottom=!viewport||(viewport.scrollTop>=0&&viewport.scrollTop+viewport.clientHeight>=viewport.scrollHeight-48);
@@ -2238,14 +2239,15 @@ class WebEngine:
             const badge=row.querySelector('.dialog-subtitle-badge-unread, .unread');
             return !!(badge&&visible(badge)&&/\d/.test(badge.textContent||''));
         });
-        return {ready:!!bubble||empty,has_jump:pending,clickable:!!button,has_raw_button:rawButtons.length>0,has_inner,has_loader,at_bottom,scrolled,initial_loading,has_unread:unread,stale_slice,has_unread_divider};
+        const empty_preview=[...document.querySelectorAll('.chatlist-chat[data-peer-id]')].some(row=>row.dataset.peerId===peer&&row.checkVisibility()&&!row.querySelector('.dialog-subtitle-badge-unread, .unread')&&!(row.querySelector('.user-last-message, .dialog-subtitle')?.textContent||'').trim());
+        return {ready:!!bubble||empty,has_jump:pending,clickable:!!button,has_raw_button:rawButtons.length>0,has_inner,has_loader,scrolled_down,empty_preview,at_bottom,scrolled,initial_loading,has_unread:unread,stale_slice,has_unread_divider};
     }"""
 
     async def _scroll_chat_bottom(self):
         await self.assert_destination()
         started=time.monotonic()
         deadline=started+18
-        attempts=0;last_click=0;settled=None;stuck_since=None
+        attempts=0;last_click=0;settled=None;stuck_since=None;reclicked_row=False
         while time.monotonic()<deadline:
             current=time.monotonic()
             align=attempts>0 or (stuck_since is not None and current-stuck_since>=.4)
@@ -2278,9 +2280,13 @@ class WebEngine:
                 )
             )
             effective_jump=bool(state['has_jump'] and not stale_jump_class)
+            if not state['ready'] and state.get('has_loader') and not effective_jump and not self._expected_topic and not reclicked_row and (current-started)>=2.5:
+                reclicked_row=True
+                await self._open_visible_chat(str(self._expected_peer))
             settled_inner=bool(state.get('has_inner') and not state.get('has_loader') and (current-started)>=1.2)
+            empty_loader_settled=bool(state.get('has_inner') and state.get('at_bottom') and (state.get('scrolled_down') or state.get('empty_preview')) and not state.get('has_unread') and (current-started)>=4.5)
             busy_group_converged=bool(state.get('ready') and not state.get('has_loader') and attempts>=3 and (current-started)>=2.5 and not effective_jump)
-            if (state['ready'] or settled_inner or str(self._expected_peer).isdigit()) and not waiting_initial and not waiting_unread and not waiting_stale and not effective_jump and (not state['scrolled'] or busy_group_converged):
+            if (state['ready'] or settled_inner or empty_loader_settled or str(self._expected_peer).isdigit()) and not waiting_initial and not waiting_unread and not waiting_stale and not effective_jump and (not state['scrolled'] or busy_group_converged):
                 settled=settled or current
                 if current-settled>=.15:
                     await self.assert_destination()
@@ -2399,42 +2405,53 @@ class WebEngine:
         deadline, aliases = time.monotonic() + seconds, []
         data = {'items': []}
         stalled = 0
-        while True:
-            data = await self.page.evaluate(self._IN_COLLECT_JS, {'peer':known['peer'], 'reset':False})
-            aliases.extend(data.get('aliases', []))
-            stamps = [r['ts'] for r in data['items'] if r.get('ts')]
-            if stamps and min(stamps) < known['cutoff'] - 2 or time.monotonic() >= deadline:
-                break
-            previous = await self.page.evaluate('''peer => {
-                const active = [...document.querySelectorAll('.chat.active')].filter(c => c.checkVisibility());
-                const root = active.find(c => c.querySelector('.peer-title')?.dataset?.peerId === peer) || active[0] || document;
-                return [...root.querySelectorAll('.bubbles .bubble[data-mid]')].filter(b=>b.dataset.peerId===peer).map(b=>b.dataset.mid).join(',');
-            }''', known['peer'])
-            moved = await self.page.evaluate('''peer => {
-                const active = [...document.querySelectorAll('.chat.active')].filter(c => c.checkVisibility());
-                const root = active.find(c => c.querySelector('.peer-title')?.dataset?.peerId === peer) || active[0] || document;
-                const scroller=[...root.querySelectorAll('.bubbles .bubbles-scrollable')].find(e=>e.checkVisibility());
-                if(!scroller)return {ok:false, atTop:true, scrollable:false};
-                const scrollable = scroller.scrollHeight > scroller.clientHeight + 10;
-                const atTop = scroller.scrollTop <= 1;
-                scroller.scrollTop=0;scroller.dispatchEvent(new Event('scroll'));
-                return {ok:true, atTop, scrollable};
-            }''', known['peer'])
-            if not moved.get('ok'):
-                break
-            try:
-                await self.page.wait_for_function('''({peer,previous}) => {
+        did_scroll = False
+        try:
+            while True:
+                data = await self.page.evaluate(self._IN_COLLECT_JS, {'peer':known['peer'], 'reset':False})
+                aliases.extend(data.get('aliases', []))
+                stamps = [r['ts'] for r in data['items'] if r.get('ts')]
+                if stamps and min(stamps) < known['cutoff'] - 2 or time.monotonic() >= deadline:
+                    break
+                previous = await self.page.evaluate('''peer => {
                     const active = [...document.querySelectorAll('.chat.active')].filter(c => c.checkVisibility());
                     const root = active.find(c => c.querySelector('.peer-title')?.dataset?.peerId === peer) || active[0] || document;
-                    return [...root.querySelectorAll('.bubbles .bubble[data-mid]')].filter(b=>b.dataset.peerId===peer).map(b=>b.dataset.mid).join(',')!==previous;
-                }''', arg={'peer':known['peer'], 'previous':previous}, timeout=max(1,min(700,int((deadline-time.monotonic())*1000))))
-                stalled = 0
-            except Exception:
-                if self.page.is_closed():
-                    raise
-                stalled += 1
-                if moved.get('atTop') and (not moved.get('scrollable') or stalled >= 2):
+                    return [...root.querySelectorAll('.bubbles .bubble[data-mid]')].filter(b=>b.dataset.peerId===peer).map(b=>b.dataset.mid).join(',');
+                }''', known['peer'])
+                moved = await self.page.evaluate('''peer => {
+                    const active = [...document.querySelectorAll('.chat.active')].filter(c => c.checkVisibility());
+                    const root = active.find(c => c.querySelector('.peer-title')?.dataset?.peerId === peer) || active[0] || document;
+                    const scroller=[...root.querySelectorAll('.bubbles .bubbles-scrollable')].find(e=>e.checkVisibility());
+                    if(!scroller)return {ok:false, atTop:true, scrollable:false};
+                    const scrollable = scroller.scrollHeight > scroller.clientHeight + 10;
+                    const atTop = scroller.scrollTop <= 1;
+                    scroller.scrollTop=0;scroller.dispatchEvent(new Event('scroll'));
+                    return {ok:true, atTop, scrollable};
+                }''', known['peer'])
+                if not moved.get('ok'):
                     break
+                if not moved.get('atTop'):
+                    did_scroll = True
+                try:
+                    await self.page.wait_for_function('''({peer,previous}) => {
+                        const active = [...document.querySelectorAll('.chat.active')].filter(c => c.checkVisibility());
+                        const root = active.find(c => c.querySelector('.peer-title')?.dataset?.peerId === peer) || active[0] || document;
+                        return [...root.querySelectorAll('.bubbles .bubble[data-mid]')].filter(b=>b.dataset.peerId===peer).map(b=>b.dataset.mid).join(',')!==previous;
+                    }''', arg={'peer':known['peer'], 'previous':previous}, timeout=max(1,min(700,int((deadline-time.monotonic())*1000))))
+                    stalled = 0
+                except Exception:
+                    if self.page.is_closed():
+                        raise
+                    stalled += 1
+                    if moved.get('atTop') and (not moved.get('scrollable') or stalled >= 2):
+                        break
+        finally:
+            if did_scroll and hasattr(self.page, 'is_closed') and not self.page.is_closed():
+                try:
+                    await self.page.evaluate(self._LATEST_VIEW_JS, {'peer': str(known['peer']), 'forceClick': True})
+                    await self.page.evaluate(self._LATEST_VIEW_JS, {'peer': str(known['peer']), 'align': True})
+                except Exception:
+                    pass
         return {**data, 'aliases':aliases}
 
     async def recover_sent_mids(self, known, sent_text=None):

@@ -1166,7 +1166,8 @@ def _collect_log_records(stream_lines, records, level='', query=''):
             flush()
             record = [line]
         elif record:
-            record.append(line)
+            if len(record) < 100:
+                record.append(line)
         else:
             record = [line]
     flush()
@@ -1425,10 +1426,18 @@ def _probe_existing_gui(host, port, token):
         with urllib.request.urlopen(req, timeout=2.0) as resp:
             payload = json.loads(resp.read().decode('utf-8'))
         if isinstance(payload, dict) and 'accounts' in payload and 'messager' in payload:
-            return {'is_gui': True, 'version': str(payload.get('version') or '')}
+            return {'is_gui': True, 'version': str(payload.get('version') or ''), 'auth_required': False}
+    except urllib.error.HTTPError as http_err:
+        if http_err.code == 401:
+            try:
+                err_payload = json.loads(http_err.read().decode('utf-8'))
+                if isinstance(err_payload, dict) and '需要访问令牌' in str(err_payload.get('error') or ''):
+                    return {'is_gui': True, 'version': '', 'auth_required': True}
+            except Exception:
+                pass
     except Exception:
         pass
-    return {'is_gui': False, 'version': ''}
+    return {'is_gui': False, 'version': '', 'auth_required': False}
 
 
 def run():
@@ -1446,12 +1455,17 @@ def run():
     except OSError as bind_err:
         cur_ver = _app_version()
         existing = _probe_existing_gui(host, port, token)
-        if existing['is_gui'] and cur_ver and existing['version'] == cur_ver:
+        if existing.get('auth_required'):
+            log.error(
+                '端口 %s 已被启用访问令牌的 Telegram Checkin 控制台占用，请核对令牌或先关闭旧进程后再启动。',
+                port,
+            )
+        elif existing['is_gui'] and cur_ver and existing['version'] == cur_ver:
             log.info('本地控制台 v%s 已在 %s 运行', cur_ver, url)
             if os.environ.get('CHECKIN_NO_BROWSER') != '1':
                 webbrowser.open(url)
             return
-        if existing['is_gui']:
+        elif existing['is_gui']:
             old_desc = f"v{existing['version']}" if existing['version'] else '早期旧版本'
             log.error(
                 '端口 %s 已被 %s 控制台占用（当前代码为 v%s）。为避免浏览器连入旧版本界面，未打开网页；请先关闭旧进程后再启动。',

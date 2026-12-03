@@ -537,6 +537,14 @@ const DELETE_STATUS_LABELS = {
  delete_failed:'删除失败',
 };
 
+export function mergeMessagerRuntime(rt,live){
+ if(!live)return rt;
+ if(live.active||!rt||live.run_id===rt.run_id){
+  return {...rt,...live,logs:rt?.logs||[]};
+ }
+ return rt;
+}
+
 export function messagerRuntimeCardHtml(runtime,zone='Asia/Hong_Kong',serverTime=null){
  const pendingCount=Number(runtime?.pending_delete_count ?? (runtime?.pending_deletes||[]).length ?? 0);
  if(!runtime||(!runtime.run_id&&runtime.status==='idle'&&pendingCount<=0))return '';
@@ -640,9 +648,9 @@ export function messagerWindowsSummaryText(draft){
  return `已设 ${wins.length} 个时间段 · 时段合计 ${sum} / ${totalStr} 条（余 ${total-sum} 条按分批间隔立即发送）`;
 }
 
-export function messagerWindowsListHtml(draft,openPicker,disabled){
+export function messagerWindowsListHtml(draft,openPicker,disabled,maxTotal=MESSAGER_MAX_TOTAL){
  const wins=Array.isArray(draft?.windows)?draft.windows:[];
- const maxCount=Math.max(1,Math.min(MESSAGER_MAX_TOTAL,Number(draft?.total_count)||MESSAGER_MAX_TOTAL));
+ const safeMax=Math.max(1,Number(maxTotal)||MESSAGER_MAX_TOTAL);
  const canRemove=wins.length>1;
  return wins.map((w,idx)=>`<div class="messager-window-card" data-win-index="${idx}">
   <div class="messager-window-head">
@@ -655,7 +663,7 @@ export function messagerWindowsListHtml(draft,openPicker,disabled){
   <div class="messager-window-fields">
    ${messagerWinTimeFieldHtml(idx,'开始时间（HH:MM）','start_time',w.start_time,openPicker,disabled)}
    ${messagerWinTimeFieldHtml(idx,'结束时间（HH:MM）','end_time',w.end_time,openPicker,disabled)}
-   ${field(`本时段条数（≤${maxCount}）`,`<input id="messager-win-count-${idx}" type="number" min="1" max="${MESSAGER_MAX_TOTAL}" data-messager-win="count" data-win-index="${idx}" value="${esc(w.count)}" aria-label="时间段 ${idx+1} 发送条数" ${disabled?'disabled':''}>`)}
+   ${field(`本时段条数（1–${safeMax}）`,`<input id="messager-win-count-${idx}" type="number" min="1" max="${safeMax}" data-messager-win="count" data-win-index="${idx}" value="${esc(w.count)}" aria-label="时间段 ${idx+1} 发送条数" ${disabled?'disabled':''}>`)}
   </div>
  </div>`).join('');
 }
@@ -669,7 +677,7 @@ export function messagerView(state){
  const quickGroups=activeAccCfg?.groups||[];
  const runtime=state.messager.state;
  const liveSummary=state.status?.messager;
- const mergedRuntime=liveSummary?.run_id&&liveSummary.run_id===runtime?.run_id?{...runtime,...liveSummary,logs:runtime?.logs||[]}:(liveSummary?.active?{...runtime,...liveSummary}:runtime);
+ const mergedRuntime=mergeMessagerRuntime(runtime,liveSummary);
  const msgActive=Boolean(liveSummary?.active||['running','waiting','waiting_checkin','paused','stopping'].includes(mergedRuntime?.status));
  const isPaused=mergedRuntime?.status==='paused';
  const isStopping=mergedRuntime?.status==='stopping';
@@ -721,7 +729,7 @@ export function messagerView(state){
        <span id="messager-windows-summary" class="small-note">${esc(messagerWindowsSummaryText(draft))}</span>
        <div class="actions">${button('messager-sync-total','总条数同步为时段合计',{kind:'small ghost',disabled:msgActive||risk.windowSum<1||risk.windowSum>risk.maxTotal})}${button('messager-add-window','+ 添加时间段',{kind:'small',disabled:msgActive||(draft.windows||[]).length>=MESSAGER_MAX_WINDOWS})}</div>
       </div>
-      <div id="messager-windows-list" class="messager-windows-list">${messagerWindowsListHtml(draft,state.openPicker,msgActive)}</div>
+      <div id="messager-windows-list" class="messager-windows-list">${messagerWindowsListHtml(draft,state.openPicker,msgActive,risk.maxTotal)}</div>
       <p class="small-note">${esc(checkinHint)}</p>
      </div>
     </div>

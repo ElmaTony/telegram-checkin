@@ -176,13 +176,16 @@ async def main():
                 status['messager'].update(active=True, paused=False, status='waiting', next_send_at='1970-01-01T00:18:40Z', phase='已恢复发言任务，继续准备发送…')
                 return await route.fulfill(json={'ok': True, 'active': True, 'paused': False, 'status': 'waiting'})
             if url.path == '/api/messager/stop':
+                cur_sent = int(messager_data['state'].get('sent_count') or 0)
+                cur_total = int(messager_data['state'].get('total_count') or 0)
+                rem_left = max(0, cur_total - cur_sent)
                 messager_data['state'].update(
                     status='stopped',
                     next_send_at=None,
-                    phase='已手动停止（已完成 1 / 270 条）',
+                    phase=f'已手动停止（已完成 {cur_sent} / {cur_total} 条）',
                     stop_reason='已手动停止',
-                    can_continue=True,
-                    remaining_count=269,
+                    can_continue=rem_left > 0,
+                    remaining_count=rem_left,
                     pending_delete_count=2,
                     pending_deletes=[
                         {'id': 'd1', 'mid': '881', 'text': 'test1'},
@@ -191,8 +194,8 @@ async def main():
                 )
                 status['messager'].update(
                     active=False, paused=False, status='stopped', next_send_at=None,
-                    can_continue=True, remaining_count=269,
-                    phase='已手动停止（已完成 1 / 270 条）', pending_delete_count=2,
+                    can_continue=rem_left > 0, remaining_count=rem_left,
+                    phase=messager_data['state']['phase'], pending_delete_count=2,
                 )
                 return await route.fulfill(json={'ok': True, 'active': False, 'status': 'stopped'})
             if url.path == '/api/messager/continue':
@@ -215,13 +218,21 @@ async def main():
                 )
                 return await route.fulfill(status=202, json={'ok': True, 'run_id': 'run-cont-1'})
             if url.path == '/api/messager/cleanup':
+                cur_status = messager_data['state'].get('status')
+                has_unfinished = (
+                    0 < int(messager_data['state'].get('sent_count') or 0) < int(messager_data['state'].get('total_count') or 0)
+                    and cur_status in ('stopped', 'failed', 'interrupted', 'halted_risk')
+                )
+                next_status = cur_status if has_unfinished else 'completed'
                 messager_data['state'].update(
-                    status='completed', deleted_count=2, pending_delete_count=0, pending_deletes=[],
-                    phase='待删消息清理完成：已安全删除 2 条',
+                    status=next_status, deleted_count=2, pending_delete_count=0, pending_deletes=[],
+                    can_continue=has_unfinished,
+                    phase='待删消息清理完成：已安全删除 2 条（可继续发送剩余）' if has_unfinished else '待删消息清理完成：已安全删除 2 条',
                 )
                 status['messager'].update(
-                    active=False, paused=False, status='completed', deleted_count=2, pending_delete_count=0,
-                    phase='待删消息清理完成：已安全删除 2 条',
+                    active=False, paused=False, status=next_status, deleted_count=2, pending_delete_count=0,
+                    can_continue=has_unfinished,
+                    phase=messager_data['state']['phase'],
                 )
                 return await route.fulfill(status=202, json={'ok': True, 'run_id': 'cleanup-1'})
             if url.path == '/api/messager/clear_deletes':
@@ -338,7 +349,8 @@ async def main():
         await page.locator('#messager-win-end-0').fill('22:00')
         await page.locator('#messager-win-count-0').fill('150')
 
-        # Add second time window: verify >300 auto-raises total_count cleanly, then manual total lower triggers sync test
+        # Add second time window: verify dynamic label & >300 auto-raises total_count cleanly, then manual total lower triggers sync test
+        await page.locator('#messager-windows-list').get_by_text('本时段条数（1–5000）', exact=False).first.wait_for()
         await page.get_by_role('button', name='+ 添加时间段', exact=True).click()
         await page.locator('#messager-win-start-1').wait_for()
         await page.locator('#messager-win-start-1').fill('12:00')
@@ -416,6 +428,8 @@ async def main():
         await page.locator('#messager-runtime-card .status-badge').filter(has_text='已手动停止').wait_for()
         await page.get_by_role('button', name='立即清理待删消息（2 条）', exact=True).click()
         await page.locator('#messager-runtime-card').get_by_text('已删 2', exact=False).wait_for()
+        await page.locator('#messager-runtime-card .status-badge').filter(has_text='已手动停止').wait_for()
+        await page.get_by_role('button', name='继续发送剩余 268 条', exact=True).wait_for()
         assert any(p['path'] == '/api/messager/cleanup' for p in posts)
 
         # Simulate halted_risk state update via status poll

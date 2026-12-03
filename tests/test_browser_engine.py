@@ -2339,5 +2339,99 @@ class EngineDOMTests(_SharedChromiumTestCase):
         self.assertEqual(await self.page.evaluate('window.deletedMids'), ['892'])
         self.assertEqual(await self.page.locator('.btn-menu-overlay:visible').count(), 0)
 
+    async def test_collect_feedback_history_restores_bottom_view_after_scroll_up(self):
+        self.engine._expected_peer = self.engine._mids_chat = '-101'
+        cutoff = time.time() - 600
+        now = int(time.time())
+        await self.page.set_content(f'''
+          <div class="chat tabs-tab active">
+            <div class="chat-info"><span class="peer-title" data-peer-id="-101">ScrollBack</span></div>
+            <div class="bubbles"><div class="bubbles-scrollable" id="sc" style="height:100px;overflow:auto">
+              <div class="bubbles-inner" style="height:600px">
+                <div class="bubble is-in" data-mid="499" data-peer-id="-101" data-timestamp="{int(cutoff - 10)}"><div class="message">old</div></div>
+                <div style="height:480px"></div>
+                <div class="bubble is-in" data-mid="510" data-peer-id="-101" data-timestamp="{now}"><div class="message">latest</div></div>
+              </div>
+            </div></div>
+          </div>
+          <script>
+            const sc = document.getElementById('sc');
+            sc.scrollTop = sc.scrollHeight;
+          </script>
+        ''')
+        await self.engine.collect_feedback_history({'peer': '-101', 'cutoff': cutoff}, seconds=0.5)
+        pos = await self.page.evaluate('''() => {
+            const sc = document.getElementById('sc');
+            return {top: sc.scrollTop, max: sc.scrollHeight - sc.clientHeight};
+        }''')
+        self.assertGreaterEqual(pos['top'], pos['max'] - 48)
+
+    async def test_scroll_chat_bottom_ignores_exiting_preloader_and_handles_empty_history(self):
+        self.engine._expected_peer = '-101'
+        now = int(time.time())
+        # 1) Preloader animating backwards should not block convergence
+        await self.page.set_content(f'''
+          <div class="chat tabs-tab active">
+            <div class="chat-info"><span class="peer-title" data-peer-id="-101">ExitingLoader</span></div>
+            <div class="bubbles scrolled-down">
+              <div class="bubbles-scrollable" style="height:200px"><div class="bubbles-inner">
+                <div class="bubble is-in" data-mid="501" data-peer-id="-101" data-timestamp="{now}"><div class="message">ok</div></div>
+              </div></div>
+              <div class="preloader-container is-visible animating backwards" style="width:40px;height:40px"></div>
+            </div>
+          </div>
+        ''')
+        started = time.monotonic()
+        await self.engine._scroll_chat_bottom()
+        self.assertLess(time.monotonic() - started, 2.5)
+
+        # 2) Stuck preloader without unread triggers chatlist row click recovery around 2.5s
+        await self.page.set_content('''
+          <ul class="chatlist">
+            <li class="chatlist-chat" id="row-wake" data-peer-id="-101" style="width:200px;height:40px">
+              <span class="user-last-message"></span>
+            </li>
+          </ul>
+          <div class="chat tabs-tab active">
+            <div class="chat-info"><span class="peer-title" data-peer-id="-101">WakeGroup</span></div>
+            <div class="bubbles">
+              <div class="bubbles-scrollable" style="height:200px"><div class="bubbles-inner"></div></div>
+              <div class="preloader-container is-visible forwards" id="stuck-loader" style="width:40px;height:40px"></div>
+            </div>
+          </div>
+          <script>
+            document.getElementById('row-wake').onclick = () => {
+              document.getElementById('stuck-loader').remove();
+              document.querySelector('.bubbles-inner').innerHTML =
+                '<div class="bubble is-in" data-mid="701" data-peer-id="-101" data-timestamp="' + Math.floor(Date.now()/1000) + '"><div class="message">loaded</div></div>';
+            };
+          </script>
+        ''')
+        started = time.monotonic()
+        boundary = await self.engine.snapshot_incoming()
+        self.assertLess(time.monotonic() - started, 5.0)
+        self.assertIn('701', boundary['seen'])
+
+        # 3) Empty-history group with scrolled-down and persistent preloader settles after 4.5s without timing out at 18s
+        await self.page.set_content('''
+          <ul class="chatlist">
+            <li class="chatlist-chat" data-peer-id="-101" style="width:200px;height:40px">
+              <span class="user-last-message"></span>
+            </li>
+          </ul>
+          <div class="chat tabs-tab active">
+            <div class="chat-info"><span class="peer-title" data-peer-id="-101">EmptyHistory</span></div>
+            <div class="bubbles scrolled-down">
+              <div class="bubbles-scrollable" style="height:200px"><div class="bubbles-inner"></div></div>
+              <div class="preloader-container is-visible forwards" style="width:40px;height:40px"></div>
+            </div>
+          </div>
+        ''')
+        started = time.monotonic()
+        await self.engine._scroll_chat_bottom()
+        elapsed = time.monotonic() - started
+        self.assertGreaterEqual(elapsed, 4.3)
+        self.assertLess(elapsed, 8.0)
+
 
 if __name__=='__main__': unittest.main()

@@ -283,12 +283,12 @@ async def main(only=None):
                 while True:
                     task = getattr(msg_svc, '_task', None)
                     if task is None:
-                        if not getattr(msg_svc, '_pending_queue', None):
+                        if not msg_svc.active and not getattr(msg_svc, '_pending_queue', None):
                             break
                         await asyncio.sleep(0.05)
                         continue
                     if task.done():
-                        if not getattr(msg_svc, '_pending_queue', None):
+                        if not msg_svc.active and not getattr(msg_svc, '_pending_queue', None):
                             break
                         await asyncio.sleep(0.05)
                         continue
