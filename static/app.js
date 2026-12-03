@@ -440,10 +440,17 @@ async function saveConfig(){
  }
  const saved=await api('/api/config',{cfg:state.draft,revision:state.revision,renames});
  if(state.automation){
-  if(state.automationDirty)state.automation.revision=saved.revision;
-  else {state.automation=null;state.automationDraft=null;}
+  if(state.automationDirty){
+   state.automation.revision=saved.revision;
+   if(state.automationDraft?.schedule?.accounts?.length&&Object.keys(renames).length){
+    state.automationDraft.schedule.accounts=state.automationDraft.schedule.accounts.map(n=>renames[n]||n);
+   }
+  }else{state.automation=null;state.automationDraft=null;}
  }
- await loadConfig(true);await refreshStatus();render();notify('配置已保存');
+ if(state.messagerDraft?.account&&renames[state.messagerDraft.account])state.messagerDraft.account=renames[state.messagerDraft.account];
+ await loadConfig(true);await refreshStatus();
+ if(state.messager||state.messagerDraft)await loadMessager(false);
+ render();notify('配置已保存');
  for(const warning of saved.warnings||[])notify(warning,true);
 }
 
@@ -1096,7 +1103,7 @@ async function onAction(el){
  }
  if(action==='confirm-clear-session'){await api('/api/delete_session',{account:state.pendingDelete.name});closeModal();await refreshStatus();render();notify('已清除本地登录会话，群规则已保留');}
  if(action==='delete-account')await removeAccount(index);
- if(action==='confirm-delete'){const result=await api('/api/delete_account',{account:state.pendingDelete.name,revision:state.revision});closeModal();await loadConfig(true);await refreshStatus();render();notify('账号已移除');for(const warning of result.warnings||[])notify(warning,true);}
+ if(action==='confirm-delete'){const deletedAcc=state.pendingDelete.name;const result=await api('/api/delete_account',{account:deletedAcc,revision:state.revision});closeModal();await loadConfig(true);await refreshStatus();if(state.automation){if(state.automationDirty){state.automation.revision=result.revision;if(state.automationDraft?.schedule?.accounts)state.automationDraft.schedule.accounts=state.automationDraft.schedule.accounts.filter(n=>n!==deletedAcc);}else{state.automation=null;state.automationDraft=null;}}if(state.messager||state.messagerDraft)await loadMessager(false);render();notify('账号已移除');for(const warning of result.warnings||[])notify(warning,true);}
  if(action==='add-group')openEditor(-1);
  if(action==='batch-add-groups'){
   state.chooserTarget='accounts';
@@ -1376,8 +1383,8 @@ document.addEventListener('input',event=>{
  if(el.dataset.control==='group-search'){state.groupQuery=el.value;if(!composing)render();}
  if(el.dataset.control==='chooser-search'){state.chooser.query=el.value;if(!composing){const pos=el.selectionStart;drawChooser();const next=document.querySelector('#chooser-search');next?.focus();if(typeof pos==='number')next?.setSelectionRange(pos,pos);}}
  if(el.dataset.accountName!==undefined){state.draft.accounts[Number(el.dataset.accountName)].name=el.value;markDirty();}
- if(el.dataset.delay){const [type,side]=el.dataset.delay.split(':'),key=type+'_delay_seconds';const values=range(state.draft[key],type==='account'?[0,0]:[1,3]);values[Number(side)]=Number(el.value);state.draft[key]=values;markDirty();}
- if(el.dataset.global){const key=el.dataset.global;if(key.endsWith('_keywords')){const list=words(el.value);if(list.length)state.draft[key]=list;else delete state.draft[key];}else if(key==='web_proxy'||key==='web_browser_channel'){const v=el.value.trim();if(v)state.draft[key]=v;else delete state.draft[key];}else if(key==='reply_mode'){if(el.value==='reply_only'&&!state.cfg?.reply_mode)delete state.draft.reply_mode;else state.draft.reply_mode=el.value;}else state.draft[key]=el.type==='checkbox'?el.checked:el.type==='number'?Number(el.value):el.value;markDirty();}
+ if(el.dataset.delay){const [type,side]=el.dataset.delay.split(':'),key=type+'_delay_seconds';const values=range(state.draft[key],type==='account'?[0,0]:[1,3]);values[Number(side)]=el.value.trim()===''?null:Number(el.value);state.draft[key]=values;markDirty();}
+ if(el.dataset.global){const key=el.dataset.global;if(key.endsWith('_keywords')){const list=words(el.value);if(list.length)state.draft[key]=list;else delete state.draft[key];}else if(key==='web_proxy'||key==='web_browser_channel'){const v=el.value.trim();if(v)state.draft[key]=v;else delete state.draft[key];}else if(key==='reply_mode'){if(el.value==='reply_only'&&!state.cfg?.reply_mode)delete state.draft.reply_mode;else state.draft.reply_mode=el.value;}else state.draft[key]=el.type==='checkbox'?el.checked:el.type==='number'?(el.value.trim()===''?null:Number(el.value)):el.value;markDirty();}
  if(el.dataset.editor){
   const key=el.dataset.editor;state.editor.group[key]=el.type==='checkbox'?el.checked:key.endsWith('_keywords')?words(el.value):el.value;
   if(key==='share_group'){const box=modal.querySelector('[data-editor="primary"]');if(box){const has=!!el.value.trim();box.disabled=!has;if(!has){box.checked=false;delete state.editor.group.primary;}}}

@@ -459,7 +459,7 @@ def api_notification_test():
         raise RuntimeError('测试通知正在发送，请等待结果')
     try:
         previous = notifications.last_status()
-        if previous.get('kind') == 'test' and previous.get('time'):
+        if previous.get('kind') == 'test' and previous.get('ok') and previous.get('time'):
             try:
                 if 0 <= (local_now(read_cfg()) - datetime.fromisoformat(previous['time'])).total_seconds() < 30:
                     raise RuntimeError('请等待 30 秒再测试，避免重复占用推送额度')

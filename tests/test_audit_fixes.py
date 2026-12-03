@@ -1189,6 +1189,62 @@ class AuditFixGuiTests(unittest.TestCase):
         ym = today_s[:7]
         self.assertTrue((self.root / 'history' / f'{ym}.csv').is_file())
 
+    def test_image_methods_apply_eight_second_minimum_reply_wait(self):
+        from contextlib import asynccontextmanager
+
+        img = self.root / 'pic.png'
+        img.write_bytes(b'\x89PNG\r\n\x1a\n')
+
+        class MediaWatchEngine:
+            def __init__(self):
+                self.waits = []
+                self.last_sent_mids = set()
+                self.last_replied = []
+                self.last_allowed_mids = []
+                self.last_evidence = []
+                self.last_draft_warning = None
+                self._expected_peer = '-101'
+                self._last_actual_peer = '-101'
+                self._last_button_mid = None
+                self._last_button_initial_text = ''
+                self._last_button_initial_buttons = []
+                self._active_mids = set()
+                self.before_send = None
+                self.send_started_at = 1.0
+                self.send_started_monotonic = 1.0
+
+            async def open_chat(self, *a, **kw): pass
+            async def assert_destination(self, *a, **kw): return True
+            async def opened_chat_info(self): return {'pid': '-101', 'title': 'DemoGroup'}
+            @asynccontextmanager
+            async def preserve_draft(self): yield
+            async def snapshot_incoming(self, *a, **kw): return {'peer': '-101', 'cutoff': 1.0, 'seen': []}
+            async def _scroll_chat_bottom(self): pass
+            async def send_text(self, text):
+                if self.before_send:
+                    await self.before_send()
+                self.last_sent_mids.add('10')
+                self.send_started_monotonic = time.monotonic()
+            async def send_image(self, path, caption):
+                if self.before_send:
+                    await self.before_send()
+                self.last_sent_mids.add('20')
+                self.send_started_monotonic = time.monotonic()
+            async def watch_new_incoming(self, boundary, seconds, *a, **kw):
+                self.waits.append(seconds)
+                self.last_allowed_mids = sorted(kw.get('sent_mids') or [])
+                return []
+
+        for group, reply_wait, expected_wait in [
+            ({'chat': '-101', 'method': 'image_text', 'message': 'hi', 'image': str(img)}, 6, 8.0),
+            ({'chat': '-101', 'method': 'image_only', 'image': str(img)}, 6, 8.0),
+            ({'chat': '-101', 'method': 'text', 'message': 'hi'}, 6, 6.0),
+            ({'chat': '-101', 'method': 'image_text', 'message': 'hi', 'image': str(img)}, 0, 0.0),
+        ]:
+            eng = MediaWatchEngine()
+            asyncio.run(runner._send_group_actions(eng, {}, 'A', group, {'reply_wait_seconds': reply_wait}, 0, 0, today='2026-12-03'))
+            self.assertEqual(eng.waits, [expected_wait])
+
 
 if __name__ == '__main__':
     unittest.main()

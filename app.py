@@ -41,12 +41,18 @@ def main():
         return playwright_main() or 0
     elif args.doctor:
         from core.diagnostics import diagnose
-        result = asyncio.run(diagnose(browser=args.browser))
+        try:
+            result = asyncio.run(diagnose(browser=args.browser))
+        except KeyboardInterrupt:
+            return 130
         print(json.dumps(result, ensure_ascii=False, indent=2))
         return 0 if result['ok'] else 1
     elif args.login:
         from web_engine import cmd_login
-        asyncio.run(cmd_login(args.login))
+        try:
+            asyncio.run(cmd_login(args.login))
+        except KeyboardInterrupt:
+            return 130
     elif args.selftest:
         from checkin import selftest
         return selftest()

@@ -2047,6 +2047,7 @@ class EngineDOMTests(_SharedChromiumTestCase):
               <div class="bubble is-out" data-mid="882" data-peer-id="-100301" data-timestamp="{now}"><div class="bubble-content"><span class="message">原文不一样了<span class="time">12:02</span></span></div></div>
               <div class="bubble is-out" data-mid="883" data-peer-id="-100301" data-timestamp="{now}"><div class="bubble-content"><div class="attachment">photo</div><span class="message">附带图片消息<span class="time">12:03</span></span></div></div>
               <div class="bubble is-out" data-mid="884" data-peer-id="-100301" data-timestamp="{now}"><div class="bubble-content"><span class="message">触发群管弹窗检查<span class="time">12:04</span></span></div></div>
+              <div class="bubble is-out" data-mid="885" data-peer-id="-100301" data-timestamp="{now}"><div class="bubble-content"><span class="message">☀&#xfe0f;早安&#xfe0e;<span class="time">12:05</span></span></div></div>
             </div></div></div>
             <div class="chat-input"><div contenteditable="true" class="input-message-input" data-peer-id="-100301"></div></div>
           </div>
@@ -2134,8 +2135,62 @@ class EngineDOMTests(_SharedChromiumTestCase):
         self.assertEqual(r_ok['status'], 'deleted')
         self.assertEqual(await self.page.locator('[data-mid="881"]').count(), 0)
         self.assertEqual(await self.page.evaluate('window.deletedRecords'), [{'mid': '881', 'checkedAll': True}])
-        # Adjacent bubbles remain completely intact
-        self.assertEqual(await self.page.locator('.bubble').count(), 4)
+        # Adjacent bubbles remain completely intact (880, 882, 883, 884, 885)
+        self.assertEqual(await self.page.locator('.bubble').count(), 5)
+
+        # 8) Variation selectors (\uFE0E/\uFE0F) normalize identically during text verification
+        r_vs = await self.engine.delete_own_message('885', '☀早安', sent_ts=now)
+        self.assertTrue(r_vs['ok'])
+        self.assertEqual(r_vs['status'], 'deleted')
+        self.assertEqual(await self.page.locator('[data-mid="885"]').count(), 0)
+
+    async def test_send_text_fast_fails_on_is_error_bubble_with_sent_false(self):
+        self.engine._expected_peer = self.engine._mids_chat = '-100302'
+        self.engine.last_sent_mids.clear()
+        await self.page.set_content('''
+          <div class="chat active">
+            <div class="chat-info"><span class="peer-title" data-peer-id="-100302">ErrGroup</span></div>
+            <div class="bubbles"><div class="bubbles-inner no-messages"></div></div>
+            <div class="chat-input">
+              <div class="chat-input-container">
+                <div contenteditable="true" class="input-message-input" data-peer-id="-100302"></div>
+              </div>
+              <button type="button" class="btn-send send" aria-label="Send">Send</button>
+            </div>
+          </div>
+          <script>
+            const composer = document.querySelector('[contenteditable]');
+            document.querySelector('.btn-send.send').onclick = () => {
+              const txt = composer.textContent.trim();
+              if (!txt) return;
+              composer.textContent = '';
+              const b = document.createElement('div');
+              b.className = 'bubble is-out is-sending';
+              b.dataset.mid = '-100302.001';
+              b.dataset.peerId = '-100302';
+              b.dataset.timestamp = String(Math.floor(Date.now() / 1000));
+              b.innerHTML = `<span class="message">${txt}</span>`;
+              document.querySelector('.bubbles-inner').append(b);
+              setTimeout(() => {
+                b.classList.add('is-error');
+                const toast = document.createElement('div');
+                toast.className = 'toast';
+                toast.textContent = 'FLOOD_WAIT_10';
+                document.body.append(toast);
+              }, 120);
+            };
+          </script>
+        ''')
+        await self.engine.snapshot_incoming()
+        started = time.monotonic()
+        with self.assertRaises(RuntimeError) as ctx:
+            await self.engine.send_text('hi')
+        elapsed = time.monotonic() - started
+        self.assertLess(elapsed, 5.0)
+        self.assertIs(getattr(ctx.exception, 'sent', None), False)
+        self.assertIs(getattr(ctx.exception, 'uncertain', None), False)
+        self.assertNotIn('-100302.001', self.engine.last_sent_mids)
+        self.assertIn('FLOOD_WAIT_10', str(ctx.exception))
 
 
 if __name__=='__main__': unittest.main()
