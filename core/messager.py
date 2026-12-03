@@ -361,7 +361,8 @@ def validate_messager_task(raw, cfg=None, *, now_dt=None, for_start=False, requi
     title = clean_title(raw.get('title') or '')[:120]
     folder = str(raw.get('folder') or '').strip()[:64]
     is_forum = bool(raw.get('is_forum'))
-    topic = str(raw.get('topic') or '').strip()
+    raw_topic = str(raw.get('topic') or '').strip()
+    topic = clean_title(raw_topic) or raw_topic
     topic_id = str(raw.get('topic_id') or '').strip()
     if is_forum:
         if not topic or not (topic_id.isdigit() and int(topic_id) > 0):
@@ -2419,6 +2420,16 @@ class MessagerService:
             self._sending_now = False
             self._loop = loop
             base_deleted = int(self._state.get('deleted_count') or 0)
+            prev_status = self._state.get('status')
+            prev_sent = int(self._state.get('sent_count') or 0)
+            prev_total = int(self._state.get('total_count') or 0)
+            prev_risk_error = str(self._state.get('risk_error') or '')
+            preserve_unfinished = bool(
+                prev_status in {'stopped', 'failed', 'interrupted'}
+                and isinstance(prev_task, dict)
+                and prev_task.get('messages')
+                and 0 < prev_sent < prev_total
+            )
             self._state.update(
                 run_id=run_id,
                 status='running',
@@ -2439,14 +2450,24 @@ class MessagerService:
                 with self._lock:
                     rem_cnt = len(self._state.get('pending_deletes') or [])
                 if self._stop_requested:
-                    self._finish_locked('stopped', f'已停止清理（本次已安全删除 {deleted_cnt} 条，剩余 {rem_cnt} 条）', cfg=self._safe_cfg())
+                    stop_msg = f'已停止清理（本次已安全删除 {deleted_cnt} 条，剩余 {rem_cnt} 条）'
+                    if preserve_unfinished:
+                        self._finish_locked(prev_status, f'{stop_msg} · 原发言进度 {prev_sent} / {prev_total} 条可继续', prev_risk_error, cfg=self._safe_cfg())
+                    else:
+                        self._finish_locked('stopped', stop_msg, cfg=self._safe_cfg())
                 else:
                     msg = f'待删消息清理完成：已安全删除 {deleted_cnt} 条'
                     if rem_cnt:
                         msg += f'，尚有 {rem_cnt} 条待重试'
-                    self._finish_locked('completed', msg, cfg=self._safe_cfg())
+                    if preserve_unfinished:
+                        self._finish_locked(prev_status, f'{msg} · 原发言进度 {prev_sent} / {prev_total} 条可继续', prev_risk_error, cfg=self._safe_cfg())
+                    else:
+                        self._finish_locked('completed', msg, cfg=self._safe_cfg())
             except asyncio.CancelledError:
-                self._finish_locked('stopped', '已手动停止清理待删消息', cfg=self._safe_cfg())
+                if preserve_unfinished:
+                    self._finish_locked(prev_status, f'已手动停止清理待删消息 · 原发言进度 {prev_sent} / {prev_total} 条可继续', prev_risk_error, cfg=self._safe_cfg())
+                else:
+                    self._finish_locked('stopped', '已手动停止清理待删消息', cfg=self._safe_cfg())
             except Exception as err:
                 log.exception('[群聊发言] 手动清理待删消息失败：%s', err)
                 self._finish_locked('failed', f'清理待删消息异常：{err}', str(err), cfg=self._safe_cfg())

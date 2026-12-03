@@ -768,19 +768,20 @@ async def run_web_round(cfg, state, only=None, chats=None, chats_by_account=None
 
 async def _probe_account(account, cfg, chats=None):
     from web_engine import WebEngine
+    name = account['name']
     start = time.monotonic()
-    result = {'account': account['name'], 'login': None, 'chats': [], 'error': None, 'elapsed': 0}
+    result = {'account': name, 'login': None, 'chats': [], 'error': None, 'elapsed': 0}
     engine = WebEngine(account, cfg)
     launch_sem = _LAUNCH_SEM.get()
     try:
         if launch_sem is not None:
             async with launch_sem:
-                _progress(account['name'], '启动浏览器')
+                _progress(name, '启动浏览器')
                 PROBE['progress'] = ACTIVITY['act']
                 await engine.launch()
                 result['login'] = await engine.is_logged_in()
         else:
-            _progress(account['name'], '启动浏览器')
+            _progress(name, '启动浏览器')
             PROBE['progress'] = ACTIVITY['act']
             await engine.launch()
             result['login'] = await engine.is_logged_in()
@@ -789,7 +790,7 @@ async def _probe_account(account, cfg, chats=None):
         for group in account.get('groups', []):
             if chats is not None and str(group['chat']) not in chats:
                 continue
-            _progress(account['name'], '只读体检', group)
+            _progress(name, '只读体检', group)
             PROBE['progress'] = ACTIVITY['act']
             actions = group_actions(group)
             methods = [a.get('method') or infer_method(a) for a in actions]

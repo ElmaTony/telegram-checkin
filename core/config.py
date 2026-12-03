@@ -202,6 +202,9 @@ def normalize_config(cfg):
                 group["chat"] = str(group["chat"]).strip().lstrip("#")
             if isinstance(group.get("title"), str):
                 group["title"] = clean_title(group["title"])
+            if isinstance(group.get("topic"), str):
+                cleaned_topic = clean_title(group["topic"])
+                group["topic"] = cleaned_topic if cleaned_topic else group["topic"].strip()
             for key in ("folder", "share_group"):
                 if isinstance(group.get(key), str):
                     group[key] = group[key].strip()

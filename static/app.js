@@ -1,7 +1,7 @@
 import {api,download,notify,copy,esc,icon,button,pages,flatten,keyOf,methods,option,range,words,normalizeValue,actionsOf,lines,formatTime,isRunnableTodo} from './core.js';
 import {accountsView,groupEditor,historyView,statsView,logsView} from './views.js';
 import {automationView,parseTimeParts,renderTimezoneList,tzOffset,timePopoverHtml,timezonePopoverHtml,findCheckinScheduleConflict} from './automation.js';
-import {messagerView,createMessagerDraft,evaluateMessagerRisk,parseMessagerMessages,cleanMessagerMessages,messagerPrecheckHtml,messagerTopicsFieldHtml,messagerRuntimeCardHtml,messagerPresetsHtml,messagerTargetProbeHtml,messagerWindowsListHtml,messagerWindowsSummaryText,nextWindowSuggestion,resolveCheckinSchedule,generateMessagerCorpus,splitCoherentText,inspectWindowStatusForNow,isMessagerDraftDirty,MESSAGER_DEFAULT_DELETE_AFTER,MESSAGER_MAX_WINDOWS,MESSAGER_MAX_TOTAL,MESSAGER_MAX_POOL} from './messager.js';
+import {messagerView,createMessagerDraft,evaluateMessagerRisk,parseMessagerMessages,cleanMessagerMessages,mergeMessagerRuntime,messagerPrecheckHtml,messagerTopicsFieldHtml,messagerRuntimeCardHtml,messagerPresetsHtml,messagerTargetProbeHtml,messagerWindowsListHtml,messagerWindowsSummaryText,nextWindowSuggestion,resolveCheckinSchedule,generateMessagerCorpus,splitCoherentText,inspectWindowStatusForNow,isMessagerDraftDirty,MESSAGER_DEFAULT_DELETE_AFTER,MESSAGER_MAX_WINDOWS,MESSAGER_MAX_TOTAL,MESSAGER_MAX_POOL,MESSAGER_MAX_MSG_LEN} from './messager.js';
 import {workbench} from './workbench.js';
 
 const main=document.querySelector('#main'),modal=document.querySelector('#modal'),chooser=document.querySelector('#chooser');
@@ -301,7 +301,8 @@ function renderMessagerWindowsOnly(){
  const bodyEl=main.querySelector('[data-messager-windows-body]');
  if(bodyEl)bodyEl.hidden=!draft.windows_enabled;
  const listEl=main.querySelector('#messager-windows-list');
- if(listEl)listEl.innerHTML=messagerWindowsListHtml(draft,state.openPicker,msgActive);
+ const maxTotal=Number(state.messager?.guardrails?.max_total_count)||MESSAGER_MAX_TOTAL;
+ if(listEl)listEl.innerHTML=messagerWindowsListHtml(draft,state.openPicker,msgActive,maxTotal);
  syncMessagerPrecheck();
 }
 function renderMessagerProbeOnly(){
@@ -312,7 +313,7 @@ function renderMessagerRuntimeCard(){
  const card=main.querySelector('#messager-runtime-card');
  if(!card||!state.messager)return;
  const live=state.status?.messager,rt=state.messager.state;
- const merged=live?.run_id&&live.run_id===rt?.run_id?{...rt,...live,logs:rt?.logs||[]}:(live?.active?{...rt,...live}:rt);
+ const merged=mergeMessagerRuntime(rt,live);
  const pendingCount=Number(merged?.pending_delete_count??(merged?.pending_deletes||[]).length??0);
  const has=Boolean(merged&&(merged.run_id||merged.status!=='idle'||pendingCount>0));
  card.hidden=!has;
@@ -860,7 +861,9 @@ async function onAction(el){
  }
  if(el.dataset.action==='messager-split-coherent'){
   const draft=state.messagerDraft;if(!draft)return;
-  const res=splitCoherentText(draft.messagesText);
+  const maxPool=Number(state.messager?.guardrails?.max_messages_pool)||MESSAGER_MAX_POOL;
+  const hardMax=Number(state.messager?.guardrails?.max_message_length)||MESSAGER_MAX_MSG_LEN;
+  const res=splitCoherentText(draft.messagesText,{hardMax,maxLines:maxPool});
   if(!res.count){notify('请先在文本框中粘贴或输入一段文字，再点击长文拆句',true);return;}
   draft.messagesText=res.text;
   draft.order='sequential';
@@ -868,7 +871,7 @@ async function onAction(el){
   if(ta)ta.value=res.text;
   main.querySelectorAll('input[name="messager-order"]').forEach(r=>{r.checked=r.value==='sequential';});
   syncMessagerPrecheck();
-  notify(`已按连贯语义拆分为 ${res.count} 条短句，并切换为按列表顺序发送${res.truncated?`（超出 ${MESSAGER_MAX_POOL} 条部分已截断）`:''}`);
+  notify(`已按连贯语义拆分为 ${res.count} 条短句，并切换为按列表顺序发送${res.truncated?`（超出 ${maxPool} 条部分已截断）`:''}`);
   return;
  }
  if(el.dataset.action==='messager-clean-corpus'){
@@ -894,7 +897,8 @@ async function onAction(el){
  if(el.dataset.action==='messager-add-window'){
   const draft=state.messagerDraft;if(!draft)return;
   draft.windows??=[];
-  if(draft.windows.length>=MESSAGER_MAX_WINDOWS)throw new Error(`最多允许配置 ${MESSAGER_MAX_WINDOWS} 个时间段`);
+  const maxWin=Number(state.messager?.guardrails?.max_windows)||MESSAGER_MAX_WINDOWS;
+  if(draft.windows.length>=maxWin)throw new Error(`最多允许配置 ${maxWin} 个时间段`);
   const sch=resolveCheckinSchedule(state.messager,state.cfg||state.draft,state.status);
   draft.windows.push(nextWindowSuggestion(draft.windows,draft.total_count,sch));
   state.openPicker=null;
@@ -914,7 +918,7 @@ async function onAction(el){
  if(el.dataset.action==='messager-sync-total'){
   const draft=state.messagerDraft;if(!draft)return;
   const risk=evaluateMessagerRisk(draft,state.messager,state.cfg||state.draft,state.status);
-  if(risk.windowSum>=1&&risk.windowSum<=MESSAGER_MAX_TOTAL){
+  if(risk.windowSum>=1&&risk.windowSum<=risk.maxTotal){
    draft.total_count=risk.windowSum;
    const totalEl=main.querySelector('#messager-total');
    if(totalEl)totalEl.value=String(risk.windowSum);
@@ -1071,7 +1075,8 @@ async function onAction(el){
  }
  if(el.dataset.action==='continue-messager'){
   if(state.status?.busy)throw new Error('当前正在执行签到或扫描任务，请等待结束');
-  await api('/api/messager/continue',{});
+  const contBody=(state.page==='messager'&&state.messagerDraft)?{show_browser:Boolean(state.messagerDraft.show_browser)}:{};
+  await api('/api/messager/continue',contBody);
   await Promise.all([refreshStatus(),loadMessager(false)]);
   render();notify('已从断点接续发送剩余消息');
   return;
@@ -1626,12 +1631,16 @@ document.addEventListener('change',event=>{
   file.text().then(rawText=>{
    const added=parseMessagerMessages(rawText);
    if(!added.length){notify('所选文本文件没有有效的非空发言行',true);return;}
+   const maxPool=Number(state.messager?.guardrails?.max_messages_pool)||MESSAGER_MAX_POOL;
    const merged=cleanMessagerMessages([state.messagerDraft.messagesText||'',added.join('\n')].filter(Boolean).join('\n'));
-   state.messagerDraft.messagesText=merged.text;
+   const mergedLines=parseMessagerMessages(merged.text);
+   const truncated=mergedLines.length>maxPool;
+   const finalText=truncated?mergedLines.slice(0,maxPool).join('\n'):merged.text;
+   state.messagerDraft.messagesText=finalText;
    const ta=main.querySelector('#messager-messages');
-   if(ta)ta.value=merged.text;
+   if(ta)ta.value=finalText;
    syncMessagerPrecheck();
-   notify(`已导入并去重合并，当前共 ${merged.afterCount} 条唯一语料`);
+   notify(truncated?`已导入并去重合并，超出 ${maxPool} 条上限部分已截取`:`已导入并去重合并，当前共 ${merged.afterCount} 条唯一语料`);
   }).catch(e=>notify('读取文本失败：'+e.message,true));
   return;
  }
@@ -1691,7 +1700,7 @@ document.addEventListener('submit',event=>{
 });
 
 modal.addEventListener('cancel',event=>{if(state.editor){event.preventDefault();notify('请使用保存到草稿或取消按钮关闭，避免丢失规则修改');}});
-modal.addEventListener('close',()=>{state.editor=null;state.pendingPlan=null;state.pendingDelete=null;});
+modal.addEventListener('close',()=>{state.editor=null;state.pendingPlan=null;state.pendingDelete=null;state.pendingStartPresetId=null;});
 modal.addEventListener('toggle',event=>{if(event.target.matches('.advanced-editor')&&state.editor)state.editor.advancedOpen=event.target.open;},true);
 chooser.addEventListener('close',()=>{if(state.chooserTarget==='accounts'&&state.editor?.standaloneBatch)state.editor=null;state.chooserTarget='accounts';});
 main.addEventListener('toggle',event=>{if(event.target.matches('.global-settings'))state.globalOpen=event.target.open;},true);

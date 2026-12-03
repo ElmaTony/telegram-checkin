@@ -103,9 +103,13 @@ class MessagerValidationTests(unittest.TestCase):
         self.assertEqual(len(task['messages']), 1200)
         self.assertNotIn('daily_limit', task)
 
-        # Fast 3-second minimum works cleanly
-        task_fast, _ = messager.validate_messager_task(_valid_task(interval_min_seconds=3, interval_max_seconds=8), CFG_BASE)
+        # Fast 3-second minimum works cleanly and PUA glyphs in topic are stripped
+        task_fast, _ = messager.validate_messager_task(
+            _valid_task(interval_min_seconds=3, interval_max_seconds=8, is_forum=True, topic='\ue000示例话题\u200b', topic_id='42'),
+            CFG_BASE,
+        )
         self.assertEqual(task_fast['interval_min_seconds'], 3)
+        self.assertEqual(task_fast['topic'], '示例话题')
 
     def test_30_minute_separation_with_checkin_schedule(self):
         self.assertEqual(messager.window_checkin_gap_minutes('20:00', '22:00', '20:30'), 0)
@@ -1580,6 +1584,27 @@ class MessagerApiAndRunnerTests(unittest.TestCase):
         self.assertLess(sent_before, 5)
         self.assertTrue(mid_sum['can_continue'])
         self.assertEqual(mid_sum['remaining_count'], 5 - sent_before)
+
+        # Manual cleanup while stopped with remaining messages must preserve stopped & can_continue=True
+        with self.svc._lock:
+            self.svc._state['pending_deletes'] = [{
+                'id': 'stop-cl-1', 'mid': '891', 'text': '一',
+                'sent_ts': time.time() - 30, 'due_ts': time.time() - 5,
+                'account': 'TesterA', 'chat': '-100101', 'title': 'Demo Group',
+                'folder': '', 'is_forum': False, 'topic': '', 'topic_id': '',
+                'index': 1, 'attempts': 0,
+            }]
+            self.svc._save_state()
+        r_mid_cl = self.client.post('/api/messager/cleanup', json={})
+        self.assertEqual(r_mid_cl.status_code, 202)
+        for _ in range(150):
+            if not self.svc.active:
+                break
+            time.sleep(0.02)
+        after_cl = self.svc.summary()
+        self.assertEqual(after_cl['status'], 'stopped')
+        self.assertTrue(after_cl['can_continue'])
+        self.assertEqual(after_cl['remaining_count'], 5 - sent_before)
 
         r_cont = self.client.post('/api/messager/continue', json={'show_browser': False})
         self.assertEqual(r_cont.status_code, 202)

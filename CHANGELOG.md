@@ -1,5 +1,14 @@
 # 更新记录
 
+## 1.4.8 — 2026-12-04
+
+- 完善**网页底部同步、历史回溯复位与实机健壮性**（`web_engine.py`、`core/runner.py`、`core/config.py`、`checkin.py`）：
+  - 优化 `_LATEST_VIEW_JS` 与 `_scroll_chat_bottom()`：过滤处于 `.backwards` 退出动画的加载节点，在空历史或 `#@username` 初次打开持续转圈时主动点击可见会话行唤醒并在无未读空会话场景下平滑收敛，避免 18 秒误判超时；`collect_feedback_history()` 向上翻页补查结束后在 `finally` 中自动复位至底部最新视图。
+  - 修复 `_probe_account()` 在 `engine.close()` 抛出异常时 `finally` 日志引用未定义 `name` 触发 `NameError` 的隐患；`normalize_config()` 与 `validate_messager_task()` 统一清洗 `topic` 中的私有区图标字形（`clean_title()`）；主循环联动退出等待同时检查 `_pending_queue` 防止竞态漏发。
+- 修复**群聊发言断点清理状态保持、鉴权实例探测与前端动态限额联动**（`core/messager.py`、`gui.py`、`static/messager.js`、`static/app.js`、`static/views.js`、`docs/CONFIGURATION.md`）：
+  - 修复 `cleanup_pending_deletes()` 在手动停止、异常中断或熔断且仍有剩余待发条数时误将状态覆写为 `completed`、导致「继续发送剩余 N 条」按钮消失的缺陷，改为保留原状态与 `risk_error` 以便先清待删再断点续发；`continue` 请求透传「显示浏览器」选项。
+  - 完善 `_probe_existing_gui()` 对开启访问令牌实例的 HTTP `401` 识别并收口 `_collect_log_records()` 多行块上限（`100` 行）；前端提取 `mergeMessagerRuntime()` 统一合并运行态、将时段上限提示/拆句/导入截断改为动态跟随配置护栏、在弹窗关闭时重置 `pendingStartPresetId`，并修复全局「回复等待秒数」可正常清空覆盖的问题；修正仅按钮默认匹配说明文案。
+
 ## 1.4.7 — 2026-12-03
 
 - 修复**自动撤回弹层遮罩拦截输入框与定时撤回细节缺陷**（`web_engine.py`、`core/messager.py`）：

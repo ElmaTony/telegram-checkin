@@ -1246,5 +1246,65 @@ class AuditFixGuiTests(unittest.TestCase):
             self.assertEqual(eng.waits, [expected_wait])
 
 
+class AuditFixRegression20261204Tests(unittest.TestCase):
+    def test_probe_account_close_exception_does_not_raise_name_error(self):
+        class BrokenCloseEngine:
+            def __init__(self, account, cfg):
+                self.account = account
+                self.cfg = cfg
+
+            async def launch(self):
+                return None
+
+            async def is_logged_in(self):
+                return False
+
+            async def close(self):
+                raise RuntimeError('close failed')
+
+        with patch('web_engine.WebEngine', BrokenCloseEngine):
+            res = asyncio.run(runner._probe_account({'name': 'FixtureAcc', 'groups': []}, {}))
+        self.assertEqual(res['account'], 'FixtureAcc')
+        self.assertIs(res['login'], False)
+        self.assertIn('未登录', res['error'])
+
+    def test_normalize_config_cleans_topic_pua_glyphs(self):
+        normalized = config.normalize_config({
+            'accounts': [{
+                'name': 'FixtureAcc',
+                'groups': [{'chat': '-100101', 'title': 'DemoGroup', 'topic': '\ue000示例话题\u200b'}],
+            }]
+        })
+        self.assertEqual(normalized['accounts'][0]['groups'][0]['topic'], '示例话题')
+
+    def test_collect_log_records_caps_multiline_block_at_100_lines(self):
+        lines = ['2026-12-04 00:00:00,000 [INFO] trace start'] + [f'detail line {i}' for i in range(140)]
+        records = []
+        gui._collect_log_records(lines, records)
+        self.assertEqual(len(records), 1)
+        self.assertEqual(len(records[0]), 100)
+        self.assertEqual(records[0][-1], 'detail line 98')
+
+    def test_probe_existing_gui_handles_http_401_token_error(self):
+        import io
+        import urllib.error
+
+        err_401 = urllib.error.HTTPError(
+            'http://127.0.0.1:8577/api/status', 401, 'Unauthorized', {},
+            io.BytesIO(json.dumps({'error': '需要访问令牌'}).encode('utf-8')),
+        )
+        with patch('urllib.request.urlopen', side_effect=err_401):
+            probed = gui._probe_existing_gui('0.0.0.0', 8577, '')
+        self.assertEqual(probed, {'is_gui': True, 'version': '', 'auth_required': True})
+
+        other_401 = urllib.error.HTTPError(
+            'http://127.0.0.1:8577/api/status', 401, 'Unauthorized', {},
+            io.BytesIO(b'{"error":"other service"}'),
+        )
+        with patch('urllib.request.urlopen', side_effect=other_401):
+            probed_other = gui._probe_existing_gui('127.0.0.1', 8577, '')
+        self.assertEqual(probed_other, {'is_gui': False, 'version': '', 'auth_required': False})
+
+
 if __name__ == '__main__':
     unittest.main()
