@@ -265,7 +265,7 @@ async def _execute_group_actions(engine, state, name, group, cfg, lo, hi, today=
                 action['sent_text'] = pick(configured.get('message')) if method == 'image_text' else None
                 await engine.send_image(pick(configured.get('image')), action['sent_text'])
             else:
-                action['sent_text'] = pick(configured.get('message', '签到'))
+                action['sent_text'] = pick(configured.get('message')) or '签到'
                 await engine.send_text(action['sent_text'])
             action['sent'] = True
             if getattr(engine, '_last_send_confirmed_by_reply', False):

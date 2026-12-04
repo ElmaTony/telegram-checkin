@@ -2448,6 +2448,8 @@ dialog > p, dialog form > p { margin-bottom: 18px; }
   .messager-window-fields { grid-template-columns: 1fr; }
   .messager-windows-toolbar { align-items: flex-start; }
   .messager-delete-row { grid-template-columns: 1fr; }
+  .messager-res-item { flex-direction: column; align-items: flex-start; }
+  .messager-name-row { flex-direction: column; align-items: stretch; }
 
   .overview-summary { margin-bottom: 16px; }
   .summary { grid-template-columns: repeat(2, minmax(0, 1fr)); }
@@ -2532,4 +2534,61 @@ dialog > p, dialog form > p { margin-bottom: 18px; }
 
 @media (prefers-reduced-motion: no-preference) {
   button, input, select, textarea { transition: box-shadow 0.15s; }
+}
+
+.messager-name-row {
+  display: flex;
+  gap: 8px;
+  align-items: center;
+}
+.messager-name-row input {
+  flex: 1 1 auto;
+  min-width: 0;
+}
+.messager-reservations-bar {
+  margin-bottom: 16px;
+  padding: 14px 18px;
+  background: var(--soft);
+  border: 1px solid var(--line);
+  border-left: 3px solid var(--accent);
+}
+.messager-res-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-bottom: 10px;
+}
+.messager-res-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.messager-res-item {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 9px 12px;
+  border-radius: var(--r-md);
+  background: var(--panel);
+  border: 1px solid var(--line);
+}
+.messager-res-main {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px 10px;
+  min-width: 0;
+}
+.messager-res-window {
+  font-weight: 600;
+  color: var(--accent);
+}
+#messager-corpus-category {
+  min-width: 0;
+  max-width: 150px;
+  padding: 5px 10px;
+  font-size: 12.5px;
 }

@@ -35,7 +35,7 @@ import logging
 import sys
 import uuid
 
-from core.config import load_config, validate_config
+from core.config import load_config, read_config, validate_config
 from core.log import setup_logging
 from core.logic import (click_steps, group_actions, infer_method,
                         judge_replies, merge_action_results, recheck_eligible)
@@ -316,7 +316,7 @@ async def recheck_main(only=None):
         for group in account.get("groups", []):
             chat = str(group["chat"])
             prev = last.get(account["name"], {}).get(chat, {})
-            if isinstance(prev, dict) and prev.get("date") == today and prev.get("confirm") == "unconfirmed" and recheck_eligible(prev, today):
+            if isinstance(prev, dict) and prev.get("date") == today and prev.get("confirm") != "success" and recheck_eligible(prev, today):
                 eligible.append(chat)
         if eligible:
             chats_by_account[account["name"]] = eligible
@@ -357,11 +357,20 @@ async def scheduled_main():
     setup_logging()
     from core import messager
     checkin_busy = False
-    msg_svc = messager.MessagerService(load_config, lambda: checkin_busy)
+    msg_svc = messager.MessagerService(read_config, lambda: checkin_busy)
+
+    def _sched_visible_ok():
+        try:
+            cfg = read_config()
+            sch = cfg.get('schedule') if isinstance(cfg.get('schedule'), dict) else {}
+            return (not bool(sch.get('headless', True))) and visible_browser_available()
+        except (Exception, SystemExit):
+            return False
 
     async def submit(cfg, current):
         nonlocal checkin_busy
         job_id = uuid.uuid4().hex
+        await msg_svc.wait_until_idle_slot(timeout=90.0)
         # Reserve the round before claiming. Another GUI/CLI round can finish first.
         from core.locks import FileLock
         try:
@@ -382,7 +391,7 @@ async def scheduled_main():
         status, error = 'completed', ''
         checkin_busy = True
         try:
-            await msg_svc.wait_until_idle_slot(timeout=25.0)
+            await msg_svc.wait_until_idle_slot(timeout=90.0)
             scheduler.complete(job_id, 'running', cfg=cfg)
             state = load_state()
             await run_web_round(cfg, state, accounts=selected)
@@ -427,8 +436,8 @@ async def scheduled_main():
     log.info('每日定时服务已启动；按配置时间执行，Ctrl+C 停止')
     try:
         await asyncio.gather(
-            scheduler.DailyScheduler(load_config, submit).run(),
-            msg_svc.run_scheduler(visible_ok_fn=lambda: False),
+            scheduler.DailyScheduler(read_config, submit).run(),
+            msg_svc.run_scheduler(visible_ok_fn=_sched_visible_ok),
         )
     finally:
         await msg_svc.shutdown()

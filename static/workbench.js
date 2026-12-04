@@ -40,7 +40,7 @@ export function workbench(state){
  const counts={success:0,pending:0,unconfirmed:0,failed:0};
  accountRows.forEach(row=>counts[statusInfo(row).code]++);
  const todoCount=accountRows.filter(row=>isRunnableTodo(row,rows)).length;
- const recheckCount=accountRows.filter(row=>row.confirm==='unconfirmed'&&row.can_recheck).length;
+ const recheckCount=accountRows.filter(row=>row.confirm!=='success'&&row.can_recheck).length;
  const hasAccounts=Boolean(state.status?.accounts?.length);
  const busy=state.status?.busy,automation=state.status?.automation,scheduled=automation?.settings?.enabled;
  const mSummary=state.status?.messager||{};

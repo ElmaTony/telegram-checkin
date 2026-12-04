@@ -21,12 +21,12 @@ def atomic_write(path, text):
             stream.write(text)
             stream.flush()
             os.fsync(stream.fileno())
-        for attempt in range(8):
+        for attempt in range(12):
             try:
                 os.replace(temporary, path)
                 break
             except PermissionError:
-                if not _WINDOWS or attempt == 7:
+                if not _WINDOWS or attempt == 11:
                     raise
                 time.sleep(0.01 * (attempt + 1))
     finally:

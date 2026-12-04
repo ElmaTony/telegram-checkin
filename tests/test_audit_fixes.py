@@ -1305,6 +1305,37 @@ class AuditFixRegression20261204Tests(unittest.TestCase):
             probed_other = gui._probe_existing_gui('127.0.0.1', 8577, '')
         self.assertEqual(probed_other, {'is_gui': False, 'version': '', 'auth_required': False})
 
+    def test_v150_config_null_list_validation_read_config_and_recheck_failed(self):
+        self.assertIsNotNone(config.validate_config({
+            'accounts': [{'name': 'FixtureAcc', 'groups': [{'chat': '-100101', 'method': 'text', 'message': None}]}],
+        }))
+        self.assertIsNotNone(config.validate_config({
+            'accounts': [{'name': 'FixtureAcc', 'groups': [{'chat': '-100101', 'method': 'text', 'message': []}]}],
+        }))
+        with tempfile.TemporaryDirectory() as tmp:
+            bad_path = Path(tmp) / 'config.yaml'
+            bad_path.write_text('accounts:\n  - name: "   "\n', encoding='utf-8')
+            with patch.object(config, 'CONFIG_PATH', bad_path):
+                with self.assertRaises(ValueError):
+                    config.read_config()
+
+        today = f'{gui.local_now():%Y-%m-%d}'
+        with patch.object(gui, '_refresh_login'), \
+             patch.object(gui, 'load_state', return_value={
+                 '_last': {'FixtureAcc': {'-100101': {
+                     'date': today, 'confirm': 'failed', 'sent': True, 'sent_mids': ['101'],
+                     'actions': [{'ok': True, 'confirm': 'failed', 'error': None, 'sent': True, 'sent_mids': ['101'], 'boundary': {'peer': '-100101', 'cutoff': 1.0}}],
+                 }}}
+             }), \
+             patch.object(gui, 'read_cfg', return_value={
+                 'accounts': [{'name': 'FixtureAcc', 'groups': [{'chat': '-100101', 'title': 'Demo', 'method': 'text'}]}]
+             }), \
+             patch.object(gui, 'BOT', {'busy': False, 'scanning': False, 'job': {}}), \
+             patch.object(gui, 'TRIGGER', {'event': gui.threading.Event()}):
+            client = gui.app.test_client()
+            resp = client.post('/api/recheck', json={})
+            self.assertEqual(resp.status_code, 202)
+
 
 if __name__ == '__main__':
     unittest.main()

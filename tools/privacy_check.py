@@ -90,7 +90,9 @@ def check(root=ROOT, history=False, additional_private_values=()):
             for row in rows:
                 parts=row.split(' ',1);name=parts[1] if len(parts)>1 else ''
                 process.stdin.write((parts[0]+'\n').encode());process.stdin.flush()
-                header=process.stdout.readline().decode().split();data=process.stdout.read(int(header[2]));process.stdout.read(1);objects+=1
+                header=process.stdout.readline().decode().split()
+                if len(header)<3:continue
+                data=process.stdout.read(int(header[2]));process.stdout.read(1);objects+=1
                 if header[1] not in ('commit','tag','blob') or header[1]=='blob' and name.endswith(('.png','.jpg')):continue
                 if findings(data,name,values):issues.append('history object '+parts[0][:12]+': private identifier or key detected')
             process.stdin.close();process.wait()

@@ -1,8 +1,8 @@
 import {esc,button,field,option,empty,formatTime,icon} from './core.js';
 import {timePopoverHtml,windowCheckinGapMinutes,forbiddenCheckinBand} from './automation.js';
-import {generateMessagerCorpus,splitCoherentText} from './corpus.js';
+import {MESSAGER_CORPUS_CATEGORIES,generateMessagerCorpus,splitCoherentText} from './corpus.js';
 
-export {generateMessagerCorpus,splitCoherentText};
+export {MESSAGER_CORPUS_CATEGORIES,generateMessagerCorpus,splitCoherentText};
 
 export const MESSAGER_MIN_INTERVAL = 3;
 export const MESSAGER_MAX_INTERVAL = 86400;
@@ -100,10 +100,33 @@ export function inspectWindowStatusForNow(windows,zone='Asia/Hong_Kong',nowMs=Da
  return {ended,activeOrUpcoming,endedCountSum,allEnded:ended.length>0&&activeOrUpcoming.length===0};
 }
 
+function normalizeWindowScheduleMode(w,fallbackDaily=false){
+ const raw=String(w?.schedule_mode||'').trim().toLowerCase();
+ if(['manual','once','daily'].includes(raw))return raw;
+ if(w?.daily_enabled||fallbackDaily)return 'daily';
+ if(w?.once_enabled)return 'once';
+ return 'manual';
+}
+
+export function suggestMessagerName(src){
+ const title=String(src?.title||'').trim();
+ const chat=String(src?.chat||'').trim().replace(/^#/,'');
+ const base=title||chat||'群聊方案';
+ const parts=[base.slice(0,32)];
+ const topic=String(src?.topic||'').trim();
+ if(src?.is_forum&&topic)parts.push(topic.slice(0,20));
+ const wins=Array.isArray(src?.windows)&&src.windows.length?src.windows:[];
+ const winEnabled=src?.windows_enabled!==undefined?Boolean(src.windows_enabled):Boolean(src?.mode==='window');
+ if(winEnabled&&wins.length&&wins[0]?.start_time&&wins[0]?.end_time){
+  parts.push(`${String(wins[0].start_time).trim()}-${String(wins[0].end_time).trim()}`);
+ }
+ return parts.join(' · ').slice(0,80);
+}
+
 function canonicalMessagerTask(src,fromDraft=false){
  const winEnabled=src?.windows_enabled!==undefined?Boolean(src.windows_enabled):Boolean(src?.mode==='window');
  const msgs=fromDraft?parseMessagerMessages(src?.messagesText):(Array.isArray(src?.messages)?src.messages.map(s=>String(s).trim()).filter(Boolean):parseMessagerMessages(src?.messagesText));
- const rawWins=Array.isArray(src?.windows)&&src.windows.length?src.windows:[{start_time:src?.start_time||'20:00',end_time:src?.end_time||'22:00',count:Number(src?.total_count),daily_enabled:Boolean(src?.daily_enabled)}];
+ const rawWins=Array.isArray(src?.windows)&&src.windows.length?src.windows:[{start_time:src?.start_time||'20:00',end_time:src?.end_time||'22:00',count:Number(src?.total_count),daily_enabled:Boolean(src?.daily_enabled),once_enabled:Boolean(src?.once_enabled)}];
  return {
   name:String(src?.name||'').trim()||String(src?.title||src?.chat||'').trim(),
   account:String(src?.account||'').trim(),
@@ -116,7 +139,17 @@ function canonicalMessagerTask(src,fromDraft=false){
   messages:msgs,
   order:src?.order==='sequential'?'sequential':'random',
   windows_enabled:winEnabled,
-  windows:rawWins.map(w=>({start_time:String(w?.start_time||'20:00').trim(),end_time:String(w?.end_time||'22:00').trim(),count:Number(w?.count),daily_enabled:Boolean(w?.daily_enabled)})),
+  windows:rawWins.map(w=>{
+   const smode=winEnabled?normalizeWindowScheduleMode(w):'manual';
+   return {
+    start_time:String(w?.start_time||'20:00').trim(),
+    end_time:String(w?.end_time||'22:00').trim(),
+    count:Number(w?.count),
+    schedule_mode:smode,
+    daily_enabled:smode==='daily',
+    once_enabled:smode==='once',
+   };
+  }),
   total_count:Number(src?.total_count),
   interval_min_seconds:Number(src?.interval_min_seconds),
   interval_max_seconds:Number(src?.interval_max_seconds),
@@ -175,7 +208,10 @@ export function nextWindowSuggestion(existingWindows,totalCount,checkinSchedule=
   start_time:candidate[0],
   end_time:candidate[1],
   count:rem,
+  schedule_mode:'manual',
   daily_enabled:false,
+  once_enabled:false,
+  once_anchor_date:'',
  };
 }
 
@@ -188,14 +224,21 @@ function normalizeDraftWindows(preset,totalFallback){
     end_time:preset?.end_time||'22:00',
     count:totalFallback,
     daily_enabled:Boolean(preset?.daily_enabled),
+    once_enabled:Boolean(preset?.once_enabled),
    }];
- return rawWins.map((w,idx)=>({
-  id:String(w?.id||`win-${idx+1}`),
-  start_time:String(w?.start_time||'20:00'),
-  end_time:String(w?.end_time||'22:00'),
-  count:w?.count??totalFallback,
-  daily_enabled:Boolean(w?.daily_enabled),
- }));
+ return rawWins.map((w,idx)=>{
+  const smode=normalizeWindowScheduleMode(w);
+  return {
+   id:String(w?.id||`win-${idx+1}`),
+   start_time:String(w?.start_time||'20:00'),
+   end_time:String(w?.end_time||'22:00'),
+   count:w?.count??totalFallback,
+   schedule_mode:smode,
+   daily_enabled:smode==='daily',
+   once_enabled:smode==='once',
+   once_anchor_date:smode==='once'?String(w?.once_anchor_date||''):'',
+  };
+ });
 }
 
 export function createMessagerDraft(cfg,status,preset=null){
@@ -212,10 +255,11 @@ export function createMessagerDraft(cfg,status,preset=null){
   topic:'',
   topic_id:'',
   messagesText:'',
+  corpusCategory:'all',
   order:'random',
   mode:'interval',
   windows_enabled:false,
-  windows:[{id:'win-1',start_time:'20:00',end_time:'22:00',count:30,daily_enabled:false}],
+  windows:[{id:'win-1',start_time:'20:00',end_time:'22:00',count:30,schedule_mode:'manual',daily_enabled:false,once_enabled:false,once_anchor_date:''}],
   total_count:30,
   interval_min_seconds:MESSAGER_DEFAULT_INTERVAL_MIN,
   interval_max_seconds:MESSAGER_DEFAULT_INTERVAL_MAX,
@@ -225,6 +269,7 @@ export function createMessagerDraft(cfg,status,preset=null){
   start_time:'20:00',
   end_time:'22:00',
   daily_enabled:false,
+  once_enabled:false,
   show_browser:status?.browser?.visible_available!==false,
   delete_after_enabled:false,
   delete_after_seconds:MESSAGER_DEFAULT_DELETE_AFTER,
@@ -252,6 +297,7 @@ export function createMessagerDraft(cfg,status,preset=null){
   start_time:windows[0]?.start_time||preset.start_time||'20:00',
   end_time:windows[0]?.end_time||preset.end_time||'22:00',
   daily_enabled:Boolean(winEnabled&&windows.some(w=>w.daily_enabled)),
+  once_enabled:Boolean(winEnabled&&windows.some(w=>w.once_enabled)),
   delete_after_enabled:Boolean(preset.delete_after_enabled),
   delete_after_seconds:preset.delete_after_seconds??MESSAGER_DEFAULT_DELETE_AFTER,
   join_checkin:Boolean(preset.join_checkin),
@@ -454,9 +500,11 @@ export function evaluateMessagerRisk(draft,messagerPayload=null,cfg=null,status=
     ?`共发送 1 条（单次发送约需 5–10 秒）${delPart}`
     :`预计分 ${batches} 批发完（总耗时约 ${formatDuration(estSec)}）· 句间 ${lo===hi?`${lo} 秒起 + 随机抖动`:`${lo}–${hi} 秒随机`}${interBreaks>0?` · 每批最多 ${batch} 条，批间休息 ${formatDuration(rLo)}–${formatDuration(rHi)}`:''}${delPart}`;
   }else{
-   const dailyCount=windows.filter(w=>w.daily_enabled).length;
+   const dailyCount=windows.filter(w=>normalizeWindowScheduleMode(w)==='daily').length;
+   const onceCount=windows.filter(w=>normalizeWindowScheduleMode(w)==='once').length;
+   const schedNotes=[dailyCount?`${dailyCount} 个每日定时`:'',onceCount?`${onceCount} 个单次预约`:''].filter(Boolean).join('、');
    const remainderNote=immediateCount>0?`其余 ${immediateCount} 条按分批间隔立即发送`:'全部在指定时间段内按批发送';
-   estimateText=`已配置 ${windows.length} 个时间段${dailyCount?`（其中 ${dailyCount} 个开启每日自动）`:''} · 时段合计 ${windowSum} / ${total} 条（${remainderNote}）· 每批最多 ${batch} 条 · 句间 ${lo}–${hi} 秒${needRest?` · 批间休息 ${formatDuration(rLo)}–${formatDuration(rHi)}`:''}${delPart}`;
+   estimateText=`已配置 ${windows.length} 个时间段${schedNotes?`（其中 ${schedNotes}）`:''} · 时段合计 ${windowSum} / ${total} 条（${remainderNote}）· 每批最多 ${batch} 条 · 句间 ${lo}–${hi} 秒${needRest?` · 批间休息 ${formatDuration(rLo)}–${formatDuration(rHi)}`:''}${delPart}`;
   }
  }
  if(checkinSchedule.enabled&&(!windowsEnabled||immediateCount>0)){
@@ -591,30 +639,57 @@ export function messagerRuntimeCardHtml(runtime,zone='Asia/Hong_Kong',serverTime
   ${logs.length?`<details class="messager-logs"><summary>最近发送记录（${logs.length} 条）</summary><div class="messager-log-list">${logs.map(item=>{const dtag=item.delete_status?`<span class="tag">${esc(DELETE_STATUS_LABELS[item.delete_status]||item.delete_status)}</span>`:'';return `<div class="messager-log-item ${item.ok?'':'is-error'}"><span class="mono">${esc(formatTime(item.time,zone)||item.time||'')}</span><span>${item.ok?`#${item.index||''} ${esc(item.text)}`:esc(item.text)}</span>${item.mid?`<span class="muted mono">mid:${esc(item.mid)}</span>`:''}${dtag}</div>`;}).join('')}</div></details>`:''}`;
 }
 
+export function messagerReservationsBarHtml(reservations,active=false){
+ const items=(Array.isArray(reservations)?reservations:[]).filter(r=>r&&!r.expired);
+ if(!items.length)return '';
+ const rows=items.map(r=>{
+  const modeLbl=r.schedule_mode==='once'?'单次预约':'每日定时';
+  const modeCls=r.schedule_mode==='once'?'tag-selected':'tag-checkin';
+  const timeTip=r.active_now
+   ?`进行中 · 距结束约 ${formatDuration(Number(r.seconds_until_end||0))}`
+   :`${r.anchor_date||''} · 距开始约 ${formatDuration(Number(r.seconds_until_start||0))}`;
+  return `<div class="messager-res-item" data-res-task="${esc(r.task_id)}" data-res-win="${esc(r.window_id||'')}">
+   <div class="messager-res-main">
+    <strong>${esc(r.task_name||r.target_name||r.chat)}</strong>
+    <span class="tag ${modeCls}">${modeLbl}</span>
+    <span class="mono messager-res-window">${esc(r.start_time)}–${esc(r.end_time)}</span>
+    <span class="small-note">${esc(r.account)} → ${esc(r.target_name||r.chat)} · ${Number(r.count||0)} 条 · ${esc(timeTip)}</span>
+   </div>
+   <div class="actions">${button('messager-preset-cancel-reserve','取消预约',{kind:'small ghost',disabled:active,extra:`data-id="${esc(r.task_id)}" data-win-id="${esc(r.window_id||'')}"`})}</div>
+  </div>`;
+ }).join('');
+ return `<div class="messager-res-head"><span class="eyebrow">近期预约与定时发言（${items.length}）</span><span class="small-note">到达开始时间自动触发 · 到达结束时间立即收口停发</span></div><div class="messager-res-list">${rows}</div>`;
+}
+
 export function messagerPresetsHtml(tasks,active,currentDraftId='',todayTaskCounts={},queuedIds=null){
- if(!tasks?.length)return empty('暂无已保存的发言预设','在下方表单填写目标群聊与语料后可保存为常用预设，保存后将置顶展示并支持默认载入或加入签到任务。');
+ if(!tasks?.length)return empty('暂无已保存的发言预设','在下方表单填写目标群聊与语料后可保存为常用预设，保存后将置顶展示并支持默认载入或预约执行。');
  const qSet=queuedIds instanceof Set?queuedIds:new Set(Array.isArray(queuedIds)?queuedIds:[]);
  return `<div class="messager-preset-grid">${tasks.map(t=>{
   const winEnabled=t.windows_enabled!==undefined?Boolean(t.windows_enabled):(t.mode==='window');
-  const wins=winEnabled?(Array.isArray(t.windows)&&t.windows.length?t.windows:[{start_time:t.start_time,end_time:t.end_time,count:t.total_count,daily_enabled:t.daily_enabled}]):[];
-  const anyDaily=wins.some(w=>w.daily_enabled);
+  const wins=winEnabled?(Array.isArray(t.windows)&&t.windows.length?t.windows:[{start_time:t.start_time,end_time:t.end_time,count:t.total_count,daily_enabled:t.daily_enabled,once_enabled:t.once_enabled}]):[];
+  const anyDaily=wins.some(w=>normalizeWindowScheduleMode(w)==='daily');
+  const anyOnce=wins.some(w=>normalizeWindowScheduleMode(w)==='once');
+  const hasReservation=anyDaily||anyOnce;
+  const schedPrefix=anyOnce&&anyDaily?'单次+每日预约 · ':anyOnce?'单次预约 · ':anyDaily?'每日自动 · ':'';
   const tagText=winEnabled
-   ?(wins.length>1?`${anyDaily?'每日自动 · ':''}${wins.length} 个时段`:`${anyDaily?'每日自动 · ':''}${wins[0].start_time}–${wins[0].end_time}`)
+   ?(wins.length>1?`${schedPrefix}${wins.length} 个时段`:`${schedPrefix}${wins[0].start_time}–${wins[0].end_time}`)
    :`每批 ${Number(t.batch_size||10)} 条 · 句间 ${t.interval_min_seconds}s`;
   const delText=t.delete_after_enabled?` · ${formatDuration(t.delete_after_seconds||MESSAGER_DEFAULT_DELETE_AFTER)}后删`:'';
   const batchInfo=`每批 ${Number(t.batch_size||10)} 条 · 句间 ${t.interval_min_seconds}–${t.interval_max_seconds}s · 批休 ${formatDuration(t.rest_min_seconds||300)}–${formatDuration(t.rest_max_seconds||600)}${delText}`;
-  const winSummary=winEnabled?`<p class="small-note">时段：${wins.map(w=>`${w.start_time}–${w.end_time} (${Number(w.count||0)}条${w.daily_enabled?'·每日':''})`).join('，')}</p>`:'';
+  const winSummary=winEnabled?`<p class="small-note">时段：${wins.map(w=>{const sm=normalizeWindowScheduleMode(w);return `${w.start_time}–${w.end_time} (${Number(w.count||0)}条${sm==='daily'?'·每日':sm==='once'?'·单次预约':''})`;}).join('，')}</p>`:'';
   const isSelected=Boolean(currentDraftId&&String(t.id||'')===String(currentDraftId));
   const sentToday=Number((todayTaskCounts||{})[t.id]||0);
   const remToday=Math.max(0,Number(t.total_count||0)-sentToday);
   const isQueued=qSet.has(t.id);
   const toggleBtn=winEnabled?button('toggle-messager-daily',anyDaily?'关闭每日定时':'开启每日定时',{kind:'small',disabled:active,extra:`data-id="${esc(t.id)}"`}):'';
+  const reserveBtn=button('messager-preset-reserve',hasReservation?'调整预约':'预约执行',{kind:'small',disabled:active,extra:`data-id="${esc(t.id)}"`});
+  const cancelResBtn=hasReservation?button('messager-preset-cancel-reserve','取消预约',{kind:'small ghost',disabled:active,extra:`data-id="${esc(t.id)}"`}):'';
   return `<article class="messager-preset-card${isSelected?' is-selected':''}" data-preset-id="${esc(t.id)}">
-   <div class="messager-preset-head"><h3>${esc(t.name||t.title||t.chat)}</h3><div class="messager-preset-tags">${isSelected?'<span class="tag tag-selected">当前编辑</span>':''}${t.join_checkin?'<span class="tag tag-checkin">已入签到</span>':''}${isQueued?'<span class="tag">待执行队列</span>':''}<span class="tag">${esc(tagText)}</span></div></div>
+   <div class="messager-preset-head"><h3>${esc(t.name||t.title||t.chat)}</h3><div class="messager-preset-tags">${isSelected?'<span class="tag tag-selected">当前编辑</span>':''}${anyOnce?'<span class="tag tag-selected">单次预约</span>':''}${t.join_checkin?'<span class="tag tag-checkin">已入签到</span>':''}${isQueued?'<span class="tag">待执行队列</span>':''}<span class="tag">${esc(tagText)}</span></div></div>
    <p class="small-note">${esc(t.account)} → ${esc(t.title||t.chat)}${t.topic?` (${esc(t.topic)})`:''}</p>
    <p class="small-note">目标 ${Number(t.total_count||0)} 条${sentToday>0?`（今日已发 ${sentToday} · 余 ${remToday} 条）`:''} · ${esc(batchInfo)} · 候选 ${(t.messages||[]).length} 句</p>
    ${winSummary}
-   <div class="actions">${button('run-messager-preset','立即运行',{kind:'small',primary:true,iconName:'play',disabled:active,extra:`data-id="${esc(t.id)}"`})}${button('load-messager-preset',isSelected?'已载入':'载入配置',{kind:'small',disabled:active,extra:`data-id="${esc(t.id)}"`})}${button('toggle-messager-checkin',t.join_checkin?'移出签到任务':'加入签到任务',{kind:'small',disabled:active,extra:`data-id="${esc(t.id)}"`})}${toggleBtn}${button('duplicate-messager-preset','复制',{kind:'small ghost',disabled:active,extra:`data-id="${esc(t.id)}"`})}${button('delete-messager-preset','删除',{kind:'small danger',disabled:active,extra:`data-id="${esc(t.id)}"`})}</div>
+   <div class="actions">${button('run-messager-preset','立即运行',{kind:'small',primary:true,iconName:'play',disabled:active,extra:`data-id="${esc(t.id)}"`})}${reserveBtn}${cancelResBtn}${button('load-messager-preset',isSelected?'已载入':'载入配置',{kind:'small',disabled:active,extra:`data-id="${esc(t.id)}"`})}${button('messager-preset-rename','改名',{kind:'small ghost',disabled:active,extra:`data-id="${esc(t.id)}"`})}${button('toggle-messager-checkin',t.join_checkin?'移出签到任务':'加入签到任务',{kind:'small',disabled:active,extra:`data-id="${esc(t.id)}"`})}${toggleBtn}${button('duplicate-messager-preset','复制',{kind:'small ghost',disabled:active,extra:`data-id="${esc(t.id)}"`})}${button('delete-messager-preset','删除',{kind:'small danger',disabled:active,extra:`data-id="${esc(t.id)}"`})}</div>
   </article>`;
  }).join('')}</div>`;
 }
@@ -656,7 +731,8 @@ export function messagerWindowsListHtml(draft,openPicker,disabled,maxTotal=MESSA
   <div class="messager-window-head">
    <strong>时间段 ${idx+1}</strong>
    <div class="actions">
-    <label class="check-label"><input type="checkbox" data-messager-win="daily_enabled" data-win-index="${idx}" ${w.daily_enabled?'checked':''} ${disabled?'disabled':''}>每日自动触发</label>
+    <label class="check-label"><input type="checkbox" data-messager-win="once_enabled" data-win-index="${idx}" ${normalizeWindowScheduleMode(w)==='once'?'checked':''} ${disabled?'disabled':''}>单次预约</label>
+    <label class="check-label"><input type="checkbox" data-messager-win="daily_enabled" data-win-index="${idx}" ${normalizeWindowScheduleMode(w)==='daily'?'checked':''} ${disabled?'disabled':''}>每日自动触发</label>
     ${button('messager-remove-window','删除',{kind:'small danger ghost',disabled:disabled||!canRemove,extra:`data-win-index="${idx}" aria-label="删除时间段 ${idx+1}"`})}
    </div>
   </div>
@@ -693,20 +769,25 @@ export function messagerView(state){
   ?`结束早于开始视为跨零点至次日；须避开每日签到（${risk.checkinSchedule.time}）前后 30 分钟（${risk.checkinSchedule.avoid_start}–${risk.checkinSchedule.avoid_end}）`
   :'结束时间早于开始时间视为跨零点至次日；各时间段设定条数合计须 ≤ 计划总发送条数。';
 
- return `<div class="page-heading"><div><h1>群聊定量发言</h1><p class="subtitle">已保存方案置顶显示并默认载入；统一按分批间隔定量发送，支持 Telegram 官方风控防护、慢速自动等待、连贯段落拆句、延时撤回及加入每日签到任务。</p></div><div class="actions"><span id="messager-dirty-tag" class="tag" ${draftDirty?'':'hidden'}>修改未保存</span>${draft.id&&!msgActive?button('new-messager-draft','新建草稿',{disabled:busy}):''}${button('save-messager-preset','保存为常用预设',{disabled:msgActive||busy||risk.hasViolations})}${msgActive?`${isPaused?button('resume-messager','继续发言',{primary:true,iconName:'play',disabled:busy}):button('pause-messager','暂停发言',{disabled:isStopping||busy})}${button('stop-messager','停止发言任务',{kind:'danger',iconName:'stop',disabled:isStopping})}`:button('start-messager','立即启动发送',{primary:true,iconName:'play',disabled:busy||!risk.ok||state.messagerTopicsLoading})}</div></div>
+ const upcomingReservations=Array.isArray(state.messager.upcoming_reservations)?state.messager.upcoming_reservations:(Array.isArray(liveSummary?.upcoming_reservations)?liveSummary.upcoming_reservations:[]);
+ const reservationsHtml=messagerReservationsBarHtml(upcomingReservations,msgActive||busy);
+ const hasReservations=Boolean(reservationsHtml);
+
+ return `<div class="page-heading"><div><h1>群聊定量发言</h1><p class="subtitle">已保存方案置顶显示并默认载入；统一按分批间隔定量发送，支持单次预约/每日按起止时间自动收口、Telegram 官方风控防护、连贯段落拆句、延时撤回及加入每日签到任务。</p></div><div class="actions"><span id="messager-dirty-tag" class="tag" ${draftDirty?'':'hidden'}>修改未保存</span>${draft.id&&!msgActive?button('new-messager-draft','新建草稿',{disabled:busy}):''}${draft.id&&!msgActive?button('messager-save-new-preset','另存为新方案',{disabled:msgActive||busy||risk.hasViolations}):''}${button('save-messager-preset','保存为常用预设',{disabled:msgActive||busy||risk.hasViolations})}${button('messager-open-reserve','预约发言任务',{iconName:'clock',disabled:msgActive||busy})}${msgActive?`${isPaused?button('resume-messager','继续发言',{primary:true,iconName:'play',disabled:busy}):button('pause-messager','暂停发言',{disabled:isStopping||busy})}${button('stop-messager','停止发言任务',{kind:'danger',iconName:'stop',disabled:isStopping})}`:button('start-messager','立即启动发送',{primary:true,iconName:'play',disabled:busy||!risk.ok||state.messagerTopicsLoading})}</div></div>
  <section id="messager-runtime-card" class="panel messager-runtime-card" ${hasRuntime?'':'hidden'}>${hasRuntime?messagerRuntimeCardHtml(mergedRuntime,zone,state.status?.server_time):''}</section>
- <section id="messager-presets-panel" class="panel messager-presets-panel"><div class="panel-heading"><div><div class="eyebrow">常用任务预设与签到联动</div><h2>已保存的群聊发言方案（${(state.messager.tasks||[]).length}）</h2></div><div class="actions"><span class="small-note">打开页面默认载入已保存方案；可一键加入签到任务或立即运行</span>${draft.id&&!msgActive?button('new-messager-draft','新建空白预设',{kind:'small ghost',disabled:busy}):''}</div></div><div id="messager-presets">${messagerPresetsHtml(state.messager.tasks||[],msgActive||busy,draft.id||'',state.messager.today_task_counts||{},liveSummary?.queued_ids||[])}</div></section>
+ <section id="messager-reservations-bar" class="panel messager-reservations-bar" ${hasReservations?'':'hidden'}>${reservationsHtml}</section>
+ <section id="messager-presets-panel" class="panel messager-presets-panel"><div class="panel-heading"><div><div class="eyebrow">常用任务预设与预约调度</div><h2>已保存的群聊发言方案（${(state.messager.tasks||[]).length}）</h2></div><div class="actions"><span class="small-note">打开页面默认载入已保存方案；支持改名、单次/每日预约或立即运行</span>${draft.id&&!msgActive?button('new-messager-draft','新建空白预设',{kind:'small ghost',disabled:busy}):''}</div></div><div id="messager-presets">${messagerPresetsHtml(state.messager.tasks||[],msgActive||busy,draft.id||'',state.messager.today_task_counts||{},liveSummary?.queued_ids||[])}</div></section>
  <div class="automation-grid">
   <section class="panel">
    <div class="panel-heading"><div><div class="eyebrow">目标会话与语料池</div><h2>发送账号与群聊内容</h2></div></div>
    <div class="fields">
     ${field('发送账号',`<select id="messager-account" data-messager="account" aria-label="发送账号" ${msgActive?'disabled':''}>${accounts.length?accounts.map(a=>option(a.name,`${a.name}${statusMap.get(a.name)?` (${statusMap.get(a.name)})`:''}`,draft.account)).join(''):option('','请先在「账号与规则」添加账号','')}</select>`)}
-    ${field('预设名称（可选）',`<input id="messager-name" data-messager="name" value="${esc(draft.name||'')}" placeholder="例如：晚间水群日常" aria-label="预设名称" ${msgActive?'disabled':''}>`)}
+    ${field('方案名称（可选）',`<div class="messager-name-row"><input id="messager-name" data-messager="name" value="${esc(draft.name||'')}" placeholder="例如：晚间水群方案" aria-label="方案名称" ${msgActive?'disabled':''}>${button('messager-auto-name','自动命名',{kind:'small ghost',disabled:msgActive})}</div>`)}
     ${quickGroups.length?field('快速填入已配置群聊',`<select id="messager-quick-group" data-messager-quick aria-label="快速填入已配置群聊" ${msgActive?'disabled':''}>${option('','手动输入或从会话列表选择',selectedQuick)}${quickGroups.map(g=>{const val=`${g.chat}::${g.topic_id||''}`;return option(val,`${g.title||g.chat}${g.topic?` / ${g.topic}`:''} (${g.chat})`,selectedQuick);}).join('')}</select>`,'一键复用已配置群组及论坛话题'):''}
     <div class="field span-full"><span>目标群聊 ID 或 @用户名</span><div class="actions"><input id="messager-chat" data-messager="chat" value="${esc(draft.chat||'')}" placeholder="例如：-1001234567890" aria-label="目标群聊 ID 或 @用户名" style="flex:1 1 160px;min-width:0" ${msgActive?'disabled':''}>${button('messager-open-chooser','从会话列表选择',{disabled:msgActive||busy||!draft.account})}${button('messager-probe-target',state.messagerProbe?.loading?'正在检查…':'只读检查此群',{kind:'small',iconName:'shield',disabled:msgActive||busy||state.messagerProbe?.loading||!draft.account||!String(draft.chat||'').trim()})}</div><div id="messager-probe-result">${messagerTargetProbeHtml(state.messagerProbe)}</div></div>
     ${field('群名称备注',`<input id="messager-title" data-messager="title" value="${esc(draft.title||'')}" placeholder="自动填入或自定义" aria-label="群名称备注" ${msgActive?'disabled':''}>`)}
     <div id="messager-topics-wrap" class="messager-topics-wrap">${messagerTopicsFieldHtml(draft,{loading:state.messagerTopicsLoading,error:state.messagerTopicsError,data:state.messagerTopics})}</div>
-    <div class="field span-full"><div class="messager-corpus-head"><span>自定义发言内容池 · 一行一条</span><div class="actions"><span class="small-note messager-corpus-stats">候选 <strong id="messager-corpus-count">${risk.messageCount}</strong> 条 · 唯一 <strong id="messager-corpus-unique">${risk.uniqueCount}</strong> 条</span>${button('messager-generate-corpus','生成连贯语料',{kind:'small ghost',disabled:msgActive})}${button('messager-split-coherent','长文拆句',{kind:'small ghost',disabled:msgActive})}${button('messager-clean-corpus','去重清理',{kind:'small ghost',disabled:msgActive})}${button('messager-import-txt','导入 .txt',{kind:'small ghost',disabled:msgActive})}${button('messager-clear-corpus','清空',{kind:'small ghost',disabled:msgActive})}</div></div><input id="messager-txt-file" type="file" accept=".txt,text/plain" class="file-import" ${msgActive?'disabled':''}><textarea id="messager-messages" data-messager="messagesText" rows="6" aria-label="自定义发言内容" placeholder="可手动编写连贯短句（每行一条）、粘贴一段完整长文后点击「长文拆句」自动分句，或点击「生成连贯语料」自动填入成套日常话题段落（语料库最多 ${risk.maxPool} 条、单条 ≤ ${MESSAGER_MAX_MSG_LEN} 字）" ${msgActive?'disabled':''}>${esc(draft.messagesText||'')}</textarea><small>系统自动过滤空白行；点击「生成连贯语料」或「长文拆句」会自动切换为按列表顺序发送，像真人聊天一样顺着往下发。</small></div>
+    <div class="field span-full"><div class="messager-corpus-head"><span>自定义发言内容池 · 一行一条</span><div class="actions"><span class="small-note messager-corpus-stats">候选 <strong id="messager-corpus-count">${risk.messageCount}</strong> 条 · 唯一 <strong id="messager-corpus-unique">${risk.uniqueCount}</strong> 条</span><select id="messager-corpus-category" data-messager="corpusCategory" aria-label="语料主题分类" ${msgActive?'disabled':''}>${MESSAGER_CORPUS_CATEGORIES.map(c=>option(c.id,c.label,draft.corpusCategory||'all')).join('')}</select>${button('messager-generate-corpus','生成连贯语料',{kind:'small ghost',disabled:msgActive})}${button('messager-refresh-corpus','换一批',{kind:'small ghost',disabled:msgActive})}${button('messager-split-coherent','长文拆句',{kind:'small ghost',disabled:msgActive})}${button('messager-clean-corpus','去重清理',{kind:'small ghost',disabled:msgActive})}${button('messager-import-txt','导入 .txt',{kind:'small ghost',disabled:msgActive})}${button('messager-clear-corpus','清空',{kind:'small ghost',disabled:msgActive})}</div></div><input id="messager-txt-file" type="file" accept=".txt,text/plain" class="file-import" ${msgActive?'disabled':''}><textarea id="messager-messages" data-messager="messagesText" rows="6" aria-label="自定义发言内容" placeholder="可手动编写连贯短句（每行一条）、粘贴一段完整长文后点击「长文拆句」自动分句，或选择分类点击「生成连贯语料 / 换一批」填入日常话题段落（语料库最多 ${risk.maxPool} 条、单条 ≤ ${MESSAGER_MAX_MSG_LEN} 字）" ${msgActive?'disabled':''}>${esc(draft.messagesText||'')}</textarea><small>系统自动过滤空白行；内置语料已扩至 458 组（2,290 条），点击「生成连贯语料 / 换一批」会自动切换顺序并在多日运行间尽量避免重复。</small></div>
     <fieldset class="account-scope span-full"><legend>抽取顺序</legend><div class="actions"><label class="check-label"><input type="radio" name="messager-order" data-messager="order" value="random" ${draft.order!=='sequential'?'checked':''} ${msgActive?'disabled':''}>随机洗牌（相邻不重复）</label><label class="check-label"><input type="radio" name="messager-order" data-messager="order" value="sequential" ${draft.order==='sequential'?'checked':''} ${msgActive?'disabled':''}>按列表顺序循环（推荐连贯文字分开发送）</label></div></fieldset>
    </div>
   </section>
