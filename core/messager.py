@@ -40,6 +40,8 @@ MAX_MESSAGE_LENGTH = 500
 MAX_MESSAGES_POOL = 2000
 MAX_TASKS = 50
 MAX_LOG_ENTRIES = 50
+MAX_RECENT_TEXTS = 600
+VALID_SCHEDULE_MODES = {'manual', 'once', 'daily'}
 MIN_DELETE_AFTER_SECONDS = 5
 MAX_DELETE_AFTER_SECONDS = 86400
 DEFAULT_DELETE_AFTER_SECONDS = 60
@@ -73,6 +75,10 @@ def _tasks_file(base_dir=None):
 
 def _state_file(base_dir=None):
     return (base_dir / 'data' / 'messager-state.json') if base_dir is not None else STATE_PATH
+
+
+def _run_lock_file(base_dir=None):
+    return _root_dir(base_dir) / 'data' / 'locks' / 'messager-run.lock'
 
 
 def _root_dir(base_dir=None):
@@ -117,8 +123,47 @@ def windows_overlap(start1, end1, start2, end2):
     return False
 
 
-def iter_daily_windows(task):
-    """Yield enabled daily time window dicts from either multi-window or legacy single-window tasks."""
+def _win_schedule_mode(item, fallback_daily=False):
+    if not isinstance(item, dict):
+        return 'manual'
+    raw_mode = item.get('schedule_mode')
+    if isinstance(raw_mode, str) and raw_mode.strip().lower() in VALID_SCHEDULE_MODES:
+        return raw_mode.strip().lower()
+    if item.get('daily_enabled') or fallback_daily:
+        return 'daily'
+    if item.get('once_enabled'):
+        return 'once'
+    return 'manual'
+
+
+def suggest_scheme_name(raw):
+    """Generate a concise human-readable preset scheme name from target, topic, and main window."""
+    if not isinstance(raw, dict):
+        return '群聊方案'
+    base = clean_title(raw.get('title') or '') or str(raw.get('chat') or '').strip().lstrip('#') or '群聊方案'
+    parts = [base[:32]]
+    topic = clean_title(raw.get('topic') or '')
+    if raw.get('is_forum') and topic:
+        parts.append(topic[:20])
+    win_enabled = raw.get('windows_enabled')
+    if win_enabled is None:
+        win_enabled = (raw.get('mode') == 'window')
+    wins = raw.get('windows')
+    if win_enabled and isinstance(wins, list) and wins and isinstance(wins[0], dict):
+        st = str(wins[0].get('start_time') or '').strip()
+        et = str(wins[0].get('end_time') or '').strip()
+        if _HHMM_RE.fullmatch(st) and _HHMM_RE.fullmatch(et):
+            parts.append(f'{st}-{et}')
+    elif win_enabled:
+        st = str(raw.get('start_time') or '').strip()
+        et = str(raw.get('end_time') or '').strip()
+        if _HHMM_RE.fullmatch(st) and _HHMM_RE.fullmatch(et):
+            parts.append(f'{st}-{et}')
+    return ' · '.join(parts)[:80]
+
+
+def iter_scheduled_windows(task, *, include_once=True):
+    """Yield enabled scheduled (daily or once) window dicts from either multi-window or legacy tasks."""
     if not isinstance(task, dict):
         return []
     win_enabled = task.get('windows_enabled')
@@ -126,29 +171,140 @@ def iter_daily_windows(task):
         win_enabled = (task.get('mode') == 'window')
     if not win_enabled:
         return []
+    allowed = {'daily', 'once'} if include_once else {'daily'}
     raw_windows = task.get('windows')
     if isinstance(raw_windows, list) and raw_windows:
         out = []
         for idx, item in enumerate(raw_windows, 1):
-            if not isinstance(item, dict) or not item.get('daily_enabled'):
+            if not isinstance(item, dict):
+                continue
+            smode = _win_schedule_mode(item)
+            if smode not in allowed:
                 continue
             out.append({
                 'id': str(item.get('id') or f'win-{idx}').strip() or f'win-{idx}',
                 'start_time': str(item.get('start_time') or '').strip(),
                 'end_time': str(item.get('end_time') or '').strip(),
                 'count': item.get('count'),
-                'daily_enabled': True,
+                'schedule_mode': smode,
+                'daily_enabled': smode == 'daily',
+                'once_enabled': smode == 'once',
+                'once_anchor_date': str(item.get('once_anchor_date') or '').strip(),
             })
         return out
-    if task.get('daily_enabled'):
+    smode = 'daily' if task.get('daily_enabled') else ('once' if (include_once and task.get('once_enabled')) else 'manual')
+    if smode in allowed:
         return [{
             'id': 'win-1',
             'start_time': str(task.get('start_time') or '').strip(),
             'end_time': str(task.get('end_time') or '').strip(),
             'count': task.get('total_count'),
-            'daily_enabled': True,
+            'schedule_mode': smode,
+            'daily_enabled': smode == 'daily',
+            'once_enabled': smode == 'once',
+            'once_anchor_date': str(task.get('once_anchor_date') or '').strip(),
         }]
     return []
+
+
+def iter_daily_windows(task):
+    """Yield enabled daily time window dicts from either multi-window or legacy single-window tasks."""
+    return iter_scheduled_windows(task, include_once=False)
+
+
+def resolve_next_window_anchor(win, now_dt):
+    """Resolve active or next (anchor_date_str, start_dt, end_dt, is_active_now) for a scheduled window."""
+    st = str((win or {}).get('start_time') or '').strip()
+    et = str((win or {}).get('end_time') or '').strip()
+    if not (_HHMM_RE.fullmatch(st) and _HHMM_RE.fullmatch(et)):
+        raise ValueError('无效时间段格式')
+    sh, sm = map(int, st.split(':'))
+    eh, em = map(int, et.split(':'))
+    start_t = dt_time(sh, sm)
+    end_t = dt_time(eh, em)
+    if start_t == end_t:
+        raise ValueError('时间段的开始时间与结束时间不能相同')
+    smode = _win_schedule_mode(win)
+    once_anchor = str((win or {}).get('once_anchor_date') or '').strip()
+    if smode == 'once' and once_anchor:
+        try:
+            anchor_d = datetime.strptime(once_anchor, '%Y-%m-%d').date()
+            start_dt = datetime.combine(anchor_d, start_t, tzinfo=now_dt.tzinfo)
+            end_d = anchor_d if start_t < end_t else (anchor_d + timedelta(days=1))
+            end_dt = datetime.combine(end_d, end_t, tzinfo=now_dt.tzinfo)
+            return once_anchor, start_dt, end_dt, bool(start_dt <= now_dt < end_dt)
+        except ValueError:
+            pass
+    cur_anchor, cur_start, cur_end = active_window_for_now(st, et, now_dt)
+    if cur_anchor:
+        return cur_anchor, cur_start, cur_end, True
+    today_start = now_dt.replace(hour=sh, minute=sm, second=0, microsecond=0)
+    if today_start > now_dt:
+        anchor_d = now_dt.date()
+        start_dt = today_start
+    else:
+        anchor_d = now_dt.date() + timedelta(days=1)
+        start_dt = datetime.combine(anchor_d, start_t, tzinfo=now_dt.tzinfo)
+    end_d = anchor_d if start_t < end_t else (anchor_d + timedelta(days=1))
+    end_dt = datetime.combine(end_d, end_t, tzinfo=now_dt.tzinfo)
+    return anchor_d.isoformat(), start_dt, end_dt, False
+
+
+def compute_upcoming_reservations(tasks, runtime_state=None, now_dt=None, cfg=None):
+    """Build sorted list of active or upcoming (once/daily) messager window reservations."""
+    cur_dt = now_dt or local_now(cfg)
+    daily_runs = (runtime_state or {}).get('daily_runs') if isinstance(runtime_state, dict) else {}
+    daily_runs = daily_runs if isinstance(daily_runs, dict) else {}
+    out = []
+    for raw_t in tasks or []:
+        if not isinstance(raw_t, dict):
+            continue
+        sched_wins = iter_scheduled_windows(raw_t, include_once=True)
+        if not sched_wins:
+            continue
+        tid = str(raw_t.get('id') or '')
+        tname = clean_title(raw_t.get('name') or '') or clean_title(raw_t.get('title') or '') or str(raw_t.get('chat') or '')
+        for win in sched_wins:
+            try:
+                anchor_date, start_dt, end_dt, is_active_now = resolve_next_window_anchor(win, cur_dt)
+            except ValueError:
+                continue
+            smode = win.get('schedule_mode') or ('daily' if win.get('daily_enabled') else 'once')
+            run_key = f"{tid}::{win['id']}"
+            claimed = daily_runs.get(run_key) or (daily_runs.get(tid) if len(sched_wins) == 1 else None) or {}
+            expired = bool(smode == 'once' and cur_dt >= end_dt)
+            if smode == 'daily' and isinstance(claimed, dict) and str(claimed.get('last_date') or '') >= anchor_date:
+                next_d = datetime.strptime(anchor_date, '%Y-%m-%d').date() + timedelta(days=1)
+                sh, sm = map(int, win['start_time'].split(':'))
+                eh, em = map(int, win['end_time'].split(':'))
+                start_dt = datetime.combine(next_d, dt_time(sh, sm), tzinfo=cur_dt.tzinfo)
+                end_d = next_d if (sh, sm) < (eh, em) else (next_d + timedelta(days=1))
+                end_dt = datetime.combine(end_d, dt_time(eh, em), tzinfo=cur_dt.tzinfo)
+                anchor_date = next_d.isoformat()
+                is_active_now = False
+            sec_until_start = 0 if is_active_now else max(0, int(round((start_dt - cur_dt).total_seconds())))
+            sec_until_end = max(0, int(round((end_dt - cur_dt).total_seconds())))
+            out.append({
+                'task_id': tid,
+                'task_name': tname,
+                'account': str(raw_t.get('account') or ''),
+                'chat': str(raw_t.get('chat') or ''),
+                'target_name': clean_title(raw_t.get('title') or '') or str(raw_t.get('chat') or ''),
+                'window_id': win['id'],
+                'schedule_mode': smode,
+                'start_time': win['start_time'],
+                'end_time': win['end_time'],
+                'count': _safe_int(win.get('count'), _safe_int(raw_t.get('total_count'), 1)),
+                'anchor_date': anchor_date,
+                'start_at': start_dt.isoformat(timespec='seconds'),
+                'end_at': end_dt.isoformat(timespec='seconds'),
+                'seconds_until_start': sec_until_start,
+                'seconds_until_end': sec_until_end,
+                'active_now': bool(is_active_now),
+                'expired': expired,
+            })
+    out.sort(key=lambda item: (0 if item['active_now'] else 1, item['seconds_until_start'], item['task_name']))
+    return out
 
 
 def forbidden_checkin_band(checkin_hhmm, buffer_minutes=CHECKIN_BUFFER_MINUTES):
@@ -238,8 +394,12 @@ def checkin_buffer_wait_seconds(cfg, now_dt=None, *, triggered_by_checkin=False,
         if -buf <= delta < buf:
             if delta >= 0:
                 rt = _read_schedule_runtime(base_dir=base_dir)
-                if isinstance(rt, dict) and rt.get('last_date') == target.date().isoformat() and rt.get('status') == 'completed':
-                    continue
+                if isinstance(rt, dict) and rt.get('last_date') == target.date().isoformat():
+                    sch = (cfg.get('schedule') or {}) if isinstance(cfg, dict) else {}
+                    catch_up = bool(sch.get('catch_up', False))
+                    st = rt.get('status')
+                    if st == 'completed' or (st in {'failed', 'missed', 'cancelled', 'aborted'} and not catch_up):
+                        continue
             return max(0.0, buf - delta)
     return 0.0
 
@@ -507,6 +667,23 @@ def validate_messager_task(raw, cfg=None, *, now_dt=None, for_start=False, requi
         raw_daily = item.get('daily_enabled', False)
         if not isinstance(raw_daily, bool):
             raise ValueError(f'第 {idx} 个时间段的 daily_enabled 必须是布尔值')
+        raw_once = item.get('once_enabled', False)
+        if not isinstance(raw_once, bool):
+            raise ValueError(f'第 {idx} 个时间段的 once_enabled 必须是布尔值')
+        raw_smode = item.get('schedule_mode')
+        if raw_smode is not None:
+            if not isinstance(raw_smode, str) or raw_smode.strip().lower() not in VALID_SCHEDULE_MODES:
+                raise ValueError(f'第 {idx} 个时间段的 schedule_mode 无效（manual / once / daily）')
+            smode = raw_smode.strip().lower()
+        elif raw_daily:
+            smode = 'daily'
+        elif raw_once:
+            smode = 'once'
+        else:
+            smode = 'manual'
+        once_anchor = str(item.get('once_anchor_date') or '').strip()
+        if once_anchor and not re.fullmatch(r'\d{4}-\d{2}-\d{2}', once_anchor):
+            once_anchor = ''
         if windows_enabled:
             w_start = _parse_hhmm(item.get('start_time', '20:00'), f'第 {idx} 个时间段的开始时间')
             w_end = _parse_hhmm(item.get('end_time', '22:00'), f'第 {idx} 个时间段的结束时间')
@@ -519,17 +696,24 @@ def validate_messager_task(raw, cfg=None, *, now_dt=None, for_start=False, requi
             w_start = s_cand if _HHMM_RE.fullmatch(s_cand) else '20:00'
             w_end = e_cand if _HHMM_RE.fullmatch(e_cand) else '22:00'
             w_count = max(1, min(total_count, _safe_int(item.get('count'), total_count)))
-        windows.append({
+        win_obj = {
             'id': wid,
             'start_time': w_start,
             'end_time': w_end,
             'count': w_count,
-            'daily_enabled': bool(raw_daily),
-        })
+            'schedule_mode': smode if windows_enabled else 'manual',
+            'daily_enabled': bool(windows_enabled and smode == 'daily'),
+            'once_enabled': bool(windows_enabled and smode == 'once'),
+        }
+        if win_obj['once_enabled'] and once_anchor:
+            win_obj['once_anchor_date'] = once_anchor
+        windows.append(win_obj)
 
     first_start = windows[0]['start_time'] if windows else str(raw.get('start_time') or '20:00')
     first_end = windows[0]['end_time'] if windows else str(raw.get('end_time') or '22:00')
     name = clean_title(raw.get('name') or '')[:80] or (title or chat)
+    has_daily = bool(windows_enabled and any(w['schedule_mode'] == 'daily' for w in windows))
+    has_once = bool(windows_enabled and any(w['schedule_mode'] == 'once' for w in windows))
     result = {
         'id': task_id,
         'name': name,
@@ -554,7 +738,9 @@ def validate_messager_task(raw, cfg=None, *, now_dt=None, for_start=False, requi
         'rest_max_seconds': rest_max,
         'start_time': first_start,
         'end_time': first_end,
-        'daily_enabled': bool(windows_enabled and any(w['daily_enabled'] for w in windows)),
+        'daily_enabled': has_daily,
+        'once_enabled': has_once,
+        'has_reservation': bool(has_daily or has_once),
         'show_browser': show_browser,
         'join_checkin': bool(join_checkin),
         'delete_after_enabled': bool(delete_after_enabled),
@@ -686,16 +872,22 @@ def validate_messager_task(raw, cfg=None, *, now_dt=None, for_start=False, requi
 
 
 class MessageDeck:
-    """Select messages sequentially or from a non-adjacent-duplicate shuffle bag."""
+    """Select messages sequentially or from a non-adjacent-duplicate, cross-run-deduped shuffle bag."""
 
-    def __init__(self, messages, order='random', rng=None, start_index=0):
+    def __init__(self, messages, order='random', rng=None, start_index=0, avoid_recent=None):
         self.messages = list(messages)
         self.order = order
         self.rng = rng or random
         self._index = max(0, _safe_int(start_index, 0))
+        self._avoid_recent = [str(x).strip() for x in (avoid_recent or ()) if str(x).strip()]
+        self._used_initial_avoid = False
         self._bag = []
         self._rewind_stack = []
-        self._last_text = None
+        self._last_text = self._avoid_recent[-1] if self._avoid_recent else None
+
+    @property
+    def cursor(self):
+        return self._index
 
     def rewind(self, text):
         if text:
@@ -712,9 +904,18 @@ class MessageDeck:
             self._last_text = text
             return text
         if not self._bag:
-            self._bag = list(self.messages)
-            self.rng.shuffle(self._bag)
-            if len(set(self.messages)) >= 2 and self._last_text is not None and self._bag[0] == self._last_text:
+            if not self._used_initial_avoid and self._avoid_recent:
+                self._used_initial_avoid = True
+                recent_set = set(self._avoid_recent)
+                fresh = [m for m in self.messages if m not in recent_set]
+                stale = [m for m in self.messages if m in recent_set]
+                self.rng.shuffle(fresh)
+                self.rng.shuffle(stale)
+                self._bag = fresh + stale
+            else:
+                self._bag = list(self.messages)
+                self.rng.shuffle(self._bag)
+            if len(set(self.messages)) >= 2 and self._last_text is not None and self._bag and self._bag[0] == self._last_text:
                 swap_idx = next((i for i in range(1, len(self._bag)) if self._bag[i] != self._last_text), None)
                 if swap_idx is not None:
                     self._bag[0], self._bag[swap_idx] = self._bag[swap_idx], self._bag[0]
@@ -831,6 +1032,8 @@ def default_runtime_state():
         'daily_counts': {},
         'task_daily_counts': {},
         'daily_runs': {},
+        'recent_sent_texts': {},
+        'task_cursors': {},
     }
 
 
@@ -871,6 +1074,7 @@ def _normalize_pending_deletes(raw_list):
             'topic_id': str(item.get('topic_id') or ''),
             'index': _safe_int(item.get('index'), 0),
             'attempts': max(0, _safe_int(item.get('attempts'), 0)),
+            'last_attempt_ts': float(item.get('last_attempt_ts') or 0.0) if isinstance(item.get('last_attempt_ts'), (int, float)) else 0.0,
         })
     return out
 
@@ -881,11 +1085,15 @@ def _normalize_ledger(raw, today_str=None):
     daily_map = raw.get('daily_counts')
     task_daily_map = raw.get('task_daily_counts')
     runs_map = raw.get('daily_runs')
+    recent_map = raw.get('recent_sent_texts')
+    cursor_map = raw.get('task_cursors')
     clean_acc = {str(k): float(v) for k, v in acc_map.items() if isinstance(v, (int, float))} if isinstance(acc_map, dict) else {}
     clean_tgt = {str(k): float(v) for k, v in tgt_map.items() if isinstance(v, (int, float))} if isinstance(tgt_map, dict) else {}
     clean_daily = {}
     clean_task_daily = {}
     clean_runs = {}
+    clean_recent = {}
+    clean_cursors = {}
     cutoff_str = None
     if today_str:
         try:
@@ -909,6 +1117,16 @@ def _normalize_ledger(raw, today_str=None):
             if cutoff_str and rec['last_date'] < cutoff_str:
                 continue
             clean_runs[str(tid)] = dict(rec)
+    if isinstance(recent_map, dict):
+        for k, vals in recent_map.items():
+            if isinstance(vals, list):
+                cleaned_list = [str(x).strip() for x in vals if isinstance(x, str) and x.strip()]
+                if cleaned_list:
+                    clean_recent[str(k)] = cleaned_list[-MAX_RECENT_TEXTS:]
+    if isinstance(cursor_map, dict):
+        for k, v in cursor_map.items():
+            if isinstance(v, (int, float)) and not isinstance(v, bool) and int(v) >= 0:
+                clean_cursors[str(k)] = int(v)
     return {
         'pending_deletes': _normalize_pending_deletes(raw.get('pending_deletes')),
         'last_sent_by_account': clean_acc,
@@ -916,10 +1134,23 @@ def _normalize_ledger(raw, today_str=None):
         'daily_counts': clean_daily,
         'task_daily_counts': clean_task_daily,
         'daily_runs': clean_runs,
+        'recent_sent_texts': clean_recent,
+        'task_cursors': clean_cursors,
     }
 
 
-def load_runtime_state(base_dir=None):
+def _is_run_lock_free(base_dir=None):
+    lock = FileLock(_run_lock_file(base_dir))
+    try:
+        lock.acquire()
+    except RuntimeError:
+        return False
+    else:
+        lock.release()
+        return True
+
+
+def load_runtime_state(base_dir=None, *, recover=True):
     path = _state_file(base_dir)
     base = default_runtime_state()
     if not path.exists():
@@ -931,7 +1162,7 @@ def load_runtime_state(base_dir=None):
         state = {**base, **raw}
         ledger = _normalize_ledger(state)
         state.update(ledger)
-        if state.get('status') in ACTIVE_STATUSES:
+        if recover and state.get('status') in ACTIVE_STATUSES and _is_run_lock_free(base_dir=base_dir):
             state['status'] = 'interrupted'
             state['next_send_at'] = None
             state['phase'] = '进程已重启，上次发言任务已中断，请核对后重新发起'
@@ -963,6 +1194,7 @@ class MessagerService:
         post_send_settle=1.2,
         pre_send_settle=None,
         rng=None,
+        recover_on_init=True,
     ):
         self._read_cfg = read_cfg
         self._is_checkin_busy = is_checkin_busy
@@ -983,14 +1215,66 @@ class MessagerService:
         self._stop_requested = False
         self._pause_requested = False
         self._sending_now = False
+        self._cleanup_mode = False
         self._triggered_by_checkin = False
         self._pending_queue = []
         self._official_flood_hits = 0
         self._send_error_hits = 0
         self._sim_clock_offset = 0.0
-        self._state = load_runtime_state(base_dir=base_dir)
+        self._run_lock = None
+        self._last_bg_cleanup_ts = 0.0
+        self._state = load_runtime_state(base_dir=base_dir, recover=recover_on_init)
+        self._state_mtime_ns = self._read_state_mtime_ns()
         self.scheduler_active = False
         self.scheduler_error = ''
+
+    def _read_state_mtime_ns(self):
+        try:
+            return _state_file(self._base_dir).stat().st_mtime_ns
+        except OSError:
+            return None
+
+    def _acquire_run_lock(self):
+        with self._lock:
+            if self._run_lock is not None:
+                return
+            lock = FileLock(_run_lock_file(self._base_dir))
+            try:
+                lock.acquire()
+            except RuntimeError as err:
+                raise RuntimeError('已有其他进程正在执行群聊发言或清理任务，请稍后重试') from err
+            self._run_lock = lock
+
+    def _release_run_lock(self):
+        with self._lock:
+            if self._run_lock is not None:
+                try:
+                    self._run_lock.release()
+                finally:
+                    self._run_lock = None
+
+    def recover_stale_state(self):
+        """Convert stale active runtime state left by an exited process into interrupted."""
+        with self._lock:
+            if self._state.get('status') in ACTIVE_STATUSES and self._run_lock is None and self._task is None:
+                self._state = load_runtime_state(base_dir=self._base_dir, recover=True)
+                self._state_mtime_ns = self._read_state_mtime_ns()
+
+    def _sync_external_state(self):
+        """Reload messager-state.json when updated by an external scheduler/CLI process."""
+        path = _state_file(self._base_dir)
+        try:
+            mtime_ns = path.stat().st_mtime_ns
+        except OSError:
+            return
+        with self._lock:
+            if mtime_ns == self._state_mtime_ns or self._task is not None or self._run_lock is not None:
+                return
+            if self._state.get('status') in ACTIVE_STATUSES:
+                return
+            disk_state = load_runtime_state(base_dir=self._base_dir, recover=True)
+            self._state = disk_state
+            self._state_mtime_ns = self._read_state_mtime_ns()
 
     def _wall_ts(self):
         return time.time() + self._sim_clock_offset
@@ -1003,6 +1287,7 @@ class MessagerService:
 
     def _save_state(self):
         atomic_write(_state_file(self._base_dir), json.dumps(self._state, ensure_ascii=False, indent=2))
+        self._state_mtime_ns = self._read_state_mtime_ns()
 
     def _ledger_copy(self, today_str=None):
         with self._lock:
@@ -1022,12 +1307,13 @@ class MessagerService:
             return floor_sec - elapsed
         return 0.0
 
-    def _record_sent_ledger(self, account, chat, cfg, task_id=None, *, quota_date=None):
+    def _record_sent_ledger(self, account, chat, cfg, task_id=None, *, quota_date=None, sent_text=None, cursor=None):
         now_dt = local_now(cfg)
         now_ts = now_dt.timestamp()
         today_str = now_dt.strftime('%Y-%m-%d')
         quota_key = str(quota_date or today_str)
         tkey = target_key(account, chat)
+        rkey = str(task_id or '').strip() or tkey
         with self._lock:
             ledger = _normalize_ledger(self._state, today_str=today_str)
             ledger['last_sent_by_account'][account] = now_ts
@@ -1037,6 +1323,17 @@ class MessagerService:
             if task_id:
                 task_bucket = ledger['task_daily_counts'].setdefault(quota_key, {})
                 task_bucket[str(task_id)] = int(task_bucket.get(str(task_id)) or 0) + 1
+            clean_txt = str(sent_text or '').strip()
+            if clean_txt:
+                rec_bucket = ledger['recent_sent_texts'].setdefault(rkey, [])
+                if rec_bucket and rec_bucket[-1] == clean_txt:
+                    pass
+                else:
+                    rec_bucket.append(clean_txt)
+                    if len(rec_bucket) > MAX_RECENT_TEXTS:
+                        del rec_bucket[:-MAX_RECENT_TEXTS]
+            if task_id and cursor is not None:
+                ledger['task_cursors'][str(task_id)] = max(0, int(cursor))
             self._state.update(ledger)
 
     @property
@@ -1057,7 +1354,9 @@ class MessagerService:
 
     def summary(self, cfg=None):
         eff_cfg = cfg if cfg is not None else self._safe_cfg()
-        today_str = local_now(eff_cfg).strftime('%Y-%m-%d')
+        self._sync_external_state()
+        now_dt = local_now(eff_cfg)
+        today_str = now_dt.strftime('%Y-%m-%d')
         with self._lock:
             s = self._state
             task = s.get('task') or {}
@@ -1068,11 +1367,16 @@ class MessagerService:
                 for item in self._pending_queue
                 if isinstance(item, tuple) and isinstance(item[0], dict) and item[0].get('id')
             ]
+            reservations = compute_upcoming_reservations(tasks, s, now_dt=now_dt, cfg=eff_cfg)
             tasks_summary = []
             for t in tasks:
                 if not isinstance(t, dict):
                     continue
                 tid = str(t.get('id') or '')
+                wins = t.get('windows') or []
+                has_once = bool(t.get('once_enabled') or (t.get('windows_enabled', t.get('mode') == 'window') and any(isinstance(w, dict) and _win_schedule_mode(w) == 'once' for w in wins)))
+                has_daily = bool(t.get('daily_enabled') or (t.get('windows_enabled', t.get('mode') == 'window') and any(isinstance(w, dict) and _win_schedule_mode(w) == 'daily' for w in wins)))
+                next_res = next((r for r in reservations if r['task_id'] == tid and not r['expired']), None)
                 tasks_summary.append({
                     'id': tid,
                     'name': t.get('name') or t.get('title') or t.get('chat') or '',
@@ -1084,7 +1388,10 @@ class MessagerService:
                     'total_count': int(t.get('total_count') or 0),
                     'today_sent': int(task_daily.get(tid) or 0) if tid else 0,
                     'join_checkin': bool(t.get('join_checkin')),
-                    'daily_enabled': bool(t.get('daily_enabled')),
+                    'daily_enabled': has_daily,
+                    'once_enabled': has_once,
+                    'has_reservation': bool(has_daily or has_once),
+                    'next_reservation': next_res,
                     'windows_enabled': bool(t.get('windows_enabled', t.get('mode') == 'window')),
                     'batch_size': int(t.get('batch_size') or DEFAULT_BATCH_SIZE),
                     'interval_min_seconds': int(t.get('interval_min_seconds') or DEFAULT_INTERVAL_MIN),
@@ -1106,6 +1413,7 @@ class MessagerService:
                 'run_id': s.get('run_id'),
                 'active': st_val in ACTIVE_STATUSES,
                 'paused': st_val == 'paused',
+                'cleanup_mode': bool(self._cleanup_mode),
                 'status': st_val,
                 'phase': s.get('phase', ''),
                 'sending_now': self._sending_now,
@@ -1118,6 +1426,7 @@ class MessagerService:
                 'delete_after_enabled': bool(task.get('delete_after_enabled')),
                 'delete_after_seconds': int(task.get('delete_after_seconds') or DEFAULT_DELETE_AFTER_SECONDS),
                 'task_id': str(task.get('id') or ''),
+                'task_name': task.get('name') or task.get('title') or task.get('chat', ''),
                 'account': task.get('account', ''),
                 'chat': task.get('chat', ''),
                 'target_name': task.get('title') or task.get('chat', ''),
@@ -1125,10 +1434,12 @@ class MessagerService:
                 'mode': task.get('mode', ''),
                 'windows_enabled': bool(task.get('windows_enabled', task.get('mode') == 'window')),
                 'daily_enabled': bool(task.get('daily_enabled')),
+                'once_enabled': bool(task.get('once_enabled')),
                 'triggered_by_checkin': bool(self._triggered_by_checkin),
                 'queued_count': len(self._pending_queue),
                 'queued_ids': queued_ids,
                 'tasks_summary': tasks_summary,
+                'upcoming_reservations': [r for r in reservations if not r['expired']],
                 'next_send_at': s.get('next_send_at'),
                 'started_at': s.get('started_at'),
                 'ended_at': s.get('ended_at'),
@@ -1139,12 +1450,15 @@ class MessagerService:
 
     def get_payload(self, cfg=None):
         eff_cfg = cfg if cfg is not None else self._safe_cfg()
-        today_str = local_now(eff_cfg).strftime('%Y-%m-%d')
+        self._sync_external_state()
+        now_dt = local_now(eff_cfg)
+        today_str = now_dt.strftime('%Y-%m-%d')
         with self._lock:
             tasks = load_tasks(eff_cfg, base_dir=self._base_dir)
             daily_counts = (self._state.get('daily_counts') or {}).get(today_str) or {}
             today_task_counts = (self._state.get('task_daily_counts') or {}).get(today_str) or {}
             daily_runs = self._state.get('daily_runs') or {}
+            upcoming_reservations = compute_upcoming_reservations(tasks, self._state, now_dt=now_dt, cfg=eff_cfg)
             return {
                 'tasks': tasks,
                 'state': copy.deepcopy(self._state),
@@ -1152,6 +1466,7 @@ class MessagerService:
                 'today_counts': copy.deepcopy(daily_counts),
                 'today_task_counts': copy.deepcopy(today_task_counts),
                 'daily_runs': copy.deepcopy(daily_runs),
+                'upcoming_reservations': upcoming_reservations,
                 'checkin_schedule': checkin_schedule_info(eff_cfg),
                 'scheduler': {'active': self.scheduler_active, 'error': self.scheduler_error},
                 'guardrails': {
@@ -1177,7 +1492,7 @@ class MessagerService:
             }
 
     def validate_checkin_schedule(self, cfg):
-        """Reject check-in schedules that fall within +-30 min of enabled daily messager windows or active windows."""
+        """Reject check-in schedules that fall within +-30 min of scheduled (daily/once) windows or active windows."""
         info = checkin_schedule_info(cfg)
         if not info['enabled']:
             return
@@ -1186,7 +1501,7 @@ class MessagerService:
             windows_to_check = []
             for t in tasks:
                 label = t.get('name') or t.get('title') or t.get('chat') or '群聊发言方案'
-                for w in iter_daily_windows(t):
+                for w in iter_scheduled_windows(t, include_once=True):
                     windows_to_check.append((label, w['start_time'], w['end_time']))
             if self._state.get('status') in ACTIVE_STATUSES:
                 rt_task = self._state.get('task') or {}
@@ -1246,6 +1561,122 @@ class MessagerService:
                 self._save_state()
         return self.get_payload(cfg)
 
+    def reserve_preset(
+        self,
+        preset_id,
+        cfg,
+        *,
+        start_time=None,
+        end_time=None,
+        schedule_mode='once',
+        window_count=None,
+        window_id=None,
+        name=None,
+        show_browser=None,
+    ):
+        """Configure or cancel a once/daily timed reservation on a saved preset scheme."""
+        pid = str(preset_id or '').strip()
+        if not pid:
+            raise ValueError('请指定要预约的发言方案')
+        smode = str(schedule_mode or 'once').strip().lower()
+        if smode not in VALID_SCHEDULE_MODES:
+            raise ValueError('预约模式无效（支持 once / daily / manual）')
+        if show_browser is not None and not isinstance(show_browser, bool):
+            raise ValueError('show_browser 必须是布尔值')
+        now_dt = local_now(cfg)
+        with self._lock:
+            tasks = load_tasks(cfg, base_dir=self._base_dir)
+            idx = next((i for i, t in enumerate(tasks) if isinstance(t, dict) and str(t.get('id') or '') == pid), None)
+            if idx is None:
+                raise ValueError('找不到指定的已保存发言方案')
+            target = copy.deepcopy(tasks[idx])
+            if isinstance(name, str) and name.strip():
+                target['name'] = clean_title(name)[:80] or target.get('name')
+            if show_browser is not None:
+                target['show_browser'] = show_browser
+            cur_wins = list(target.get('windows') or [])
+            wid_target = str(window_id or '').strip()
+            win_idx = next((i for i, w in enumerate(cur_wins) if isinstance(w, dict) and str(w.get('id') or '') == wid_target), None) if wid_target else None
+            if smode == 'manual':
+                if win_idx is not None:
+                    cur_wins[win_idx]['schedule_mode'] = 'manual'
+                    cur_wins[win_idx]['daily_enabled'] = False
+                    cur_wins[win_idx]['once_enabled'] = False
+                    cur_wins[win_idx].pop('once_anchor_date', None)
+                else:
+                    for w in cur_wins:
+                        if isinstance(w, dict):
+                            w['schedule_mode'] = 'manual'
+                            w['daily_enabled'] = False
+                            w['once_enabled'] = False
+                            w.pop('once_anchor_date', None)
+                    target['daily_enabled'] = False
+                    target['once_enabled'] = False
+                target['windows'] = cur_wins
+            else:
+                st = _parse_hhmm(start_time if start_time is not None else (cur_wins[win_idx or 0]['start_time'] if cur_wins else target.get('start_time', '20:00')), '预约开始时间')
+                et = _parse_hhmm(end_time if end_time is not None else (cur_wins[win_idx or 0]['end_time'] if cur_wins else target.get('end_time', '22:00')), '预约结束时间')
+                if st == et:
+                    raise ValueError('预约开始时间与结束时间不能相同')
+                base_count = _safe_int(
+                    window_count if window_count is not None else (
+                        cur_wins[win_idx]['count'] if win_idx is not None else target.get('total_count', 30)
+                    ),
+                    _safe_int(target.get('total_count'), 30),
+                )
+                eff_count = _parse_int(base_count, '预约发送条数', 1, MAX_TOTAL_COUNT)
+                anchor_date, _, _, _ = resolve_next_window_anchor(
+                    {'start_time': st, 'end_time': et, 'schedule_mode': smode},
+                    now_dt,
+                )
+                target['windows_enabled'] = True
+                target['mode'] = 'window'
+                if win_idx is not None:
+                    cur_wins[win_idx] = {
+                        'id': cur_wins[win_idx].get('id') or f'win-{win_idx + 1}',
+                        'start_time': st,
+                        'end_time': et,
+                        'count': eff_count,
+                        'schedule_mode': smode,
+                        'daily_enabled': smode == 'daily',
+                        'once_enabled': smode == 'once',
+                        **({'once_anchor_date': anchor_date} if smode == 'once' else {}),
+                    }
+                    target['windows'] = cur_wins
+                    target['total_count'] = max(int(target.get('total_count') or 0), sum(int(w.get('count') or 0) for w in cur_wins))
+                else:
+                    wid_use = (cur_wins[0].get('id') if cur_wins and isinstance(cur_wins[0], dict) else '') or 'win-1'
+                    target['windows'] = [{
+                        'id': wid_use,
+                        'start_time': st,
+                        'end_time': et,
+                        'count': eff_count,
+                        'schedule_mode': smode,
+                        'daily_enabled': smode == 'daily',
+                        'once_enabled': smode == 'once',
+                        **({'once_anchor_date': anchor_date} if smode == 'once' else {}),
+                    }]
+                    target['total_count'] = eff_count
+            clean_target, _ = validate_messager_task(target, cfg, for_start=False)
+            tasks[idx] = clean_target
+            if smode in ('once', 'daily'):
+                runs = self._state.get('daily_runs')
+                if isinstance(runs, dict):
+                    cleared = False
+                    for w in clean_target.get('windows') or []:
+                        if _win_schedule_mode(w) == smode:
+                            rk = f"{clean_target['id']}::{w['id']}"
+                            if rk in runs:
+                                runs.pop(rk, None)
+                                cleared = True
+                    if clean_target['id'] in runs and len(clean_target.get('windows') or []) == 1:
+                        runs.pop(clean_target['id'], None)
+                        cleared = True
+                    if cleared:
+                        self._save_state()
+            payload = self.save_tasks(tasks, cfg)
+            return {**payload, 'reserved_task': clean_target}
+
     def rename_account(self, old_name, new_name):
         with self._lock:
             tasks = load_tasks(base_dir=self._base_dir)
@@ -1256,6 +1687,9 @@ class MessagerService:
                     changed = True
             if changed:
                 save_tasks_file(tasks, base_dir=self._base_dir)
+            for queued_task, _ in self._pending_queue:
+                if isinstance(queued_task, dict) and queued_task.get('account') == old_name:
+                    queued_task['account'] = new_name
             state_changed = False
             state_task = self._state.get('task')
             if isinstance(state_task, dict) and state_task.get('account') == old_name:
@@ -1297,6 +1731,10 @@ class MessagerService:
             filtered = [t for t in tasks if t.get('account') != name]
             if len(filtered) != len(tasks):
                 save_tasks_file(filtered, base_dir=self._base_dir)
+            self._pending_queue = [
+                (qt, trig) for qt, trig in self._pending_queue
+                if not (isinstance(qt, dict) and qt.get('account') == name)
+            ]
             keep_ids = {t.get('id') for t in filtered if isinstance(t, dict) and t.get('id')}
             state_changed = False
             prefix = f'{name}::'
@@ -1362,6 +1800,7 @@ class MessagerService:
         now_dt = local_now(cfg)
         with self._lock:
             self._sending_now = False
+            self._cleanup_mode = False
             self._stop_requested = False
             self._pause_requested = False
             self._window_end_ts = None
@@ -1380,8 +1819,9 @@ class MessagerService:
                 ended_at=now_dt.isoformat(timespec='seconds'),
             )
             self._save_state()
+            self._release_run_lock()
 
-    def _attach_loop(self, run_id, task, bounds, cfg, *, initial_sent=0, deck_start_index=0):
+    def _attach_loop(self, run_id, task, bounds, cfg, *, initial_sent=0, deck_start_index=0, avoid_recent=None):
         try:
             running_loop = asyncio.get_running_loop()
         except RuntimeError:
@@ -1392,7 +1832,12 @@ class MessagerService:
                 if self._state.get('run_id') != run_id:
                     return
                 t = self._loop.create_task(
-                    self._run_loop(run_id, task, bounds, initial_sent=initial_sent, deck_start_index=deck_start_index)
+                    self._run_loop(
+                        run_id, task, bounds,
+                        initial_sent=initial_sent,
+                        deck_start_index=deck_start_index,
+                        avoid_recent=avoid_recent,
+                    )
                 )
                 self._task = t
                 if self._stop_requested:
@@ -1420,9 +1865,11 @@ class MessagerService:
         triggered_by_checkin=False,
         keep_queue=False,
         ignore_windows=False,
+        use_saved_cursor=False,
     ):
         if loop is None or not loop.is_running():
             raise RuntimeError('后台事件循环尚未就绪，请稍后重试')
+        self._sync_external_state()
         now_dt = local_now(cfg)
         today_str = now_dt.strftime('%Y-%m-%d')
         if scheduled_window is not None:
@@ -1502,9 +1949,14 @@ class MessagerService:
                     'started_at': now_dt.isoformat(timespec='seconds'),
                     'status': 'started',
                 }
+            rkey = str(task.get('id') or '').strip() or target_key(task['account'], task['chat'])
+            avoid_recent = list((ledger.get('recent_sent_texts') or {}).get(rkey) or [])
+            start_idx = int((ledger.get('task_cursors') or {}).get(str(task.get('id') or ''), 0)) if (use_saved_cursor and task['order'] == 'sequential') else 0
+            self._acquire_run_lock()
             self._stop_requested = False
             self._pause_requested = False
             self._sending_now = False
+            self._cleanup_mode = False
             self._triggered_by_checkin = bool(triggered_by_checkin)
             self._official_flood_hits = 0
             self._send_error_hits = 0
@@ -1529,7 +1981,7 @@ class MessagerService:
                 **ledger,
             }
             self._save_state()
-        self._attach_loop(run_id, task, bounds, cfg)
+        self._attach_loop(run_id, task, bounds, cfg, deck_start_index=start_idx, avoid_recent=avoid_recent)
         return run_id
 
     def start_preset(self, preset_id, cfg, loop, *, visible_ok=True, show_browser=None, triggered_by_checkin=False, ignore_windows=False):
@@ -1552,6 +2004,7 @@ class MessagerService:
             visible_ok=visible_ok,
             triggered_by_checkin=triggered_by_checkin,
             ignore_windows=ignore_windows,
+            use_saved_cursor=True,
         )
 
     def continue_unfinished(self, cfg, loop, *, visible_ok=True, show_browser=None):
@@ -1560,6 +2013,7 @@ class MessagerService:
             raise RuntimeError('后台事件循环尚未就绪，请稍后重试')
         if show_browser is not None and not isinstance(show_browser, bool):
             raise ValueError('show_browser 必须是布尔值')
+        self._sync_external_state()
         now_dt = local_now(cfg)
         today_str = now_dt.strftime('%Y-%m-%d')
         with self._lock:
@@ -1599,6 +2053,8 @@ class MessagerService:
             run_id = uuid.uuid4().hex[:12]
             self._pending_queue.clear()
             ledger = self._ledger_copy(today_str=today_str)
+            rkey = str(validated_task.get('id') or '').strip() or target_key(validated_task['account'], validated_task['chat'])
+            avoid_recent = list((ledger.get('recent_sent_texts') or {}).get(rkey) or [])
             existing_logs = list(self._state.get('logs') or [])
             existing_deleted = int(self._state.get('deleted_count') or 0)
             bounds = {
@@ -1606,9 +2062,11 @@ class MessagerService:
                 'window_end': None,
                 'segments': [{'kind': 'immediate', 'count': rem_count, 'window_start': None, 'window_end': None}],
             }
+            self._acquire_run_lock()
             self._stop_requested = False
             self._pause_requested = False
             self._sending_now = False
+            self._cleanup_mode = False
             self._triggered_by_checkin = False
             self._official_flood_hits = 0
             self._send_error_hits = 0
@@ -1633,12 +2091,13 @@ class MessagerService:
                 **ledger,
             }
             self._save_state()
-        self._attach_loop(run_id, validated_task, bounds, cfg, initial_sent=sent_now, deck_start_index=sent_now)
+        self._attach_loop(run_id, validated_task, bounds, cfg, initial_sent=sent_now, deck_start_index=sent_now, avoid_recent=avoid_recent)
         return run_id
 
     def enqueue_checkin_tasks(self, cfg, loop, *, accounts=None, visible_ok=True, show_browser=None, triggered_by_checkin=True):
         if loop is None or not loop.is_running():
             raise RuntimeError('后台事件循环尚未就绪，请稍后重试')
+        self._sync_external_state()
         now_dt = local_now(cfg)
         today_str = now_dt.strftime('%Y-%m-%d')
         account_set = {str(a) for a in accounts} if accounts else None
@@ -1654,6 +2113,7 @@ class MessagerService:
                 if cur_id:
                     existing_ids.add(cur_id)
             task_daily = (self._state.get('task_daily_counts') or {}).get(today_str) or {}
+            daily_runs = self._state.get('daily_runs') or {}
             to_queue = []
             for raw_t in tasks:
                 if not isinstance(raw_t, dict) or not raw_t.get('join_checkin'):
@@ -1668,13 +2128,27 @@ class MessagerService:
                 if clean['id'] in existing_ids:
                     continue
                 sent_today = int(task_daily.get(clean['id']) or 0)
-                rem = max(0, int(clean['total_count']) - sent_today)
+                sched_reserved = 0
+                for sw in iter_scheduled_windows(clean, include_once=True):
+                    rk = f"{clean['id']}::{sw['id']}"
+                    claimed = daily_runs.get(rk) or {}
+                    if str(claimed.get('last_date') or '') >= today_str:
+                        continue
+                    try:
+                        anchor_d, _, w_end, _ = resolve_next_window_anchor(sw, now_dt)
+                    except ValueError:
+                        continue
+                    if anchor_d == today_str and w_end > now_dt:
+                        sched_reserved += _safe_int(sw.get('count'), 0)
+                rem = max(0, int(clean['total_count']) - sent_today - sched_reserved)
                 if rem <= 0:
                     continue
                 run_task = copy.deepcopy(clean)
                 run_task['windows_enabled'] = False
                 run_task['mode'] = 'interval'
                 run_task['daily_enabled'] = False
+                run_task['once_enabled'] = False
+                run_task['has_reservation'] = False
                 run_task['total_count'] = rem
                 if show_browser is not None:
                     run_task['show_browser'] = bool(show_browser)
@@ -1696,16 +2170,46 @@ class MessagerService:
                     visible_ok=visible_ok,
                     triggered_by_checkin=first_trig,
                     keep_queue=True,
+                    use_saved_cursor=True,
                 )
             except BaseException:
                 del self._pending_queue[prev_len:]
                 raise
             return {'started': True, 'run_id': run_id, 'queued': len(to_queue), 'task_ids': [t['id'] for t, _ in to_queue]}
 
+    def _mark_once_window_consumed(self, task_id, win_id):
+        """Reset a consumed or expired once-reservation window back to manual while preserving daily_runs audit."""
+        with self._lock:
+            tasks = load_tasks(base_dir=self._base_dir)
+            changed = False
+            for t in tasks:
+                if not isinstance(t, dict) or str(t.get('id') or '') != str(task_id or ''):
+                    continue
+                wins = t.get('windows')
+                if isinstance(wins, list) and wins:
+                    for w in wins:
+                        if isinstance(w, dict) and str(w.get('id') or '') == str(win_id or '') and _win_schedule_mode(w) == 'once':
+                            w['schedule_mode'] = 'manual'
+                            w['once_enabled'] = False
+                            w['daily_enabled'] = False
+                            w.pop('once_anchor_date', None)
+                            changed = True
+                    if changed:
+                        t['once_enabled'] = any(_win_schedule_mode(w) == 'once' for w in wins if isinstance(w, dict))
+                        t['daily_enabled'] = any(_win_schedule_mode(w) == 'daily' for w in wins if isinstance(w, dict))
+                        t['has_reservation'] = bool(t['once_enabled'] or t['daily_enabled'])
+                elif t.get('once_enabled'):
+                    t['once_enabled'] = False
+                    t['has_reservation'] = bool(t.get('daily_enabled'))
+                    changed = True
+            if changed:
+                save_tasks_file(tasks, base_dir=self._base_dir)
+
     def scheduler_tick(self, loop, *, visible_ok=True):
-        """Check enabled daily windows and durably start at most one due window per calendar anchor day."""
+        """Check enabled daily/once windows, trigger due jobs, reset expired once reservations, and clean due orphans."""
         if loop is None or not loop.is_running():
             return False
+        self._sync_external_state()
         cfg = self._safe_cfg()
         if validate_config(cfg):
             return False
@@ -1721,27 +2225,51 @@ class MessagerService:
         for raw_task in tasks:
             if not isinstance(raw_task, dict):
                 continue
-            daily_windows = iter_daily_windows(raw_task)
-            if not daily_windows:
+            scheduled_windows = iter_scheduled_windows(raw_task, include_once=True)
+            if not scheduled_windows:
                 continue
             try:
                 task, _ = validate_messager_task(raw_task, cfg, for_start=False)
             except ValueError as err:
                 log.warning('[群聊定时发言] 跳过冲突预设「%s」：%s', raw_task.get('name') or raw_task.get('chat'), err)
                 continue
-            validated_windows = {w['id']: w for w in task.get('windows') or [] if w.get('daily_enabled')}
+            validated_windows = {w['id']: w for w in iter_scheduled_windows(task, include_once=True)}
             if not validated_windows:
                 continue
-            for idx, win in enumerate(validated_windows.values()):
-                try:
-                    anchor_date, _, win_end = active_window_for_now(win['start_time'], win['end_time'], now_dt)
-                except ValueError:
-                    continue
-                if not anchor_date:
-                    continue
+            for win in validated_windows.values():
+                smode = _win_schedule_mode(win)
+                run_key = f"{task['id']}::{win['id']}"
+                if smode == 'once':
+                    try:
+                        anchor_date, win_start, win_end, is_active = resolve_next_window_anchor(win, now_dt)
+                    except ValueError:
+                        continue
+                    if now_dt >= win_end:
+                        with self._lock:
+                            runs = self._state.setdefault('daily_runs', {})
+                            runs[run_key] = {
+                                'last_date': anchor_date,
+                                'status': 'missed_window',
+                                'started_at': now_dt.isoformat(timespec='seconds'),
+                            }
+                            self._save_state()
+                        self._mark_once_window_consumed(task['id'], win['id'])
+                        log.warning(
+                            '[群聊定时发言] 单次预约「%s」（%s %s–%s）已过期未触发，已自动复位',
+                            task['name'], anchor_date, win['start_time'], win['end_time'],
+                        )
+                        continue
+                    if not is_active:
+                        continue
+                else:
+                    try:
+                        anchor_date, _, win_end = active_window_for_now(win['start_time'], win['end_time'], now_dt)
+                    except ValueError:
+                        continue
+                    if not anchor_date:
+                        continue
                 sent_for_anchor = int((task_daily_map.get(anchor_date) or {}).get(task['id']) or 0)
                 rem_quota = max(0, int(task['total_count']) - sent_for_anchor)
-                run_key = f"{task['id']}::{win['id']}"
                 claimed = daily_runs.get(run_key) or (daily_runs.get(task['id']) if len(validated_windows) == 1 else None) or {}
                 if claimed.get('last_date', '') >= anchor_date:
                     continue
@@ -1754,6 +2282,8 @@ class MessagerService:
                             'started_at': now_dt.isoformat(timespec='seconds'),
                         }
                         self._save_state()
+                    if smode == 'once':
+                        self._mark_once_window_consumed(task['id'], win['id'])
                     continue
                 target_here = min(int(win['count']), rem_quota)
                 eff_sec = (win_end - now_dt).total_seconds()
@@ -1767,8 +2297,10 @@ class MessagerService:
                             'started_at': now_dt.isoformat(timespec='seconds'),
                         }
                         self._save_state()
+                    if smode == 'once':
+                        self._mark_once_window_consumed(task['id'], win['id'])
                     log.warning(
-                        '[群聊定时发言] 预设「%s」今日时间段（%s–%s）剩余时间不足以完成 %d 条发送，今日不再自动补发',
+                        '[群聊定时发言] 预设「%s」今日时间段（%s–%s）剩余时间不足以完成 %d 条发送，本次不再自动补发',
                         task['name'], win['start_time'], win['end_time'], target_here,
                     )
                     continue
@@ -1780,12 +2312,37 @@ class MessagerService:
                         scheduled_anchor=anchor_date,
                         scheduled_run_key=run_key,
                         scheduled_window=win_spec,
+                        use_saved_cursor=True,
                     )
-                    log.info('[群聊定时发言] 已触发每日时段任务「%s」（%s–%s · %d 条）', task['name'], win['start_time'], win['end_time'], target_here)
+                    if smode == 'once':
+                        self._mark_once_window_consumed(task['id'], win['id'])
+                    mode_lbl = '单次预约' if smode == 'once' else '每日定时'
+                    log.info('[群聊定时发言] 已触发%s任务「%s」（%s–%s · %d 条）', mode_lbl, task['name'], win['start_time'], win['end_time'], target_here)
                     return True
                 except Exception as err:
                     log.warning('[群聊定时发言] 启动预设「%s」时段（%s–%s）未完成：%s', task['name'], win['start_time'], win['end_time'], err)
                     continue
+
+        # 后台静默清理此前中断或中止残留的到期自动删除消息（带退避，防止无限重试）。
+        wall_now = self._wall_ts()
+        with self._lock:
+            if self._is_checkin_busy() or self._state.get('status') in ACTIVE_STATUSES or (wall_now - self._last_bg_cleanup_ts) < 30.0:
+                return False
+            due_orphans = [
+                it for it in (self._state.get('pending_deletes') or [])
+                if isinstance(it, dict)
+                and float(it.get('due_ts') or 0.0) <= wall_now
+                and int(it.get('attempts') or 0) < 3
+                and (wall_now - float(it.get('last_attempt_ts') or 0.0)) >= min(300.0, 30.0 * (2 ** min(4, int(it.get('attempts') or 0))))
+            ]
+        if due_orphans:
+            try:
+                self._last_bg_cleanup_ts = wall_now
+                self.cleanup_pending_deletes(cfg, loop, visible_ok=False, due_only=True)
+                log.info('[群聊发言] 后台已拉起清理 %d 条到期遗留待删消息', len(due_orphans))
+                return True
+            except Exception as err:
+                log.debug('[群聊发言] 后台自动清理遗留待删消息跳过：%s', err)
         return False
 
     async def run_scheduler(self, loop=None, *, poll_interval=10.0, visible_ok_fn=None):
@@ -1821,6 +2378,8 @@ class MessagerService:
             status = self._state.get('status', 'idle')
             if status not in {'running', 'waiting', 'waiting_checkin', 'paused'}:
                 raise RuntimeError('当前没有可暂停的活动发言任务')
+            if self._cleanup_mode:
+                raise RuntimeError('待删消息清理不支持暂停，请等待完成或直接停止')
             self._pause_requested = True
             if status == 'paused':
                 return {'ok': True, 'active': True, 'paused': True, 'status': 'paused'}
@@ -1881,7 +2440,7 @@ class MessagerService:
                     self._loop.call_soon_threadsafe(self._task.cancel)
         return {'ok': True, 'active': True, 'status': 'stopping'}
 
-    async def probe_target(self, raw, cfg):
+    async def probe_target(self, raw, cfg, *, caller_reserved=False):
         """Read-only target pre-check verifying login, chat/topic access, and no restrictions."""
         if not isinstance(raw, dict):
             raise ValueError('预检参数必须是对象')
@@ -1905,7 +2464,7 @@ class MessagerService:
         if is_forum and (not topic or not (topic_id.isdigit() and int(topic_id) > 0)):
             raise ValueError('论坛群必须先识别并选择具体发送话题后再检查')
         with self._lock:
-            if self._is_checkin_busy() or self._sending_now:
+            if (not caller_reserved and self._is_checkin_busy()) or self._sending_now:
                 raise RuntimeError('当前有任务正在占用浏览器，请稍后再执行只读检查')
         lock_path = _root_dir(self._base_dir) / 'data' / 'locks' / 'round.lock'
         round_lock = FileLock(lock_path).acquire()
@@ -1965,7 +2524,7 @@ class MessagerService:
                 round_lock.release()
                 reset_timezone(zone_token)
 
-    async def wait_until_idle_slot(self, timeout=25.0):
+    async def wait_until_idle_slot(self, timeout=90.0):
         """Wait for an in-flight batch to finish, preserve drafts and release locks."""
         deadline = time.monotonic() + float(timeout)
         while time.monotonic() < deadline:
@@ -1991,6 +2550,7 @@ class MessagerService:
                 elif task and not task.done():
                     task.cancel()
         if not task or task.done():
+            self._release_run_lock()
             return
         try:
             await asyncio.wait_for(asyncio.shield(task), timeout=float(timeout))
@@ -1999,6 +2559,8 @@ class MessagerService:
             await asyncio.gather(task, return_exceptions=True)
         except BaseException:
             pass
+        finally:
+            self._release_run_lock()
 
     async def _wait_if_paused(self):
         announced = False
@@ -2016,19 +2578,27 @@ class MessagerService:
                     announced = True
             await asyncio.sleep(0.05)
 
-    async def _sleep_cancellable(self, seconds, target_status='waiting', phase_prefix='等待下次安全发送'):
+    async def _sleep_cancellable(self, seconds, target_status='waiting', phase_prefix='等待下次安全发送', deadline_ts=None):
         remaining = float(seconds)
+        if deadline_ts is not None:
+            rem_cap = max(0.0, float(deadline_ts) - local_now(self._safe_cfg()).timestamp())
+            remaining = min(remaining, rem_cap)
+        if remaining <= 0:
+            return
         next_at = (local_now(self._safe_cfg()) + timedelta(seconds=remaining)).isoformat(timespec='seconds')
         self._set_phase(target_status, f'{phase_prefix}（约 {int(round(remaining))} 秒）', next_send_at=next_at)
         if self._sleep is not asyncio.sleep:
             resumed = await self._wait_if_paused()
             if resumed:
+                if deadline_ts is not None:
+                    remaining = min(remaining, max(0.0, float(deadline_ts) - local_now(self._safe_cfg()).timestamp()))
                 next_at = (local_now(self._safe_cfg()) + timedelta(seconds=remaining)).isoformat(timespec='seconds')
                 self._set_phase(target_status, f'{phase_prefix}（约 {int(round(remaining))} 秒）', next_send_at=next_at)
             with self._lock:
                 if self._stop_requested:
                     raise asyncio.CancelledError()
-            await self._sleep_tracked(remaining)
+            if remaining > 0:
+                await self._sleep_tracked(remaining)
             await self._wait_if_paused()
             with self._lock:
                 if self._stop_requested:
@@ -2043,10 +2613,14 @@ class MessagerService:
             if pause_now:
                 paused_left = max(0.0, deadline - time.monotonic())
                 await self._wait_if_paused()
+                if deadline_ts is not None:
+                    paused_left = min(paused_left, max(0.0, float(deadline_ts) - local_now(self._safe_cfg()).timestamp()))
                 deadline = time.monotonic() + paused_left
                 resumed_at = (local_now(self._safe_cfg()) + timedelta(seconds=paused_left)).isoformat(timespec='seconds')
                 self._set_phase(target_status, f'{phase_prefix}（约 {int(round(paused_left))} 秒）', next_send_at=resumed_at)
             left = deadline - time.monotonic()
+            if deadline_ts is not None:
+                left = min(left, float(deadline_ts) - local_now(self._safe_cfg()).timestamp())
             if left <= 0:
                 break
             await self._sleep(min(left, 1.0))
@@ -2169,7 +2743,7 @@ class MessagerService:
             if isinstance(cfg, dict):
                 normalize_config(cfg)
             return cfg
-        except Exception:
+        except (Exception, SystemExit):
             return {'accounts': []}
 
     async def _acquire_round_lock(self):
@@ -2374,6 +2948,7 @@ class MessagerService:
                 except Exception as err:
                     log.warning('[群聊发言] 清理批次打开或执行异常：%s', err)
                     for it in grp_items:
+                        it['last_attempt_ts'] = self._wall_ts()
                         self._apply_delete_outcome(it['id'], it['mid'], {'ok': False, 'status': 'error', 'reason': str(err)})
                 finally:
                     try:
@@ -2387,7 +2962,7 @@ class MessagerService:
             reset_timezone(zone_token)
         return total_deleted, total_skipped
 
-    def cleanup_pending_deletes(self, cfg, loop, *, visible_ok=True):
+    def cleanup_pending_deletes(self, cfg, loop, *, visible_ok=True, due_only=False):
         if loop is None or not loop.is_running():
             raise RuntimeError('后台事件循环尚未就绪，请稍后重试')
         now_dt = local_now(cfg)
@@ -2396,9 +2971,10 @@ class MessagerService:
                 raise RuntimeError('当前正在执行签到或扫描任务，请等待完成后再清理待删消息')
             if self._state.get('status') in ACTIVE_STATUSES:
                 raise RuntimeError('当前已有群聊发言或清理任务正在运行，请先停止当前任务')
-            pending = list(self._state.get('pending_deletes') or [])
+            all_pending = list(self._state.get('pending_deletes') or [])
+            pending = [it for it in all_pending if (not due_only or float(it.get('due_ts') or 0.0) <= self._wall_ts())]
             if not pending:
-                raise ValueError('当前没有待删除的消息记录')
+                raise ValueError('当前没有可清理的到期或待删除消息记录')
             run_id = uuid.uuid4().hex[:12]
             first = pending[0]
             prev_task = self._state.get('task')
@@ -2415,9 +2991,11 @@ class MessagerService:
                     'show_browser': bool(visible_ok),
                     'delete_after_enabled': True,
                 }
+            self._acquire_run_lock()
             self._stop_requested = False
             self._pause_requested = False
             self._sending_now = False
+            self._cleanup_mode = True
             self._loop = loop
             base_deleted = int(self._state.get('deleted_count') or 0)
             prev_status = self._state.get('status')
@@ -2433,7 +3011,7 @@ class MessagerService:
             self._state.update(
                 run_id=run_id,
                 status='running',
-                phase=f'准备核对并安全删除剩余 {len(pending)} 条消息…',
+                phase=f'准备核对并安全删除{"到期" if due_only else "剩余"} {len(pending)} 条消息…',
                 task=cleanup_task,
                 deleted_count=base_deleted,
                 started_at=now_dt.isoformat(timespec='seconds'),
@@ -2446,7 +3024,13 @@ class MessagerService:
 
         async def _cleanup_job():
             try:
-                deleted_cnt, _ = await self._run_delete_pass(cfg, show_browser=visible_ok, force_all=True, respect_stop=True)
+                deleted_cnt, _ = await self._run_delete_pass(
+                    cfg,
+                    show_browser=visible_ok,
+                    due_before=self._wall_ts() if due_only else None,
+                    force_all=not due_only,
+                    respect_stop=True,
+                )
                 with self._lock:
                     rem_cnt = len(self._state.get('pending_deletes') or [])
                 if self._stop_requested:
@@ -2820,7 +3404,15 @@ class MessagerService:
                         self._append_log(entry)
                         if pending_item is not None:
                             self._state.setdefault('pending_deletes', []).append(pending_item)
-                        self._record_sent_ledger(task['account'], task['chat'], cfg_after, task_id=task.get('id'), quota_date=self._quota_date)
+                        self._record_sent_ledger(
+                            task['account'],
+                            task['chat'],
+                            cfg_after,
+                            task_id=task.get('id'),
+                            quota_date=self._quota_date,
+                            sent_text=message_text,
+                            cursor=deck.cursor,
+                        )
                         stop_now = self._stop_requested
                         pause_now = self._pause_requested
                         self._save_state()
@@ -2926,36 +3518,44 @@ class MessagerService:
                 round_lock.release()
                 reset_timezone(zone_token)
 
-    async def _sleep_rest_with_cleanup(self, delay, task, cfg, *, run_id=None):
-        """Sleep during inter-batch cooldown while interleaving scheduled message deletions when due."""
+    async def _sleep_rest_with_cleanup(self, delay, task, cfg, *, run_id=None, window_end_ts=None):
+        """Sleep during inter-batch cooldown while capping waits at window_end_ts and interleaving scheduled deletes."""
         rem_rest = float(delay)
+        if window_end_ts is not None:
+            rem_rest = min(rem_rest, max(0.0, float(window_end_ts) - local_now(self._safe_cfg()).timestamp()))
+        if rem_rest <= 0:
+            return
         if not task.get('delete_after_enabled'):
-            await self._sleep_cancellable(rem_rest, phase_prefix='本批已发完 · 批间自然休息中')
+            await self._sleep_cancellable(rem_rest, phase_prefix='本批已发完 · 批间自然休息中', deadline_ts=window_end_ts)
             return
         for _ in range(12):
+            if window_end_ts is not None:
+                rem_rest = min(rem_rest, max(0.0, float(window_end_ts) - local_now(self._safe_cfg()).timestamp()))
             if rem_rest <= 0:
                 break
             due_candidates = self._matching_pending_deletes(task, run_id=run_id)
             if not due_candidates or rem_rest <= 15.0:
-                await self._sleep_cancellable(rem_rest, phase_prefix='本批已发完 · 批间自然休息中')
+                await self._sleep_cancellable(rem_rest, phase_prefix='本批已发完 · 批间自然休息中', deadline_ts=window_end_ts)
                 return
             until_due = float(due_candidates[0]['due_ts']) - self._wall_ts()
             if until_due > rem_rest - 10.0:
-                await self._sleep_cancellable(rem_rest, phase_prefix='本批已发完 · 批间自然休息中')
+                await self._sleep_cancellable(rem_rest, phase_prefix='本批已发完 · 批间自然休息中', deadline_ts=window_end_ts)
                 return
             wait_part = max(0.0, min(rem_rest - 10.0, until_due + 2.0))
             if wait_part > 0:
-                await self._sleep_cancellable(wait_part, phase_prefix='批间自然休息中 · 等待到期自动删消息')
+                await self._sleep_cancellable(wait_part, phase_prefix='批间自然休息中 · 等待到期自动删消息', deadline_ts=window_end_ts)
                 rem_rest -= wait_part
+            if window_end_ts is not None and local_now(self._safe_cfg()).timestamp() >= float(window_end_ts):
+                return
             await self._yield_for_checkin()
             cfg_now = self._safe_cfg()
             await self._run_delete_pass(cfg_now, show_browser=task.get('show_browser', False), due_before=self._wall_ts(), run_id=run_id, respect_stop=True)
         if rem_rest > 0:
-            await self._sleep_cancellable(rem_rest, phase_prefix='本批已发完 · 批间自然休息中')
+            await self._sleep_cancellable(rem_rest, phase_prefix='本批已发完 · 批间自然休息中', deadline_ts=window_end_ts)
 
-    async def _run_loop(self, run_id, task, bounds, *, initial_sent=0, deck_start_index=0):
+    async def _run_loop(self, run_id, task, bounds, *, initial_sent=0, deck_start_index=0, avoid_recent=None):
         from web_engine import TopicSelectionError
-        deck = MessageDeck(task['messages'], order=task['order'], rng=self._rng, start_index=deck_start_index)
+        deck = MessageDeck(task['messages'], order=task['order'], rng=self._rng, start_index=deck_start_index, avoid_recent=avoid_recent)
         segments = bounds.get('segments') or [{
             'kind': 'window' if bounds.get('window_end') is not None else 'immediate',
             'count': int(task['total_count']),
@@ -3049,7 +3649,7 @@ class MessagerService:
                             if rem_win < float(cd_sec) + eff_min:
                                 window_stop_notes.append('冷却等待后当前时间段将结束')
                                 break
-                        await self._sleep_cancellable(cd_sec, target_status='waiting', phase_prefix=cd_phase)
+                        await self._sleep_cancellable(cd_sec, target_status='waiting', phase_prefix=cd_phase, deadline_ts=window_end_ts)
                         continue
                     if batch_res.get('topic_error'):
                         topic_retries += 1
@@ -3063,6 +3663,7 @@ class MessagerService:
                         await self._sleep_cancellable(
                             retry_wait,
                             phase_prefix=f'话题同步暂未就绪，自动重连继续（第 {topic_retries}/2 次）',
+                            deadline_ts=window_end_ts,
                         )
                         continue
                     if batch_res.get('transient_error'):
@@ -3078,6 +3679,7 @@ class MessagerService:
                         await self._sleep_cancellable(
                             retry_wait,
                             phase_prefix=f'页面或会话同步暂未就绪，自动重连继续（第 {transient_retries}/{MAX_TRANSIENT_RETRIES} 次）',
+                            deadline_ts=window_end_ts,
                         )
                         continue
                     if seg_sent >= seg_total:
@@ -3096,9 +3698,9 @@ class MessagerService:
                             log.info('[群聊发言] %s（已完成 %d / %d）', tag, sent, planned_total)
                         break
                     if tag == 'rest_break':
-                        await self._sleep_rest_with_cleanup(delay, task, cfg_after, run_id=run_id)
+                        await self._sleep_rest_with_cleanup(delay, task, cfg_after, run_id=run_id, window_end_ts=window_end_ts)
                     else:
-                        await self._sleep_cancellable(delay, phase_prefix='时间段分批均匀等待中' if tag == 'window' else '等待下批安全发送')
+                        await self._sleep_cancellable(delay, phase_prefix='时间段分批均匀等待中' if tag == 'window' else '等待下批安全发送', deadline_ts=window_end_ts)
 
             if task.get('delete_after_enabled'):
                 while True:

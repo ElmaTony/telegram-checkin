@@ -160,8 +160,11 @@ def validate_config(cfg):
                     return f"method「{method}」无效（{'/'.join(VALID_METHODS)}）"
                 for key in ("message", "image", "click_button"):
                     value = action.get(key)
-                    if value is not None and not isinstance(value, str) and not _words(value):
-                        return f"动作的 {key} 必须是字符串或字符串数组"
+                    if value is not None and (
+                        (not isinstance(value, str) and (not value or not _words(value)))
+                        or (isinstance(value, str) and key in ("image", "click_button") and not value.strip())
+                    ):
+                        return f"动作的 {key} 不能为空且必须是字符串或非空字符串数组"
                 eff_method = method or infer_method(action)
                 if eff_method in ("image_text", "image_only") and not _has_text(action.get("image")):
                     return "图片签到必须配置图片路径"
@@ -171,7 +174,7 @@ def validate_config(cfg):
                     return "口令＋按钮签到必须配置按钮文字"
                 if eff_method in ("command", "command_button") and not _has_text(action.get("message")):
                     return "口令签到必须配置口令"
-                if eff_method == "text" and "message" in action and action.get("message") is not None and not _has_text(action.get("message")):
+                if eff_method == "text" and "message" in action and not _has_text(action.get("message")):
                     return "文字签到消息不能为空"
                 if eff_method == "button_only":
                     label = action.get("click_button")
@@ -215,16 +218,23 @@ def normalize_config(cfg):
     return cfg
 
 
-def load_config():
-    try:
-        with open(CONFIG_PATH, encoding="utf-8") as stream:
-            cfg = yaml.safe_load(stream) or {}
-    except (OSError, yaml.YAMLError) as error:
-        sys.exit(f"无法读取配置：{error}")
+def read_config():
+    """读取并校验配置，失败时抛出异常而不退出进程。"""
+    with open(CONFIG_PATH, encoding="utf-8") as stream:
+        cfg = yaml.safe_load(stream) or {}
     error = validate_config(cfg)
     if error:
-        sys.exit(error)
+        raise ValueError(error)
     return normalize_config(cfg)
+
+
+def load_config():
+    try:
+        return read_config()
+    except (OSError, yaml.YAMLError) as error:
+        sys.exit(f"无法读取配置：{error}")
+    except ValueError as error:
+        sys.exit(str(error))
 
 
 def sync_group_keywords(cfg):

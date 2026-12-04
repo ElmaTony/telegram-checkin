@@ -2433,5 +2433,24 @@ class EngineDOMTests(_SharedChromiumTestCase):
         self.assertGreaterEqual(elapsed, 4.3)
         self.assertLess(elapsed, 8.0)
 
+    def test_wait_seconds_parser_and_strict_peer_checks(self):
+        import web_engine
+        self.assertEqual(web_engine.WebEngine._parse_wait_seconds('30秒后可再次发送'), 30)
+        self.assertEqual(web_engine.WebEngine._parse_wait_seconds('Try again in 30s at 14:20'), 30)
+        self.assertIsNone(web_engine.WebEngine._parse_wait_seconds('You can send again at 14:20'))
+        self.assertEqual(web_engine.WebEngine._parse_wait_seconds('Slowmode enabled. Try again in 2m 30s'), 150)
+        self.assertEqual(web_engine.WebEngine._parse_wait_seconds('需要等待 1小时20分'), 4800)
+        self.assertEqual(web_engine.WebEngine._parse_wait_seconds('01:30'), 90)
+        self.assertTrue(web_engine._is_int_peer('-10012345'))
+        self.assertFalse(web_engine._is_int_peer('--123'))
+        self.assertFalse(web_engine._is_int_peer('١٢٣'))
+
+    async def test_send_image_rejects_non_image_extension(self):
+        bad_file = self.engine.profile / 'payload.txt'
+        bad_file.write_text('not an image', encoding='utf-8')
+        await self.engine.open_chat('-101', 'DemoGroup')
+        with self.assertRaisesRegex(ValueError, '不支持的图片格式'):
+            await self.engine.send_image(bad_file, None)
+
 
 if __name__=='__main__': unittest.main()

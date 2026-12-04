@@ -20,6 +20,12 @@ import time
 import urllib.parse
 import urllib.request
 import uuid
+
+_ALLOWED_IMAGE_EXTS = {'.png', '.jpg', '.jpeg', '.webp', '.gif', '.bmp', '.avif'}
+
+
+def _is_int_peer(value):
+    return bool(re.fullmatch(r'-?[0-9]+', str(value or '').strip()))
 from contextlib import asynccontextmanager
 from datetime import datetime
 from pathlib import Path
@@ -400,7 +406,7 @@ class WebEngine:
 
     async def _wait_opened(self, ref, timeout=6):
         ref = str(ref).strip().lstrip("#")
-        expected = ref if ref.lstrip("-").isdigit() else self._resolved_peers.get(ref.lower())
+        expected = ref if _is_int_peer(ref) else self._resolved_peers.get(ref.lower())
         if not expected:
             return False
         deadline = time.monotonic() + timeout
@@ -511,7 +517,8 @@ class WebEngine:
     async def _list_folders_raw(self):
         try:
             return await self.page.evaluate("""() => {
-                const bar = document.querySelector('.folders-tabs-scrollable');
+                const bars = [...document.querySelectorAll('.folders-tabs-scrollable, .folders-sidebar')];
+                const bar = bars.find(el => el.checkVisibility && el.checkVisibility()) || bars[0];
                 if (!bar) return [];
                 const names = [], seen = [];
                 for (const el of bar.querySelectorAll('*')) {
@@ -539,7 +546,7 @@ class WebEngine:
         ref = str(chat_ref).strip().lstrip('#')
         try:
             folder = await self.page.evaluate_handle(r"""name => {
-                const items = [...document.querySelectorAll('.menu-horizontal-div-item')].filter(e=>e.checkVisibility());
+                const items = [...document.querySelectorAll('.menu-horizontal-div-item, .folders-sidebar [data-filter-id], .folders-sidebar .btn-menu-item')].filter(e=>e.checkVisibility());
                 const label = el => {
                     const clone = el.cloneNode(true);
                     clone.querySelectorAll('.badge, .badge-unread, .unread-count').forEach(e=>e.remove());
@@ -872,7 +879,7 @@ class WebEngine:
         ref = str(chat_ref).strip().lstrip("#")
         self._mids_chat = ref
         self.last_sent_mids = self._sent_by_chat.setdefault(ref, set())
-        self._expected_peer = ref if ref.lstrip("-").isdigit() else self._resolved_peers.get(ref.lower())
+        self._expected_peer = ref if _is_int_peer(ref) else self._resolved_peers.get(ref.lower())
         self._last_actual_peer = None
         self._expected_topic = str(topic) if topic else None
         self._expected_topic_id = None
@@ -972,24 +979,41 @@ class WebEngine:
         raw = str(text or '').strip()
         if not raw:
             return None
-        if m := re.search(r'\b(\d{1,2}):(\d{2}):(\d{2})\b', raw):
-            total = int(m.group(1)) * 3600 + int(m.group(2)) * 60 + int(m.group(3))
-            return total if total > 0 else None
-        if m := re.search(r'\b(\d{1,2}):(\d{2})\b', raw):
-            total = int(m.group(1)) * 60 + int(m.group(2))
-            return total if total > 0 else None
         if m := re.search(r'FLOOD[_\s]*WAIT[_\s:]*(\d+)', raw, re.IGNORECASE):
             val = int(m.group(1))
             return val if val > 0 else None
-        if m := re.search(r'wait\s+(?:of\s+)?(\d+)\s*(?:seconds?|s)\b', raw, re.IGNORECASE):
+        if m := re.search(r'wait\s+(?:of\s+)?(\d+)\s*(?:seconds?|sec|s)(?![a-z])', raw, re.IGNORECASE):
             val = int(m.group(1))
             return val if val > 0 else None
-        if m := re.search(r'(\d+)\s*(?:seconds?|sec|s|秒)\b', raw, re.IGNORECASE):
-            val = int(m.group(1))
-            return val if val > 0 else None
-        if m := re.search(r'(\d+)\s*(?:minutes?|min|m|分钟|分)', raw, re.IGNORECASE):
-            val = int(m.group(1)) * 60
-            return val if val > 0 else None
+        # 先剥离 "at 14:20" / "until 14:20" / "在 14:20" 等墙上绝对时刻，避免误识别为倒计时秒数。
+        cleaned = re.sub(
+            r'(?:(?<![a-z])(?:at|until|till|before|after)\s+|在\s*)\d{1,2}:\d{2}(?::\d{2})?(?:\s*[ap]\.?m\.?)?',
+            ' ',
+            raw,
+            flags=re.IGNORECASE,
+        )
+        # 解析复合相对时长（如 1h 2m 30s、2m 30s、1小时20分10秒、30秒后、5分钟、1h）。
+        dur_pat = re.compile(
+            r'(?:(\d+)\s*(?:hours?|hrs?|hr|h|小时|时)(?![a-z]))?\s*'
+            r'(?:(\d+)\s*(?:minutes?|mins?|min|m|分钟|分)(?![a-z]))?\s*'
+            r'(?:(\d+)\s*(?:seconds?|secs?|sec|s|秒)(?![a-z]))?',
+            re.IGNORECASE,
+        )
+        for m in dur_pat.finditer(cleaned):
+            if any(m.groups()):
+                total = (
+                    int(m.group(1) or 0) * 3600
+                    + int(m.group(2) or 0) * 60
+                    + int(m.group(3) or 0)
+                )
+                if total > 0:
+                    return total
+        if m := re.search(r'(?<!\d)(\d{1,2}):(\d{2}):(\d{2})(?!\d)', cleaned):
+            total = int(m.group(1)) * 3600 + int(m.group(2)) * 60 + int(m.group(3))
+            return total if total > 0 else None
+        if m := re.search(r'(?<!\d)(\d{1,2}):(\d{2})(?!\d)', cleaned):
+            total = int(m.group(1)) * 60 + int(m.group(2))
+            return total if total > 0 else None
         return None
 
     async def detect_send_restriction(self, *, since_ts=None, check_popups=False):
@@ -1091,7 +1115,7 @@ class WebEngine:
                     text = await candidate.inner_text()
                     if username.lstrip('@').lower() == ref[1:].lower() or ref.lower() in text.lower().split():
                         pid = await candidate.get_attribute('data-peer-id')
-                        if pid and pid.lstrip('-').isdigit():
+                        if pid and _is_int_peer(pid):
                             self._resolved_peers[ref.lower()] = pid
                             self._expected_peer = pid
                             await candidate.click()
@@ -1335,7 +1359,7 @@ class WebEngine:
                         cur_norm, auto_norm = _normalize_msg_text(cur), _normalize_msg_text(auto)
                         if cur_norm and not cur_atoms and (cur_norm == auto_norm or auto_norm.startswith(cur_norm)):
                             await self._focus_composer(composer)
-                            await composer.press('ControlOrMeta+A')
+                            await composer.press('ControlOrMeta+a')
                             await composer.press('Backspace')
                     except Exception:
                         pass
@@ -1346,7 +1370,7 @@ class WebEngine:
         atomic_write(backup, json.dumps(record, ensure_ascii=False, indent=2))
         try:
             await self._focus_composer(composer)
-            await composer.press('ControlOrMeta+A')
+            await composer.press('ControlOrMeta+a')
             await composer.press('Backspace')
             remain_atoms = await composer.locator('img,custom-emoji-element,[data-type="mention"]').count()
             if (await composer.inner_text()).strip() or remain_atoms:
@@ -1378,7 +1402,7 @@ class WebEngine:
                 is_auto_residue = bool(auto_norm and cur_norm and not current_atoms and (cur_norm == auto_norm or auto_norm.startswith(cur_norm)))
                 if not is_auto_residue:
                     raise RuntimeError('输入框出现了新的草稿，已保留现有内容')
-                await self._focus_composer(composer);await composer.press('ControlOrMeta+A');await composer.press('Backspace')
+                await self._focus_composer(composer);await composer.press('ControlOrMeta+a');await composer.press('Backspace')
             await self._focus_composer(composer)
             # Let Telegram's editor parse the same HTML/plain-text clipboard payload.
             await composer.evaluate("""(el,record)=>{
@@ -1636,7 +1660,7 @@ class WebEngine:
             try:
                 if cur_text and cur_text != str(text).strip() and hasattr(composer, 'press'):
                     await self._focus_composer(composer)
-                    await composer.press('ControlOrMeta+A')
+                    await composer.press('ControlOrMeta+a')
                     await composer.press('Backspace')
                     for index, line in enumerate(str(text).split("\n")):
                         if index:
@@ -1770,6 +1794,8 @@ class WebEngine:
             path = BASE_DIR / path
         if not path.is_file():
             raise FileNotFoundError(f"图片不存在：{path}")
+        if path.suffix.lower() not in _ALLOWED_IMAGE_EXTS:
+            raise ValueError(f"不支持的图片格式（仅支持常见图片文件）：{path.suffix or path.name}")
         pre_mid = await self._last_out_mid()
 
         # 1) 展开附件菜单 + 选中「图片或视频」，捕获文件选择框
@@ -1782,6 +1808,7 @@ class WebEngine:
                     ".btn-menu-item:has-text('相片或影片')",
                     ".btn-menu-item:has-text('圖片或影片')",
                     ".btn-menu-item:has-text('Photo or Video')",
+                    ".btn-menu-item:has(.tgico-image)",
                 ], timeout=2500)
                 await menu.click(timeout=1500)
             chooser = await fc_info.value
@@ -2609,7 +2636,8 @@ class WebEngine:
         """切换到指定分组标签（界面导航，不发送任何消息）。"""
         try:
             ok = await self.page.evaluate("""(name) => {
-                const bar = document.querySelector('.folders-tabs-scrollable');
+                const bars = [...document.querySelectorAll('.folders-tabs-scrollable, .folders-sidebar')];
+                const bar = bars.find(el => el.checkVisibility && el.checkVisibility()) || bars[0];
                 if (!bar) return false;
                 let target = null;
                 for (const el of bar.querySelectorAll('*')) {
@@ -2650,7 +2678,7 @@ class WebEngine:
     async def list_topics(self, chat_ref, title=None, folder=None):
         """Identify the exact peer and read its topic drawer; never touch a composer."""
         peer=str(chat_ref)
-        if not peer.lstrip('-').isdigit():
+        if not _is_int_peer(peer):
             raise ValueError('请从会话列表选择数字 ID，再读取话题')
         if not peer.startswith('-'):
             return {'is_forum':False,'topics':[]}

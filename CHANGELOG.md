@@ -1,5 +1,19 @@
 # 更新记录
 
+## 1.5.0 — 2026-12-05
+
+- 新增**群聊发言按开始／结束时间预约执行与严格收口机制**（`core/messager.py`、`gui.py`、`static/messager.js`、`static/app.js`、`static/app.css`）：
+  - 新增 `POST /api/messager/reserve`、单次预约模式（`schedule_mode='once'`）与每日定时模式（`schedule_mode='daily'`），支持通过「预约发言任务」弹窗或预设卡片「预约执行／调整预约」设定 `start_time` 与 `end_time`（含时段卡并列「单次预约」复选框）；顶部实时渲染 `#messager-reservations-bar` 展示近期预约队列并支持一键「取消预约」。
+  - `scheduler_tick()` 同时调度 `daily` 与 `once`（执行完成、错过或过期后自动将 `once` 复位为 `manual` 并保留 `daily_runs` 审计记录）；`_sleep_cancellable()`、`_sleep_rest_with_cleanup()` 与 `_run_loop()` 均传入 `deadline_ts`/`window_end_ts`，确保批内间隔、批间休息、慢速模式冷却与重连等待到达结束时间即严格截断停发。
+- 新增**预设方案命名管理**（`core/messager.py`、`gui.py`、`static/messager.js`、`static/app.js`）：
+  - 新增 `suggest_scheme_name()` / `suggestMessagerName()` 按账号、群名、话题与主要时段生成语义化默认名称，表单支持「自动命名」与「另存为新方案」，预设卡片新增「改名」按钮与 `POST /api/messager/presets/rename` 弹窗接口。
+- 扩充**内置日常语料库并新增跨轮防重机制**（`static/corpus.js`、`static/messager.js`、`core/messager.py`）：
+  - 内置语料从 `120` 组（`600` 条）扩充至 **`458` 组共 `2,290` 条**五大分类唯一中文短句（日常寒暄、职场科技、美食分享、休闲娱乐、心情氛围），语料区支持分类选择、标点归一化去重及「换一批」优先避开当前已选语句；`MessageDeck` 与发送账本新增 `recent_sent_texts`（保留最近 `600` 条）与 `task_cursors` 顺序游标，防止多日或跨轮发言重复撞句。
+- 完成**全量代码审查与前后端稳定性／功能缺失修复**：
+  - **并发与进程锁（`core/messager.py`、`gui.py`、`checkin.py`）**：引入 `data/locks/messager-run.lock` 避免多端误将活动发言态判为 `interrupted`；`load_runtime_state()` 按文件 `mtime_ns` 增量合并外部状态；`wait_until_idle_slot()` 默认等待延长至 `90.0` 秒并修复 `_submit_scheduled` / `bot_loop` 抢占问题；非 `catch_up` 模式下今日终态失败/取消签到不再阻塞发言 30 分钟；`pause()` 禁止误停待删清理且调度器按退避后台清理过期遗留 `pending_deletes`；`_safe_cfg()` 捕获 `(Exception, SystemExit)` 防止配置损坏拉垮后台线程；`rename_account()` / `remove_account()` 同步更新待发队列；`probe_target()` 新增 `caller_reserved` 消除与 `_reserve('scan', scanning=True)` 的锁竞态。
+  - **引擎解析与交互兼容（`web_engine.py`、`core/runner.py`）**：新增 `_is_int_peer()` 严格识别 ASCII 整数 peer；重写 `_parse_wait_seconds()` 剥离 `at/until/在 HH:MM(:SS)` 墙上时间后精确提取中英文及复合风控倒计时（如 `30秒后`、`2m 30s`）；`send_image` 增加常见图片后缀校验并补充 `.btn-menu-item:has(.tgico-image)` 兜底；`_list_folders_raw` / `_open_folder` 兼容 `.folders-sidebar`；4 处全选快捷键统一为 `ControlOrMeta+a`；`core/runner.py` 修复 `message` 取值 `None` 穿透。
+  - **配置校验、日志锁与前端体验（`core/config.py`、`core/log.py`、`core/storage.py`、`gui.py`、`static/app.js`、`static/workbench.js`、`tools/privacy_check.py`）**：新增非退出 `read_config()`；`validate_config()` 拦截 `message: null` 或空列表 `[]`；`_SafeRotatingFileHandler` 捕获 Windows 日志并发轮转锁冲突，`storage.py` 重试次数提至 `12` 次；`api_recheck` 与工作台放宽为核验今日 `confirm != 'success'` 的合格项；`gui.py` 补充 `/api/*` `HTTPException` JSON 统一响应与 `topic_chat` 正则校验；前端修复组合输入（IME）或输入焦点期间 `syncMessagerRuntime()` 整页重绘丢失焦点、修复 `messager-rename-form` 隐藏域 `name="id"` DOM 属性遮蔽，并修复 `toggle-messager-daily` 未同步更新 `schedule_mode` 的缺陷；`privacy_check.py --history` 增加异常 Git 对象头保护。
+
 ## 1.4.8 — 2026-12-04
 
 - 完善**网页底部同步、历史回溯复位与实机健壮性**（`web_engine.py`、`core/runner.py`、`core/config.py`、`checkin.py`）：

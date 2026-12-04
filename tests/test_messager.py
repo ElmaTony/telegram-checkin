@@ -1636,6 +1636,167 @@ class MessagerApiAndRunnerTests(unittest.TestCase):
         st_ver = self.client.get('/api/status').get_json().get('version')
         self.assertEqual(st_ver, gui._app_version())
 
+    def test_v150_reservations_strict_end_antidup_and_run_lock(self):
+        tz = ZoneInfo('Asia/Hong_Kong')
+
+        # 1) Reserve & rename preset via HTTP routes, verify /api/automation & upcoming_reservations, trigger once & auto-reset
+        corpus = [f'第{i}条测试语句用于验证防重效果' for i in range(1, 13)]
+        save_res = self.client.post('/api/messager/tasks', json={
+            'tasks': [_valid_task(
+                id='res-once',
+                name='预约测试初始名',
+                messages=corpus,
+                total_count=4,
+                batch_size=2,
+                order='random',
+                windows_enabled=True,
+                windows=[{'id': 'w1', 'start_time': '14:00', 'end_time': '16:00', 'count': 4, 'daily_enabled': False}],
+            )]
+        })
+        self.assertEqual(save_res.status_code, 200)
+
+        ren_res = self.client.post('/api/messager/presets/rename', json={'id': 'res-once', 'name': '下午定点播报方案'})
+        self.assertEqual(ren_res.status_code, 200)
+        self.assertEqual(ren_res.get_json()['tasks'][0]['name'], '下午定点播报方案')
+
+        with patch.object(messager, 'local_now', return_value=datetime(2026, 12, 4, 13, 30, 0, tzinfo=tz)):
+            r_res = self.client.post('/api/messager/reserve', json={
+                'preset_id': 'res-once',
+                'start_time': '14:00',
+                'end_time': '15:00',
+                'count': 3,
+                'schedule_mode': 'once',
+            })
+            self.assertEqual(r_res.status_code, 200)
+            payload = r_res.get_json()
+            self.assertEqual(len(payload['upcoming_reservations']), 1)
+            self.assertEqual(payload['upcoming_reservations'][0]['schedule_mode'], 'once')
+            self.assertEqual(payload['upcoming_reservations'][0]['anchor_date'], '2026-12-04')
+            auto_res = self.client.get('/api/automation').get_json()
+            self.assertTrue(any(w.get('schedule_mode') == 'once' and w.get('name') == '下午定点播报方案' for w in auto_res['messager_windows']))
+
+        # Cancel and re-reserve to verify manual reset & clearing
+        r_cancel = self.client.post('/api/messager/reserve', json={'preset_id': 'res-once', 'action': 'cancel'})
+        self.assertEqual(r_cancel.status_code, 200)
+        self.assertEqual(r_cancel.get_json()['upcoming_reservations'], [])
+
+        # Run once-window trigger inside isolated service at 14:10 -> consumes once & stores recent_sent_texts
+        async def _once_and_cap_checks():
+            root2 = self.root / 'v150'
+            root2.mkdir(parents=True, exist_ok=True)
+            script2 = {'calls': [], 'sent': [], 'events': []}
+
+            async def fast_sleep(_):
+                await asyncio.sleep(0)
+
+            svc2 = messager.MessagerService(
+                lambda: self.cfg, lambda: False,
+                base_dir=root2,
+                engine_factory=lambda acc, cfg: FakeEngine(script2),
+                sleep_fn=fast_sleep, post_send_settle=0.0, pre_send_settle=(0.0, 0.0),
+                rng=random.Random(123),
+            )
+            svc2.save_tasks([_valid_task(
+                id='once-run',
+                name='单次自动方案',
+                messages=corpus,
+                total_count=4,
+                batch_size=4,
+                order='random',
+                windows_enabled=True,
+                windows=[{
+                    'id': 'w-once',
+                    'start_time': '14:00',
+                    'end_time': '15:00',
+                    'count': 4,
+                    'schedule_mode': 'once',
+                    'once_enabled': True,
+                    'once_anchor_date': '2026-12-04',
+                }],
+            )], self.cfg)
+            loop = asyncio.get_running_loop()
+            with patch.object(messager, 'local_now', return_value=datetime(2026, 12, 4, 14, 10, 0, tzinfo=tz)):
+                self.assertTrue(svc2.scheduler_tick(loop, visible_ok=False))
+                for _ in range(150):
+                    if not svc2.active:
+                        break
+                    await asyncio.sleep(0.01)
+            self.assertEqual(svc2.summary(self.cfg)['status'], 'completed')
+            self.assertEqual(svc2.summary(self.cfg)['sent_count'], 4)
+            # Verify once flag was auto-reset to manual so it will never re-fire next day
+            saved_after = messager.load_tasks(self.cfg, base_dir=root2)
+            self.assertEqual(saved_after[0]['windows'][0]['schedule_mode'], 'manual')
+            self.assertFalse(saved_after[0]['once_enabled'])
+
+            # Run again next day with same 12-line pool -> avoid_recent ensures zero overlap on first 8 messages
+            svc2.start_preset('once-run', self.cfg, loop, visible_ok=False, ignore_windows=True)
+            for _ in range(150):
+                if not svc2.active:
+                    break
+                await asyncio.sleep(0.01)
+            first_batch = set(script2['sent'][:4])
+            second_batch = set(script2['sent'][4:8])
+            self.assertEqual(len(first_batch & second_batch), 0)
+
+            # 2) Strict end_time cutoff during rest/interval sleep
+            clock = [datetime(2026, 12, 4, 15, 59, 50, tzinfo=tz)]
+            script_cap = {'calls': [], 'sent': [], 'events': []}
+
+            async def clock_sleep(sec):
+                clock[0] = clock[0] + messager.timedelta(seconds=max(0.0, float(sec)))
+                await asyncio.sleep(0)
+
+            svc_cap = messager.MessagerService(
+                lambda: self.cfg, lambda: False,
+                base_dir=root2 / 'cap',
+                engine_factory=lambda acc, cfg: FakeEngine(script_cap),
+                sleep_fn=clock_sleep, post_send_settle=0.0, pre_send_settle=(0.0, 0.0),
+            )
+            with patch.object(messager, 'local_now', side_effect=lambda *_: clock[0]):
+                svc_cap.start(_valid_task(
+                    id='cap-win',
+                    messages=corpus,
+                    total_count=3,
+                    batch_size=2,
+                    interval_min_seconds=3,
+                    interval_max_seconds=3,
+                    rest_min_seconds=300,
+                    rest_max_seconds=300,
+                    windows_enabled=True,
+                    windows=[{'id': 'wc', 'start_time': '15:00', 'end_time': '16:00', 'count': 3, 'daily_enabled': False}],
+                ), self.cfg, loop, visible_ok=False)
+                for _ in range(150):
+                    if not svc_cap.active:
+                        break
+                    await asyncio.sleep(0.01)
+            self.assertEqual(svc_cap.summary(self.cfg)['status'], 'completed')
+            self.assertLessEqual(svc_cap.summary(self.cfg)['sent_count'], 2)
+            self.assertLessEqual(clock[0], datetime(2026, 12, 4, 16, 0, 1, tzinfo=tz))
+
+            # 3) messager-run.lock prevents second caller from marking live state interrupted
+            run_dir = root2 / 'lockprobe'
+            (run_dir / 'data').mkdir(parents=True, exist_ok=True)
+            messager.atomic_write(messager._state_file(run_dir), json.dumps({'run_id': 'live1', 'status': 'running'}, ensure_ascii=False))
+            lk = messager.FileLock(messager._run_lock_file(run_dir)).acquire()
+            try:
+                loaded_busy = messager.load_runtime_state(base_dir=run_dir, recover=True)
+                self.assertEqual(loaded_busy['status'], 'running')
+            finally:
+                lk.release()
+            loaded_free = messager.load_runtime_state(base_dir=run_dir, recover=True)
+            self.assertEqual(loaded_free['status'], 'interrupted')
+
+            # 4) Terminal failed check-in without catch_up must not freeze messager for 30 min
+            sch_cfg = copy.deepcopy(self.cfg)
+            sch_cfg['schedule'] = {'enabled': True, 'time': '09:00', 'timezone': 'Asia/Hong_Kong', 'catch_up': False}
+            sch_dir = root2 / 'schfail'
+            (sch_dir / 'data').mkdir(parents=True, exist_ok=True)
+            messager.atomic_write(sch_dir / 'data' / 'schedule-state.json', json.dumps({'last_date': '2026-12-04', 'status': 'failed'}))
+            wait_sec = messager.checkin_buffer_wait_seconds(sch_cfg, now_dt=datetime(2026, 12, 4, 9, 10, 0, tzinfo=tz), base_dir=sch_dir)
+            self.assertEqual(wait_sec, 0.0)
+
+        asyncio.run(_once_and_cap_checks())
+
 
 if __name__ == '__main__':
     unittest.main()

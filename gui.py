@@ -25,10 +25,11 @@ from pathlib import Path
 
 import yaml
 from flask import Flask, Response, jsonify, request
+from werkzeug.exceptions import HTTPException
 
 from core import BASE_DIR
 from core.paths import RESOURCE_DIR, account_lock_path, login_command, visible_browser_available
-from core.config import CONFIG_PATH, load_config, normalize_config, safe_name, save_config, validate_config
+from core.config import CONFIG_PATH, clean_title, load_config, normalize_config, read_config, safe_name, save_config, validate_config
 from core.history import HISTORY_DIR
 from core.locks import FileLock
 from core.log import LOG_PATH, setup_logging
@@ -78,7 +79,7 @@ def read_cfg():
         raise ValueError(f'无法读取配置：{error}') from error
 
 
-MESSAGER = messager.MessagerService(read_cfg, lambda: bool(BOT['busy'] or BOT['scanning']))
+MESSAGER = messager.MessagerService(read_cfg, lambda: bool(BOT['busy'] or BOT['scanning']), recover_on_init=False)
 
 
 def revision(cfg):
@@ -137,6 +138,7 @@ def _release(job_id, status='completed', error=''):
 
 
 async def _submit_scheduled(cfg, current):
+    await MESSAGER.wait_until_idle_slot(timeout=90.0)
     with _lock:
         _refresh_login()
         if BOT['busy'] or BOT['scanning']:
@@ -210,7 +212,7 @@ async def bot_loop():
             cfg['web_headless'] = not BOT['job']['show_browser']
             BOT['cfg_error'] = None
             async def _run_operation():
-                await MESSAGER.wait_until_idle_slot(timeout=25.0)
+                await MESSAGER.wait_until_idle_slot(timeout=90.0)
                 if mode == 'probe':
                     return await run_probe_round(cfg, only, chats)
                 return await run_web_round(cfg, load_state(), only, chats, chats_by_account=chats_by_account, recheck=mode == 'recheck', accounts=scheduled_accounts)
@@ -294,6 +296,13 @@ def timed_out(error):
 def file_error(error):
     log.exception('本地文件操作失败')
     return jsonify(ok=False, error=f'本地文件操作未完成：{error}'), 503
+
+
+@app.errorhandler(HTTPException)
+def http_error(error):
+    if request.path.startswith('/api/'):
+        return jsonify(ok=False, error=error.description or str(error)), error.code or 500
+    return error
 
 
 def _app_version():
@@ -410,13 +419,15 @@ def api_automation_get():
         if not isinstance(t, dict):
             continue
         label = t.get('name') or t.get('title') or t.get('chat') or ''
-        for w in messager.iter_daily_windows(t):
+        for w in messager.iter_scheduled_windows(t, include_once=True):
             messager_windows.append({
                 'id': f"{t.get('id', '')}::{w.get('id', '')}",
                 'name': label,
                 'start_time': w.get('start_time', ''),
                 'end_time': w.get('end_time', ''),
-                'daily_enabled': True,
+                'schedule_mode': w.get('schedule_mode', 'daily'),
+                'daily_enabled': bool(w.get('daily_enabled')),
+                'once_enabled': bool(w.get('once_enabled')),
             })
     rt_state = payload.get('state') or {}
     rt_task = rt_state.get('task') or {}
@@ -732,7 +743,7 @@ def _queue(mode):
                         str(g['chat']) for g in item.get('groups', [])
                         if isinstance(acc_last.get(str(g['chat']), {}), dict)
                         and acc_last[str(g['chat'])].get('date') == today_str
-                        and acc_last[str(g['chat'])].get('confirm') == 'unconfirmed'
+                        and acc_last[str(g['chat'])].get('confirm') != 'success'
                         and recheck_eligible(acc_last[str(g['chat'])], today_str)
                     ]
                     if eligible:
@@ -808,7 +819,7 @@ def _scan(account_name, folder='', refresh=False, folders_only=False, topic_chat
     account = next((a for a in cfg.get('accounts', []) if a['name'] == account_name), None)
     if not account:
         raise ValueError('找不到指定账号')
-    if topic_chat is not None and (not isinstance(topic_chat,str) or not topic_chat.lstrip('-').isdigit()):
+    if topic_chat is not None and (not isinstance(topic_chat, str) or not re.fullmatch(r'-?[0-9]+', topic_chat.strip())):
         raise ValueError('请先选择数字会话 ID')
     cache = load_state().get('_chat_cache', {}).get(account_name, {})
     topic_cache = cache.get('topics', {}).get(topic_chat, {})
@@ -832,7 +843,7 @@ def _scan(account_name, folder='', refresh=False, folders_only=False, topic_chat
                 if BOT['cancel_requested']:
                     raise asyncio.CancelledError()
                 BOT['job']['status'] = 'running'
-            await MESSAGER.wait_until_idle_slot(timeout=25.0)
+            await MESSAGER.wait_until_idle_slot(timeout=90.0)
             round_lock = FileLock(BASE_DIR / 'data' / 'locks' / 'round.lock').acquire()
             await engine.launch()
             if topic_chat is not None:
@@ -1232,6 +1243,49 @@ def api_messager_save_tasks():
     return jsonify(ok=True, **MESSAGER.save_tasks(data.get('tasks'), cfg))
 
 
+@app.post('/api/messager/presets/rename')
+def api_messager_rename_preset():
+    data = body()
+    pid = str(data.get('id') or '').strip()
+    new_name = clean_title(data.get('name') or '')[:80]
+    if not pid:
+        raise ValueError('请指定发言方案 id')
+    if not new_name:
+        raise ValueError('请输入有效的方案名称')
+    cfg = read_cfg()
+    normalize_config(cfg)
+    with MESSAGER._lock:
+        tasks = messager.load_tasks(cfg, base_dir=MESSAGER._base_dir)
+        target = next((t for t in tasks if isinstance(t, dict) and str(t.get('id') or '') == pid), None)
+        if target is None:
+            raise ValueError('找不到指定的已保存发言方案')
+        target['name'] = new_name
+        return jsonify(ok=True, **MESSAGER.save_tasks(tasks, cfg))
+
+
+@app.post('/api/messager/reserve')
+def api_messager_reserve():
+    data = body()
+    cfg = read_cfg()
+    error = validate_config(cfg)
+    if error:
+        raise ValueError(error)
+    normalize_config(cfg)
+    mode = 'manual' if data.get('action') == 'cancel' else data.get('schedule_mode', 'once')
+    res = MESSAGER.reserve_preset(
+        data.get('preset_id'),
+        cfg,
+        start_time=data.get('start_time'),
+        end_time=data.get('end_time'),
+        schedule_mode=mode,
+        window_count=data.get('count'),
+        window_id=data.get('window_id'),
+        name=data.get('name'),
+        show_browser=data.get('show_browser'),
+    )
+    return jsonify(ok=True, **res)
+
+
 @app.post('/api/messager/start')
 def api_messager_start():
     data = body()
@@ -1352,7 +1406,14 @@ def api_messager_probe():
         if error:
             raise ValueError(error)
         normalize_config(cfg)
-    return jsonify(**call(MESSAGER.probe_target(data, cfg), timeout=90))
+        job_id = _reserve('scan', scanning=True, show_browser=False)
+    try:
+        res = call(MESSAGER.probe_target(data, cfg, caller_reserved=True), timeout=90)
+        _release(job_id, 'completed')
+        return jsonify(**res)
+    except Exception as err:
+        _release(job_id, 'failed', str(err))
+        raise
 
 
 @app.post('/api/messager/cleanup')
@@ -1476,6 +1537,7 @@ def run():
         raise SystemExit(1) from None
     BOT['loop'] = asyncio.new_event_loop()
     BOT['stopping'] = False
+    MESSAGER.recover_stale_state()
     SCHEDULER = scheduler.DailyScheduler(read_cfg, _submit_scheduled)
     workers = []
     def background():

@@ -42,6 +42,8 @@ async def main():
             'avoid_start': '08:30',
             'avoid_end': '09:30',
         },
+        'today_task_counts': {},
+        'upcoming_reservations': [],
         'scheduler': {'active': True, 'error': ''},
         'state': {
             'run_id': None,
@@ -91,6 +93,7 @@ async def main():
         'messager': {
             'active': False, 'paused': False, 'status': 'idle', 'sent_count': 0, 'total_count': 0,
             'run_id': None, 'task_id': '', 'queued_count': 0, 'queued_ids': [], 'tasks_summary': [],
+            'upcoming_reservations': [],
         },
     }
     posts = []
@@ -128,6 +131,75 @@ async def main():
                     for t in messager_data['tasks']
                 ]
                 return await route.fulfill(json=messager_data)
+            if url.path == '/api/messager/presets/rename':
+                pid = body.get('id')
+                new_name = str(body.get('name') or '').strip()
+                for t in messager_data['tasks']:
+                    if t.get('id') == pid:
+                        t['name'] = new_name
+                for ts in status['messager'].get('tasks_summary', []):
+                    if ts.get('id') == pid:
+                        ts['name'] = new_name
+                return await route.fulfill(json=messager_data)
+            if url.path == '/api/messager/reserve':
+                pid = body.get('preset_id')
+                mode = 'manual' if body.get('action') == 'cancel' else body.get('schedule_mode', 'once')
+                target_task = None
+                for t in messager_data['tasks']:
+                    if t.get('id') == pid:
+                        if mode == 'manual':
+                            for w in t.get('windows') or []:
+                                w['schedule_mode'] = 'manual'
+                                w['daily_enabled'] = False
+                                w['once_enabled'] = False
+                            t['daily_enabled'] = False
+                            t['once_enabled'] = False
+                        else:
+                            t['windows_enabled'] = True
+                            t['mode'] = 'window'
+                            cnt = int(body.get('count') or t.get('total_count') or 30)
+                            t['windows'] = [{
+                                'id': 'win-1',
+                                'start_time': body['start_time'],
+                                'end_time': body['end_time'],
+                                'count': cnt,
+                                'schedule_mode': mode,
+                                'daily_enabled': mode == 'daily',
+                                'once_enabled': mode == 'once',
+                                'once_anchor_date': '2026-12-01' if mode == 'once' else '',
+                            }]
+                            t['total_count'] = cnt
+                            t['daily_enabled'] = mode == 'daily'
+                            t['once_enabled'] = mode == 'once'
+                        target_task = copy.deepcopy(t)
+                        break
+                res_list = []
+                for t in messager_data['tasks']:
+                    if not t.get('windows_enabled'):
+                        continue
+                    for w in t.get('windows') or []:
+                        sm = w.get('schedule_mode') or ('daily' if w.get('daily_enabled') else ('once' if w.get('once_enabled') else 'manual'))
+                        if sm in ('once', 'daily'):
+                            res_list.append({
+                                'task_id': t['id'],
+                                'task_name': t.get('name') or t.get('title') or t.get('chat'),
+                                'account': t['account'],
+                                'chat': t['chat'],
+                                'target_name': t.get('title') or t['chat'],
+                                'window_id': w.get('id', 'win-1'),
+                                'schedule_mode': sm,
+                                'start_time': w['start_time'],
+                                'end_time': w['end_time'],
+                                'count': int(w.get('count') or 0),
+                                'anchor_date': w.get('once_anchor_date') or '2026-12-01',
+                                'seconds_until_start': 3600,
+                                'seconds_until_end': 7200,
+                                'active_now': False,
+                                'expired': False,
+                            })
+                messager_data['upcoming_reservations'] = res_list
+                status['messager']['upcoming_reservations'] = copy.deepcopy(res_list)
+                return await route.fulfill(json={**messager_data, 'reserved_task': target_task})
             if url.path == '/api/messager/run_checkin_linked':
                 linked = [t for t in messager_data['tasks'] if t.get('join_checkin')]
                 return await route.fulfill(status=202, json={'ok': True, 'started': bool(linked), 'queued': len(linked), 'task_ids': [t['id'] for t in linked]})
@@ -294,9 +366,14 @@ async def main():
         await page.get_by_role('button', name='生成连贯语料', exact=True).click()
         gen_text = await page.locator('#messager-messages').input_value()
         gen_lines = [line.strip() for line in gen_text.splitlines() if line.strip()]
-        assert len(gen_lines) == 600 and all(len(re.findall(r'[\u4e00-\u9fff]', line)) >= 6 for line in gen_lines), len(gen_lines)
+        assert len(gen_lines) == 1200 and all(len(re.findall(r'[\u4e00-\u9fff]', line)) >= 6 for line in gen_lines), len(gen_lines)
         assert '1111111111111111111' not in gen_lines
         assert await page.locator('input[name="messager-order"][value="sequential"]').is_checked()
+        await page.locator('#messager-corpus-category').select_option('tech')
+        await page.get_by_role('button', name='换一批', exact=True).click()
+        refreshed_lines = [line.strip() for line in (await page.locator('#messager-messages').input_value()).splitlines() if line.strip()]
+        assert len(refreshed_lines) == 1200 and len(set(refreshed_lines)) == 1200
+        assert len(set(gen_lines) & set(refreshed_lines)) < 250, '换一批应尽量优先替换为不重复新语料'
 
         # Test smart splitting a coherent paragraph via 长文拆句
         await page.locator('#messager-messages').fill('昨晚下班顺路买了点水果回家。店里的橙子切开特别多汁甜脆，挑对摊位果然不踩雷！明天打算再多买两斤带去办公室分给同事尝尝。')
@@ -375,7 +452,10 @@ async def main():
         assert await page.locator('#messager-delete-seconds').input_value() == '60'
         await page.locator('#messager-join-checkin').check()
 
-        # Save daily multi-window preset, toggle daily auto off/on, duplicate, and verify overview linked card + default load
+        # Auto-name, save daily multi-window preset, rename/reserve/cancel, toggle daily auto off/on, duplicate, and verify overview linked card + default load
+        await page.get_by_role('button', name='自动命名', exact=True).click()
+        auto_name_val = await page.locator('#messager-name').input_value()
+        assert '匿名论坛群' in auto_name_val and '水群区' in auto_name_val and '20:00-22:00' in auto_name_val, auto_name_val
         await page.locator('#messager-name').fill('晚间水群方案')
         await page.get_by_role('button', name='保存为常用预设', exact=True).click()
         await page.locator('.messager-preset-card').filter(has_text='晚间水群方案').wait_for()
@@ -383,6 +463,42 @@ async def main():
         await page.locator('.messager-preset-card').first.get_by_role('button', name='关闭每日定时', exact=True).click()
         await page.locator('.messager-preset-card').first.get_by_role('button', name='开启每日定时', exact=True).wait_for()
         await page.locator('.messager-preset-card').first.get_by_role('button', name='开启每日定时', exact=True).click()
+        await page.locator('.messager-preset-card').first.get_by_role('button', name='关闭每日定时', exact=True).wait_for()
+
+        # Verify rename modal & reservation modal + live #messager-reservations-bar + cancel reservation
+        await page.locator('.messager-preset-card').first.get_by_role('button', name='改名', exact=True).click()
+        await page.locator('#rename-preset-input').fill('晚间水群方案V2')
+        await page.get_by_role('button', name='保存名称', exact=True).click()
+        await page.locator('.messager-preset-card').filter(has_text='晚间水群方案V2').wait_for()
+        await page.locator('.messager-preset-card').first.get_by_role('button', name='改名', exact=True).click()
+        await page.locator('#rename-preset-input').fill('晚间水群方案')
+        await page.get_by_role('button', name='保存名称', exact=True).click()
+        await page.locator('.messager-preset-card').filter(has_text='晚间水群方案').wait_for()
+
+        await page.get_by_role('button', name='预约发言任务', exact=True).click()
+        await page.locator('#reserve-start-time').fill('21:00')
+        await page.locator('#reserve-end-time').fill('22:30')
+        await page.locator('#messager-reserve-form input[name="schedule_mode"][value="once"]').check()
+        await page.get_by_role('button', name='确认预约', exact=True).click()
+        await page.locator('#messager-reservations-bar').wait_for(state='visible')
+        await page.locator('#messager-reservations-bar').get_by_text('21:00–22:30', exact=False).wait_for()
+        await page.locator('#messager-reservations-bar').get_by_role('button', name='取消预约', exact=True).click()
+        await page.locator('#messager-reservations-bar').wait_for(state='hidden')
+
+        # Restore two daily windows cleanly for downstream assertions
+        await page.get_by_role('button', name='+ 添加时间段', exact=True).click()
+        await page.locator('#messager-win-start-1').fill('12:00')
+        await page.locator('#messager-win-end-1').fill('14:00')
+        await page.locator('#messager-win-count-1').fill('120')
+        await page.locator('#messager-win-start-0').fill('20:00')
+        await page.locator('#messager-win-end-0').fill('22:00')
+        await page.locator('#messager-win-count-0').fill('150')
+        await page.locator('#messager-total').fill('270')
+        await page.locator('.messager-window-card').nth(0).get_by_role('checkbox', name='每日自动触发').check()
+        await page.locator('.messager-window-card').nth(1).get_by_role('checkbox', name='每日自动触发').check()
+        await page.get_by_role('button', name='保存为常用预设', exact=True).click()
+        await page.locator('.messager-preset-card').filter(has_text='2 个时段').wait_for()
+
         await page.locator('.messager-preset-card').first.get_by_role('button', name='复制', exact=True).click()
         await page.locator('.messager-preset-card').filter(has_text='晚间水群方案（副本）').wait_for()
 
