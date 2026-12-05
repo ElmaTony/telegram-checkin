@@ -6,6 +6,7 @@ import json
 import logging
 import random
 import re
+import threading
 import time
 from contextvars import ContextVar
 from datetime import datetime
@@ -22,10 +23,16 @@ from .storage import atomic_write
 from .timeutil import now as local_now, set_timezone, reset_timezone
 
 log = logging.getLogger('checkin')
+_UI_LOCK = threading.RLock()
 ACTIVITY = {'act': '', 'accounts': {}}
 CAPTURE = {'items': [], 'window': 0}
 PROBE = {'running': False, 'progress': '', 'result': None, 'started': ''}
 _LAUNCH_SEM = ContextVar('checkin_launch_sem', default=None)
+
+
+def ui_snapshot():
+    with _UI_LOCK:
+        return copy.deepcopy(ACTIVITY.get('accounts', {})), copy.deepcopy(PROBE), str(ACTIVITY.get('act', ''))
 
 
 def order_chain_members(members):
@@ -57,8 +64,9 @@ def save_capture():
 def _progress(name, stage, group=None, **extra):
     item = {'stage': stage, 'chat': str((group or {}).get('chat', '')),
             'name': (group or {}).get('title') or str((group or {}).get('chat', '')), **extra}
-    ACTIVITY['accounts'][name] = item
-    ACTIVITY['act'] = f'[{name}] {stage}：{item["name"]}'
+    with _UI_LOCK:
+        ACTIVITY['accounts'][name] = item
+        ACTIVITY['act'] = f'[{name}] {stage}：{item["name"]}'
 
 
 def share_result_to_members(state, name, today, system, members, winner_chat):
@@ -250,6 +258,15 @@ async def _execute_group_actions(engine, state, name, group, cfg, lo, hi, today=
             if remaining > 0:
                 _progress(name, '等待发送间隔', group, action=index, sent_at=group_sent_at)
                 await _wait_until(next_send_at)
+                if boundary.get('peer') and hasattr(engine, 'page') and getattr(engine, 'page', None) and hasattr(engine, '_IN_COLLECT_JS'):
+                    try:
+                        obs = await engine.page.evaluate(engine._IN_COLLECT_JS, {'peer': boundary['peer'], 'reset': False})
+                        seen_set = {str(m) for m in (boundary.get('seen') or ())}
+                        seen_set.update(str(it['mid']) for it in (obs.get('items') or []) if it.get('mid') is not None)
+                        boundary['seen'] = sorted(seen_set)
+                        boundary['cutoff'] = max(float(boundary.get('cutoff') or 0.0), time.time())
+                    except Exception:
+                        pass
             _progress(name, '点击按钮' if button_only else '发送', group, action=index, sent_at=group_sent_at)
             engine.before_send = before_dispatch
             if button_only:
@@ -380,11 +397,16 @@ async def _execute_group_actions(engine, state, name, group, cfg, lo, hi, today=
                         }
                         if 'button_initial_buttons' in watch_sig:
                             watch_extra['button_initial_buttons'] = getattr(engine, '_last_button_initial_buttons', None)
-                    action['replies'] = await _watch_feedback(engine, boundary, group, cfg, sent_mids=action['sent_mids'], started_at=getattr(engine, 'send_started_monotonic', None), **watch_extra)
-                    action['sent_mids'] = getattr(engine, 'last_allowed_mids', action['sent_mids'])
-                    action['trusted_replies'] = list(engine.last_replied)
-                    action['evidence'] = list(engine.last_evidence)
-                    action['confirm'] = _judge_action(group, cfg, action)
+                    if action.get('buttons_complete') is not False or button_only:
+                        fallback_started = getattr(engine, 'send_started_monotonic', None)
+                        if fallback_started is not None:
+                            min_window = max(0.0, float(cfg.get('reply_wait_seconds', 6)) - 2.0)
+                            fallback_started = max(fallback_started, time.monotonic() - min_window)
+                        action['replies'] = await _watch_feedback(engine, boundary, group, cfg, sent_mids=action['sent_mids'], started_at=fallback_started, **watch_extra)
+                        action['sent_mids'] = getattr(engine, 'last_allowed_mids', action['sent_mids'])
+                        action['trusted_replies'] = list(engine.last_replied)
+                        action['evidence'] = list(engine.last_evidence)
+                        action['confirm'] = _judge_action(group, cfg, action)
                     _reconcile_action_warning(action)
                 except asyncio.CancelledError:
                     action.update(error='用户取消反馈核对；发送状态待核对', confirm='unconfirmed')
@@ -459,9 +481,8 @@ async def _recheck(engine, group, result, cfg):
                 await engine.collect_feedback_history(boundary)
                 reply_target_mids = [str(action['button_mid'])] if action.get('button_mid') else []
                 watch_extra = _button_watch_extra(engine, action)
-                if reply_target_mids or str(boundary['peer']).isdigit():
-                    replies = await _watch_feedback(engine, boundary, group, cfg, sent_mids=reply_target_mids, max_wait=1.5, **watch_extra)
-                    _merge_recheck_feedback(action, engine, replies)
+                replies = await _watch_feedback(engine, boundary, group, cfg, sent_mids=reply_target_mids, max_wait=1.5, **watch_extra)
+                _merge_recheck_feedback(action, engine, replies)
             _finalize_recheck_action(action, group, cfg)
             continue
         if index < len(configured) and infer_method(configured[index]) == 'command_button' and not action.get('clicked'):
@@ -710,7 +731,8 @@ async def run_web_round(cfg, state, only=None, chats=None, chats_by_account=None
         lo, hi = delay_range(cfg.get('group_delay_seconds'), (1, 3))
         wait = float(cfg.get('reply_wait_seconds', 6))
         CAPTURE.update(items=[], window=wait)
-        ACTIVITY.update(act='', accounts={})
+        with _UI_LOCK:
+            ACTIVITY.update(act='', accounts={})
         delay_lo, delay_hi = delay_range(cfg.get('account_delay_seconds'), (0, 0))
         sem_token = _LAUNCH_SEM.set(asyncio.Semaphore(1))
         for account in cfg.get('accounts', []):
@@ -756,7 +778,8 @@ async def run_web_round(cfg, state, only=None, chats=None, chats_by_account=None
                 task.cancel()
         if tasks:
             await asyncio.gather(*tasks, return_exceptions=True)
-        ACTIVITY['act'] = ''
+        with _UI_LOCK:
+            ACTIVITY['act'] = ''
         try:
             save_capture()
         finally:
@@ -777,12 +800,14 @@ async def _probe_account(account, cfg, chats=None):
         if launch_sem is not None:
             async with launch_sem:
                 _progress(name, '启动浏览器')
-                PROBE['progress'] = ACTIVITY['act']
+                with _UI_LOCK:
+                    PROBE['progress'] = ACTIVITY['act']
                 await engine.launch()
                 result['login'] = await engine.is_logged_in()
         else:
             _progress(name, '启动浏览器')
-            PROBE['progress'] = ACTIVITY['act']
+            with _UI_LOCK:
+                PROBE['progress'] = ACTIVITY['act']
             await engine.launch()
             result['login'] = await engine.is_logged_in()
         if not result['login']:
@@ -791,7 +816,8 @@ async def _probe_account(account, cfg, chats=None):
             if chats is not None and str(group['chat']) not in chats:
                 continue
             _progress(name, '只读体检', group)
-            PROBE['progress'] = ACTIVITY['act']
+            with _UI_LOCK:
+                PROBE['progress'] = ACTIVITY['act']
             actions = group_actions(group)
             methods = [a.get('method') or infer_method(a) for a in actions]
             probe_method = (
@@ -833,8 +859,9 @@ async def run_probe_round(cfg, only=None, chats=None):
     lock = FileLock(BASE_DIR / 'data' / 'locks' / 'round.lock').acquire()
     zone_token = set_timezone(cfg)
     sem_token = None
-    ACTIVITY.update(act='', accounts={})
-    PROBE.update(running=True, progress='准备体检', result=None, started=f'{local_now():%Y-%m-%d %H:%M:%S}')
+    with _UI_LOCK:
+        ACTIVITY.update(act='', accounts={})
+        PROBE.update(running=True, progress='准备体检', result=None, started=f'{local_now():%Y-%m-%d %H:%M:%S}')
     try:
         sem_token = _LAUNCH_SEM.set(asyncio.Semaphore(1))
         candidates = [a for a in cfg.get('accounts', []) if not only or a['name'] == only]
@@ -846,11 +873,14 @@ async def run_probe_round(cfg, only=None, chats=None):
         accounts = await asyncio.gather(*[_probe_account(a, cfg, chats) for a in targets])
         total = sum(len(a['chats']) for a in accounts)
         ok = sum(chat['ok'] for a in accounts for chat in a['chats'])
-        PROBE['result'] = {'time': PROBE['started'], 'accounts': accounts, 'summary': {'total': total, 'ok': ok, 'bad': total-ok, 'account_errors': sum(bool(a['error']) for a in accounts)}}
-        return PROBE['result']
+        res = {'time': PROBE['started'], 'accounts': accounts, 'summary': {'total': total, 'ok': ok, 'bad': total-ok, 'account_errors': sum(bool(a['error']) for a in accounts)}}
+        with _UI_LOCK:
+            PROBE['result'] = res
+            return PROBE['result']
     finally:
-        PROBE.update(running=False, progress='')
-        ACTIVITY['act'] = ''
+        with _UI_LOCK:
+            PROBE.update(running=False, progress='')
+            ACTIVITY['act'] = ''
         lock.release()
         reset_timezone(zone_token)
         if sem_token is not None:

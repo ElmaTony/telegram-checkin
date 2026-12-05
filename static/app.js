@@ -32,16 +32,18 @@ function syncExecutionButtons(){
   el.disabled=!!unavailable;
  });
 }
+function isMessagerDirty(){
+ return Boolean(state.messagerDraft?.id&&isMessagerDraftDirty(state.messagerDraft,state.messager?.tasks||[]));
+}
 function syncDraftIndicator(){
- const el=document.querySelector('#draft-indicator');
+ const el=document.querySelector('#draft-indicator'),msgDirty=isMessagerDirty();
  if(el){
-  const hasDirty=Boolean(state.dirty||state.automationDirty);
+  const hasDirty=Boolean(state.dirty||state.automationDirty||msgDirty);
   el.hidden=!hasDirty;
-  if(state.dirty&&state.automationDirty)el.textContent='规则与定时有未保存修改 · 去保存';
-  else if(state.dirty)el.textContent='账号规则未保存 · 去保存';
-  else if(state.automationDirty)el.textContent='定时通知未保存 · 去保存';
+  const dirtyNames=[state.dirty?'账号规则':'',state.automationDirty?'定时通知':'',msgDirty?'群聊发言':''].filter(Boolean);
+  if(dirtyNames.length)el.textContent=`${dirtyNames.join('、')}有未保存修改 · 去保存`;
  }
- for(const [id,isDirty] of [['#nav-accounts',state.dirty],['#nav-automation',state.automationDirty]]){
+ for(const [id,isDirty] of [['#nav-accounts',state.dirty],['#nav-automation',state.automationDirty],['#nav-messager',msgDirty]]){
   const navBtn=document.querySelector(id);if(!navBtn)continue;
   const dot=navBtn.querySelector('.nav-dirty-dot');
   if(isDirty&&!dot){const span=document.createElement('span');span.className='nav-dirty-dot';span.setAttribute('aria-hidden','true');navBtn.append(span);}
@@ -78,10 +80,11 @@ function markDirty(){
  syncExecutionButtons();
 }
 function render(){
- const focused=document.activeElement?.id,position=document.activeElement?.selectionStart;
+ const focused=document.activeElement?.id,selStart=document.activeElement?.selectionStart,selEnd=document.activeElement?.selectionEnd;
  const inspector=main.querySelector('.inspector'),inspected=inspector?.dataset.inspectedKey,evidenceOpen=inspector?.querySelector('details')?.open;
+ const msgDirty=isMessagerDirty();
  document.querySelector('#navigation').innerHTML=Object.entries(pages).map(([key,[label,iconName]])=>{
-  const dirtyDot=(key==='accounts'&&state.dirty)||(key==='automation'&&state.automationDirty)?'<span class="nav-dirty-dot" aria-hidden="true"></span>':'';
+  const dirtyDot=(key==='accounts'&&state.dirty)||(key==='automation'&&state.automationDirty)||(key==='messager'&&msgDirty)?'<span class="nav-dirty-dot" aria-hidden="true"></span>':'';
   return `<button type="button" id="nav-${key}" data-page="${key}" ${state.page===key?'aria-current="page"':''}>${icon(iconName)}<span>${label}</span>${dirtyDot}</button>`;
  }).join('');
  document.querySelector('#breadcrumb').textContent=pages[state.page][0];
@@ -96,7 +99,7 @@ function render(){
  const nextInspector=main.querySelector('.inspector');
  const details=nextInspector?.querySelector('details');
  if(evidenceOpen&&inspected===nextInspector?.dataset.inspectedKey&&details)details.open=true;
- if(focused){const next=document.getElementById(focused);if(next){next.focus();if(typeof position==='number'&&next.setSelectionRange){try{next.setSelectionRange(position,position);}catch{}}}}
+ if(focused){const next=document.getElementById(focused);if(next){next.focus();if(typeof selStart==='number'&&next.setSelectionRange){try{next.setSelectionRange(selStart,typeof selEnd==='number'?selEnd:selStart);}catch{}}}}
 }
 
 function bannerKeyOf(status){
@@ -364,6 +367,7 @@ function syncMessagerPrecheck(){
  main.querySelectorAll('[data-action="messager-rest-preset"]').forEach(btn=>btn.disabled=restDisabled);
  const dirtyTag=main.querySelector('#messager-dirty-tag');
  if(dirtyTag)dirtyTag.hidden=!isMessagerDraftDirty(state.messagerDraft,state.messager?.tasks||[]);
+ syncDraftIndicator();
  const syncBtn=main.querySelector('[data-action="messager-sync-total"]');
  if(syncBtn)syncBtn.disabled=msgActive||risk.windowSum<1||risk.windowSum>risk.maxTotal;
  const addWinBtn=main.querySelector('[data-action="messager-add-window"]');
@@ -515,6 +519,13 @@ async function saveConfig(){
  for(const warning of saved.warnings||[])notify(warning,true);
 }
 
+function readLogForm(){
+ const form=main.querySelector('#log-filters');
+ if(!form)return;
+ const data=new FormData(form);
+ state.logLevel=String(data.get('level')||'');
+ state.logQuery=String(data.get('q')||'');
+}
 function readHistoryForm(){
  const form=main.querySelector('#history-filters');
  if(!form)return;
@@ -812,31 +823,78 @@ async function saveCurrentMessagerPreset({asNew=false}={}){
  const res=await api('/api/messager/tasks',{tasks:list});
  state.messager=res;
  const savedItem=idx>=0?res.tasks[idx]:res.tasks[0];
- if(savedItem?.id)draft.id=savedItem.id;
+ if(savedItem?.id){
+  state.messagerDraft=createMessagerDraft(state.cfg||state.draft,state.status,savedItem);
+ }
  return {item,savedId:savedItem?.id||draft.id||''};
 }
 
-function messagerReserveModalHtml(tasks,selectedId){
+function reservePresetMetaText(target,wins,activeWinId,tasks){
+ const draftEditing=state.messagerDraft?.id===target.id&&isMessagerDraftDirty(state.messagerDraft,tasks);
+ const src=draftEditing?state.messagerDraft:target;
+ const winEnabled=src.windows_enabled!==undefined?Boolean(src.windows_enabled):(src.mode==='window');
+ const totalCount=Number(src.total_count||target.total_count||30);
+ const batch=Number(src.batch_size||target.batch_size||10);
+ const iMin=Number(src.interval_min_seconds??target.interval_min_seconds??5);
+ const iMax=Number(src.interval_max_seconds??target.interval_max_seconds??15);
+ if(winEnabled&&wins.length>1){
+  if(activeWinId==='__all__'){
+   const sum=wins.reduce((acc,w)=>acc+(Number(w?.count)||0),0);
+   return `将按该方案已配置的 ${wins.length} 个时段各自起止时间与条数（合计 ${sum} 条）统一设为预约；每批 ${batch} 条 · 句间 ${iMin}–${iMax} 秒。`;
+  }
+  const win=(wins.find(w=>String(w.id||'')===String(activeWinId))||wins[0])||{};
+  const winCount=Number(win.count||totalCount||30);
+  return `本时段将按方案设定发送 ${winCount} 条（整方案计划 ${totalCount} 条 · 每批 ${batch} 条 · 句间 ${iMin}–${iMax} 秒）；如需调整条数请在方案编辑区修改。`;
+ }
+ const planned=winEnabled&&wins[0]?.count?Number(wins[0].count):totalCount;
+ return `将按所选方案已设定的 ${planned} 条执行（每批 ${batch} 条 · 句间 ${iMin}–${iMax} 秒${winEnabled&&totalCount>planned?` · 整方案共 ${totalCount} 条`:''}）；如需更改条数请在下方方案编辑区修改。`;
+}
+
+function syncMessagerDraftScheduleOnly(reservedTask){
+ if(!state.messagerDraft||!reservedTask||state.messagerDraft.id!==reservedTask.id)return;
+ const fresh=createMessagerDraft(state.cfg||state.draft,state.status,reservedTask);
+ state.messagerDraft.windows_enabled=fresh.windows_enabled;
+ state.messagerDraft.mode=fresh.mode;
+ state.messagerDraft.windows=fresh.windows;
+ state.messagerDraft.start_time=fresh.start_time;
+ state.messagerDraft.end_time=fresh.end_time;
+ state.messagerDraft.daily_enabled=fresh.daily_enabled;
+ state.messagerDraft.once_enabled=fresh.once_enabled;
+}
+
+function messagerReserveModalHtml(tasks,selectedId,selectedWinId=''){
  const target=(tasks||[]).find(t=>t.id===selectedId)||tasks?.[0];
  if(!target)return '<h2>预约发言任务</h2><p class="muted">请先填写并保存一个常用发言方案。</p><div class="dialog-actions"><button type="button" data-action="close-modal">关闭</button></div>';
- const wins=Array.isArray(target.windows)&&target.windows.length?target.windows:[];
- const win0=wins[0]||{};
+ const winEnabled=target.windows_enabled!==undefined?Boolean(target.windows_enabled):(target.mode==='window');
+ const wins=winEnabled&&Array.isArray(target.windows)&&target.windows.length?target.windows:[];
+ const win0=(wins.find(w=>String(w.id||'')===String(selectedWinId))||wins[0])||{};
+ const activeWinId=wins.length>1?(selectedWinId==='__all__'?'__all__':String(win0.id||'win-1')):'';
+ const allWindowsMode=wins.length>1&&activeWinId==='__all__';
  const startVal=String(win0.start_time||target.start_time||'20:00');
  const endVal=String(win0.end_time||target.end_time||'22:00');
- const countVal=Number(win0.count||target.total_count||30);
- const curMode=win0.schedule_mode==='daily'||win0.daily_enabled?'daily':'once';
- const maxTotal=Number(state.messager?.guardrails?.max_total_count)||MESSAGER_MAX_TOTAL;
+ const curMode=allWindowsMode
+  ?(wins.some(w=>w.schedule_mode==='daily'||w.daily_enabled)?'daily':'once')
+  :(win0.schedule_mode==='daily'||win0.daily_enabled?'daily':'once');
  const sch=resolveCheckinSchedule(state.messager,state.cfg||state.draft,state.status);
  const schTip=sch.enabled?`<p class="small-note">已开启每日签到（${esc(sch.time)}），预约时段须避开 ${esc(sch.avoid_start)}–${esc(sch.avoid_end)}。</p>`:'';
+ const draftDirty=state.messagerDraft?.id===target.id&&isMessagerDraftDirty(state.messagerDraft,tasks);
+ const winSelectHtml=wins.length>1
+  ?`<label class="field span-full"><span>选择预约时段</span><select id="reserve-window-id" name="window_id">${wins.map((w,i)=>option(String(w.id||`win-${i+1}`),`时段 ${i+1}：${w.start_time}–${w.end_time}（${Number(w.count||0)} 条）`,activeWinId)).join('')}${option('__all__',`全部 ${wins.length} 个时段（沿用各自时间与条数）`,activeWinId)}</select></label>`
+  :'';
+ const dirtyHtml=draftDirty
+  ?'<label class="check-label span-full"><input type="checkbox" id="reserve-save-before-submit" checked>预约前同步保存当前表单修改到该方案</label>'
+  :'';
  return `<form id="messager-reserve-form">
   <h2>预约发言方案按时段执行</h2>
-  <p class="muted">设置方案的预约开始与结束时间；到开始时间自动发言，接近或到达结束时间自动收口停止。</p>
-  <div id="reserve-error" class="dialog-error" hidden></div>
+  <p class="muted">直接沿用已保存方案的发送条数与节奏配置，只需设定开始时间、结束时间与预约模式；到达结束时间自动收口停发。</p>
+  <div id="reserve-error" class="dialog-error" role="alert" hidden></div>
   <div class="fields">
    <label class="field span-full"><span>选择已保存方案</span><select id="reserve-preset-id" name="preset_id">${tasks.map(t=>option(t.id,`${t.name||t.title||t.chat} (${t.account} → ${t.title||t.chat})`,target.id)).join('')}</select></label>
-   <label class="field"><span>预约开始时间（HH:MM）</span><input id="reserve-start-time" name="start_time" class="mono" type="text" inputmode="numeric" maxlength="5" placeholder="20:00" value="${esc(startVal)}" required></label>
-   <label class="field"><span>预约结束时间（HH:MM）</span><input id="reserve-end-time" name="end_time" class="mono" type="text" inputmode="numeric" maxlength="5" placeholder="22:00" value="${esc(endVal)}" required></label>
-   <label class="field"><span>预约发送条数（1–${maxTotal}）</span><input id="reserve-count" name="count" type="number" min="1" max="${maxTotal}" value="${esc(countVal)}" required></label>
+   ${winSelectHtml}
+   <label class="field"><span>预约开始时间（HH:MM）</span><input id="reserve-start-time" name="start_time" class="mono" type="text" inputmode="numeric" maxlength="5" placeholder="20:00" value="${esc(startVal)}" ${allWindowsMode?'disabled':'required'}></label>
+   <label class="field"><span>预约结束时间（HH:MM）</span><input id="reserve-end-time" name="end_time" class="mono" type="text" inputmode="numeric" maxlength="5" placeholder="22:00" value="${esc(endVal)}" ${allWindowsMode?'disabled':'required'}></label>
+   <p id="reserve-preset-meta" class="small-note span-full">${esc(reservePresetMetaText(target,wins,activeWinId,tasks))}</p>
+   ${dirtyHtml}
    <fieldset class="account-scope span-full"><legend>预约执行模式</legend><div class="actions"><label class="check-label"><input type="radio" name="schedule_mode" value="once" ${curMode==='once'?'checked':''}>单次预约（到点执行一次后自动复位）</label><label class="check-label"><input type="radio" name="schedule_mode" value="daily" ${curMode==='daily'?'checked':''}>每日定时（每天按该时段自动循环）</label></div></fieldset>
   </div>
   ${schTip}
@@ -882,9 +940,9 @@ function messagerStartModalHtml(src,todaySent=0,isPreset=false,{zone='Asia/Hong_
 
 async function onAction(el){
  if(el.dataset.action==='go-dirty'){
-  const target=state.dirty?'accounts':state.automationDirty?'automation':'overview';
+  const target=state.dirty?'accounts':state.automationDirty?'automation':isMessagerDirty()?'messager':'overview';
   await navigate(target);
-  main.querySelector('.save-bar, .page-heading')?.scrollIntoView({behavior:'smooth',block:'nearest'});
+  main.querySelector(target==='messager'?'[data-action="save-messager-preset"], .page-heading':'.save-bar, .page-heading')?.scrollIntoView({behavior:'smooth',block:'nearest'});
   return;
  }
  if(el.dataset.action==='go-logs')return navigate('logs');
@@ -1081,14 +1139,17 @@ async function onAction(el){
     throw new Error('请先填写有效目标群聊与语料，或先保存一个常用发言方案后再预约');
    }
   }
-  showModal(messagerReserveModalHtml(tasks,targetId),'预约发言任务');
+  showModal(messagerReserveModalHtml(tasks,targetId,el.dataset.winId||''),'预约发言任务');
   return;
  }
  if(el.dataset.action==='messager-preset-cancel-reserve'){
+  const prevTasks=copy(state.messager?.tasks||[]);
+  const wasDirty=state.messagerDraft?.id===el.dataset.id&&isMessagerDraftDirty(state.messagerDraft,prevTasks);
   const res=await api('/api/messager/reserve',{preset_id:el.dataset.id,action:'cancel',...(el.dataset.winId?{window_id:el.dataset.winId}:{})});
   state.messager=res;
   if(state.messagerDraft?.id===el.dataset.id&&res.reserved_task){
-   state.messagerDraft=createMessagerDraft(state.cfg||state.draft,state.status,res.reserved_task);
+   if(wasDirty)syncMessagerDraftScheduleOnly(res.reserved_task);
+   else state.messagerDraft=createMessagerDraft(state.cfg||state.draft,state.status,res.reserved_task);
   }
   await refreshStatus();
   if(state.page==='messager')render();
@@ -1506,11 +1567,11 @@ async function onAction(el){
   const end=state.status?.today||new Date().toISOString().slice(0,10);
   const from=date||(acc?shiftDay(end,-(state.statsDays-1)):'');
   const to=date||(acc?end:'');
-  state.historyFilter={q:'',account:acc,status:'',from,to};
+  state.history=null;state.historyFilter={q:'',account:acc,status:'',from,to};
   state.historyPage=1;await navigate('history');
  }
  if(action==='download-logs')await download('/api/logs/download','checkin.log');
- if(action==='refresh-logs')await loadLogs();
+ if(action==='refresh-logs'){readLogForm();await loadLogs();}
  if(action==='log-reset'){state.logLevel='';state.logQuery='';await loadLogs();}
  if(action==='export-config'){
   const exported=copy(state.draft);
@@ -1534,8 +1595,6 @@ document.addEventListener('click',event=>{
  if(state.openPicker&&!event.target.closest('.picker-wrap'))closePickerDom();
  if(event.target.id==='schedule-time'&&state.openPicker!=='time'){openPickerDom('time',false);return;}
  if(event.target.id==='schedule-timezone'&&state.openPicker!=='timezone'){openPickerDom('timezone',false);return;}
- if(event.target.id==='messager-start-time'&&!event.target.disabled&&state.openPicker!=='messager-start'){openPickerDom('messager-start',false);return;}
- if(event.target.id==='messager-end-time'&&!event.target.disabled&&state.openPicker!=='messager-end'){openPickerDom('messager-end',false);return;}
  const winSpecFocus=parseMessagerWinPicker(event.target.id);
  if(winSpecFocus&&!event.target.disabled&&state.openPicker!==event.target.id){openPickerDom(event.target.id,false);return;}
  const el=event.target.closest('button');if(!el||el.disabled)return;
@@ -1559,7 +1618,14 @@ document.addEventListener('click',event=>{
    const box=document.querySelector('#editor-error');
    if(modal.open&&box){box.textContent=error.message;box.hidden=false;box.scrollIntoView({block:'nearest'});}
    else notify(error.message,true);
-  }).finally(()=>{if(lockBtn&&el.isConnected)el.disabled=false;});
+  }).finally(()=>{
+   if(lockBtn&&el.isConnected){
+    el.disabled=false;
+    syncExecutionButtons();syncAccountsRuntime();
+    if(state.page==='messager')syncMessagerPrecheck();
+    if(state.page==='automation')syncAutomationRuntime();
+   }
+  });
  }
 });
 document.addEventListener('auxclick',event=>{
@@ -1594,7 +1660,7 @@ document.addEventListener('keydown',event=>{
 });
 document.addEventListener('focusout',event=>{
  const el=event.target;
- if(el?.id==='schedule-time'||el?.id==='messager-start-time'||el?.id==='messager-end-time'||parseMessagerWinPicker(el?.id)){
+ if(el?.id==='schedule-time'||el?.id==='reserve-start-time'||el?.id==='reserve-end-time'||parseMessagerWinPicker(el?.id)){
   const m=/^(\d{1,2}):(\d{1,2})$/.exec(el.value.trim());
   if(m){
    const h=Number(m[1]),min=Number(m[2]);
@@ -1608,8 +1674,6 @@ document.addEventListener('focusout',event=>{
       if(win)win[winSpec.field]=pad;
       syncTimePickerDom(pad,el.id);syncMessagerPrecheck();
      }else if(el.id==='schedule-time'){state.automationDraft.schedule.time=pad;syncTimePickerDom(pad,'time');markAutomationDirty();}
-     else if(el.id==='messager-start-time'){state.messagerDraft.start_time=pad;syncTimePickerDom(pad,'messager-start');syncMessagerPrecheck();}
-     else {state.messagerDraft.end_time=pad;syncTimePickerDom(pad,'messager-end');syncMessagerPrecheck();}
     }
    }
   }
@@ -1756,16 +1820,16 @@ document.addEventListener('input',event=>{
 document.addEventListener('change',event=>{
  const el=event.target;
  if(el.id==='reserve-preset-id'){
-  const picked=(state.messager?.tasks||[]).find(t=>t.id===el.value);
-  if(picked){
-   const w0=(Array.isArray(picked.windows)&&picked.windows[0])||{};
-   const stEl=modal.querySelector('#reserve-start-time'),etEl=modal.querySelector('#reserve-end-time'),cntEl=modal.querySelector('#reserve-count');
-   if(stEl)stEl.value=String(w0.start_time||picked.start_time||'20:00');
-   if(etEl)etEl.value=String(w0.end_time||picked.end_time||'22:00');
-   if(cntEl)cntEl.value=String(Number(w0.count||picked.total_count||30));
-   const sm=w0.schedule_mode==='daily'||w0.daily_enabled?'daily':'once';
-   modal.querySelectorAll('input[name="schedule_mode"]').forEach(r=>{r.checked=r.value===sm;});
-  }
+  const tasks=state.messager?.tasks||[];
+  const picked=tasks.find(t=>t.id===el.value);
+  if(picked)showModal(messagerReserveModalHtml(tasks,picked.id),'预约发言任务');
+  return;
+ }
+ if(el.id==='reserve-window-id'){
+  const tasks=state.messager?.tasks||[];
+  const pid=modal.querySelector('#reserve-preset-id')?.value||'';
+  const picked=tasks.find(t=>t.id===pid)||tasks[0];
+  if(picked)showModal(messagerReserveModalHtml(tasks,picked.id,el.value),'预约发言任务');
   return;
  }
  if(el.dataset.messager==='account'&&state.messagerDraft){
@@ -1825,7 +1889,7 @@ document.addEventListener('change',event=>{
  if(['kindFilter','methodFilter','structureFilter','systemFilter'].includes(el.dataset.classification)){state[el.dataset.classification]=el.value;render();}
  if(el.dataset.control==='account-filter'){state.accountFilter=el.value;render();}
  if(el.dataset.control==='stats-days'){state.statsDays=Number(el.value);loadStats().catch(e=>notify(e.message,true));}
- if(el.dataset.control==='log-level'){state.logLevel=el.value;loadLogs().catch(e=>notify(e.message,true));}
+ if(el.dataset.control==='log-level'){readLogForm();state.logLevel=el.value;loadLogs().catch(e=>notify(e.message,true));}
  if(el.dataset.control==='log-follow'){state.logAutoFollow=el.checked;if(el.checked)scrollLogsBottom();}
  if(el.closest('#history-filters')&&(el.tagName==='SELECT'||el.type==='date')){readHistoryForm();state.historyPage=1;loadHistory().catch(e=>notify(e.message,true));}
  if(el.dataset.control==='chooser-folder'){state.chooser.folder=el.value;openChooser().catch(e=>notify(e.message,true));}
@@ -1860,29 +1924,54 @@ document.addEventListener('change',event=>{
 
 document.addEventListener('submit',event=>{
  const form=event.target,formId=form.getAttribute('id')||'';event.preventDefault();
+ if(form.dataset.submitting==='1')return;
+ form.dataset.submitting='1';
+ const submitBtn=form.querySelector('button[type="submit"],input[type="submit"]');
+ const wasDisabled=Boolean(submitBtn?.disabled);
+ if(submitBtn)submitBtn.disabled=true;
  (async()=>{
   if(formId==='token-form'){sessionStorage.setItem('gui_token',document.querySelector('#token-input').value.trim());document.querySelector('#token-dialog').close();await Promise.allSettled([loadConfig(true),refreshStatus()]);if(state.page==='messager')await loadMessager(true);if(state.page==='automation')await loadAutomation(true);if(state.page==='history')await loadHistory();if(state.page==='stats')await loadStats();if(state.page==='logs')await loadLogs();render();}
   if(formId==='account-form'){const name=new FormData(form).get('name').trim();const profileKey=safeAccountKey(name);if(!profileKey)throw new Error('账号名不能为空、点目录、系统保留名，或以下划线开头');if(state.draft.accounts.some(a=>a.name.toLowerCase()===name.toLowerCase()||safeAccountKey(a.name).toLowerCase()===profileKey.toLowerCase()))throw new Error('已有同名或会话文件名冲突的账号');state.draft.accounts.push({name,groups:[]});state.accountIndex=state.draft.accounts.length-1;state.groupQuery='';markDirty();closeModal();render();}
   if(formId==='group-form')await saveEditor();
   if(formId==='history-filters'){readHistoryForm();state.historyPage=1;await loadHistory();}
-  if(formId==='log-filters'){const data=new FormData(form);state.logLevel=data.get('level');state.logQuery=data.get('q');await loadLogs();}
+  if(formId==='log-filters'){readLogForm();await loadLogs();}
   if(formId==='messager-reserve-form'){
+   const padTime=v=>{const m=/^(\d{1,2}):(\d{1,2})$/.exec(String(v||'').trim());if(!m)return String(v||'').trim();const h=Number(m[1]),mn=Number(m[2]);return (h>=0&&h<=23&&mn>=0&&mn<=59)?`${String(h).padStart(2,'0')}:${String(mn).padStart(2,'0')}`:String(v||'').trim();};
    const fd=new FormData(form);
-   const startTime=String(fd.get('start_time')||'').trim(),endTime=String(fd.get('end_time')||'').trim();
+   const winIdVal=String(fd.get('window_id')||'').trim();
+   const isAllWins=winIdVal==='__all__';
+   const startTime=isAllWins?'':padTime(fd.get('start_time'));
+   const endTime=isAllWins?'':padTime(fd.get('end_time'));
    const errBox=form.querySelector('#reserve-error');
    const showErr=msg=>{if(errBox){errBox.hidden=false;errBox.textContent=msg;}else throw new Error(msg);};
-   if(!/^(?:[01]\d|2[0-3]):[0-5]\d$/.test(startTime)||!/^(?:[01]\d|2[0-3]):[0-5]\d$/.test(endTime)){return showErr('开始时间与结束时间须为 HH:MM 格式（00:00–23:59）');}
-   if(startTime===endTime){return showErr('预约开始时间与结束时间不能相同');}
+   if(!isAllWins){
+    if(!/^(?:[01]\d|2[0-3]):[0-5]\d$/.test(startTime)||!/^(?:[01]\d|2[0-3]):[0-5]\d$/.test(endTime)){return showErr('开始时间与结束时间须为 HH:MM 格式（00:00–23:59）');}
+    if(startTime===endTime){return showErr('预约开始时间与结束时间不能相同');}
+   }
    const modeVal=String(fd.get('schedule_mode')||'once');
-   const payload={preset_id:String(fd.get('preset_id')||''),start_time:startTime,end_time:endTime,count:Number(fd.get('count')),schedule_mode:modeVal};
+   const saveBefore=Boolean(form.querySelector('#reserve-save-before-submit')?.checked);
+   let presetId=String(fd.get('preset_id')||'');
    try{
+    if(saveBefore&&state.messagerDraft?.id===presetId){
+     const saved=await saveCurrentMessagerPreset();
+     if(saved.savedId)presetId=saved.savedId;
+    }
+    const prevTasks=copy(state.messager?.tasks||[]);
+    const wasDirty=state.messagerDraft?.id===presetId&&isMessagerDraftDirty(state.messagerDraft,prevTasks);
+    const payload={
+     preset_id:presetId,
+     schedule_mode:modeVal,
+     ...(isAllWins?{window_id:'__all__'}:{start_time:startTime,end_time:endTime,...(winIdVal?{window_id:winIdVal}:{})}),
+    };
     const res=await api('/api/messager/reserve',payload);
     state.messager=res;
-    if(state.messagerDraft?.id===payload.preset_id&&res.reserved_task){
-     state.messagerDraft=createMessagerDraft(state.cfg||state.draft,state.status,res.reserved_task);
+    if(state.messagerDraft?.id===presetId&&res.reserved_task){
+     if(wasDirty)syncMessagerDraftScheduleOnly(res.reserved_task);
+     else state.messagerDraft=createMessagerDraft(state.cfg||state.draft,state.status,res.reserved_task);
     }
     closeModal();await refreshStatus();if(state.page==='messager')render();
-    notify(modeVal==='once'?`已设置单次预约（${startTime}–${endTime}），到点执行后自动复位`:`已设置每日定时（${startTime}–${endTime}）`);
+    const spanTxt=isAllWins?'已配置时段':`${startTime}–${endTime}`;
+    notify(modeVal==='once'?`已设置单次预约（${spanTxt}），到点执行后自动复位`:`已设置每日定时（${spanTxt}）`);
    }catch(err){showErr(err.message);}
    return;
   }
@@ -1903,7 +1992,7 @@ document.addEventListener('submit',event=>{
    const sideHits=result.confirm==='success'?(result.hits?.success_keywords||[]):result.confirm==='failed'?(result.hits?.fail_keywords||[]):Object.values(result.hits||{}).flat();
    box.hidden=false;box.textContent=({success:'匹配成功话术',failed:'匹配失败话术',unconfirmed:'没有匹配到判定词'})[result.confirm]+(sideHits.length?' · 命中：'+sideHits.join('、'):' · 未命中任何成功或失败词');
   }
- })().catch(error=>{const box=document.querySelector('#editor-error');if(formId==='group-form'&&box){box.hidden=false;box.textContent=error.message;box.scrollIntoView({block:'nearest'});}else notify(error.message,true);});
+ })().catch(error=>{const box=document.querySelector('#editor-error');if(formId==='group-form'&&box){box.hidden=false;box.textContent=error.message;box.scrollIntoView({block:'nearest'});}else notify(error.message,true);}).finally(()=>{delete form.dataset.submitting;if(submitBtn&&submitBtn.isConnected)submitBtn.disabled=wasDisabled;});
 });
 
 modal.addEventListener('cancel',event=>{if(state.editor){event.preventDefault();notify('请使用保存到草稿或取消按钮关闭，避免丢失规则修改');}});
@@ -1911,7 +2000,7 @@ modal.addEventListener('close',()=>{state.editor=null;state.pendingPlan=null;sta
 modal.addEventListener('toggle',event=>{if(event.target.matches('.advanced-editor')&&state.editor)state.editor.advancedOpen=event.target.open;},true);
 chooser.addEventListener('close',()=>{if(state.chooserTarget==='accounts'&&state.editor?.standaloneBatch)state.editor=null;state.chooserTarget='accounts';});
 main.addEventListener('toggle',event=>{if(event.target.matches('.global-settings'))state.globalOpen=event.target.open;},true);
-window.addEventListener('beforeunload',event=>{if(state.dirty||state.automationDirty){event.preventDefault();event.returnValue='';}});
+window.addEventListener('beforeunload',event=>{if(state.dirty||state.automationDirty||isMessagerDirty()){event.preventDefault();event.returnValue='';}});
 function applyTheme(theme){if(theme==='system')delete document.documentElement.dataset.theme;else document.documentElement.dataset.theme=theme;}
 const initialTheme=['system','light','dark'].includes(localStorage.getItem('theme'))?localStorage.getItem('theme'):'system';
 document.querySelector('#theme').value=initialTheme;applyTheme(initialTheme);

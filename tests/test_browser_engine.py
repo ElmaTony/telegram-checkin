@@ -2452,5 +2452,93 @@ class EngineDOMTests(_SharedChromiumTestCase):
         with self.assertRaisesRegex(ValueError, '不支持的图片格式'):
             await self.engine.send_image(bad_file, None)
 
+    async def test_v151_ephemeral_quiet_group_reply_supergroup_offset_and_retry_after(self):
+        import web_engine
+        self.assertEqual(web_engine.WebEngine._parse_wait_seconds('Too Many Requests: retry after 45'), 45)
+
+        # 1) Removed ephemeral command + quiet-mode notice + adjacent reply without data-reply-to-mid
+        self.engine._expected_peer = self.engine._mids_chat = '-100123456'
+        now = int(time.time())
+        await self.page.set_content(f'''
+          <div class="chat active">
+            <div class="chat-info"><span class="peer-title" data-peer-id="-100123456">Quiet Notice Group</span></div>
+            <div contenteditable="true" class="input-message-input" data-peer-id="-100123456"></div>
+            <div class="bubbles"><div class="bubbles-inner">
+              <div class="bubble is-in" data-mid="4295459601" data-peer-id="-100123456" data-timestamp="{now - 120}"><div class="message">早安</div></div>
+            </div></div>
+          </div>
+        ''')
+        boundary = await self.engine.snapshot_incoming('after')
+        self.engine._start_send_clock(now)
+        self.engine.last_sent_mids.add('4295459610')
+        await self.page.evaluate(f'''() => {{
+          const inner = document.querySelector('.bubbles-inner');
+          const outB = document.createElement('div');
+          outB.className = 'bubble is-out';
+          outB.setAttribute('data-mid', '4295459610');
+          outB.setAttribute('data-peer-id', '-100123456');
+          outB.setAttribute('data-timestamp', '{now}');
+          outB.innerHTML = '<div class="message">签到</div>';
+          inner.append(outB);
+
+          const modB = document.createElement('div');
+          modB.className = 'bubble is-in';
+          modB.setAttribute('data-mid', '8609308648');
+          modB.setAttribute('data-peer-id', '-100123456');
+          modB.setAttribute('data-timestamp', '{now}');
+          modB.innerHTML = '<div class="message">群组已处于静默模式，因此无法发送消息。您的消息已被删除。</div>';
+
+          const replyB = document.createElement('div');
+          replyB.className = 'bubble is-in';
+          replyB.setAttribute('data-mid', '4295459611');
+          replyB.setAttribute('data-peer-id', '-100123456');
+          replyB.setAttribute('data-timestamp', '{now}');
+          replyB.innerHTML = '<div class="message">签到成功<br>获得积分 5</div>';
+          outB.remove();
+          inner.append(modB, replyB);
+        }}''')
+        found = await self.engine.watch_new_incoming(boundary, 0.8, 'after', idle_after=0.05, sent_mids=['4295459610'])
+        self.assertTrue(any('签到成功' in item for item in found), found)
+        self.assertEqual(len(self.engine.last_replied), 1)
+        self.assertIn('签到成功\n获得积分 5', self.engine.last_replied[0])
+        self.assertFalse(any('无法发送消息' in r for r in self.engine.last_replied))
+
+        # 2) Ephemeral incoming bubble removed from DOM preserves text & btns via MutationObserver
+        await self.page.evaluate(f'''() => {{
+          const inner = document.querySelector('.bubbles-inner');
+          const fastB = document.createElement('div');
+          fastB.className = 'bubble is-in';
+          fastB.setAttribute('data-mid', '4295459621');
+          fastB.setAttribute('data-reply-to-mid', '4295459620');
+          fastB.setAttribute('data-peer-id', '-100123456');
+          fastB.setAttribute('data-timestamp', '{now + 1}');
+          fastB.innerHTML = '<div class="message">闪现打卡成功</div><div class="reply-markup"><button class="reply-markup-button">领取</button></div>';
+          inner.append(fastB);
+          setTimeout(() => fastB.remove(), 15);
+        }}''')
+        await asyncio.sleep(0.05)
+        collected = await self.page.evaluate(self.engine._IN_COLLECT_JS, {'peer': '-100123456', 'reset': False})
+        fast_rec = next((it for it in collected['items'] if it['mid'] == '4295459621'), None)
+        self.assertIsNotNone(fast_rec)
+        self.assertEqual(fast_rec['t'], '闪现打卡成功')
+        self.assertEqual(fast_rec['btns'], ['领取'])
+        self.assertTrue(fast_rec['removed'])
+
+        # 3) click_existing_button matches supergroup +4294967296 offset mid and topic_id
+        self.engine._expected_topic_id = str(4294967296 + 7)
+        await self.page.set_content(f'''
+          <div class="chat active">
+            <div class="chat-info"><span class="peer-title" data-peer-id="-100123456">Forum<span class="topic-name">Daily</span></span></div>
+            <div class="bubbles"><div class="bubbles-inner">
+              <div class="bubble is-in" data-peer-id="-100123456" data-mid="{4294967296 + 42}" data-timestamp="{now}">
+                <div class="message">面板</div>
+                <div class="reply-markup"><button class="reply-markup-button" id="sg-btn">点我打卡</button></div>
+              </div>
+            </div></div>
+          </div>
+        ''')
+        clicked_mid = await self.engine.click_existing_button('点我打卡', 'https://t.me/c/100123456/7/42', 0)
+        self.assertEqual(clicked_mid, str(4294967296 + 42))
+
 
 if __name__=='__main__': unittest.main()

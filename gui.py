@@ -35,7 +35,7 @@ from core.locks import FileLock
 from core.log import LOG_PATH, setup_logging
 from core.logic import (group_actions, infer_method, judge_replies, feedback_hint, recheck_eligible, _kw_hit,
                         _result_keyword_hit, DEFAULT_SUCCESS_KW, DEFAULT_FAIL_KW)
-from core.runner import ACTIVITY, PROBE, _blocked_systems, run_probe_round, run_web_round
+from core.runner import ACTIVITY, PROBE, _blocked_systems, run_probe_round, run_web_round, ui_snapshot
 from core.state import load_state, save_state
 from core.storage import atomic_write
 from core.timeutil import now as local_now
@@ -398,9 +398,7 @@ def api_status():
         busy = BOT['busy']
         job_snapshot = copy.deepcopy(BOT['job'])
         cfg_error = BOT['cfg_error']
-        activity_act = ACTIVITY.get('act', '')
-        progress_snapshot = copy.deepcopy(ACTIVITY.get('accounts', {}))
-        probe_snapshot = copy.deepcopy(PROBE)
+    progress_snapshot, probe_snapshot, activity_act = ui_snapshot()
     return jsonify(accounts=accounts, today=today, busy=busy, activity=activity_act,
                    version=_app_version(),
                    browser={'visible_available': visible_browser_available()}, server_time=local_now(cfg).timestamp(),
@@ -584,8 +582,8 @@ def api_config_save():
                 and not os.environ.get('CHECKIN_GUI_TOKEN', '').strip()
                 and not str(cfg.get('gui_token') or '').strip()):
             raise ValueError('监听非本机地址时不能清空 gui_token')
-        if (isinstance(current.get('schedule'), dict) and current['schedule'].get('enabled') is True
-                and isinstance(cfg.get('schedule'), dict) and cfg['schedule'].get('enabled') is True
+        if (isinstance(current.get('schedule'), dict)
+                and isinstance(cfg.get('schedule'), dict)
                 and isinstance(cfg.get('accounts'), list)):
             valid_names = {a.get('name') for a in cfg['accounts'] if isinstance(a, dict) and isinstance(a.get('name'), str)}
             sch_accounts = cfg['schedule'].get('accounts')
@@ -593,9 +591,10 @@ def api_config_save():
                 had_selected = bool(sch_accounts)
                 filtered = [n for n in sch_accounts if n in valid_names]
                 cfg['schedule']['accounts'] = filtered
-                if (had_selected and not filtered) or not any(
-                    a.get('groups') for a in cfg['accounts'] if isinstance(a, dict) and (not filtered or a.get('name') in filtered)
-                ):
+                if (cfg['schedule'].get('enabled') is True and current['schedule'].get('enabled') is True
+                        and ((had_selected and not filtered) or not any(
+                            a.get('groups') for a in cfg['accounts'] if isinstance(a, dict) and (not filtered or a.get('name') in filtered)
+                        ))):
                     cfg['schedule']['enabled'] = False
                     warnings.append('已自动关闭定时计划（当前计划范围内已无签到会话）')
         error = validate_config(cfg)
@@ -608,8 +607,9 @@ def api_config_save():
         for old, new in active_renames.items():
             if old not in old_names or new not in new_names:
                 raise ValueError('改名映射中的账号不存在')
-        if MESSAGER.active and MESSAGER.account and (MESSAGER.account in active_renames or MESSAGER.account not in new_names):
-            raise RuntimeError(f'账号「{MESSAGER.account}」正在执行群聊发言任务，请先停止发言任务后再修改或移除')
+        blocked_acc = next((acc for acc in ({*active_renames.keys(), *(old_names - new_names)}) if MESSAGER.uses_account(acc)), None)
+        if blocked_acc:
+            raise RuntimeError(f'账号「{blocked_acc}」正在执行群聊发言任务，请先停止发言任务后再修改或移除')
         state = load_state()
         locks, staged_moves, final_moves = [], [], []
         staging_dir = None
@@ -941,7 +941,7 @@ def api_delete_session():
             raise RuntimeError(_busy_msg())
         if not isinstance(name, str) or name not in {a['name'] for a in read_cfg().get('accounts', [])}:
             raise ValueError('找不到指定账号，未删除任何会话')
-        if MESSAGER.active and MESSAGER.account == name:
+        if MESSAGER.uses_account(name):
             raise RuntimeError(f'账号「{name}」正在执行群聊发言任务，请先停止发言任务后再清除会话')
         _delete_session(name)
         state = load_state()
@@ -963,7 +963,7 @@ def api_delete_account():
         _verify_revision(data, cfg)
         if not isinstance(name, str) or name not in {a['name'] for a in cfg.get('accounts', [])}:
             raise ValueError('找不到指定账号')
-        if MESSAGER.active and MESSAGER.account == name:
+        if MESSAGER.uses_account(name):
             raise RuntimeError(f'账号「{name}」正在执行群聊发言任务，请先停止发言任务后再删除账号')
         from web_engine import PROFILES_DIR
         profile, marker = _session_paths(name)
@@ -1246,21 +1246,9 @@ def api_messager_save_tasks():
 @app.post('/api/messager/presets/rename')
 def api_messager_rename_preset():
     data = body()
-    pid = str(data.get('id') or '').strip()
-    new_name = clean_title(data.get('name') or '')[:80]
-    if not pid:
-        raise ValueError('请指定发言方案 id')
-    if not new_name:
-        raise ValueError('请输入有效的方案名称')
     cfg = read_cfg()
     normalize_config(cfg)
-    with MESSAGER._lock:
-        tasks = messager.load_tasks(cfg, base_dir=MESSAGER._base_dir)
-        target = next((t for t in tasks if isinstance(t, dict) and str(t.get('id') or '') == pid), None)
-        if target is None:
-            raise ValueError('找不到指定的已保存发言方案')
-        target['name'] = new_name
-        return jsonify(ok=True, **MESSAGER.save_tasks(tasks, cfg))
+    return jsonify(ok=True, **MESSAGER.rename_preset(data.get('id'), data.get('name'), cfg))
 
 
 @app.post('/api/messager/reserve')
@@ -1407,13 +1395,31 @@ def api_messager_probe():
             raise ValueError(error)
         normalize_config(cfg)
         job_id = _reserve('scan', scanning=True, show_browser=False)
+
+    async def _probe_target():
+        failed = None
+        with _lock:
+            BOT['task'] = asyncio.current_task()
+            if BOT['cancel_requested']:
+                raise asyncio.CancelledError()
+        try:
+            return await MESSAGER.probe_target(data, cfg, caller_reserved=True)
+        except BaseException as err:
+            failed = err
+            raise
+        finally:
+            cancelled = isinstance(failed, asyncio.CancelledError)
+            _release(job_id, 'cancelled' if cancelled else ('failed' if failed else 'completed'), '' if cancelled else str(failed or ''))
+
     try:
-        res = call(MESSAGER.probe_target(data, cfg, caller_reserved=True), timeout=90)
-        _release(job_id, 'completed')
+        res = call(_probe_target(), timeout=90)
         return jsonify(**res)
-    except Exception as err:
-        _release(job_id, 'failed', str(err))
+    except _LoopNotReadyError:
+        _release(job_id, 'failed', '后台尚未就绪')
         raise
+    except (asyncio.CancelledError, concurrent.futures.CancelledError):
+        _release(job_id, 'cancelled')
+        raise RuntimeError('已取消目标检查') from None
 
 
 @app.post('/api/messager/cleanup')

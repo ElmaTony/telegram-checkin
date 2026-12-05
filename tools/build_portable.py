@@ -37,9 +37,11 @@ def validate_artifact(path, version, target, commit):
             manifest=json.loads(z.read(names[0]))
     else:
         with tarfile.open(path) as t:
-            names=[m for m in t.getmembers() if m.name.endswith('/NATIVE-MANIFEST.json')]
+            names=[m for m in t.getmembers() if m.isfile() and m.name.endswith('/NATIVE-MANIFEST.json')]
             if len(names)!=1:raise ValueError('Missing standalone manifest')
-            manifest=json.load(t.extractfile(names[0]))
+            member=t.extractfile(names[0])
+            if member is None:raise ValueError('Missing standalone manifest')
+            manifest=json.load(member)
     if any(manifest.get(key)!=value for key,value in {'version':version,'target':target,'commit':commit,'dirty':False}.items()):
         raise ValueError('Standalone package version, platform or source commit does not match')
     return manifest

@@ -138,16 +138,17 @@ def validate_config(cfg):
                         return f"群的 {key} 不能包含换行符"
             if 'is_forum' in group and not isinstance(group['is_forum'], bool):
                 return 'is_forum 必须是布尔值'
-            if group.get('is_forum') and not group.get('topic', '').strip():
+            if group.get('is_forum') and not clean_title(group.get('topic', '')):
                 return '论坛群必须选择发送话题'
-            if group.get('topic_id') is not None and (not isinstance(group['topic_id'], str) or not re.fullmatch(r'[1-9]\d*', group['topic_id']) or not group.get('topic', '').strip()):
+            if group.get('topic_id') is not None and (not isinstance(group['topic_id'], str) or not re.fullmatch(r'[1-9]\d*', group['topic_id']) or not clean_title(group.get('topic', ''))):
                 return 'topic_id 必须是正整数字符串，并同时填写话题名称'
             if 'primary' in group and not isinstance(group['primary'], bool):
                 return 'primary 必须是布尔值'
-            if group.get('primary') and group.get('share_group'):
-                if group['share_group'] in primary_systems:
+            norm_share = str(group.get('share_group') or '').strip()
+            if group.get('primary') and norm_share:
+                if norm_share in primary_systems:
                     return '每个共用系统只能指定一个主签到群'
-                primary_systems.add(group['share_group'])
+                primary_systems.add(norm_share)
             for key in ("success_keywords", "fail_keywords"):
                 if key in group and not _words(group[key]):
                     return f"群的 {key} 必须是字符串数组"

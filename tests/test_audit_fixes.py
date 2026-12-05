@@ -1336,6 +1336,28 @@ class AuditFixRegression20261204Tests(unittest.TestCase):
             resp = client.post('/api/recheck', json={})
             self.assertEqual(resp.status_code, 202)
 
+    def test_v151_prune_state_and_pick_result_reply_and_config_whitespace(self):
+        from core import state, logic
+        st = {'EmptyGroupAcc': {'-1': '2026-12-05'}, 'RemovedAcc': {'-2': '2026-12-05'}}
+        state.prune_state({'accounts': [{'name': 'EmptyGroupAcc'}]}, st)
+        self.assertNotIn('RemovedAcc', st)
+        self.assertIn('EmptyGroupAcc', st)
+
+        best = logic.pick_result_reply({}, {}, ['操作成功，结算中', '🎉 签到成功，获得 10 积分'], 'success')
+        self.assertIn('签到成功', best)
+
+        self.assertIsNotNone(config.validate_config({
+            'accounts': [{'name': 'FixtureAcc', 'groups': [
+                {'chat': '-100101', 'method': 'text', 'message': 'hi', 'share_group': 'SysA', 'primary': True},
+                {'chat': '-100102', 'method': 'text', 'message': 'hi', 'share_group': ' SysA ', 'primary': True},
+            ]}],
+        }))
+        self.assertIsNotNone(config.validate_config({
+            'accounts': [{'name': 'FixtureAcc', 'groups': [
+                {'chat': '-100101', 'is_forum': True, 'topic': '\ue000\u200b', 'topic_id': '3'},
+            ]}],
+        }))
+
 
 if __name__ == '__main__':
     unittest.main()

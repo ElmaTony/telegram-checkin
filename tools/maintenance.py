@@ -87,6 +87,8 @@ def main():
         lock.acquire()
     except RuntimeError:
         lock = None
+        if args.apply:
+            raise RuntimeError('当前有签到或清理任务正在运行，请等待结束后再执行清理')
     try:
         items = candidates()
         print(json.dumps({'apply': args.apply, 'items': [{'path':str(p.relative_to(ROOT)), 'reason':reason} for p,reason in items]}, ensure_ascii=False, indent=2))

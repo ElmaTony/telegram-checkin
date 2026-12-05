@@ -5,12 +5,18 @@ import io
 import json
 import re
 import subprocess
+import sys
 import urllib.request
 import urllib.parse
 from pathlib import Path
 from zipfile import ZipFile
-from publish_release import credential, ROOT
-from build_portable import TARGETS, artifact_paths, validate_artifact
+
+ROOT = Path(__file__).resolve().parents[1]
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+
+from tools.publish_release import credential
+from tools.build_portable import TARGETS, artifact_paths, validate_artifact
 
 
 class ArtifactRedirect(urllib.request.HTTPRedirectHandler):

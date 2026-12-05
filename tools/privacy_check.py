@@ -51,10 +51,12 @@ def private_values(root=ROOT):
         if isinstance(payload,dict):
             if isinstance(payload.get('tasks'),list):tasks.extend(payload['tasks'])
             if isinstance(payload.get('task'),dict):tasks.append(payload['task'])
+        builtin_titles={'群聊方案','晚间水群方案','当前活动发言','当前活动任务','群聊发言方案'}
         for task in tasks:
             if not isinstance(task,dict):continue
             for key in ('account','chat','title','topic','name'):
-                if task.get(key):values.add(str(task[key]))
+                val=str(task.get(key) or '').strip()
+                if val and val not in builtin_titles:values.add(val)
             for msg in (task.get('messages') or []):
                 if isinstance(msg,str) and msg.strip() and msg.strip() not in builtin_messages:values.add(msg.strip())
     return [value.encode() for value in values if len(value)>=4]

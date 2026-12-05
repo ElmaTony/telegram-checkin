@@ -143,34 +143,55 @@ async def main():
                 return await route.fulfill(json=messager_data)
             if url.path == '/api/messager/reserve':
                 pid = body.get('preset_id')
+                wid = str(body.get('window_id') or '').strip()
                 mode = 'manual' if body.get('action') == 'cancel' else body.get('schedule_mode', 'once')
                 target_task = None
                 for t in messager_data['tasks']:
                     if t.get('id') == pid:
+                        wins = list(t.get('windows') or [])
                         if mode == 'manual':
-                            for w in t.get('windows') or []:
-                                w['schedule_mode'] = 'manual'
-                                w['daily_enabled'] = False
-                                w['once_enabled'] = False
-                            t['daily_enabled'] = False
-                            t['once_enabled'] = False
+                            for w in wins:
+                                if not wid or w.get('id') == wid:
+                                    w['schedule_mode'] = 'manual'
+                                    w['daily_enabled'] = False
+                                    w['once_enabled'] = False
+                                    w.pop('once_anchor_date', None)
+                            t['daily_enabled'] = any(w.get('daily_enabled') for w in wins)
+                            t['once_enabled'] = any(w.get('once_enabled') for w in wins)
                         else:
                             t['windows_enabled'] = True
                             t['mode'] = 'window'
-                            cnt = int(body.get('count') or t.get('total_count') or 30)
-                            t['windows'] = [{
-                                'id': 'win-1',
-                                'start_time': body['start_time'],
-                                'end_time': body['end_time'],
-                                'count': cnt,
-                                'schedule_mode': mode,
-                                'daily_enabled': mode == 'daily',
-                                'once_enabled': mode == 'once',
-                                'once_anchor_date': '2026-12-01' if mode == 'once' else '',
-                            }]
-                            t['total_count'] = cnt
-                            t['daily_enabled'] = mode == 'daily'
-                            t['once_enabled'] = mode == 'once'
+                            if wid == '__all__' and wins:
+                                for w in wins:
+                                    w['schedule_mode'] = mode
+                                    w['daily_enabled'] = mode == 'daily'
+                                    w['once_enabled'] = mode == 'once'
+                                    if mode == 'once':
+                                        w['once_anchor_date'] = '2026-12-01'
+                                    else:
+                                        w.pop('once_anchor_date', None)
+                            else:
+                                idx_w = next((i for i, w in enumerate(wins) if w.get('id') == wid), 0 if wins else -1)
+                                base_cnt = wins[idx_w]['count'] if idx_w >= 0 else t.get('total_count', 30)
+                                cnt = int(body.get('count') or base_cnt or 30)
+                                new_w = {
+                                    'id': wins[idx_w].get('id', 'win-1') if idx_w >= 0 else 'win-1',
+                                    'start_time': body['start_time'],
+                                    'end_time': body['end_time'],
+                                    'count': cnt,
+                                    'schedule_mode': mode,
+                                    'daily_enabled': mode == 'daily',
+                                    'once_enabled': mode == 'once',
+                                    'once_anchor_date': '2026-12-01' if mode == 'once' else '',
+                                }
+                                if idx_w >= 0:
+                                    wins[idx_w] = new_w
+                                else:
+                                    wins = [new_w]
+                            t['windows'] = wins
+                            t['total_count'] = max(int(t.get('total_count') or 0), sum(int(w.get('count') or 0) for w in wins))
+                            t['daily_enabled'] = any(w.get('daily_enabled') for w in wins)
+                            t['once_enabled'] = any(w.get('once_enabled') for w in wins)
                         target_task = copy.deepcopy(t)
                         break
                 res_list = []
@@ -476,17 +497,19 @@ async def main():
         await page.locator('.messager-preset-card').filter(has_text='晚间水群方案').wait_for()
 
         await page.get_by_role('button', name='预约发言任务', exact=True).click()
+        assert await page.locator('#reserve-count').count() == 0
+        await page.locator('#reserve-preset-meta').get_by_text('150 条', exact=False).wait_for()
         await page.locator('#reserve-start-time').fill('21:00')
         await page.locator('#reserve-end-time').fill('22:30')
         await page.locator('#messager-reserve-form input[name="schedule_mode"][value="once"]').check()
         await page.get_by_role('button', name='确认预约', exact=True).click()
+        assert 'count' not in next(reversed([p['body'] for p in posts if p['path'] == '/api/messager/reserve']))
         await page.locator('#messager-reservations-bar').wait_for(state='visible')
         await page.locator('#messager-reservations-bar').get_by_text('21:00–22:30', exact=False).wait_for()
-        await page.locator('#messager-reservations-bar').get_by_role('button', name='取消预约', exact=True).click()
-        await page.locator('#messager-reservations-bar').wait_for(state='hidden')
+        await page.locator('.messager-res-item').filter(has_text='21:00–22:30').get_by_role('button', name='取消预约', exact=True).click()
+        await page.locator('.messager-res-item').filter(has_text='21:00–22:30').wait_for(state='hidden')
 
-        # Restore two daily windows cleanly for downstream assertions
-        await page.get_by_role('button', name='+ 添加时间段', exact=True).click()
+        # Restore original two daily windows cleanly for downstream assertions
         await page.locator('#messager-win-start-1').fill('12:00')
         await page.locator('#messager-win-end-1').fill('14:00')
         await page.locator('#messager-win-count-1').fill('120')

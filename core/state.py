@@ -86,7 +86,11 @@ def record_title(state, chat, title):
 
 def prune_state(cfg, state):
     """清掉 state 里已不在配置中的账号/群条目（改配置后旧数据不干扰判断）。"""
-    valid = {a["name"]: {str(g.get("chat")) for g in a["groups"]} for a in cfg["accounts"]}
+    valid = {
+        a["name"]: {str(g.get("chat")) for g in (a.get("groups") or []) if isinstance(g, dict)}
+        for a in (cfg.get("accounts") or [])
+        if isinstance(a, dict) and "name" in a
+    }
     all_chats = set().union(*valid.values()) if valid else set()
     # _chat_cache 按账号名保留（重加同名账号还能用）
     keep_special = {"_last", "_titles", "_chat_cache"}

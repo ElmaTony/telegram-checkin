@@ -1797,6 +1797,96 @@ class MessagerApiAndRunnerTests(unittest.TestCase):
 
         asyncio.run(_once_and_cap_checks())
 
+    def test_v151_reserve_without_count_preserves_preset_and_manual_gap_cancel(self):
+        tz = ZoneInfo('Asia/Hong_Kong')
+        corpus = [f'第 {i} 句测试匿名日常发言内容' for i in range(1, 15)]
+        # 1) Interval preset with total_count=85 -> reserve without count uses 85 (or safe window cap) without overwriting total_count
+        self.svc.save_tasks([_valid_task(
+            id='auto-cnt',
+            name='免填条数预设',
+            messages=corpus,
+            total_count=85,
+            windows_enabled=False,
+            windows=[{'id': 'win-1', 'start_time': '20:00', 'end_time': '22:00', 'count': 30, 'daily_enabled': False}],
+        )], self.cfg)
+        with patch.object(messager, 'local_now', return_value=datetime(2026, 12, 5, 19, 0, 0, tzinfo=tz)):
+            r1 = self.svc.reserve_preset('auto-cnt', self.cfg, start_time='20:00', end_time='22:00', schedule_mode='once')
+        self.assertEqual(r1['reserved_task']['windows'][0]['count'], 85)
+        self.assertEqual(r1['reserved_task']['total_count'], 85)
+
+        # Short window clamps window count to safe max while keeping total_count=85
+        with patch.object(messager, 'local_now', return_value=datetime(2026, 12, 5, 19, 0, 0, tzinfo=tz)):
+            r_short = self.svc.reserve_preset('auto-cnt', self.cfg, start_time='20:00', end_time='20:02', schedule_mode='once')
+        self.assertLessEqual(r_short['reserved_task']['windows'][0]['count'], 25)
+        self.assertEqual(r_short['reserved_task']['total_count'], 85)
+
+        # 2) Multi-window preset reserves window_id='__all__' or first window without deleting second window
+        self.svc.save_tasks([_valid_task(
+            id='multi-keep',
+            name='双时段方案',
+            messages=corpus,
+            total_count=40,
+            windows_enabled=True,
+            windows=[
+                {'id': 'w1', 'start_time': '12:00', 'end_time': '14:00', 'count': 15, 'schedule_mode': 'daily', 'daily_enabled': True},
+                {'id': 'w2', 'start_time': '20:00', 'end_time': '22:00', 'count': 25, 'schedule_mode': 'daily', 'daily_enabled': True},
+            ],
+        )], self.cfg)
+        with self.svc._lock:
+            self.svc._state['daily_runs'] = {
+                'multi-keep::w1': {'last_date': '2026-12-05', 'status': 'started'},
+                'multi-keep::w2': {'last_date': '2026-12-05', 'status': 'started'},
+            }
+            self.svc._save_state()
+        with patch.object(messager, 'local_now', return_value=datetime(2026, 12, 5, 19, 0, 0, tzinfo=tz)):
+            r_multi = self.svc.reserve_preset('multi-keep', self.cfg, start_time='20:10', end_time='22:10', schedule_mode='daily', window_id='w2')
+        self.assertEqual(len(r_multi['reserved_task']['windows']), 2)
+        self.assertEqual(r_multi['reserved_task']['windows'][0]['count'], 15)
+        self.assertEqual(r_multi['reserved_task']['windows'][1]['count'], 25)
+        # Updating w2 must NOT wipe w1's daily_runs record
+        self.assertIn('multi-keep::w1', r_multi['daily_runs'])
+        self.assertNotIn('multi-keep::w2', r_multi['daily_runs'])
+
+        # 3) Cancelling (switching to manual) succeeds even if checkin schedule later conflicts with that window
+        cfg_sched = copy.deepcopy(self.cfg)
+        cfg_sched['schedule'] = {'enabled': True, 'time': '20:15', 'timezone': 'Asia/Hong_Kong'}
+        r_cancel = self.svc.reserve_preset('multi-keep', cfg_sched, schedule_mode='manual', window_id='w2')
+        self.assertEqual(r_cancel['reserved_task']['windows'][1]['schedule_mode'], 'manual')
+        ren_ok = self.svc.rename_preset('multi-keep', '改名不被手动时段阻塞', cfg_sched)
+        self.assertEqual(ren_ok['tasks'][0]['name'], '改名不被手动时段阻塞')
+
+    def test_v151_send_batch_records_post_risk_and_raises_draft_warning(self):
+        class PostSlowEngine(FakeEngine):
+            def __init__(self, script):
+                super().__init__(script)
+                self.last_draft_warning = '草稿未恢复'
+                self._post_checked = False
+
+            async def send_text(self, text):
+                await super().send_text(text)
+
+            async def detect_send_restriction(self, *, since_ts=None, check_popups=False):
+                if check_popups and self.script['sent'] and not self._post_checked:
+                    self._post_checked = True
+                    return {'kind': 'slow_mode', 'official_risk': False, 'subkind': 'slow_mode', 'wait_seconds': 20, 'reason': '慢速 20s'}
+                return None
+
+        async def _run():
+            script = {'calls': [], 'sent': [], 'events': []}
+            eng = PostSlowEngine(script)
+            svc = messager.MessagerService(
+                lambda: self.cfg, lambda: False, base_dir=self.root / 'batchfix',
+                engine_factory=lambda acc, cfg: eng, sleep_fn=asyncio.sleep, post_send_settle=0.0, pre_send_settle=(0.0, 0.0),
+            )
+            task = _valid_task(id='post-risk', messages=[f'语句 {i} 测试防丢账与草稿检查' for i in range(1, 10)], total_count=5, delete_after_enabled=True, delete_after_seconds=60)
+            deck = messager.MessageDeck(task['messages'], order='sequential')
+            with self.assertRaisesRegex(messager.RiskHaltError, '原草稿恢复需要人工核对'):
+                await svc._send_batch(task, deck, 0, None)
+            self.assertEqual(svc._state['sent_count'], 1)
+            self.assertEqual(len(svc._state['pending_deletes']), 1)
+
+        asyncio.run(_run())
+
 
 if __name__ == '__main__':
     unittest.main()

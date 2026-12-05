@@ -1,5 +1,17 @@
 # 更新记录
 
+## 1.5.1 — 2026-12-06
+
+- 优化**瞬时闪现反馈与静默群秒删场景的消息捕获与结果判定**（`web_engine.py`、`core/runner.py`、`core/logic.py`）：
+  - 升级 `_IN_COLLECT_JS` 与 `watch_new_incoming()`：对已脱离 DOM 的瞬时气泡跳过 `checkVisibility()` 误过滤，非破坏式合并 `MutationObserver` 记录（不因 `removedNodes` 抹除已采集正文、按钮与引用 ID）并标注 `removed` / `replyDeleted`；`_track_sent_mid()` 在群聊我方指令被群管秒删或伴随静默删除提示且已出现对应反馈时快速收口；将我方删帖近邻无插队结果、引用已删消息的结果及临时 ID 明确结果纳入归属判定，同时排除删帖提示文本误入反馈正文。
+  - 修复 `pick_result_reply()` 全局/默认规则对非泛化明确结果词的优先级；完善弹窗 Toast 顺序读取与仅按钮消息初始文本基线回退；兼容超级群/论坛群消息 ID `+4294967296` 偏移查找并支持跳转点击后无回执平滑返底；`_execute_group_actions()` 在动作间隔等待后刷新游标并保证待确认兜底观察预算；运行期 `ACTIVITY` / `PROBE` 状态读取新增 `RLock` (`ui_snapshot()`) 防并发迭代竞态。
+- 优化**群聊发言预约免填发送条数与调度细节**（`core/messager.py`、`static/messager.js`、`static/app.js`、`static/core.js`）：
+  - 移除「预约发言任务」弹窗中的发送条数输入框，改为显示只读方案条数摘要（`#reserve-preset-meta`）并自动沿用所选方案 `total_count` 或对应时段 `count`（遇短时段按最小句间间隔安全收口且不覆写原方案总条数）；多时段方案支持选定单个时段或「全部时段（`__all__`）」统一设定并保留其余既有配置，同时支持在顶部预约队列直接点击「调整预约」及输入框 `H:MM` 自动补零。
+  - 修复取消冲突预约或预设改名被 `manual` 时段 30 分钟间隔死锁的问题；放宽 `scheduler_tick()` 对轻度轮询延迟的平滑窗口收敛，完善断点续发游标（`task_cursors`）、`save_tasks` / `rename_account` / 账本异步风险收尾、非 `send_error` 风险前写回发送账本与待删列表，以及草稿警告异常处理顺序。
+- 完成**全仓代码深度审计与工程细节修复**（`gui.py`、`core/state.py`、`core/config.py`、`static/*.js`、`static/app.css`、`tools/*.py`）：
+  - 修复 `gui.py` 删号/清理调度范围、`api_messager_probe` 异步任务锁释放、`core/state.py` `prune_state` 空 `groups` 兼容与 `core/config.py` 话题名/主群校验边界。
+  - 前端补充未保存发言草稿整站导航拦截与预约前同步提示、表单防重复提交、下载 `401` 鉴权引导、运行中状态自动同步、日志表单实时读取与移动端多处响应式布局优化；工具脚本补齐 `fetch_builds.py` 导入、`maintenance.py` 运行锁保护、`build_portable.py` 路径校验与 `privacy_check.py` 匿名夹具豁免。
+
 ## 1.5.0 — 2026-12-05
 
 - 新增**群聊发言按开始／结束时间预约执行与严格收口机制**（`core/messager.py`、`gui.py`、`static/messager.js`、`static/app.js`、`static/app.css`）：

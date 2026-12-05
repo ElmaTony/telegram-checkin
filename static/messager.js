@@ -139,8 +139,8 @@ function canonicalMessagerTask(src,fromDraft=false){
   messages:msgs,
   order:src?.order==='sequential'?'sequential':'random',
   windows_enabled:winEnabled,
-  windows:rawWins.map(w=>{
-   const smode=winEnabled?normalizeWindowScheduleMode(w):'manual';
+  windows:winEnabled?rawWins.map(w=>{
+   const smode=normalizeWindowScheduleMode(w);
    return {
     start_time:String(w?.start_time||'20:00').trim(),
     end_time:String(w?.end_time||'22:00').trim(),
@@ -149,7 +149,7 @@ function canonicalMessagerTask(src,fromDraft=false){
     daily_enabled:smode==='daily',
     once_enabled:smode==='once',
    };
-  }),
+  }):[],
   total_count:Number(src?.total_count),
   interval_min_seconds:Number(src?.interval_min_seconds),
   interval_max_seconds:Number(src?.interval_max_seconds),
@@ -655,7 +655,7 @@ export function messagerReservationsBarHtml(reservations,active=false){
     <span class="mono messager-res-window">${esc(r.start_time)}–${esc(r.end_time)}</span>
     <span class="small-note">${esc(r.account)} → ${esc(r.target_name||r.chat)} · ${Number(r.count||0)} 条 · ${esc(timeTip)}</span>
    </div>
-   <div class="actions">${button('messager-preset-cancel-reserve','取消预约',{kind:'small ghost',disabled:active,extra:`data-id="${esc(r.task_id)}" data-win-id="${esc(r.window_id||'')}"`})}</div>
+   <div class="actions">${button('messager-preset-reserve','调整预约',{kind:'small',disabled:active,extra:`data-id="${esc(r.task_id)}" data-win-id="${esc(r.window_id||'')}"`})}${button('messager-preset-cancel-reserve','取消预约',{kind:'small ghost',disabled:active,extra:`data-id="${esc(r.task_id)}" data-win-id="${esc(r.window_id||'')}"`})}</div>
   </div>`;
  }).join('');
  return `<div class="messager-res-head"><span class="eyebrow">近期预约与定时发言（${items.length}）</span><span class="small-note">到达开始时间自动触发 · 到达结束时间立即收口停发</span></div><div class="messager-res-list">${rows}</div>`;
@@ -676,7 +676,7 @@ export function messagerPresetsHtml(tasks,active,currentDraftId='',todayTaskCoun
    :`每批 ${Number(t.batch_size||10)} 条 · 句间 ${t.interval_min_seconds}s`;
   const delText=t.delete_after_enabled?` · ${formatDuration(t.delete_after_seconds||MESSAGER_DEFAULT_DELETE_AFTER)}后删`:'';
   const batchInfo=`每批 ${Number(t.batch_size||10)} 条 · 句间 ${t.interval_min_seconds}–${t.interval_max_seconds}s · 批休 ${formatDuration(t.rest_min_seconds||300)}–${formatDuration(t.rest_max_seconds||600)}${delText}`;
-  const winSummary=winEnabled?`<p class="small-note">时段：${wins.map(w=>{const sm=normalizeWindowScheduleMode(w);return `${w.start_time}–${w.end_time} (${Number(w.count||0)}条${sm==='daily'?'·每日':sm==='once'?'·单次预约':''})`;}).join('，')}</p>`:'';
+  const winSummary=winEnabled?`<p class="small-note">时段：${wins.map(w=>{const sm=normalizeWindowScheduleMode(w);return `${esc(w.start_time)}–${esc(w.end_time)} (${Number(w.count||0)}条${sm==='daily'?'·每日':sm==='once'?'·单次预约':''})`;}).join('，')}</p>`:'';
   const isSelected=Boolean(currentDraftId&&String(t.id||'')===String(currentDraftId));
   const sentToday=Number((todayTaskCounts||{})[t.id]||0);
   const remToday=Math.max(0,Number(t.total_count||0)-sentToday);

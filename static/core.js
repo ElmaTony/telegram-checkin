@@ -79,7 +79,12 @@ export async function api(path,body,options={}){
  if(!response.ok||result.ok===false)throw new Error(result.error||`请求失败 (${response.status})`);
  return result;
 }
-export async function download(path,filename){const response=await fetch(path,{headers:{'X-Token':sessionStorage.getItem('gui_token')||localStorage.getItem('gui_token')||''}});if(!response.ok)throw new Error('下载失败，请检查访问令牌');const url=URL.createObjectURL(await response.blob());const link=document.createElement('a');link.href=url;link.download=filename;link.click();setTimeout(()=>URL.revokeObjectURL(url),1000);}
+export async function download(path,filename){
+ const response=await fetch(path,{headers:{'X-Token':sessionStorage.getItem('gui_token')||localStorage.getItem('gui_token')||''}});
+ if(response.status===401){const dialog=document.querySelector('#token-dialog');if(dialog&&!dialog.open)dialog.showModal();throw new Error('请输入访问令牌');}
+ if(!response.ok){const info=await response.json().catch(()=>null);throw new Error(info?.error||`下载失败 (${response.status})`);}
+ const url=URL.createObjectURL(await response.blob());const link=document.createElement('a');link.href=url;link.download=filename;link.click();setTimeout(()=>URL.revokeObjectURL(url),1000);
+}
 export const option = (value,label,selected) => `<option value="${esc(value)}" ${String(value)===String(selected)?'selected':''}>${esc(label)}</option>`;
 export const field = (label,control,hint='') => `<label class="field"><span>${label}</span>${control}${hint?`<small>${hint}</small>`:''}</label>`;
 export const empty = (title,description='') => `<div class="empty-state"><h3>${esc(title)}</h3>${description?`<p>${esc(description)}</p>`:''}</div>`;

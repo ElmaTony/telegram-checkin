@@ -33,7 +33,7 @@ from zoneinfo import ZoneInfo
 
 from playwright.async_api import TimeoutError as PlaywrightTimeoutError, async_playwright
 from core.config import clean_title, safe_name
-from core.logic import button_message_ref
+from core.logic import _EXPLICIT_RESULT, button_message_ref
 from core.locks import FileLock
 from core.storage import atomic_write
 from core.paths import BASE_DIR, account_lock_path, configure_browser_path, visible_browser_available
@@ -159,6 +159,7 @@ class WebEngine:
         self._capture_by_chat = {}
         self._sent_by_chat = {}
         self._resolved_peers = {}
+        self._jumped_button_slice = False
         self.last_replied = []
         self.last_evidence = []
         self._active_mids = None
@@ -316,6 +317,14 @@ class WebEngine:
                 await asyncio.sleep(4)
                 try:
                     if await self._looks_logged_in_now():
+                        try:
+                            await self.page.wait_for_function(
+                                "() => Boolean(document.querySelector('.chatlist-chat[data-peer-id]') && localStorage.getItem('user_auth'))",
+                                timeout=3000,
+                            )
+                        except Exception:
+                            pass
+                        await asyncio.sleep(0.8)
                         self.marker().write_text("ok", encoding="utf-8")
                         print("✅ 登录成功，会话已保存，浏览器窗口将自动关闭")
                         return True
@@ -675,6 +684,7 @@ class WebEngine:
             const hash = '#' + ref;
             for (const el of document.querySelectorAll('.search-super .row, .search-super a, .chatlist-chat')) {
                 if (!el.checkVisibility()) continue;
+                if (el.hasAttribute('data-mid') || el.closest('.search-super-content-messages, .topics-slider')) continue;
                 if (el.getAttribute('data-peer-id') === ref || el.getAttribute('href') === hash) return el;
             }
             return null;
@@ -962,6 +972,10 @@ class WebEngine:
     }"""
 
     _FROZEN_RE = re.compile(r'冻结|frozen|suspended|USER_DEACTIVATED', re.IGNORECASE)
+    _MODERATION_DELETE_NOTICE_RE = re.compile(
+        r'(?:群组已处于静默模式|您的消息已被删除|消息已被删除|your message (?:was|has been) deleted)',
+        re.IGNORECASE,
+    )
     _OFFICIAL_FLOOD_RE = re.compile(
         r'PEER_FLOOD|Too Many Requests|FLOOD[_\s]*WAIT|双向联系人|mutual contacts|发送过于频繁|垃圾信息',
         re.IGNORECASE,
@@ -983,6 +997,9 @@ class WebEngine:
             val = int(m.group(1))
             return val if val > 0 else None
         if m := re.search(r'wait\s+(?:of\s+)?(\d+)\s*(?:seconds?|sec|s)(?![a-z])', raw, re.IGNORECASE):
+            val = int(m.group(1))
+            return val if val > 0 else None
+        if m := re.search(r'retry\s+after\s+(\d+)', raw, re.IGNORECASE):
             val = int(m.group(1))
             return val if val > 0 else None
         # 先剥离 "at 14:20" / "until 14:20" / "在 14:20" 等墙上绝对时刻，避免误识别为倒计时秒数。
@@ -1111,17 +1128,32 @@ class WebEngine:
                     candidate = candidates.nth(index)
                     if not await candidate.is_visible():
                         continue
+                    if await candidate.get_attribute('data-mid') is not None:
+                        continue
+                    in_msg_results = await candidate.evaluate("el => !!el.closest('.search-super-content-messages, .topics-slider')")
+                    if in_msg_results:
+                        continue
                     username = await candidate.get_attribute('data-username') or ''
+                    exact_user = username.lstrip('@').lower() == ref[1:].lower()
                     text = await candidate.inner_text()
-                    if username.lstrip('@').lower() == ref[1:].lower() or ref.lower() in text.lower().split():
+                    if exact_user or ref.lower() in text.lower().split():
                         pid = await candidate.get_attribute('data-peer-id')
                         if pid and _is_int_peer(pid):
                             self._resolved_peers[ref.lower()] = pid
                             self._expected_peer = pid
                             await candidate.click()
                             if await ready():
+                                if not exact_user:
+                                    opened_info = await self.opened_chat_info()
+                                    opened_user = str(opened_info.get('username') or '').lstrip('@').lower()
+                                    if opened_user != ref[1:].lower():
+                                        self._resolved_peers.pop(ref.lower(), None)
+                                        self._expected_peer = None
+                                        continue
                                 matched = True
                                 return
+                            self._resolved_peers.pop(ref.lower(), None)
+                            self._expected_peer = None
                 raise RuntimeError("无法可靠解析 @用户名，请从会话列表选用数字 ID；未发送")
             finally:
                 await self._close_search_panel(clear_input=not matched)
@@ -1336,6 +1368,23 @@ class WebEngine:
                         pass
                 raise first_err
 
+    async def _clear_unsent_automation_text(self, composer=None):
+        auto = str(self._automation_text or '').strip()
+        if not auto:
+            return
+        try:
+            await self.assert_destination()
+            target = composer or await self._first(SEL_COMPOSER, timeout=1000)
+            cur = (await target.inner_text()).strip()
+            cur_atoms = await target.locator('img,custom-emoji-element,[data-type="mention"]').count()
+            cur_norm, auto_norm = _normalize_msg_text(cur), _normalize_msg_text(auto)
+            if cur_norm and not cur_atoms and (cur_norm == auto_norm or auto_norm.startswith(cur_norm)):
+                await self._focus_composer(target)
+                await target.press('ControlOrMeta+a')
+                await target.press('Backspace')
+        except Exception:
+            pass
+
     @asynccontextmanager
     async def preserve_draft(self):
         """Suspend this peer/topic's draft, then restore it without sending it."""
@@ -1350,19 +1399,8 @@ class WebEngine:
             try:
                 yield
             finally:
-                auto = str(self._automation_text or '').strip()
-                if auto and not getattr(self, '_dispatch_attempted', False):
-                    try:
-                        await self.assert_destination()
-                        cur = (await composer.inner_text()).strip()
-                        cur_atoms = await composer.locator('img,custom-emoji-element,[data-type="mention"]').count()
-                        cur_norm, auto_norm = _normalize_msg_text(cur), _normalize_msg_text(auto)
-                        if cur_norm and not cur_atoms and (cur_norm == auto_norm or auto_norm.startswith(cur_norm)):
-                            await self._focus_composer(composer)
-                            await composer.press('ControlOrMeta+a')
-                            await composer.press('Backspace')
-                    except Exception:
-                        pass
+                if self._automation_text and not getattr(self, '_dispatch_attempted', False):
+                    await self._clear_unsent_automation_text(composer)
             return
         record = {'peer':str(self._expected_peer),'topic':self._expected_topic,
                   'topic_id':self._expected_topic_id,'text':text,'html':html,'has_atoms':bool(has_atoms),'created':time.time()}
@@ -1496,16 +1534,47 @@ class WebEngine:
                             confirmed_aliases.add(new_s)
                 if any(not record.get('pending') for record in candidates) or confirmed_aliases:
                     return
-                if private_chat and observed_ids and any(
-                    not record.get('out') and not record.get('pending')
-                    and str(record.get('mid', '')) not in seen
-                    and record.get('ts', 0) >= cutoff
-                    for record in items
-                ):
-                    # Bots in private chats frequently auto-delete our command in the same
-                    # update batch as their reply before Web K upgrades the temporary mid.
-                    self._last_send_confirmed_by_reply = True
-                    return
+                if observed_ids:
+                    if private_chat and any(
+                        not record.get('out') and not record.get('pending')
+                        and str(record.get('mid', '')) not in seen
+                        and record.get('ts', 0) >= cutoff
+                        for record in items
+                    ):
+                        # Bots in private chats frequently auto-delete our command in the same
+                        # update batch as their reply before Web K upgrades the temporary mid.
+                        self._last_send_confirmed_by_reply = True
+                        return
+                    if not private_chat:
+                        out_map = {str(r.get('mid')): r for r in items if r.get('out')}
+                        all_removed = all(bool((out_map.get(oid) or {}).get('removed')) for oid in observed_ids)
+                        mod_notice = any(
+                            not r.get('out') and str(r.get('mid', '')) not in seen
+                            and r.get('ts', 0) >= cutoff
+                            and self._MODERATION_DELETE_NOTICE_RE.search(str(r.get('t') or ''))
+                            for r in items
+                        )
+                        if all_removed or mod_notice:
+                            own = self._self_peer
+                            fast_reply = [
+                                r for r in items
+                                if not r.get('out') and not r.get('pending')
+                                and str(r.get('mid', '')) not in seen
+                                and r.get('ts', 0) >= cutoff
+                                and not self._MODERATION_DELETE_NOTICE_RE.search(str(r.get('t') or ''))
+                                and (
+                                    (own and (r.get('mentions') or []) == [own])
+                                    or bool(r.get('replyDeleted'))
+                                    or bool(_EXPLICIT_RESULT.search(str(r.get('t') or '')))
+                                )
+                            ]
+                            if fast_reply:
+                                for r in fast_reply:
+                                    rm_val = str(r.get('rm') or '').strip()
+                                    if rm_val and rm_val not in seen:
+                                        self.last_sent_mids.add(rm_val)
+                                self._last_send_confirmed_by_reply = True
+                                return
             mid = await self._last_out_mid()
             if not peer and mid and str(mid) != str(pre_mid):
                 self.last_sent_mids.add(str(mid))
@@ -1608,6 +1677,25 @@ class WebEngine:
                 except Exception:
                     pass
 
+    async def _raise_if_unsent_restricted(self, pre_mid, capture_since, composer=None):
+        if await self._has_new_outgoing_since(pre_mid, capture_since):
+            return
+        restriction = await self.detect_send_restriction(since_ts=None, check_popups=True)
+        if not restriction:
+            return
+        await self._clear_unsent_automation_text(composer)
+        kind = restriction.get('kind')
+        reason = restriction.get('reason') or '发送被限制，消息未能发出'
+        if kind == 'frozen':
+            err = AccountFrozenError(reason)
+        elif kind == 'restricted':
+            err = ChatRestrictedError(reason)
+        else:
+            err = RuntimeError(reason)
+        err.sent = False
+        err.uncertain = False
+        raise err
+
     async def send_text(self, text):
         await self._assert_media_clear()
         await self.assert_destination(require_composer=True)
@@ -1629,8 +1717,7 @@ class WebEngine:
 
         if hasattr(self.page, 'evaluate'):
             try:
-                if not await self.page.evaluate('() => !!window.__checkinPopupCapture?.observer'):
-                    await self.page.evaluate(self._ARM_POPUP_CAPTURE_JS)
+                await self.page.evaluate(self._ARM_POPUP_CAPTURE_JS)
             except Exception:
                 pass
 
@@ -1656,6 +1743,7 @@ class WebEngine:
             if clicked_btn and not cur_text:
                 await self._track_sent_mid(pre_mid)
                 return
+            await self._raise_if_unsent_restricted(pre_mid, capture_since, composer)
             capture_since = time.time()
             try:
                 if cur_text and cur_text != str(text).strip() and hasattr(composer, 'press'):
@@ -1693,6 +1781,7 @@ class WebEngine:
             if not await self._composer_text():
                 await self._track_sent_mid(pre_mid)
                 return
+        await self._raise_if_unsent_restricted(pre_mid, capture_since, composer)
         error = RuntimeError("发送状态不明，输入框尚未清空；请先核对消息，勿直接重复发送")
         error.sent = error.uncertain = True
         raise error
@@ -1836,6 +1925,11 @@ class WebEngine:
                 await el.dispose()
 
         await self.assert_destination(require_composer=True)
+        if hasattr(self.page, 'evaluate'):
+            try:
+                await self.page.evaluate(self._ARM_POPUP_CAPTURE_JS)
+            except Exception:
+                pass
         # 4) 点预览层的发送按钮（Enter 在预览层不保证触发）
         btn = await self._media_control(preview,['.simple-message-input-confirm','.btn-send'],'发送按钮')
         try:
@@ -1852,6 +1946,7 @@ class WebEngine:
         try:
             await preview.wait_for_element_state('hidden',timeout=4000)
         except Exception as error:
+            await self._raise_if_unsent_restricted(pre_mid, capture_since)
             raise RuntimeError('图片发送结果待核对，请先核对消息，不要直接重发') from error
         await self._track_sent_mid(pre_mid)
 
@@ -1894,7 +1989,7 @@ class WebEngine:
         except Exception:
             pass
 
-    _CLICK_BUTTON_JS = r"""({peer, allowed, privateChat, cutoff, seen, textPart, selectors}) => {
+    _CLICK_BUTTON_JS = r"""({peer, allowed, privateChat, own, cutoff, seen, textPart, selectors}) => {
         const normalize = v => String(v || '').replace(/[\u200b-\u200f\uFEFF\uFE0E\uFE0F\uE000-\uF8FF]/g, '').replace(/\s+/g, ' ').trim();
         const needle = normalize(textPart);
         const allowedSet = new Set(allowed.map(String));
@@ -1914,7 +2009,9 @@ class WebEngine:
             const mid = b.getAttribute('data-mid');
             const stamp = Number(b.getAttribute('data-timestamp') || 0);
             const replyTo = b.getAttribute('data-reply-to-mid');
-            const related = (replyTo && allowedSet.has(String(replyTo))) || (privateChat && stamp >= Math.floor(cutoff) - 5);
+            const mentions = own ? [...new Set([...b.querySelectorAll('[data-follow], a.mention[data-peer-id], a[href^="tg://user?id="]')].map(e => e.getAttribute('data-follow') || e.getAttribute('data-peer-id') || (e.getAttribute('href') || '').replace(/^tg:\/\/user\?id=/, '')).filter(id => /^\d+$/.test(id)))] : [];
+            const mentionSelf = Boolean(own && !privateChat && mentions.length === 1 && mentions[0] === String(own));
+            const related = (replyTo && allowedSet.has(String(replyTo))) || ((privateChat || mentionSelf) && stamp >= Math.floor(cutoff) - 5);
             if (!related || (mid && seenSet.has(String(mid)))) continue;
             const btns = [...b.querySelectorAll(selectors)].filter(el =>
                 el.checkVisibility() && !el.parentElement?.closest(selectors)
@@ -1949,10 +2046,18 @@ class WebEngine:
                     self._active_mids.add(str(new))
             private = bool(peer_str and peer_str.isdigit())
             allowed = self._active_mids if self._active_mids is not None else self.last_sent_mids
+            if not any('.' not in str(m) for m in allowed) and boundary.get('sent_at'):
+                recovered = await self.recover_sent_mids(boundary, self._automation_text)
+                if recovered.get('sent_mids'):
+                    self.last_sent_mids.update(recovered['sent_mids'])
+                    if self._active_mids is not None:
+                        self._active_mids.update(recovered['sent_mids'])
+                    allowed = self._active_mids if self._active_mids is not None else self.last_sent_mids
             handle = await self.page.evaluate_handle(self._CLICK_BUTTON_JS, {
                 "peer": peer_str,
                 "allowed": sorted(str(x) for x in allowed),
                 "privateChat": private,
+                "own": self._self_peer,
                 "cutoff": cutoff,
                 "seen": sorted(str(x) for x in boundary.get("seen", ())),
                 "textPart": text_part,
@@ -2013,11 +2118,22 @@ class WebEngine:
             !el.querySelector('.reply-markup-button-icon, a, [href]');
         const needle = normalize(label);
         if (!needle) return null;
+        const matchMid = (bMid, target) => {
+            if (!target) return true;
+            const s = String(bMid || ''), t = String(target);
+            if (s === t) return true;
+            if (String(peer || '').startsWith('-') && /^\d+$/.test(t)) {
+                const n = Number(t);
+                if (n < 4294967296) return s === String(4294967296 + n);
+                return s === String(n - 4294967296);
+            }
+            return false;
+        };
         const activeChats = [...document.querySelectorAll('.chat.active')].filter(c => c.checkVisibility());
         const root = activeChats.find(c => c.querySelector('.peer-title')?.dataset?.peerId === peer) || activeChats[0] || document;
         const rows = [...root.querySelectorAll('.bubbles .bubble.is-in[data-mid]')].filter(b =>
             b.dataset.peerId === peer && b.checkVisibility() &&
-            (mid ? b.dataset.mid === mid : (!earliest || Number(b.dataset.timestamp) >= earliest - 5)));
+            (mid ? matchMid(b.dataset.mid, mid) : (!earliest || Number(b.dataset.timestamp) >= earliest - 5)));
         const collect = predicate => rows.flatMap(b => [...b.querySelectorAll(selectors)].filter(el =>
             el.checkVisibility() && !el.parentElement?.closest(selectors) && isSafeButton(el) && predicate(btnText(el))
         ).map(el => ({el, mid: Number(b.dataset.mid), ts: Number(b.dataset.timestamp || 0)})))
@@ -2039,6 +2155,17 @@ class WebEngine:
         const isSafeButton = el => el.matches('button:not([href], [disabled], [aria-disabled="true"], .is-disabled)') &&
             !el.querySelector('.reply-markup-button-icon, a, [href]');
         const needle = normalize(label);
+        const matchMid = (bMid, target) => {
+            if (!target) return true;
+            const s = String(bMid || ''), t = String(target);
+            if (s === t) return true;
+            if (String(peer || '').startsWith('-') && /^\d+$/.test(t)) {
+                const n = Number(t);
+                if (n < 4294967296) return s === String(4294967296 + n);
+                return s === String(n - 4294967296);
+            }
+            return false;
+        };
         const exactPred = t => t === needle;
         const partialPred = t => needle.length >= 2 && t.includes(needle);
         const activeChats = [...document.querySelectorAll('.chat.active')].filter(c => c.checkVisibility());
@@ -2047,7 +2174,7 @@ class WebEngine:
         const collect = (bubbles, predicate) => bubbles.flatMap(b => [...b.querySelectorAll(selectors)].filter(el =>
             el.checkVisibility() && !el.parentElement?.closest(selectors) && predicate(btnText(el))
         ).map(el => ({safe: isSafeButton(el), mid: b.dataset.mid, ts: Number(b.dataset.timestamp || 0)})));
-        const inScope = rows.filter(b => mid ? b.dataset.mid === mid : (!earliest || Number(b.dataset.timestamp) >= earliest - 5));
+        const inScope = rows.filter(b => mid ? matchMid(b.dataset.mid, mid) : (!earliest || Number(b.dataset.timestamp) >= earliest - 5));
         const exactInScope = collect(inScope, exactPred);
         const effectiveMatches = exactInScope.length ? exactInScope : collect(inScope, partialPred);
         const safeInScope = effectiveMatches.filter(m => m.safe);
@@ -2084,14 +2211,22 @@ class WebEngine:
                 resolved_match = self._resolved_peers.get(linked_peer) == peer
                 if linked_peer not in (peer, str(self._mids_chat).lower(), opened_user) and not resolved_match:
                     raise ValueError("按钮消息链接与已核对的会话不符，请使用当前会话内的链接或数字消息 ID")
-            if linked_topic and linked_topic != self._expected_topic_id:
+            expected_tid = str(self._expected_topic_id or '')
+            topic_ok = (not linked_topic or linked_topic == expected_tid)
+            if not topic_ok and peer.startswith('-') and str(linked_topic).isdigit() and expected_tid.isdigit():
+                ln, en = int(linked_topic), int(expected_tid)
+                topic_ok = (ln < 4294967296 and 4294967296 + ln == en) or (en < 4294967296 and 4294967296 + en == ln)
+            if not topic_ok:
                 raise ValueError("按钮消息链接与所选话题不符")
             route = f'{peer}?message={mid}'
             if self._expected_topic_id:
                 route += f'&thread={self._expected_topic_id}'
             await self.page.evaluate('route => { location.hash = route; }', route)
+            self._jumped_button_slice = True
         elif not peer.isdigit():
             raise ValueError("群聊的仅按钮签到需要指定消息链接或数字消息 ID")
+        else:
+            self._jumped_button_slice = False
         args = {'peer':peer, 'mid':mid, 'label':label, 'earliest':earliest or 0, 'selectors':', '.join(SEL_BTN_ROW)}
         try:
             handle = await self.page.wait_for_function(self._EXISTING_BUTTON_JS, arg=args, timeout=5000)
@@ -2169,13 +2304,13 @@ class WebEngine:
                     if (okBtn && desc) return {kind: 'popup', el: popup, text: desc};
                 }
                 if (cap?.toasts?.length) {
-                    const text = cap.toasts[cap.toasts.length - 1];
-                    cap.toasts.length = 0;
+                    const text = cap.toasts.shift();
                     if (text) return {kind: 'toast', el: null, text};
                 }
                 const toasts = [...document.querySelectorAll('.toast')].filter(el => visible(el) && !cap?.preToasts?.has(el));
                 if (toasts.length >= 1) {
                     const latest = toasts[toasts.length - 1];
+                    cap?.preToasts?.add(latest);
                     const text = clean(latest.innerText || latest.textContent);
                     if (text) return {kind: 'toast', el: latest, text};
                 }
@@ -2340,32 +2475,40 @@ class WebEngine:
                         }
                     }
                     capture.ids.set(b,mid);
+                    const connected = b.isConnected !== false;
+                    const prev = capture.records.get(mid) || (previous ? capture.records.get(previous) : null);
                     const hadTimeNode=!!b.querySelector('.time');
                     const message=b.querySelector('.message');
                     const rawBody=message?.querySelector('[data-message-text-source]')||message;
                     let text='';
                     if(rawBody){
                         const clone=rawBody.cloneNode(true);
+                        clone.querySelectorAll('br').forEach(br=>br.replaceWith('\n'));
                         clone.querySelectorAll('img[alt]').forEach(img=>img.replaceWith(img.alt));
-                        clone.querySelectorAll('.time, .reactions, reactions-element, .reply-markup').forEach(n=>n.remove());
+                        clone.querySelectorAll('.time, .time-inner, .reactions, reactions-element, .reply-markup, .reply, .name, .bubble-name, .avatar, .peer-title, .webpage, .post-views').forEach(n=>n.remove());
                         text=clone.textContent||'';
                     }else{
                         const clone=b.cloneNode(true);
+                        clone.querySelectorAll('br').forEach(br=>br.replaceWith('\n'));
                         clone.querySelectorAll('img[alt]').forEach(img=>img.replaceWith(img.alt));
-                        clone.querySelectorAll('.time, .reactions, reactions-element, .reply-markup, .reply, .name, .bubble-name, .avatar, .peer-title').forEach(n=>n.remove());
+                        clone.querySelectorAll('.time, .time-inner, .reactions, reactions-element, .reply-markup, .reply, .name, .bubble-name, .avatar, .peer-title, .webpage, .post-views').forEach(n=>n.remove());
                         text=clone.textContent||'';
                     }
                     let t=text.replace(/[\u200b-\u200f\uFEFF\uE000-\uF8FF]/g, '').trim();
                     if(!hadTimeNode) t=t.replace(/(?:\s*(?:edited|已编辑))?(?:\s*\d{1,2}:\d{2}(?:\s*[AP]M)?){1,2}\s*$/i, '').trim();
-                    const btns=[...b.querySelectorAll('.reply-markup-button, .btn-reply-markup, .reply-markup .btn-item')].filter(el=>el.checkVisibility()).map(el=>{
+                    const btns=[...b.querySelectorAll('.reply-markup-button, .btn-reply-markup, .reply-markup .btn-item')].filter(el=>!connected||el.checkVisibility()).map(el=>{
                         const c=(el.querySelector('.reply-markup-button-text')||el).cloneNode(true);
                         c.querySelectorAll('img[alt]').forEach(img=>img.replaceWith(img.alt));
                         c.querySelectorAll('[data-sticker-emoji]').forEach(n=>n.replaceWith(n.dataset.stickerEmoji||''));
                         return (c.textContent||'').replace(/[\u200b-\u200f\uFEFF\uFE0E\uFE0F\uE000-\uF8FF]/g,'').replace(/\s+/g,' ').trim();
                     }).filter(Boolean);
                     const mentions=[...new Set([...rawBody?.querySelectorAll('[data-follow], a.mention[data-peer-id], a[href^="tg://user?id="]')||[]].map(e=>e.getAttribute('data-follow')||e.getAttribute('data-peer-id')||(e.getAttribute('href')||'').replace(/^tg:\/\/user\?id=/,'')).filter(id=>/^\d+$/.test(id)))];
-                    const record={mid,t,btns,rm:b.getAttribute('data-reply-to-mid'),ts:Number(b.getAttribute('data-timestamp')||0),
-                                  peer:options.peer,mentions,out:b.classList.contains('is-out'),pending:b.classList.contains('is-sending')||mid.includes('.'),failed:b.classList.contains('is-error')};
+                    const rawRm=b.getAttribute('data-reply-to-mid')||b.dataset?.replyToMid||b.querySelector('.reply[data-mid]')?.getAttribute('data-mid')||(b.message?.reply_to?.reply_to_msg_id!=null?String(b.message.reply_to.reply_to_msg_id):null)||(b.message?.replyToMsgId!=null?String(b.message.replyToMsgId):null)||(b.message?.reply_to_mid!=null?String(b.message.reply_to_mid):null)||null;
+                    const replyEl=b.querySelector('.reply');
+                    const replyDeleted=!!(replyEl&&(replyEl.classList.contains('is-deleted')||replyEl.querySelector('[data-i18n="DeletedMessage"], .i18n[data-key="DeletedMessage"]')||/^(?:deleted\s*message|已删除的消息|訊息已刪除)$/i.test((replyEl.textContent||'').trim())));
+                    const mergedMentions=[...new Set([...(prev?.mentions||[]),...mentions])];
+                    const record={mid,t:t||(prev?.t||''),btns:(btns.length||connected)?btns:(prev?.btns||[]),rm:rawRm||prev?.rm||null,ts:Number(b.getAttribute('data-timestamp')||0)||(prev?.ts||0),
+                                  peer:options.peer,mentions:mergedMentions,replyDeleted:Boolean(replyDeleted||prev?.replyDeleted),removed:Boolean(prev?.removed||!connected),out:b.classList.contains('is-out')||Boolean(prev?.out),pending:b.classList.contains('is-sending')||mid.includes('.'),failed:b.classList.contains('is-error')};
                     capture.records.set(mid,record);
                     if(capture.records.size>1000)capture.records.delete(capture.records.keys().next().value);
             };
@@ -2373,10 +2516,20 @@ class WebEngine:
             capture.observer=new MutationObserver(mutations => {
                 // Bots can remove a command before the next poll, or even in the same DOM batch.
                 for (const mutation of mutations) {
-                    for (const node of [...mutation.addedNodes,...mutation.removedNodes]) {
+                    for (const node of mutation.addedNodes) {
                         if (node.nodeType !== 1) continue;
                         capture.read(node);
                         if (node.querySelectorAll) node.querySelectorAll('.bubble[data-mid]').forEach(capture.read);
+                    }
+                    for (const node of mutation.removedNodes) {
+                        if (node.nodeType !== 1) continue;
+                        const markRemoved = b => {
+                            capture.read(b);
+                            const m = b?.getAttribute?.('data-mid');
+                            if (m && capture.records.has(m)) capture.records.get(m).removed = true;
+                        };
+                        if (node.matches?.('.bubble[data-mid]')) markRemoved(node);
+                        if (node.querySelectorAll) node.querySelectorAll('.bubble[data-mid]').forEach(markRemoved);
                     }
                     const target = mutation.target.nodeType === 1 ? mutation.target : mutation.target.parentElement;
                     if (target) capture.read(target.closest('.bubble[data-mid]'));
@@ -2530,6 +2683,7 @@ class WebEngine:
         if not isinstance(known, dict) or not known.get("peer"):
             raise ValueError("缺少本轮消息 ID/时间边界，不能安全补查旧记录")
         seen = set(known.get("seen", []))
+        baseline_seen = set(seen)
         known["seen"] = sorted(seen)
         known.setdefault("versions", {})
         relations = known.setdefault('relations', {})
@@ -2539,19 +2693,38 @@ class WebEngine:
         allowed = set(sent_mids) if sent_mids is not None else self.last_sent_mids
         last_related = None
         first_read = True
+        own_deleted_seen = False
+        seen_popups = set()
+        jumped_back = False
+        loop_started_at = time.monotonic()
         button_mid_str = str(watch_button_mid) if watch_button_mid else None
-        initial_btns_set = set(button_initial_buttons) if button_initial_buttons is not None else None
+        eff_init_text = button_initial_text if button_initial_text is not None else (getattr(self, '_last_button_initial_text', None) if button_mid_str and button_mid_str == getattr(self, '_last_button_mid', None) else None)
+        eff_init_btns = button_initial_buttons if button_initial_buttons is not None else (getattr(self, '_last_button_initial_buttons', None) if button_mid_str and button_mid_str == getattr(self, '_last_button_mid', None) else None)
+        initial_btns_set = set(eff_init_btns) if eff_init_btns is not None else None
         try:
             while first_read or time.monotonic() < deadline:
                 first_read = False
                 if check_popup:
-                    popup_text = await self.read_button_popup(seconds, poll_timeout=0.05)
-                    if popup_text:
+                    popup_poll = 0.01 if (last_related is not None and (is_complete is None or is_complete(replied))) else 0.05
+                    popup_text = await self.read_button_popup(seconds, poll_timeout=popup_poll)
+                    if popup_text and popup_text not in seen_popups:
+                        seen_popups.add(popup_text)
                         rec = {'source': 'button_popup', 't': popup_text, 'mid': button_mid_str, 'ts': time.time()}
                         found.append(popup_text)
                         replied.append(popup_text)
                         evidence.append(rec)
-                        break
+                        last_related = time.monotonic()
+                        if is_complete is None or is_complete(replied):
+                            break
+                if not jumped_back and getattr(self, '_jumped_button_slice', False) and not replied and time.monotonic() - loop_started_at >= 1.2:
+                    jumped_back = True
+                    self._jumped_button_slice = False
+                    if hasattr(self.page, 'evaluate'):
+                        try:
+                            await self.page.evaluate(self._LATEST_VIEW_JS, {'peer': str(known['peer']), 'forceClick': True})
+                            await self.page.evaluate(self._LATEST_VIEW_JS, {'peer': str(known['peer']), 'align': True})
+                        except Exception:
+                            pass
                 remaining = deadline - time.monotonic()
                 remaining = remaining if remaining > 0 else .25
                 try:
@@ -2568,15 +2741,35 @@ class WebEngine:
                     recovered = await self.recover_sent_mids(known, self._automation_text)
                     allowed.update(recovered['sent_mids'])
                     self.last_sent_mids.update(allowed)
-                for record in data.get("items", []):
+                items = list(data.get("items", []))
+                sent_ref = float(known.get('sent_at') or known.get('cutoff') or 0)
+                allowed_int_mids = sorted(int(str(m)) for m in allowed if str(m).isdigit() and int(str(m)) > 0)
+                if any(
+                    r.get('out') and r.get('removed')
+                    and (str(r.get('mid')) in allowed or (str(r.get('mid')) not in baseline_seen and r.get('ts', 0) >= int(sent_ref) - 5))
+                    for r in items
+                ) or any(
+                    not r.get('out')
+                    and str(r.get('mid')) not in baseline_seen
+                    and r.get('ts', 0) >= int(sent_ref) - 2
+                    and self._MODERATION_DELETE_NOTICE_RE.search(str(r.get('t') or ''))
+                    for r in items
+                ):
+                    own_deleted_seen = True
+                for record in items:
                     mid = str(record["mid"])
                     if record.get("out"):
                         continue
                     exact = str(record.get("rm")) in allowed
-                    edited_text = bool(button_mid_str and mid == button_mid_str and button_initial_text is not None and record.get('t', '') != button_initial_text)
+                    edited_text = bool(button_mid_str and mid == button_mid_str and eff_init_text is not None and record.get('t', '') != eff_init_text)
                     new_btns = [lbl for lbl in (record.get('btns') or []) if lbl not in initial_btns_set] if (button_mid_str and mid == button_mid_str and initial_btns_set is not None) else []
                     edited_button = edited_text or bool(new_btns)
-                    effective_text = record.get("t") if (edited_text or not new_btns) else " / ".join(new_btns)
+                    if button_mid_str and mid == button_mid_str and (eff_init_text is not None or initial_btns_set is not None) and not edited_button:
+                        continue
+                    if edited_text and new_btns:
+                        effective_text = f"{record.get('t')}\n{' / '.join(new_btns)}" if record.get('t') else " / ".join(new_btns)
+                    else:
+                        effective_text = record.get("t") if (edited_text or not new_btns) else " / ".join(new_btns)
                     if not effective_text:
                         continue
                     if not exact and not edited_button and record.get("ts", 0) < int(known["cutoff"]) - 5:
@@ -2589,29 +2782,53 @@ class WebEngine:
                             own = await self.current_user_peer()
                             await self.assert_destination()
                         mentioned_self = bool(own and record["mentions"] == [own])
-                    relation = 'button_edit' if edited_button else ('reply:' + str(record.get('rm')) if exact else 'mention:' + str(record['mentions'][0]) if mentioned_self else 'private' if private else 'unrelated')
+                    deleted_cmd_reply = False
+                    if not exact and not private and not mentioned_self and not edited_button and own_deleted_seen:
+                        is_mod_notice = bool(self._MODERATION_DELETE_NOTICE_RE.search(effective_text))
+                        in_window = sent_ref <= 0 or (int(sent_ref) - 2 <= int(record.get("ts") or 0) <= int(sent_ref) + 12)
+                        if not is_mod_notice and in_window:
+                            adjacent_ok = False
+                            if allowed_int_mids and mid.isdigit():
+                                mid_int = int(mid)
+                                for smid in allowed_int_mids:
+                                    if 0 < mid_int - smid <= 3:
+                                        intervening = any(
+                                            not other.get("out")
+                                            and str(other.get("mid", "")).isdigit()
+                                            and smid < int(str(other.get("mid"))) < mid_int
+                                            and not self._MODERATION_DELETE_NOTICE_RE.search(str(other.get("t") or ""))
+                                            for other in items
+                                        )
+                                        if not intervening:
+                                            adjacent_ok = True
+                                            break
+                            if adjacent_ok or bool(record.get("replyDeleted")) or (not has_server_mid and bool(_EXPLICIT_RESULT.search(effective_text))):
+                                deleted_cmd_reply = True
+                    relation = 'button_edit' if edited_button else ('reply:' + str(record.get('rm')) if exact else 'reply_deleted_sent' if deleted_cmd_reply else 'mention:' + str(record['mentions'][0]) if mentioned_self else 'private' if private else 'unrelated')
                     if not edited_button and mid in seen and (mid not in known['versions'] or known['versions'][mid] == effective_text and relations.get(mid, 'unrelated') == relation):
                         continue
                     if edited_button and known['versions'].get(mid) == effective_text and relations.get(mid) == 'button_edit':
                         continue
-                    if not exact and not mentioned_self and not private and not edited_button and mode == "reply_only":
+                    if not exact and not mentioned_self and not private and not edited_button and not deleted_cmd_reply and mode == "reply_only":
                         continue
                     seen.add(mid)
                     known["seen"] = sorted(seen)
                     known["versions"][mid] = effective_text
                     relations[mid] = relation
                     found.append(effective_text)
-                    source = "button_popup" if edited_button else ("reply_to_sent" if exact else "mention_self" if mentioned_self else "private_chat" if private else "unrelated")
+                    source = "button_popup" if edited_button else ("reply_to_sent" if (exact or deleted_cmd_reply) else "mention_self" if mentioned_self else "private_chat" if private else "unrelated")
                     record = {k: v for k, v in record.items() if k != "btns"}
                     record = {**record, "t": effective_text, "source": source}
                     evidence.append(record)
-                    if exact or mentioned_self or private or edited_button:
+                    if exact or mentioned_self or private or edited_button or deleted_cmd_reply:
                         replied.append(effective_text)
                         last_related = time.monotonic()
                 if last_related is not None and time.monotonic() - last_related >= idle_after and (is_complete is None or is_complete(replied)):
                     break
-                await asyncio.sleep(min(.2, max(0, deadline - time.monotonic())))
+                step_wait = min(.2, idle_after if last_related is not None else .2, max(0, deadline - time.monotonic()))
+                await asyncio.sleep(step_wait)
         finally:
+            self._jumped_button_slice = False
             if check_popup:
                 await self._disarm_popup_capture()
         self.last_replied, self.last_evidence = replied, evidence

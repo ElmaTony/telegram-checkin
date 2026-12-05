@@ -285,6 +285,11 @@ def pick_result_reply(g, cfg, replies, confirm):
     fail = g_fail or list((cfg or {}).get("fail_keywords") or DEFAULT_FAIL_KW)
     words = succ if confirm == "success" else fail
     custom = g_succ if confirm == "success" else g_fail
+    if not custom:
+        specific = [w for w in words if str(w).strip() not in _GENERIC_RESULT_WORDS]
+        for r in reps:
+            if any(_result_keyword_hit(r, w) for w in specific):
+                return r
     for r in reps:
         for w in words:
             if (_kw_hit(r, w) if custom else _result_keyword_hit(r, w)):
