@@ -70,6 +70,58 @@ const STATUS_META = {
  failed:{cls:'failed',label:'执行异常停止',symbol:'!'},
 };
 
+export const WEEKDAY_OPTIONS = [
+ [1,'周一'],
+ [2,'周二'],
+ [3,'周三'],
+ [4,'周四'],
+ [5,'周五'],
+ [6,'周六'],
+ [7,'周日'],
+];
+
+const WEEKDAY_MAP = new Map(WEEKDAY_OPTIONS);
+
+export function normalizeWeekdays(raw){
+ if(!Array.isArray(raw))return [];
+ const set=new Set();
+ for(const val of raw){
+  if(typeof val==='boolean')continue;
+  const n=Number(val);
+  if(Number.isInteger(n)&&n>=1&&n<=7)set.add(n);
+ }
+ return [...set].sort((a,b)=>a-b);
+}
+
+export function formatWeekdaysLabel(weekdays){
+ const days=normalizeWeekdays(weekdays);
+ if(!days.length)return '';
+ if(days.length===7)return '每天';
+ if(days.length===5&&days.join(',')==='1,2,3,4,5')return '工作日（周一至周五）';
+ if(days.length===2&&days.join(',')==='6,7')return '周末（周六、周日）';
+ return '每周'+days.map(d=>(WEEKDAY_MAP.get(d)||'').replace(/^周/,'')).join('、');
+}
+
+export function normalizeSchemeReservation(raw){
+ if(!raw||typeof raw!=='object'){
+  return {enabled:false,schedule_mode:'manual',start_time:'20:00',end_time:'20:30',weekdays:[],random_start:false};
+ }
+ const rawMode=String(raw.schedule_mode||'').trim().toLowerCase();
+ const smode=['manual','once','daily','weekly'].includes(rawMode)?rawMode:(raw.enabled===true?(normalizeWeekdays(raw.weekdays).length?'weekly':'once'):'manual');
+ const enabled=(smode==='once'||smode==='daily'||smode==='weekly')&&raw.enabled!==false;
+ const weekdays=smode==='weekly'?normalizeWeekdays(raw.weekdays):[];
+ const out={
+  enabled,
+  schedule_mode:enabled?smode:'manual',
+  start_time:String(raw.start_time||'20:00').trim(),
+  end_time:String(raw.end_time||'20:30').trim(),
+  weekdays,
+  random_start:Boolean(raw.random_start),
+ };
+ if(enabled&&smode==='once'&&raw.once_anchor_date)out.once_anchor_date=String(raw.once_anchor_date);
+ return out;
+}
+
 export function messagerTargetKey(account,chat){
  return `${String(account||'').trim()}::${String(chat||'').trim().replace(/^#/,'')}`;
 }
@@ -126,7 +178,7 @@ export function suggestMessagerName(src){
 function canonicalMessagerTask(src,fromDraft=false){
  const winEnabled=src?.windows_enabled!==undefined?Boolean(src.windows_enabled):Boolean(src?.mode==='window');
  const msgs=fromDraft?parseMessagerMessages(src?.messagesText):(Array.isArray(src?.messages)?src.messages.map(s=>String(s).trim()).filter(Boolean):parseMessagerMessages(src?.messagesText));
- const rawWins=Array.isArray(src?.windows)&&src.windows.length?src.windows:[{start_time:src?.start_time||'20:00',end_time:src?.end_time||'22:00',count:Number(src?.total_count),daily_enabled:Boolean(src?.daily_enabled),once_enabled:Boolean(src?.once_enabled)}];
+ const rawWins=Array.isArray(src?.windows)&&src.windows.length?src.windows:[{start_time:src?.start_time||'20:00',end_time:src?.end_time||'22:00',count:Number(src?.total_count),min_count:Number(src?.min_count||0),daily_enabled:Boolean(src?.daily_enabled),once_enabled:Boolean(src?.once_enabled)}];
  return {
   name:String(src?.name||'').trim()||String(src?.title||src?.chat||'').trim(),
   account:String(src?.account||'').trim(),
@@ -141,15 +193,19 @@ function canonicalMessagerTask(src,fromDraft=false){
   windows_enabled:winEnabled,
   windows:winEnabled?rawWins.map(w=>{
    const smode=normalizeWindowScheduleMode(w);
+   const rawMin=w?.min_count;
+   const minCount=(rawMin===''||rawMin===null||rawMin===undefined)?0:Math.max(0,Number(rawMin)||0);
    return {
     start_time:String(w?.start_time||'20:00').trim(),
     end_time:String(w?.end_time||'22:00').trim(),
     count:Number(w?.count),
+    min_count:minCount,
     schedule_mode:smode,
     daily_enabled:smode==='daily',
     once_enabled:smode==='once',
    };
   }):[],
+  reservation:normalizeSchemeReservation(src?.reservation),
   total_count:Number(src?.total_count),
   interval_min_seconds:Number(src?.interval_min_seconds),
   interval_max_seconds:Number(src?.interval_max_seconds),
@@ -208,6 +264,7 @@ export function nextWindowSuggestion(existingWindows,totalCount,checkinSchedule=
   start_time:candidate[0],
   end_time:candidate[1],
   count:rem,
+  min_count:0,
   schedule_mode:'manual',
   daily_enabled:false,
   once_enabled:false,
@@ -223,16 +280,20 @@ function normalizeDraftWindows(preset,totalFallback){
     start_time:preset?.start_time||'20:00',
     end_time:preset?.end_time||'22:00',
     count:totalFallback,
+    min_count:preset?.min_count||0,
     daily_enabled:Boolean(preset?.daily_enabled),
     once_enabled:Boolean(preset?.once_enabled),
    }];
  return rawWins.map((w,idx)=>{
   const smode=normalizeWindowScheduleMode(w);
+  const rawMin=w?.min_count;
+  const minVal=(rawMin===0||rawMin==='0'||rawMin===null||rawMin===undefined||rawMin==='')?'':Number(rawMin);
   return {
    id:String(w?.id||`win-${idx+1}`),
    start_time:String(w?.start_time||'20:00'),
    end_time:String(w?.end_time||'22:00'),
    count:w?.count??totalFallback,
+   min_count:minVal,
    schedule_mode:smode,
    daily_enabled:smode==='daily',
    once_enabled:smode==='once',
@@ -259,7 +320,7 @@ export function createMessagerDraft(cfg,status,preset=null){
   order:'random',
   mode:'interval',
   windows_enabled:false,
-  windows:[{id:'win-1',start_time:'20:00',end_time:'22:00',count:30,schedule_mode:'manual',daily_enabled:false,once_enabled:false,once_anchor_date:''}],
+  windows:[{id:'win-1',start_time:'20:00',end_time:'22:00',count:30,min_count:'',schedule_mode:'manual',daily_enabled:false,once_enabled:false,once_anchor_date:''}],
   total_count:30,
   interval_min_seconds:MESSAGER_DEFAULT_INTERVAL_MIN,
   interval_max_seconds:MESSAGER_DEFAULT_INTERVAL_MAX,
@@ -270,6 +331,7 @@ export function createMessagerDraft(cfg,status,preset=null){
   end_time:'22:00',
   daily_enabled:false,
   once_enabled:false,
+  reservation:normalizeSchemeReservation(null),
   show_browser:status?.browser?.visible_available!==false,
   delete_after_enabled:false,
   delete_after_seconds:MESSAGER_DEFAULT_DELETE_AFTER,
@@ -298,6 +360,7 @@ export function createMessagerDraft(cfg,status,preset=null){
   end_time:windows[0]?.end_time||preset.end_time||'22:00',
   daily_enabled:Boolean(winEnabled&&windows.some(w=>w.daily_enabled)),
   once_enabled:Boolean(winEnabled&&windows.some(w=>w.once_enabled)),
+  reservation:normalizeSchemeReservation(preset.reservation),
   delete_after_enabled:Boolean(preset.delete_after_enabled),
   delete_after_seconds:preset.delete_after_seconds??MESSAGER_DEFAULT_DELETE_AFTER,
   join_checkin:Boolean(preset.join_checkin),
@@ -332,6 +395,158 @@ export function formatDuration(seconds){
  if(h>0)return `${h} 小时 ${m} 分`;
  if(m>0)return s?`${m} 分 ${s} 秒`:`${m} 分`;
  return `${s} 秒`;
+}
+
+function zoneDateParts(ms,zone='Asia/Hong_Kong'){
+ try{
+  const fmt=new Intl.DateTimeFormat('en-GB',{timeZone:zone,year:'numeric',month:'2-digit',day:'2-digit',hour:'2-digit',minute:'2-digit',second:'2-digit',weekday:'short',hour12:false});
+  const parts=fmt.formatToParts(new Date(ms));
+  const get=t=>parts.find(p=>p.type===t)?.value||'';
+  const h=get('hour')==='24'?'00':get('hour');
+  const wkMap={Mon:1,Tue:2,Wed:3,Thu:4,Fri:5,Sat:6,Sun:7};
+  return {
+   ymd:`${get('year')}-${get('month')}-${get('day')}`,
+   hhmm:`${h}:${get('minute')}`,
+   isoWeekday:wkMap[get('weekday')]||((new Date(ms).getDay()+6)%7)+1,
+   hour:Number(h),
+   minute:Number(get('minute')),
+   second:Number(get('second')),
+  };
+ }catch{
+  const d=new Date(ms);
+  const pad=n=>String(n).padStart(2,'0');
+  return {
+   ymd:`${d.getFullYear()}-${pad(d.getMonth()+1)}-${pad(d.getDate())}`,
+   hhmm:`${pad(d.getHours())}:${pad(d.getMinutes())}`,
+   isoWeekday:((d.getDay()+6)%7)+1,
+   hour:d.getHours(),
+   minute:d.getMinutes(),
+   second:d.getSeconds(),
+  };
+ }
+}
+
+export function formatEtaClock(finishIsoOrMs,nowMs=Date.now(),zone='Asia/Hong_Kong'){
+ const targetMs=typeof finishIsoOrMs==='number'?finishIsoOrMs:Date.parse(String(finishIsoOrMs||''));
+ if(!Number.isFinite(targetMs))return '';
+ const cur=zoneDateParts(nowMs,zone);
+ const fin=zoneDateParts(targetMs,zone);
+ if(fin.ymd===cur.ymd)return fin.hhmm;
+ const curDayMs=Date.parse(`${cur.ymd}T00:00:00Z`),finDayMs=Date.parse(`${fin.ymd}T00:00:00Z`);
+ const diffDays=Math.round((finDayMs-curDayMs)/86400000);
+ if(diffDays===1)return `次日 ${fin.hhmm}`;
+ if(diffDays===2)return `后天 ${fin.hhmm}`;
+ const wkLbl=WEEKDAY_MAP.get(fin.isoWeekday)||fin.ymd.slice(5);
+ return diffDays<=7&&diffDays>0?`${wkLbl} ${fin.hhmm}`:`${fin.ymd.slice(5)} ${fin.hhmm}`;
+}
+
+export function estimateSegmentSeconds(count,src){
+ const cnt=Math.max(0,Math.floor(Number(count)||0));
+ if(cnt<=0)return 0;
+ const lo=Math.max(MESSAGER_MIN_INTERVAL,Number(src?.interval_min_seconds)||MESSAGER_DEFAULT_INTERVAL_MIN);
+ const hi=Math.max(lo,Number(src?.interval_max_seconds)||MESSAGER_DEFAULT_INTERVAL_MAX);
+ const batch=Math.max(1,Math.min(MESSAGER_MAX_BATCH,Number(src?.batch_size)||MESSAGER_DEFAULT_BATCH));
+ const rLo=Math.max(MESSAGER_REST_MIN_FLOOR,Number(src?.rest_min_seconds)||MESSAGER_DEFAULT_REST_MIN);
+ const rHi=Math.max(rLo,Number(src?.rest_max_seconds)||MESSAGER_DEFAULT_REST_MAX);
+ const avgMsg=hi===lo?lo+Math.min(Math.max(1.5,lo*0.2),5)/2:(lo+hi)/2;
+ const avgRest=(rLo+rHi)/2;
+ const batches=Math.ceil(cnt/batch);
+ const intraGaps=Math.max(0,cnt-batches);
+ const interBreaks=Math.max(0,batches-1);
+ const overhead=batches*6+cnt*2.5;
+ return Math.round((intraGaps*avgMsg+interBreaks*avgRest+overhead)*10)/10;
+}
+
+function nextStartMsForReservation(res,nowMs,zone){
+ const r=normalizeSchemeReservation(res);
+ if(!r.enabled)return nowMs;
+ const timeRe=/^(?:[01]\d|2[0-3]):[0-5]\d$/;
+ if(!timeRe.test(r.start_time)||!timeRe.test(r.end_time)||r.start_time===r.end_time)return nowMs;
+ const [sh,sm]=r.start_time.split(':').map(Number);
+ const [eh,em]=r.end_time.split(':').map(Number);
+ const cur=zoneDateParts(nowMs,zone);
+ const curSec=cur.hour*3600+cur.minute*60+cur.second;
+ const sSec=sh*3600+sm*60,eSec=eh*3600+em*60;
+ const cross=sSec>eSec;
+ const allowed=r.schedule_mode==='weekly'?new Set(r.weekdays):new Set([1,2,3,4,5,6,7]);
+ for(let off=-1;off<8;off++){
+  const probeMs=nowMs+off*86400000;
+  const p=zoneDateParts(probeMs,zone);
+  if(r.schedule_mode!=='once'&&!allowed.has(p.isoWeekday))continue;
+  const relStartMs=probeMs+(sSec-(p.hour*3600+p.minute*60+p.second))*1000;
+  const durSec=cross?(86400-(sSec-eSec)):(eSec-sSec);
+  const relEndMs=relStartMs+durSec*1000;
+  if(relEndMs<=nowMs)continue;
+  return Math.max(nowMs,relStartMs);
+ }
+ return nowMs;
+}
+
+export function estimateMessagerCompletion(src,{nowMs=Date.now(),zone='Asia/Hong_Kong',startMsOverride=null,reservationOverride=null}={}){
+ const total=Math.max(1,Math.floor(Number(src?.total_count)||1));
+ const winEnabled=src?.windows_enabled!==undefined?Boolean(src.windows_enabled):Boolean(src?.mode==='window');
+ const wins=winEnabled&&Array.isArray(src?.windows)?src.windows:[];
+ const delEnabled=Boolean(src?.delete_after_enabled);
+ const delSec=delEnabled?Math.max(MESSAGER_MIN_DELETE_AFTER,Number(src?.delete_after_seconds)||MESSAGER_DEFAULT_DELETE_AFTER):0;
+ const resCfg=reservationOverride||src?.reservation;
+ const startMs=startMsOverride!==null?startMsOverride:(resCfg?.enabled?nextStartMsForReservation(resCfg,nowMs,zone):nowMs);
+ const rollEnded=Boolean(startMsOverride!==null||resCfg?.enabled);
+
+ if(!wins.length){
+  const sendSec=estimateSegmentSeconds(total,src);
+  const finishMs=startMs+(sendSec+delSec)*1000;
+  return {
+   startMs,
+   sendFinishMs:startMs+sendSec*1000,
+   finishMs,
+   totalSeconds:Math.round((finishMs-startMs)/1000),
+   clockText:formatEtaClock(finishMs,nowMs,zone),
+   includesDelete:delEnabled,
+  };
+ }
+
+ const winSum=wins.reduce((acc,w)=>acc+Math.max(0,Math.floor(Number(w?.count)||0)),0);
+ const immCount=Math.max(0,total-winSum);
+ let cursor=startMs;
+ if(immCount>0)cursor+=estimateSegmentSeconds(immCount,src)*1000;
+ const startParts=zoneDateParts(startMs,zone);
+ const startSecOfDay=startParts.hour*3600+startParts.minute*60+startParts.second;
+ const timeRe=/^(?:[01]\d|2[0-3]):[0-5]\d$/;
+ const items=[];
+ for(const w of wins){
+  const s=String(w?.start_time||'').trim(),e=String(w?.end_time||'').trim();
+  const cnt=Math.max(0,Math.floor(Number(w?.count)||0));
+  if(cnt<=0||!timeRe.test(s)||!timeRe.test(e)||s===e)continue;
+  const [sh,sm]=s.split(':').map(Number),[eh,em]=e.split(':').map(Number);
+  const sSec=sh*3600+sm*60,eSec=eh*3600+em*60;
+  let wStartMs=startMs+(sSec-startSecOfDay)*1000;
+  const durSec=eSec>sSec?(eSec-sSec):(86400-(sSec-eSec));
+  let wEndMs=wStartMs+durSec*1000;
+  if(sSec>eSec&&startSecOfDay<eSec){
+   wStartMs-=86400000;
+   wEndMs-=86400000;
+  }else if(wEndMs<=startMs&&rollEnded){
+   wStartMs+=86400000;
+   wEndMs+=86400000;
+  }
+  items.push({wStartMs,wEndMs,cnt});
+ }
+ items.sort((a,b)=>a.wStartMs-b.wStartMs);
+ for(const it of items){
+  const segBegin=Math.max(cursor,it.wStartMs);
+  let segEnd=segBegin+estimateSegmentSeconds(it.cnt,src)*1000;
+  if(it.wEndMs>segBegin&&segEnd>it.wEndMs)segEnd=it.wEndMs;
+  cursor=Math.max(cursor,segEnd);
+ }
+ const finishMs=cursor+delSec*1000;
+ return {
+  startMs,
+  sendFinishMs:cursor,
+  finishMs,
+  totalSeconds:Math.max(0,Math.round((finishMs-startMs)/1000)),
+  clockText:formatEtaClock(finishMs,nowMs,zone),
+  includesDelete:delEnabled,
+ };
 }
 
 const numVal = v => (v === '' || v === null || v === undefined) ? NaN : Number(v);
@@ -438,10 +653,20 @@ export function evaluateMessagerRisk(draft,messagerPayload=null,cfg=null,status=
    const tag=windows.length>1?`第 ${idx+1} 个时间段`:'时间段';
    const s=String(w?.start_time||'').trim(),e=String(w?.end_time||'').trim();
    const cnt=numVal(w?.count);
+   const rawMin=w?.min_count;
+   const hasMin=rawMin!==''&&rawMin!==null&&rawMin!==undefined&&Number(rawMin)!==0;
+   const minCnt=hasMin?numVal(rawMin):0;
    if(!Number.isInteger(cnt)||cnt<1||cnt>maxTotal){
     violations.push(`${tag}的发送条数必须为 1–${maxTotal} 之间的整数`);
    }else{
     windowSum+=cnt;
+   }
+   if(hasMin){
+    if(!Number.isInteger(minCnt)||minCnt<1||minCnt>maxTotal){
+     violations.push(`${tag}的数量条件（不少于 X 条）必须为 1–${maxTotal} 之间的整数（留空或 0 表示不限）`);
+    }else if(Number.isInteger(cnt)&&cnt>=1&&cnt<minCnt){
+     violations.push(`${tag}设定条数（${cnt} 条）不能少于其数量条件（不少于 ${minCnt} 条）`);
+    }
    }
    if(!timeRe.test(s)||!timeRe.test(e)){
     violations.push(`${tag}的开始时间与结束时间必须为 HH:MM（00:00–23:59）`);
@@ -455,12 +680,15 @@ export function evaluateMessagerRisk(draft,messagerPayload=null,cfg=null,status=
       violations.push(`当前已启用每日定时签到（${checkinSchedule.time}），${tag}（${s}–${e}）须与签到时间至少间隔 ${checkinBufferMin} 分钟（当前相差 ${gap} 分钟，请避开 ${checkinSchedule.avoid_start}–${checkinSchedule.avoid_end}）`);
      }
     }
-    if(Number.isInteger(cnt)&&cnt>=1&&Number.isInteger(lo)&&lo>=minInterval){
+    if(Number.isInteger(lo)&&lo>=minInterval){
      const [sh,sm]=s.split(':').map(Number),[eh,em]=e.split(':').map(Number);
      const sSec=sh*3600+sm*60,eSec=eh*3600+em*60;
      const winSec=eSec>sSec?(eSec-sSec):(86400-(sSec-eSec));
      const maxSafe=Math.floor(winSec/lo)+1;
-     if(cnt>1&&(cnt-1)*lo>winSec){
+     if(hasMin&&Number.isInteger(minCnt)&&minCnt>1&&(minCnt-1)*lo>winSec){
+      violations.push(`时间段 ${s}–${e} 在句间 ≥${lo} 秒间隔下最多支持 ${maxSafe} 条，无法满足「不少于 ${minCnt} 条」条件`);
+     }
+     if(Number.isInteger(cnt)&&cnt>1&&(cnt-1)*lo>winSec){
       violations.push(`时间段 ${s}–${e} 在句间 ≥${lo} 秒间隔下最多支持 ${maxSafe} 条（当前设 ${cnt} 条），请调短间隔或减少该时段条数`);
      }
     }
@@ -487,24 +715,25 @@ export function evaluateMessagerRisk(draft,messagerPayload=null,cfg=null,status=
  }
 
  let estimateText='';
+ const zone=checkinSchedule.timezone||status?.automation?.settings?.timezone||'Asia/Hong_Kong';
+ const nowMs=status?.server_time?status.server_time*1000:Date.now();
  if(!violations.length&&Number.isInteger(total)&&total>=1){
   const batches=Math.ceil(total/batch);
-  const intraGaps=Math.max(0,total-batches);
   const interBreaks=Math.max(0,batches-1);
-  const avgMsg=hi===lo?lo+Math.min(Math.max(1.5,lo*0.2),5)/2:(lo+hi)/2;
-  const avgRest=(rLo+rHi)/2;
-  const estSec=intraGaps*avgMsg+interBreaks*avgRest;
+  const etaNow=estimateMessagerCompletion(draft,{nowMs,zone,startMsOverride:nowMs});
+  const estSec=etaNow.totalSeconds;
+  const etaFinishTag=etaNow.clockText?` · 若现在启动预计 ${etaNow.clockText} 完成`:'';
   const delPart=deleteAfterEnabled?` · 发出约 ${formatDuration(deleteSec)} 后自动删除`:'';
   if(!windowsEnabled){
    estimateText=total===1
-    ?`共发送 1 条（单次发送约需 5–10 秒）${delPart}`
-    :`预计分 ${batches} 批发完（总耗时约 ${formatDuration(estSec)}）· 句间 ${lo===hi?`${lo} 秒起 + 随机抖动`:`${lo}–${hi} 秒随机`}${interBreaks>0?` · 每批最多 ${batch} 条，批间休息 ${formatDuration(rLo)}–${formatDuration(rHi)}`:''}${delPart}`;
+    ?`共发送 1 条（单次发送约需 5–10 秒）${delPart}${etaFinishTag}`
+    :`预计分 ${batches} 批发完（总耗时约 ${formatDuration(estSec)}）· 句间 ${lo===hi?`${lo} 秒起 + 随机抖动`:`${lo}–${hi} 秒随机`}${interBreaks>0?` · 每批最多 ${batch} 条，批间休息 ${formatDuration(rLo)}–${formatDuration(rHi)}`:''}${delPart}${etaFinishTag}`;
   }else{
    const dailyCount=windows.filter(w=>normalizeWindowScheduleMode(w)==='daily').length;
-   const onceCount=windows.filter(w=>normalizeWindowScheduleMode(w)==='once').length;
-   const schedNotes=[dailyCount?`${dailyCount} 个每日定时`:'',onceCount?`${onceCount} 个单次预约`:''].filter(Boolean).join('、');
+   const minCountNum=windows.filter(w=>Number(w?.min_count)>0).length;
+   const schedNotes=[dailyCount?`${dailyCount} 个每日独立时段`:'',minCountNum?`${minCountNum} 个设最低条数`:''].filter(Boolean).join('、');
    const remainderNote=immediateCount>0?`其余 ${immediateCount} 条按分批间隔立即发送`:'全部在指定时间段内按批发送';
-   estimateText=`已配置 ${windows.length} 个时间段${schedNotes?`（其中 ${schedNotes}）`:''} · 时段合计 ${windowSum} / ${total} 条（${remainderNote}）· 每批最多 ${batch} 条 · 句间 ${lo}–${hi} 秒${needRest?` · 批间休息 ${formatDuration(rLo)}–${formatDuration(rHi)}`:''}${delPart}`;
+   estimateText=`已配置 ${windows.length} 个特定时段${schedNotes?`（${schedNotes}）`:''} · 时段合计 ${windowSum} / ${total} 条（${remainderNote}）· 每批最多 ${batch} 条 · 句间 ${lo}–${hi} 秒${needRest?` · 批间休息 ${formatDuration(rLo)}–${formatDuration(rHi)}`:''}${delPart}${etaFinishTag}`;
   }
  }
  if(checkinSchedule.enabled&&(!windowsEnabled||immediateCount>0)){
@@ -602,6 +831,7 @@ export function messagerRuntimeCardHtml(runtime,zone='Asia/Hong_Kong',serverTime
  const pct=Math.min(100,Math.round(sent*100/total));
  const nowMs=serverTime?serverTime*1000:Date.now();
  let countdown='';
+ let etaTag='';
  if(isActive&&runtime.next_send_at){
   const targetMs=Date.parse(runtime.next_send_at);
   if(!Number.isNaN(targetMs)){
@@ -609,6 +839,12 @@ export function messagerRuntimeCardHtml(runtime,zone='Asia/Hong_Kong',serverTime
    countdown=`距离下次动作：约 ${formatDuration(sec)}`;
   }
  }
+ if(isActive&&runtime.estimated_finish_at){
+  const finClk=formatEtaClock(runtime.estimated_finish_at,nowMs,zone);
+  const remEta=Number(runtime.estimated_remaining_seconds||0);
+  if(finClk)etaTag=`预计 ${finClk} 完成${remEta>0?`（余约 ${formatDuration(remEta)}）`:''}`;
+ }
+ const unmetList=Array.isArray(runtime.unmet_conditions)?runtime.unmet_conditions:[];
  const deletedCount=Number(runtime.deleted_count||0);
  const delStat=deletedCount>0||pendingCount>0||runtime.delete_after_enabled
   ?` · 已删 ${deletedCount}${pendingCount>0?` · 待删 ${pendingCount}`:''}`
@@ -628,66 +864,86 @@ export function messagerRuntimeCardHtml(runtime,zone='Asia/Hong_Kong',serverTime
  const pendingBar=!isActive&&pendingCount>0
   ?`<div class="messager-runtime-actions"><span class="small-note">当前仍有 <strong>${pendingCount}</strong> 条已登记正式 ID 的消息待清理（将严格核对本人消息与原文后删除）。</span><div class="actions">${button('cleanup-messager-deletes',`立即清理待删消息（${pendingCount} 条）`,{kind:'small',primary:!canContinue,iconName:'trash'})}${button('clear-messager-deletes','忽略待删记录',{kind:'small ghost'})}</div></div>`
   :'';
+ const unmetBar=unmetList.length
+  ?`<div class="evidence-block draft-warning"><div class="eyebrow">子时段最低数量条件未达标</div><p class="small-note">${esc(unmetList.join('；'))}</p></div>`
+  :'';
  return `<div class="messager-runtime-head">
    <div><div class="eyebrow">发言执行状态</div><h2>${esc(targetLabel)}${topicLabel?` · ${esc(topicLabel)}`:''}</h2></div>
    <div class="messager-runtime-right">${linkedTag}${queueTag}<span class="status-badge ${meta.cls}"><span aria-hidden="true">${meta.symbol}</span>${esc(meta.label)}</span><strong class="messager-progress-num">${sent} / ${Number(runtime.total_count||0)}${esc(delStat)}</strong></div>
   </div>
   <div class="messager-progress-track" role="progressbar" aria-valuenow="${sent}" aria-valuemin="0" aria-valuemax="${Number(runtime.total_count||0)}"><span class="messager-progress-fill ${meta.cls}" style="width:${pct}%"></span></div>
-  <p class="small-note messager-phase-line">${esc(runtime.phase||runtime.stop_reason||'准备就绪')}${countdown?` · <strong>${esc(countdown)}</strong>`:''}</p>
-  ${continueBar}${pendingBar}
+  <p class="small-note messager-phase-line">${esc(runtime.phase||runtime.stop_reason||'准备就绪')}${countdown?` · <strong>${esc(countdown)}</strong>`:''}${etaTag?` · <span class="messager-eta-badge">${esc(etaTag)}</span>`:''}</p>
+  ${unmetBar}${continueBar}${pendingBar}
   ${runtime.risk_error&&(runtime.status==='halted_risk'||runtime.status==='failed')?`<div class="evidence-block error-block"><div class="eyebrow">${runtime.status==='halted_risk'?'Telegram 官方风控 / 限制熔断详情':'异常终止详情'}</div><pre>${esc(runtime.risk_error)}</pre></div>`:''}
   ${logs.length?`<details class="messager-logs"><summary>最近发送记录（${logs.length} 条）</summary><div class="messager-log-list">${logs.map(item=>{const dtag=item.delete_status?`<span class="tag">${esc(DELETE_STATUS_LABELS[item.delete_status]||item.delete_status)}</span>`:'';return `<div class="messager-log-item ${item.ok?'':'is-error'}"><span class="mono">${esc(formatTime(item.time,zone)||item.time||'')}</span><span>${item.ok?`#${item.index||''} ${esc(item.text)}`:esc(item.text)}</span>${item.mid?`<span class="muted mono">mid:${esc(item.mid)}</span>`:''}${dtag}</div>`;}).join('')}</div></details>`:''}`;
 }
 
-export function messagerReservationsBarHtml(reservations,active=false){
+export function messagerReservationsBarHtml(reservations,active=false,{zone='Asia/Hong_Kong',nowMs=Date.now()}={}){
  const items=(Array.isArray(reservations)?reservations:[]).filter(r=>r&&!r.expired);
  if(!items.length)return '';
  const rows=items.map(r=>{
-  const modeLbl=r.schedule_mode==='once'?'单次预约':'每日定时';
-  const modeCls=r.schedule_mode==='once'?'tag-selected':'tag-checkin';
+  const isScheme=(r.kind||'scheme')==='scheme'||r.window_id==='__scheme__';
+  const modeLbl=r.schedule_mode==='once'?'单次预约':r.schedule_mode==='weekly'?(r.weekday_label||formatWeekdaysLabel(r.weekdays)||'每周预约'):(isScheme?'每日预约':'每日子时段');
+  const modeCls=(r.schedule_mode==='once'||r.schedule_mode==='weekly')?'tag-selected':'tag-checkin';
   const timeTip=r.active_now
-   ?`进行中 · 距结束约 ${formatDuration(Number(r.seconds_until_end||0))}`
+   ?(isScheme?`启动窗进行中`:`进行中 · 距结束约 ${formatDuration(Number(r.seconds_until_end||0))}`)
    :`${r.anchor_date||''} · 距开始约 ${formatDuration(Number(r.seconds_until_start||0))}`;
+  const etaClock=r.estimated_finish_at?formatEtaClock(r.estimated_finish_at,nowMs,zone):'';
+  const etaNote=etaClock?` · 预计 ${etaClock} 完成`:'';
+  const winAttr=isScheme?'':` data-win-id="${esc(r.window_id||'')}"`;
   return `<div class="messager-res-item" data-res-task="${esc(r.task_id)}" data-res-win="${esc(r.window_id||'')}">
    <div class="messager-res-main">
     <strong>${esc(r.task_name||r.target_name||r.chat)}</strong>
-    <span class="tag ${modeCls}">${modeLbl}</span>
-    <span class="mono messager-res-window">${esc(r.start_time)}–${esc(r.end_time)}</span>
-    <span class="small-note">${esc(r.account)} → ${esc(r.target_name||r.chat)} · ${Number(r.count||0)} 条 · ${esc(timeTip)}</span>
+    <span class="tag ${modeCls}">${esc(modeLbl)}</span>
+    <span class="mono messager-res-window">${esc(r.start_time)}–${esc(r.end_time)}${isScheme?' 启动':''}</span>
+    <span class="small-note">${esc(r.account)} → ${esc(r.target_name||r.chat)} · ${Number(r.count||0)} 条 · ${esc(timeTip)}${esc(etaNote)}</span>
    </div>
-   <div class="actions">${button('messager-preset-reserve','调整预约',{kind:'small',disabled:active,extra:`data-id="${esc(r.task_id)}" data-win-id="${esc(r.window_id||'')}"`})}${button('messager-preset-cancel-reserve','取消预约',{kind:'small ghost',disabled:active,extra:`data-id="${esc(r.task_id)}" data-win-id="${esc(r.window_id||'')}"`})}</div>
+   <div class="actions">${isScheme?button('messager-preset-reserve','调整预约',{kind:'small',disabled:active,extra:`data-id="${esc(r.task_id)}"`}):''}${button('messager-preset-cancel-reserve','取消预约',{kind:'small ghost',disabled:active,extra:`data-id="${esc(r.task_id)}"${winAttr}`})}</div>
   </div>`;
  }).join('');
- return `<div class="messager-res-head"><span class="eyebrow">近期预约与定时发言（${items.length}）</span><span class="small-note">到达开始时间自动触发 · 到达结束时间立即收口停发</span></div><div class="messager-res-list">${rows}</div>`;
+ return `<div class="messager-res-head"><span class="eyebrow">近期方案预约与定时子时段（${items.length}）</span><span class="small-note">整套方案按预约启动时间窗触发并完整跑完；特定子时段按各自起止时间执行与收口</span></div><div class="messager-res-list">${rows}</div>`;
 }
 
-export function messagerPresetsHtml(tasks,active,currentDraftId='',todayTaskCounts={},queuedIds=null){
+export function messagerPresetsHtml(tasks,active,currentDraftId='',todayTaskCounts={},queuedIds=null,{zone='Asia/Hong_Kong',nowMs=Date.now(),summaryMap=null}={}){
  if(!tasks?.length)return empty('暂无已保存的发言预设','在下方表单填写目标群聊与语料后可保存为常用预设，保存后将置顶展示并支持默认载入或预约执行。');
  const qSet=queuedIds instanceof Set?queuedIds:new Set(Array.isArray(queuedIds)?queuedIds:[]);
  return `<div class="messager-preset-grid">${tasks.map(t=>{
   const winEnabled=t.windows_enabled!==undefined?Boolean(t.windows_enabled):(t.mode==='window');
-  const wins=winEnabled?(Array.isArray(t.windows)&&t.windows.length?t.windows:[{start_time:t.start_time,end_time:t.end_time,count:t.total_count,daily_enabled:t.daily_enabled,once_enabled:t.once_enabled}]):[];
+  const wins=winEnabled?(Array.isArray(t.windows)&&t.windows.length?t.windows:[{start_time:t.start_time,end_time:t.end_time,count:t.total_count,min_count:t.min_count||0,daily_enabled:t.daily_enabled,once_enabled:t.once_enabled}]):[];
   const anyDaily=wins.some(w=>normalizeWindowScheduleMode(w)==='daily');
-  const anyOnce=wins.some(w=>normalizeWindowScheduleMode(w)==='once');
-  const hasReservation=anyDaily||anyOnce;
-  const schedPrefix=anyOnce&&anyDaily?'单次+每日预约 · ':anyOnce?'单次预约 · ':anyDaily?'每日自动 · ':'';
+  const resCfg=normalizeSchemeReservation(t.reservation);
+  const resEnabled=resCfg.enabled;
+  const resBadge=resEnabled
+   ?(resCfg.schedule_mode==='weekly'
+     ?`${formatWeekdaysLabel(resCfg.weekdays)} ${resCfg.start_time}–${resCfg.end_time}启动`
+     :resCfg.schedule_mode==='daily'
+      ?`每日 ${resCfg.start_time}–${resCfg.end_time}启动`
+      :`单次预约 ${resCfg.start_time}–${resCfg.end_time}`)
+   :'';
   const tagText=winEnabled
-   ?(wins.length>1?`${schedPrefix}${wins.length} 个时段`:`${schedPrefix}${wins[0].start_time}–${wins[0].end_time}`)
+   ?(wins.length>1?`${anyDaily?'每日定时 · ':''}${wins.length} 个特定时段`:`${anyDaily?'每日定时 · ':''}${wins[0].start_time}–${wins[0].end_time}`)
    :`每批 ${Number(t.batch_size||10)} 条 · 句间 ${t.interval_min_seconds}s`;
   const delText=t.delete_after_enabled?` · ${formatDuration(t.delete_after_seconds||MESSAGER_DEFAULT_DELETE_AFTER)}后删`:'';
   const batchInfo=`每批 ${Number(t.batch_size||10)} 条 · 句间 ${t.interval_min_seconds}–${t.interval_max_seconds}s · 批休 ${formatDuration(t.rest_min_seconds||300)}–${formatDuration(t.rest_max_seconds||600)}${delText}`;
-  const winSummary=winEnabled?`<p class="small-note">时段：${wins.map(w=>{const sm=normalizeWindowScheduleMode(w);return `${esc(w.start_time)}–${esc(w.end_time)} (${Number(w.count||0)}条${sm==='daily'?'·每日':sm==='once'?'·单次预约':''})`;}).join('，')}</p>`:'';
+  const winSummary=winEnabled?`<p class="small-note">特定子时段：${wins.map(w=>{const sm=normalizeWindowScheduleMode(w);const mc=Number(w.min_count||0);return `${esc(w.start_time)}–${esc(w.end_time)} (${Number(w.count||0)}条${mc>0?`·不少于${mc}条`:''}${sm==='daily'?'·每日':''})`;}).join('，')}</p>`:'';
+  const sumItem=summaryMap?.get(t.id);
+  const srvFin=sumItem?.estimate?.finish_at||sumItem?.next_reservation?.estimated_finish_at;
+  const etaObj=estimateMessagerCompletion(t,{nowMs,zone});
+  const finClock=srvFin?formatEtaClock(srvFin,nowMs,zone):etaObj.clockText;
+  const durSec=Number(sumItem?.estimate?.total_seconds??etaObj.totalSeconds??0);
+  const etaLine=`预计耗时约 ${formatDuration(durSec)}${finClock?` · ${resEnabled?`按预约预计 ${finClock} 完成`:`若现在启动预计 ${finClock} 完成`}`:''}`;
   const isSelected=Boolean(currentDraftId&&String(t.id||'')===String(currentDraftId));
   const sentToday=Number((todayTaskCounts||{})[t.id]||0);
   const remToday=Math.max(0,Number(t.total_count||0)-sentToday);
   const isQueued=qSet.has(t.id);
   const toggleBtn=winEnabled?button('toggle-messager-daily',anyDaily?'关闭每日定时':'开启每日定时',{kind:'small',disabled:active,extra:`data-id="${esc(t.id)}"`}):'';
-  const reserveBtn=button('messager-preset-reserve',hasReservation?'调整预约':'预约执行',{kind:'small',disabled:active,extra:`data-id="${esc(t.id)}"`});
-  const cancelResBtn=hasReservation?button('messager-preset-cancel-reserve','取消预约',{kind:'small ghost',disabled:active,extra:`data-id="${esc(t.id)}"`}):'';
+  const reserveBtn=button('messager-preset-reserve',resEnabled?'调整预约':'预约执行',{kind:'small',disabled:active,extra:`data-id="${esc(t.id)}"`});
+  const cancelResBtn=resEnabled?button('messager-preset-cancel-reserve','取消预约',{kind:'small ghost',disabled:active,extra:`data-id="${esc(t.id)}"`}):'';
   return `<article class="messager-preset-card${isSelected?' is-selected':''}" data-preset-id="${esc(t.id)}">
-   <div class="messager-preset-head"><h3>${esc(t.name||t.title||t.chat)}</h3><div class="messager-preset-tags">${isSelected?'<span class="tag tag-selected">当前编辑</span>':''}${anyOnce?'<span class="tag tag-selected">单次预约</span>':''}${t.join_checkin?'<span class="tag tag-checkin">已入签到</span>':''}${isQueued?'<span class="tag">待执行队列</span>':''}<span class="tag">${esc(tagText)}</span></div></div>
+   <div class="messager-preset-head"><h3>${esc(t.name||t.title||t.chat)}</h3><div class="messager-preset-tags">${isSelected?'<span class="tag tag-selected">当前编辑</span>':''}${resEnabled?`<span class="tag tag-selected">${esc(resBadge)}</span>`:''}${t.join_checkin?'<span class="tag tag-checkin">已入签到</span>':''}${isQueued?'<span class="tag">待执行队列</span>':''}<span class="tag">${esc(tagText)}</span></div></div>
    <p class="small-note">${esc(t.account)} → ${esc(t.title||t.chat)}${t.topic?` (${esc(t.topic)})`:''}</p>
    <p class="small-note">目标 ${Number(t.total_count||0)} 条${sentToday>0?`（今日已发 ${sentToday} · 余 ${remToday} 条）`:''} · ${esc(batchInfo)} · 候选 ${(t.messages||[]).length} 句</p>
+   <p class="small-note messager-eta-line">${esc(etaLine)}</p>
    ${winSummary}
    <div class="actions">${button('run-messager-preset','立即运行',{kind:'small',primary:true,iconName:'play',disabled:active,extra:`data-id="${esc(t.id)}"`})}${reserveBtn}${cancelResBtn}${button('load-messager-preset',isSelected?'已载入':'载入配置',{kind:'small',disabled:active,extra:`data-id="${esc(t.id)}"`})}${button('messager-preset-rename','改名',{kind:'small ghost',disabled:active,extra:`data-id="${esc(t.id)}"`})}${button('toggle-messager-checkin',t.join_checkin?'移出签到任务':'加入签到任务',{kind:'small',disabled:active,extra:`data-id="${esc(t.id)}"`})}${toggleBtn}${button('duplicate-messager-preset','复制',{kind:'small ghost',disabled:active,extra:`data-id="${esc(t.id)}"`})}${button('delete-messager-preset','删除',{kind:'small danger',disabled:active,extra:`data-id="${esc(t.id)}"`})}</div>
   </article>`;
@@ -729,9 +985,8 @@ export function messagerWindowsListHtml(draft,openPicker,disabled,maxTotal=MESSA
  const canRemove=wins.length>1;
  return wins.map((w,idx)=>`<div class="messager-window-card" data-win-index="${idx}">
   <div class="messager-window-head">
-   <strong>时间段 ${idx+1}</strong>
+   <strong>特定时段 ${idx+1}</strong>
    <div class="actions">
-    <label class="check-label"><input type="checkbox" data-messager-win="once_enabled" data-win-index="${idx}" ${normalizeWindowScheduleMode(w)==='once'?'checked':''} ${disabled?'disabled':''}>单次预约</label>
     <label class="check-label"><input type="checkbox" data-messager-win="daily_enabled" data-win-index="${idx}" ${normalizeWindowScheduleMode(w)==='daily'?'checked':''} ${disabled?'disabled':''}>每日自动触发</label>
     ${button('messager-remove-window','删除',{kind:'small danger ghost',disabled:disabled||!canRemove,extra:`data-win-index="${idx}" aria-label="删除时间段 ${idx+1}"`})}
    </div>
@@ -740,6 +995,7 @@ export function messagerWindowsListHtml(draft,openPicker,disabled,maxTotal=MESSA
    ${messagerWinTimeFieldHtml(idx,'开始时间（HH:MM）','start_time',w.start_time,openPicker,disabled)}
    ${messagerWinTimeFieldHtml(idx,'结束时间（HH:MM）','end_time',w.end_time,openPicker,disabled)}
    ${field(`本时段条数（1–${safeMax}）`,`<input id="messager-win-count-${idx}" type="number" min="1" max="${safeMax}" data-messager-win="count" data-win-index="${idx}" value="${esc(w.count)}" aria-label="时间段 ${idx+1} 发送条数" ${disabled?'disabled':''}>`)}
+   ${field(`数量条件：不少于 X 条`,`<input id="messager-win-min-count-${idx}" type="number" min="0" max="${safeMax}" placeholder="不限" data-messager-win="min_count" data-win-index="${idx}" value="${esc(w.min_count??'')}" aria-label="时间段 ${idx+1} 最低条数条件" ${disabled?'disabled':''}>`)}
   </div>
  </div>`).join('');
 }
@@ -770,13 +1026,15 @@ export function messagerView(state){
   :'结束时间早于开始时间视为跨零点至次日；各时间段设定条数合计须 ≤ 计划总发送条数。';
 
  const upcomingReservations=Array.isArray(state.messager.upcoming_reservations)?state.messager.upcoming_reservations:(Array.isArray(liveSummary?.upcoming_reservations)?liveSummary.upcoming_reservations:[]);
- const reservationsHtml=messagerReservationsBarHtml(upcomingReservations,msgActive||busy);
+ const summaryMap=new Map((liveSummary?.tasks_summary||[]).map(x=>[x.id,x]));
+ const nowMs=state.status?.server_time?state.status.server_time*1000:Date.now();
+ const reservationsHtml=messagerReservationsBarHtml(upcomingReservations,msgActive||busy,{zone,nowMs});
  const hasReservations=Boolean(reservationsHtml);
 
- return `<div class="page-heading"><div><h1>群聊定量发言</h1><p class="subtitle">已保存方案置顶显示并默认载入；统一按分批间隔定量发送，支持单次预约/每日按起止时间自动收口、Telegram 官方风控防护、连贯段落拆句、延时撤回及加入每日签到任务。</p></div><div class="actions"><span id="messager-dirty-tag" class="tag" ${draftDirty?'':'hidden'}>修改未保存</span>${draft.id&&!msgActive?button('new-messager-draft','新建草稿',{disabled:busy}):''}${draft.id&&!msgActive?button('messager-save-new-preset','另存为新方案',{disabled:msgActive||busy||risk.hasViolations}):''}${button('save-messager-preset','保存为常用预设',{disabled:msgActive||busy||risk.hasViolations})}${button('messager-open-reserve','预约发言任务',{iconName:'clock',disabled:msgActive||busy})}${msgActive?`${isPaused?button('resume-messager','继续发言',{primary:true,iconName:'play',disabled:busy}):button('pause-messager','暂停发言',{disabled:isStopping||busy})}${button('stop-messager','停止发言任务',{kind:'danger',iconName:'stop',disabled:isStopping})}`:button('start-messager','立即启动发送',{primary:true,iconName:'play',disabled:busy||!risk.ok||state.messagerTopicsLoading})}</div></div>
+ return `<div class="page-heading"><div><h1>群聊定量发言</h1><p class="subtitle">已保存方案置顶显示并默认载入；支持按周几/每日/单次预约整套方案启动时段，也可在方案内附加特定子时段最低条数任务，并自动展示预计完成时间。</p></div><div class="actions"><span id="messager-dirty-tag" class="tag" ${draftDirty?'':'hidden'}>修改未保存</span>${draft.id&&!msgActive?button('new-messager-draft','新建草稿',{disabled:busy}):''}${draft.id&&!msgActive?button('messager-save-new-preset','另存为新方案',{disabled:msgActive||busy||risk.hasViolations}):''}${button('save-messager-preset','保存为常用预设',{disabled:msgActive||busy||risk.hasViolations})}${button('messager-open-reserve','预约发言任务',{iconName:'clock',disabled:msgActive||busy})}${msgActive?`${isPaused?button('resume-messager','继续发言',{primary:true,iconName:'play',disabled:busy}):button('pause-messager','暂停发言',{disabled:isStopping||busy})}${button('stop-messager','停止发言任务',{kind:'danger',iconName:'stop',disabled:isStopping})}`:button('start-messager','立即启动发送',{primary:true,iconName:'play',disabled:busy||!risk.ok||state.messagerTopicsLoading})}</div></div>
  <section id="messager-runtime-card" class="panel messager-runtime-card" ${hasRuntime?'':'hidden'}>${hasRuntime?messagerRuntimeCardHtml(mergedRuntime,zone,state.status?.server_time):''}</section>
  <section id="messager-reservations-bar" class="panel messager-reservations-bar" ${hasReservations?'':'hidden'}>${reservationsHtml}</section>
- <section id="messager-presets-panel" class="panel messager-presets-panel"><div class="panel-heading"><div><div class="eyebrow">常用任务预设与预约调度</div><h2>已保存的群聊发言方案（${(state.messager.tasks||[]).length}）</h2></div><div class="actions"><span class="small-note">打开页面默认载入已保存方案；支持改名、单次/每日预约或立即运行</span>${draft.id&&!msgActive?button('new-messager-draft','新建空白预设',{kind:'small ghost',disabled:busy}):''}</div></div><div id="messager-presets">${messagerPresetsHtml(state.messager.tasks||[],msgActive||busy,draft.id||'',state.messager.today_task_counts||{},liveSummary?.queued_ids||[])}</div></section>
+ <section id="messager-presets-panel" class="panel messager-presets-panel"><div class="panel-heading"><div><div class="eyebrow">常用任务预设与预约调度</div><h2>已保存的群聊发言方案（${(state.messager.tasks||[]).length}）</h2></div><div class="actions"><span class="small-note">打开页面默认载入已保存方案；支持改名、按周几/每日/单次预约或立即运行</span>${draft.id&&!msgActive?button('new-messager-draft','新建空白预设',{kind:'small ghost',disabled:busy}):''}</div></div><div id="messager-presets">${messagerPresetsHtml(state.messager.tasks||[],msgActive||busy,draft.id||'',state.messager.today_task_counts||{},liveSummary?.queued_ids||[],{zone,nowMs,summaryMap})}</div></section>
  <div class="automation-grid">
   <section class="panel">
    <div class="panel-heading"><div><div class="eyebrow">目标会话与语料池</div><h2>发送账号与群聊内容</h2></div></div>
@@ -804,7 +1062,7 @@ export function messagerView(state){
     <div class="field span-full"><span>常用批间休息快捷设置</span><div class="actions">${REST_PRESETS.map(([lo,hi,label])=>button('messager-rest-preset',label,{kind:'small',disabled:restInputsDisabled,extra:`data-lo="${lo}" data-hi="${hi}"`})).join('')}</div></div>
 
     <div class="span-full messager-windows-box">
-     <label class="check-label"><input id="messager-windows-enabled" type="checkbox" data-messager="windows_enabled" ${draft.windows_enabled?'checked':''} ${msgActive?'disabled':''}>启用「每日 / 指定时间段定量发送」（可选增加多个时段，条数计入上方总条数）</label>
+     <label class="check-label"><input id="messager-windows-enabled" type="checkbox" data-messager="windows_enabled" ${draft.windows_enabled?'checked':''} ${msgActive?'disabled':''}>启用「每日 / 指定时间段定量发送」（作为整套方案其中一部分的特定发言任务，条数计入上方总条数）</label>
      <div class="messager-windows-body" data-messager-windows-body ${draft.windows_enabled?'':'hidden'}>
       <div class="messager-windows-toolbar">
        <span id="messager-windows-summary" class="small-note">${esc(messagerWindowsSummaryText(draft))}</span>

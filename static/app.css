@@ -2138,9 +2138,10 @@ button.stats-row:hover {
 .messager-window-head .actions { align-items: center; gap: 8px; }
 .messager-window-fields {
   display: grid;
-  grid-template-columns: repeat(3, minmax(0, 1fr));
+  grid-template-columns: repeat(4, minmax(0, 1fr));
   gap: 10px 12px;
 }
+.messager-window-fields .field { min-width: 0; }
 .messager-delete-box {
   display: grid;
   gap: 10px;
@@ -2338,6 +2339,7 @@ dialog > p, dialog form > p { margin-bottom: 18px; }
   .classification-bar { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   .classification-bar > button { justify-self: start; }
   .automation-grid { grid-template-columns: 1fr; }
+  .messager-window-fields { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   .metric-card { padding: 14px 16px; }
 }
 
@@ -2599,3 +2601,43 @@ dialog > p, dialog form > p { margin-bottom: 18px; }
   padding: 5px 10px;
   font-size: 12.5px;
 }
+.messager-eta-line {
+  color: var(--accent);
+  font-weight: 500;
+}
+.messager-eta-badge {
+  color: var(--accent);
+  font-weight: 600;
+}
+.messager-weekdays-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px 10px;
+}
+.messager-weekdays-head .actions { flex-wrap: wrap; gap: 4px; }
+.messager-weekdays-picker {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+.weekday-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 5px 10px;
+  border: 1px solid var(--line);
+  border-radius: var(--r-pill);
+  background: var(--soft);
+  font-size: 12.5px;
+  font-weight: 500;
+  cursor: pointer;
+}
+.weekday-chip:has(input:checked) {
+  border-color: var(--accent);
+  background: var(--accent-fill);
+  color: var(--accent);
+  font-weight: 600;
+}
+.weekday-chip input { margin: 0; }

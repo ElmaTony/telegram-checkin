@@ -1,5 +1,13 @@
 # 更新记录
 
+## 1.5.2 — 2026-12-06
+
+- **解耦「整套发言方案预约」与「每日 / 指定时间段定量发送」子任务并新增每周周几启动窗**（`core/messager.py`、`gui.py`、`static/messager.js`、`static/app.js`、`static/app.css`）：
+  - 整套方案预约独立保存于 `task['reservation']`，通过「预约发言任务」弹窗或预设卡片「预约执行／调整预约」配置**单次（`once`）、每日（`daily`）或每周周几（`weekly`，支持周一至周日多选及工作日／周末／每天快捷选择）**的启动时间窗（`start_time`–`end_time`）与窗内随机启动（`random_start`）；**完全不改动**原方案 `windows_enabled`、`total_count` 与子时段配置；到启动窗自动触发后按方案自身节奏完整跑完，不在预约窗终点强行截断。
+  - 启用「每日 / 指定时间段定量发送」明确作为整套方案中特定子时段发言任务（移出易混淆的「单次预约」复选框），每个子时段新增**「数量条件：不少于 X 条」（`min_count`）**——保存与启动前强校验 `count >= min_count` 与时段容量满足条件，晚启动或冷却等待时严禁压缩低于 `min_count`，运行结束若实发不足 `min_count` 则写入 `unmet_conditions` 与运行状态告警。
+- **全场景显示发言预设方案预计完成时间**（`core/messager.py`、`static/messager.js`、`static/app.js`、`static/workbench.js`）：
+  - 新增 `estimate_segment_seconds()` / `estimate_scheme_completion()`（前后端同口径对齐批内间隔、批间休息、浏览器与发信开销、子时段跨度及自动撤回延时）：在**已保存预设卡片、顶部预约排队栏、预约弹窗实时预览、方案预检区、启动确认弹窗、运行状态卡片及签到工作台关联任务列表**同步展示预计总耗时与预计完成时间。
+
 ## 1.5.1 — 2026-12-06
 
 - 优化**瞬时闪现反馈与静默群秒删场景的消息捕获与结果判定**（`web_engine.py`、`core/runner.py`、`core/logic.py`）：

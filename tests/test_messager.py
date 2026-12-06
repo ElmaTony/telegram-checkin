@@ -1673,7 +1673,7 @@ class MessagerApiAndRunnerTests(unittest.TestCase):
             self.assertEqual(payload['upcoming_reservations'][0]['schedule_mode'], 'once')
             self.assertEqual(payload['upcoming_reservations'][0]['anchor_date'], '2026-12-04')
             auto_res = self.client.get('/api/automation').get_json()
-            self.assertTrue(any(w.get('schedule_mode') == 'once' and w.get('name') == '下午定点播报方案' for w in auto_res['messager_windows']))
+            self.assertTrue(any(w.get('schedule_mode') == 'once' and '下午定点播报方案' in str(w.get('name') or '') for w in auto_res['messager_windows']))
 
         # Cancel and re-reserve to verify manual reset & clearing
         r_cancel = self.client.post('/api/messager/reserve', json={'preset_id': 'res-once', 'action': 'cancel'})
@@ -1800,27 +1800,24 @@ class MessagerApiAndRunnerTests(unittest.TestCase):
     def test_v151_reserve_without_count_preserves_preset_and_manual_gap_cancel(self):
         tz = ZoneInfo('Asia/Hong_Kong')
         corpus = [f'第 {i} 句测试匿名日常发言内容' for i in range(1, 15)]
-        # 1) Interval preset with total_count=85 -> reserve without count uses 85 (or safe window cap) without overwriting total_count
+        # 1) Whole-scheme reservation does NOT turn on windows_enabled or alter total_count / sub-windows
         self.svc.save_tasks([_valid_task(
             id='auto-cnt',
-            name='免填条数预设',
+            name='解耦方案预约预设',
             messages=corpus,
             total_count=85,
             windows_enabled=False,
             windows=[{'id': 'win-1', 'start_time': '20:00', 'end_time': '22:00', 'count': 30, 'daily_enabled': False}],
         )], self.cfg)
         with patch.object(messager, 'local_now', return_value=datetime(2026, 12, 5, 19, 0, 0, tzinfo=tz)):
-            r1 = self.svc.reserve_preset('auto-cnt', self.cfg, start_time='20:00', end_time='22:00', schedule_mode='once')
-        self.assertEqual(r1['reserved_task']['windows'][0]['count'], 85)
+            r1 = self.svc.reserve_preset('auto-cnt', self.cfg, start_time='20:00', end_time='20:05', schedule_mode='once')
+        self.assertFalse(r1['reserved_task']['windows_enabled'])
         self.assertEqual(r1['reserved_task']['total_count'], 85)
+        self.assertTrue(r1['reserved_task']['reservation']['enabled'])
+        self.assertEqual(r1['reserved_task']['reservation']['start_time'], '20:00')
+        self.assertEqual(r1['reserved_task']['reservation']['end_time'], '20:05')
 
-        # Short window clamps window count to safe max while keeping total_count=85
-        with patch.object(messager, 'local_now', return_value=datetime(2026, 12, 5, 19, 0, 0, tzinfo=tz)):
-            r_short = self.svc.reserve_preset('auto-cnt', self.cfg, start_time='20:00', end_time='20:02', schedule_mode='once')
-        self.assertLessEqual(r_short['reserved_task']['windows'][0]['count'], 25)
-        self.assertEqual(r_short['reserved_task']['total_count'], 85)
-
-        # 2) Multi-window preset reserves window_id='__all__' or first window without deleting second window
+        # 2) Multi-window preset reserves weekly/daily scheme start window without touching its sub-windows
         self.svc.save_tasks([_valid_task(
             id='multi-keep',
             name='双时段方案',
@@ -1828,8 +1825,8 @@ class MessagerApiAndRunnerTests(unittest.TestCase):
             total_count=40,
             windows_enabled=True,
             windows=[
-                {'id': 'w1', 'start_time': '12:00', 'end_time': '14:00', 'count': 15, 'schedule_mode': 'daily', 'daily_enabled': True},
-                {'id': 'w2', 'start_time': '20:00', 'end_time': '22:00', 'count': 25, 'schedule_mode': 'daily', 'daily_enabled': True},
+                {'id': 'w1', 'start_time': '12:00', 'end_time': '14:00', 'count': 15, 'min_count': 10, 'schedule_mode': 'daily', 'daily_enabled': True},
+                {'id': 'w2', 'start_time': '20:00', 'end_time': '22:00', 'count': 25, 'min_count': 15, 'schedule_mode': 'daily', 'daily_enabled': True},
             ],
         )], self.cfg)
         with self.svc._lock:
@@ -1839,13 +1836,13 @@ class MessagerApiAndRunnerTests(unittest.TestCase):
             }
             self.svc._save_state()
         with patch.object(messager, 'local_now', return_value=datetime(2026, 12, 5, 19, 0, 0, tzinfo=tz)):
-            r_multi = self.svc.reserve_preset('multi-keep', self.cfg, start_time='20:10', end_time='22:10', schedule_mode='daily', window_id='w2')
+            r_multi = self.svc.reserve_preset('multi-keep', self.cfg, start_time='20:10', end_time='20:40', schedule_mode='daily')
         self.assertEqual(len(r_multi['reserved_task']['windows']), 2)
         self.assertEqual(r_multi['reserved_task']['windows'][0]['count'], 15)
         self.assertEqual(r_multi['reserved_task']['windows'][1]['count'], 25)
-        # Updating w2 must NOT wipe w1's daily_runs record
+        self.assertEqual(r_multi['reserved_task']['windows'][1]['start_time'], '20:00')
         self.assertIn('multi-keep::w1', r_multi['daily_runs'])
-        self.assertNotIn('multi-keep::w2', r_multi['daily_runs'])
+        self.assertIn('multi-keep::w2', r_multi['daily_runs'])
 
         # 3) Cancelling (switching to manual) succeeds even if checkin schedule later conflicts with that window
         cfg_sched = copy.deepcopy(self.cfg)
@@ -1854,6 +1851,153 @@ class MessagerApiAndRunnerTests(unittest.TestCase):
         self.assertEqual(r_cancel['reserved_task']['windows'][1]['schedule_mode'], 'manual')
         ren_ok = self.svc.rename_preset('multi-keep', '改名不被手动时段阻塞', cfg_sched)
         self.assertEqual(ren_ok['tasks'][0]['name'], '改名不被手动时段阻塞')
+
+    def test_v152_decoupled_weekly_reservation_min_count_and_eta(self):
+        tz = ZoneInfo('Asia/Hong_Kong')
+        corpus = [f'匿名日常消息第 {i} 条用于验证周几预约与最低条数' for i in range(1, 20)]
+
+        # 1) Weekly reservation resolution & cross-midnight anchor + rollover after claimed_date
+        res_weekly = messager.normalize_scheme_reservation({
+            'enabled': True,
+            'schedule_mode': 'weekly',
+            'weekdays': [1, 3, 5],
+            'start_time': '23:30',
+            'end_time': '00:30',
+            'random_start': False,
+        })
+        # 2026-12-07 is Monday (weekday=1)
+        a1, _, _, t1, act1, due1, exp1 = messager.resolve_next_scheme_reservation(
+            'wk-1', res_weekly, datetime(2026, 12, 7, 23, 45, 0, tzinfo=tz),
+        )
+        self.assertEqual(a1, '2026-12-07')
+        self.assertTrue(act1 and due1 and not exp1)
+        # Tuesday 00:15 still hits Monday's active cross-midnight window
+        a2, _, _, _, act2, due2, _ = messager.resolve_next_scheme_reservation(
+            'wk-1', res_weekly, datetime(2026, 12, 8, 0, 15, 0, tzinfo=tz),
+        )
+        self.assertEqual(a2, '2026-12-07')
+        self.assertTrue(act2 and due2)
+        # Once Monday 2026-12-07 is claimed, next match advances to Wednesday 2026-12-09
+        a3, _, _, _, act3, _, _ = messager.resolve_next_scheme_reservation(
+            'wk-1', res_weekly, datetime(2026, 12, 8, 0, 15, 0, tzinfo=tz), claimed_date='2026-12-07',
+        )
+        self.assertEqual(a3, '2026-12-09')
+        self.assertFalse(act3)
+
+        # Weekly without weekdays must fail validation
+        with self.assertRaisesRegex(ValueError, '至少选择一天'):
+            messager.normalize_scheme_reservation({'enabled': True, 'schedule_mode': 'weekly', 'weekdays': [], 'start_time': '20:00', 'end_time': '20:30'})
+
+        # 2) Short start window (5 min) triggers long scheme and lets ALL messages finish past end_time without cutting off
+        async def _run_weekly_and_min_count():
+            root3 = self.root / 'v152'
+            root3.mkdir(parents=True, exist_ok=True)
+            clock = [datetime(2026, 12, 9, 20, 2, 0, tzinfo=tz)]  # Wednesday 20:02 inside 20:00-20:05 start window
+            script3 = {'calls': [], 'sent': [], 'events': []}
+
+            async def clock_sleep(sec):
+                clock[0] = clock[0] + messager.timedelta(seconds=max(0.0, float(sec)))
+                await asyncio.sleep(0)
+
+            svc3 = messager.MessagerService(
+                lambda: self.cfg, lambda: False,
+                base_dir=root3,
+                engine_factory=lambda acc, cfg: FakeEngine(script3),
+                sleep_fn=clock_sleep, post_send_settle=0.0, pre_send_settle=(0.0, 0.0),
+                rng=random.Random(7),
+            )
+            svc3.save_tasks([_valid_task(
+                id='wk-run',
+                name='周三五晚间整套方案',
+                messages=corpus,
+                total_count=6,
+                batch_size=2,
+                interval_min_seconds=60,
+                interval_max_seconds=60,
+                rest_min_seconds=300,
+                rest_max_seconds=300,
+                windows_enabled=False,
+            )], self.cfg)
+            with patch.object(messager, 'local_now', side_effect=lambda *_: clock[0]):
+                r_res = svc3.reserve_preset(
+                    'wk-run', self.cfg,
+                    start_time='20:00', end_time='20:05',
+                    schedule_mode='weekly', weekdays=[3, 5], random_start=False,
+                )
+                self.assertFalse(r_res['reserved_task']['windows_enabled'])
+                self.assertEqual(r_res['reserved_task']['reservation']['weekdays'], [3, 5])
+                self.assertTrue(r_res['upcoming_reservations'][0]['estimated_finish_at'])
+
+                loop = asyncio.get_running_loop()
+                self.assertTrue(svc3.scheduler_tick(loop, visible_ok=False))
+                for _ in range(200):
+                    if not svc3.active:
+                        break
+                    await asyncio.sleep(0.01)
+            self.assertEqual(svc3.summary(self.cfg)['status'], 'completed')
+            self.assertEqual(svc3.summary(self.cfg)['sent_count'], 6)
+            # Finished well after 20:05 start-window end because start window does not cut off whole scheme
+            self.assertGreater(clock[0], datetime(2026, 12, 9, 20, 10, 0, tzinfo=tz))
+
+            # 3) Sub-window min_count validation: count < min_count, late start < min_count, and runtime unmet condition
+            with self.assertRaisesRegex(ValueError, '不能少于其数量条件'):
+                messager.validate_messager_task(_valid_task(
+                    total_count=10, windows_enabled=True,
+                    windows=[{'id': 'w1', 'start_time': '20:00', 'end_time': '22:00', 'count': 4, 'min_count': 6}],
+                ), self.cfg, for_start=False)
+
+            with self.assertRaisesRegex(ValueError, '无法满足「不少于 5 条」条件'):
+                messager.validate_messager_task(
+                    _valid_task(
+                        total_count=10, interval_min_seconds=10, interval_max_seconds=10,
+                        windows_enabled=True,
+                        windows=[{'id': 'w1', 'start_time': '20:00', 'end_time': '20:10', 'count': 10, 'min_count': 5}],
+                    ),
+                    self.cfg,
+                    now_dt=datetime(2026, 12, 9, 20, 9, 30, tzinfo=tz),
+                    for_start=True,
+                )
+
+            # Runtime unmet condition when send_error/cooldown cuts a window short before min_count
+            clock_unmet = [datetime(2026, 12, 9, 20, 0, 0, tzinfo=tz)]
+            script_unmet = {
+                'calls': [], 'sent': [], 'events': [],
+                'post_risk_seq': [None, {'kind': 'slow_mode', 'wait_seconds': 500, 'reason': '慢速 500s'}],
+            }
+
+            async def clock_sleep2(sec):
+                clock_unmet[0] = clock_unmet[0] + messager.timedelta(seconds=max(0.0, float(sec)))
+                await asyncio.sleep(0)
+
+            svc_unmet = messager.MessagerService(
+                lambda: self.cfg, lambda: False,
+                base_dir=root3 / 'unmet',
+                engine_factory=lambda acc, cfg: FakeEngine(script_unmet),
+                sleep_fn=clock_sleep2, post_send_settle=0.0, pre_send_settle=(0.0, 0.0),
+            )
+            with patch.object(messager, 'local_now', side_effect=lambda *_: clock_unmet[0]):
+                svc_unmet.start(_valid_task(
+                    id='unmet-win',
+                    messages=corpus,
+                    total_count=5,
+                    batch_size=1,
+                    interval_min_seconds=5,
+                    interval_max_seconds=5,
+                    rest_min_seconds=10,
+                    rest_max_seconds=10,
+                    windows_enabled=True,
+                    windows=[{'id': 'w1', 'start_time': '20:00', 'end_time': '20:02', 'count': 5, 'min_count': 4}],
+                ), self.cfg, asyncio.get_running_loop(), visible_ok=False)
+                for _ in range(150):
+                    if not svc_unmet.active:
+                        break
+                    await asyncio.sleep(0.01)
+            sum_unmet = svc_unmet.summary(self.cfg)
+            self.assertEqual(sum_unmet['status'], 'completed')
+            self.assertEqual(sum_unmet['sent_count'], 2)
+            self.assertTrue(any('未达不少于 4 条条件' in msg for msg in sum_unmet['unmet_conditions']), sum_unmet)
+
+        asyncio.run(_run_weekly_and_min_count())
 
     def test_v151_send_batch_records_post_risk_and_raises_draft_warning(self):
         class PostSlowEngine(FakeEngine):

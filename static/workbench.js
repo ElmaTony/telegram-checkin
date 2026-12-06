@@ -1,7 +1,8 @@
 import {esc,icon,button,field,option,empty,keyOf,badge,statusInfo,sendLabel,resultHint,methodLabel,methods,conversationLabels,conversationKind,actionMethods,isMultiStep,configuredRows,matchesSearch,isRunnableTodo} from './core.js';
 import {inspector} from './views.js';
+import {formatEtaClock,formatDuration} from './messager.js';
 
-function linkedMessagerSection(linked,mSummary,mActive,queuedIds,busy){
+function linkedMessagerSection(linked,mSummary,mActive,queuedIds,busy,zone='Asia/Hong_Kong',nowMs=Date.now()){
  if(!linked.length){
   return `<section class="messager-checkin-surface is-empty-compact" aria-label="关联发言任务"><div class="surface-heading messager-checkin-head"><div class="surface-title"><h2>关联发言任务</h2><span class="small-note">需要配置或调整群聊发言任务，可前往「群聊发言」页面并勾选加入签到</span></div><div class="actions">${button('go-messager','去群聊发言配置',{kind:'small ghost',iconName:'send'})}</div></div></section>`;
  }
@@ -15,11 +16,16 @@ function linkedMessagerSection(linked,mSummary,mActive,queuedIds,busy){
   const stopping=Boolean(isRunningThis&&mSummary?.status==='stopping');
   const stCls=isRunningThis?'unconfirmed':isQueuedThis?'unconfirmed':rem<=0?'success':'pending';
   const stLabel=isRunningThis?(stopping?'停止中':paused?'已暂停':'正在发送'):isQueuedThis?'排队中':rem<=0?'已完成':'待执行';
+  const liveFinishClk=isRunningThis&&mSummary?.estimated_finish_at?formatEtaClock(mSummary.estimated_finish_at,nowMs,zone):'';
+  const presetFinishClk=t.estimate?.finish_at?formatEtaClock(t.estimate.finish_at,nowMs,zone):'';
+  const etaInfo=isRunningThis
+   ?(liveFinishClk?` · 预计 ${liveFinishClk} 完成`:'')
+   :(presetFinishClk?` · 预计耗时 ${formatDuration(Number(t.estimate?.total_seconds||0))}（${t.reservation?.enabled?`按预约预计 ${presetFinishClk} 完成`:`若现在启动预计 ${presetFinishClk} 完成`}）`:'');
   const progLine=isRunningThis
-   ?`本轮 ${Number(mSummary?.sent_count||0)}/${Number(mSummary?.total_count||total)} · 今日累计 ${sentToday}/${total}`
+   ?`本轮 ${Number(mSummary?.sent_count||0)}/${Number(mSummary?.total_count||total)} · 今日累计 ${sentToday}/${total}${etaInfo}`
    :isQueuedThis
-    ?`排队等待接续 · 今日 ${sentToday}/${total}`
-    :`今日已发 ${sentToday} / ${total}${rem>0?`（余 ${rem} 条）`:'（今日已达目标）'}`;
+    ?`排队等待接续 · 今日 ${sentToday}/${total}${etaInfo}`
+    :`今日已发 ${sentToday} / ${total}${rem>0?`（余 ${rem} 条）`:'（今日已达目标）'}${etaInfo}`;
   const rowActions=isRunningThis
    ?`${paused?button('resume-messager','继续',{kind:'small',primary:true,iconName:'play'}):button('pause-messager','暂停',{kind:'small',disabled:stopping})}${button('stop-messager','停止',{kind:'small danger',iconName:'stop',disabled:stopping})}${button('go-messager','查看详情',{kind:'small ghost',extra:`data-id="${esc(t.id)}"`})}`
    :`${button('run-messager-preset',rem>0?'立即发言':'再次发言',{kind:'small',disabled:busy||mActive,iconName:'play',extra:`data-id="${esc(t.id)}"`})}${button('go-messager','编辑方案',{kind:'small ghost',extra:`data-id="${esc(t.id)}"`})}`;
@@ -49,7 +55,9 @@ export function workbench(state){
  const queuedIds=new Set(Array.isArray(mSummary.queued_ids)?mSummary.queued_ids:[]);
  const mActive=Boolean(mSummary.active);
  const linkedPendingCount=linkedMessager.filter(t=>Math.max(0,Number(t.total_count||0)-Number(t.today_sent||0))>0).length;
- const linkedSection=linkedMessagerSection(linkedMessager,mSummary,mActive,queuedIds,busy);
+ const zone=automation?.settings?.timezone||'Asia/Hong_Kong';
+ const nowMs=state.status?.server_time?state.status.server_time*1000:Date.now();
+ const linkedSection=linkedMessagerSection(linkedMessager,mSummary,mActive,queuedIds,busy,zone,nowMs);
  const primaryLabel=(state.accountFilter?'签到此账号':'签到全部待办')+(todoCount?` <span class="btn-count" aria-hidden="true">${todoCount}</span>`:'');
  const primary=busy?button('cancel','取消任务',{iconName:'stop'}):button(state.accountFilter?'run-account-filter':'run',primaryLabel,{primary:todoCount>0,iconName:'play',disabled:!todoCount,extra:!todoCount?`title="${state.accountFilter?'此账号今日已无待执行会话':'今日全部会话已处理完毕'}"`:''});
  const linkedTopBtn=todoCount===0&&linkedPendingCount>0&&!busy&&!mActive?button('run-checkin-messager',`执行待办发言 <span class="btn-count" aria-hidden="true">${linkedPendingCount}</span>`,{primary:true,iconName:'play'}):'';

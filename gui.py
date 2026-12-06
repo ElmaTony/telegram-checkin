@@ -427,6 +427,19 @@ def api_automation_get():
                 'daily_enabled': bool(w.get('daily_enabled')),
                 'once_enabled': bool(w.get('once_enabled')),
             })
+        res = t.get('reservation')
+        if isinstance(res, dict) and res.get('enabled') and res.get('start_time') and res.get('end_time'):
+            messager_windows.append({
+                'id': f"{t.get('id', '')}::__scheme__",
+                'name': f'{label}（预约启动窗）',
+                'start_time': res.get('start_time', ''),
+                'end_time': res.get('end_time', ''),
+                'schedule_mode': res.get('schedule_mode', 'once'),
+                'weekdays': list(res.get('weekdays') or []),
+                'daily_enabled': res.get('schedule_mode') == 'daily',
+                'once_enabled': res.get('schedule_mode') == 'once',
+                'weekly_enabled': res.get('schedule_mode') == 'weekly',
+            })
     rt_state = payload.get('state') or {}
     rt_task = rt_state.get('task') or {}
     rt_enabled = rt_task.get('windows_enabled', rt_task.get('mode') == 'window')
@@ -1266,6 +1279,8 @@ def api_messager_reserve():
         start_time=data.get('start_time'),
         end_time=data.get('end_time'),
         schedule_mode=mode,
+        weekdays=data.get('weekdays'),
+        random_start=data.get('random_start'),
         window_count=data.get('count'),
         window_id=data.get('window_id'),
         name=data.get('name'),

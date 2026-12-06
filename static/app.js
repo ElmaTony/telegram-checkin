@@ -1,7 +1,7 @@
 import {api,download,notify,copy,esc,icon,button,pages,flatten,keyOf,methods,option,range,words,normalizeValue,actionsOf,lines,formatTime,isRunnableTodo} from './core.js';
 import {accountsView,groupEditor,historyView,statsView,logsView} from './views.js';
 import {automationView,parseTimeParts,renderTimezoneList,tzOffset,timePopoverHtml,timezonePopoverHtml,findCheckinScheduleConflict} from './automation.js';
-import {messagerView,createMessagerDraft,evaluateMessagerRisk,parseMessagerMessages,cleanMessagerMessages,mergeMessagerRuntime,messagerPrecheckHtml,messagerTopicsFieldHtml,messagerRuntimeCardHtml,messagerReservationsBarHtml,messagerPresetsHtml,messagerTargetProbeHtml,messagerWindowsListHtml,messagerWindowsSummaryText,nextWindowSuggestion,resolveCheckinSchedule,suggestMessagerName,generateMessagerCorpus,splitCoherentText,inspectWindowStatusForNow,isMessagerDraftDirty,MESSAGER_DEFAULT_DELETE_AFTER,MESSAGER_MAX_WINDOWS,MESSAGER_MAX_TOTAL,MESSAGER_MAX_POOL,MESSAGER_MAX_MSG_LEN} from './messager.js';
+import {messagerView,createMessagerDraft,evaluateMessagerRisk,parseMessagerMessages,cleanMessagerMessages,mergeMessagerRuntime,messagerPrecheckHtml,messagerTopicsFieldHtml,messagerRuntimeCardHtml,messagerReservationsBarHtml,messagerPresetsHtml,messagerTargetProbeHtml,messagerWindowsListHtml,messagerWindowsSummaryText,nextWindowSuggestion,resolveCheckinSchedule,suggestMessagerName,generateMessagerCorpus,splitCoherentText,inspectWindowStatusForNow,isMessagerDraftDirty,normalizeSchemeReservation,normalizeWeekdays,formatWeekdaysLabel,estimateMessagerCompletion,formatDuration,WEEKDAY_OPTIONS,MESSAGER_DEFAULT_DELETE_AFTER,MESSAGER_MAX_WINDOWS,MESSAGER_MAX_TOTAL,MESSAGER_MAX_POOL,MESSAGER_MAX_MSG_LEN} from './messager.js';
 import {workbench} from './workbench.js';
 
 const main=document.querySelector('#main'),modal=document.querySelector('#modal'),chooser=document.querySelector('#chooser');
@@ -258,11 +258,14 @@ function buildMessagerPayload(draft){
   const smode=['manual','once','daily'].includes(String(w?.schedule_mode||'').trim().toLowerCase())
    ?String(w.schedule_mode).trim().toLowerCase()
    :(w?.daily_enabled?'daily':(w?.once_enabled?'once':'manual'));
+  const rawMin=w?.min_count;
+  const minCount=(rawMin===''||rawMin===null||rawMin===undefined)?0:Math.max(0,Number(rawMin)||0);
   return {
    id:String(w?.id||`win-${idx+1}`).trim()||`win-${idx+1}`,
    start_time:String(w?.start_time||'20:00').trim(),
    end_time:String(w?.end_time||'22:00').trim(),
    count:Number(w?.count),
+   min_count:minCount,
    schedule_mode:winEnabled?smode:'manual',
    daily_enabled:Boolean(winEnabled&&smode==='daily'),
    once_enabled:Boolean(winEnabled&&smode==='once'),
@@ -294,6 +297,7 @@ function buildMessagerPayload(draft){
   end_time:windows[0]?.end_time||String(draft.end_time||'22:00').trim(),
   daily_enabled:Boolean(winEnabled&&windows.some(w=>w.daily_enabled)),
   once_enabled:Boolean(winEnabled&&windows.some(w=>w.once_enabled)),
+  reservation:normalizeSchemeReservation(draft.reservation),
   delete_after_enabled:Boolean(draft.delete_after_enabled),
   delete_after_seconds:Number(draft.delete_after_seconds||MESSAGER_DEFAULT_DELETE_AFTER),
   join_checkin:Boolean(draft.join_checkin),
@@ -387,7 +391,8 @@ function renderMessagerReservationsBar(){
  const msgActive=Boolean(live?.active||['running','waiting','waiting_checkin','paused','stopping'].includes(state.messager.state?.status));
  const busy=Boolean(state.status?.busy);
  const list=Array.isArray(live?.upcoming_reservations)?live.upcoming_reservations:(Array.isArray(state.messager.upcoming_reservations)?state.messager.upcoming_reservations:[]);
- const html=messagerReservationsBarHtml(list,msgActive||busy);
+ const {zone,nowMs}=messagerClockContext();
+ const html=messagerReservationsBarHtml(list,msgActive||busy,{zone,nowMs});
  bar.hidden=!html;
  bar.innerHTML=html;
 }
@@ -418,7 +423,9 @@ function syncMessagerRuntime(){
    renderMessagerReservationsBar();
    const presetsEl=main.querySelector('#messager-presets');
    if(presetsEl&&state.messagerDraft){
-    presetsEl.innerHTML=messagerPresetsHtml(state.messager.tasks||[],msgActive||Boolean(state.status?.busy),state.messagerDraft.id||'',state.messager.today_task_counts||{},live.queued_ids||[]);
+    const {zone,nowMs}=messagerClockContext();
+    const summaryMap=new Map((live?.tasks_summary||[]).map(x=>[x.id,x]));
+    presetsEl.innerHTML=messagerPresetsHtml(state.messager.tasks||[],msgActive||Boolean(state.status?.busy),state.messagerDraft.id||'',state.messager.today_task_counts||{},live.queued_ids||[],{zone,nowMs,summaryMap});
    }
   }).catch(()=>{}).finally(()=>{messagerFetching=false;});
  }else{
@@ -829,30 +836,35 @@ async function saveCurrentMessagerPreset({asNew=false}={}){
  return {item,savedId:savedItem?.id||draft.id||''};
 }
 
-function reservePresetMetaText(target,wins,activeWinId,tasks){
+function reservePresetMetaText(target,tasks,{scheduleMode,startTime,endTime,weekdays}={}){
  const draftEditing=state.messagerDraft?.id===target.id&&isMessagerDraftDirty(state.messagerDraft,tasks);
  const src=draftEditing?state.messagerDraft:target;
  const winEnabled=src.windows_enabled!==undefined?Boolean(src.windows_enabled):(src.mode==='window');
+ const wins=winEnabled&&Array.isArray(src.windows)?src.windows:[];
  const totalCount=Number(src.total_count||target.total_count||30);
  const batch=Number(src.batch_size||target.batch_size||10);
  const iMin=Number(src.interval_min_seconds??target.interval_min_seconds??5);
  const iMax=Number(src.interval_max_seconds??target.interval_max_seconds??15);
- if(winEnabled&&wins.length>1){
-  if(activeWinId==='__all__'){
-   const sum=wins.reduce((acc,w)=>acc+(Number(w?.count)||0),0);
-   return `将按该方案已配置的 ${wins.length} 个时段各自起止时间与条数（合计 ${sum} 条）统一设为预约；每批 ${batch} 条 · 句间 ${iMin}–${iMax} 秒。`;
-  }
-  const win=(wins.find(w=>String(w.id||'')===String(activeWinId))||wins[0])||{};
-  const winCount=Number(win.count||totalCount||30);
-  return `本时段将按方案设定发送 ${winCount} 条（整方案计划 ${totalCount} 条 · 每批 ${batch} 条 · 句间 ${iMin}–${iMax} 秒）；如需调整条数请在方案编辑区修改。`;
- }
- const planned=winEnabled&&wins[0]?.count?Number(wins[0].count):totalCount;
- return `将按所选方案已设定的 ${planned} 条执行（每批 ${batch} 条 · 句间 ${iMin}–${iMax} 秒${winEnabled&&totalCount>planned?` · 整方案共 ${totalCount} 条`:''}）；如需更改条数请在下方方案编辑区修改。`;
+ const {zone,nowMs}=messagerClockContext();
+ const resOverride=scheduleMode?{
+  enabled:scheduleMode!=='manual',
+  schedule_mode:scheduleMode,
+  start_time:startTime||'20:00',
+  end_time:endTime||'20:30',
+  weekdays:normalizeWeekdays(weekdays),
+ }:null;
+ const eta=estimateMessagerCompletion(src,{nowMs,zone,reservationOverride:resOverride});
+ const winPart=wins.length
+  ?`（其中特定子时段合计 ${wins.reduce((a,w)=>a+(Number(w?.count)||0),0)} 条，随整套方案一并执行）`
+  :'';
+ const etaText=`预计耗时约 ${formatDuration(eta.totalSeconds)}${eta.clockText?`，预计 ${eta.clockText} 完成`:''}`;
+ return `将按整套方案共 ${totalCount} 条执行${winPart}（每批 ${batch} 条 · 句间 ${iMin}–${iMax} 秒）；到开始窗触发后完整跑完，${etaText}。`;
 }
 
 function syncMessagerDraftScheduleOnly(reservedTask){
  if(!state.messagerDraft||!reservedTask||state.messagerDraft.id!==reservedTask.id)return;
  const fresh=createMessagerDraft(state.cfg||state.draft,state.status,reservedTask);
+ state.messagerDraft.reservation=fresh.reservation;
  state.messagerDraft.windows_enabled=fresh.windows_enabled;
  state.messagerDraft.mode=fresh.mode;
  state.messagerDraft.windows=fresh.windows;
@@ -862,40 +874,55 @@ function syncMessagerDraftScheduleOnly(reservedTask){
  state.messagerDraft.once_enabled=fresh.once_enabled;
 }
 
-function messagerReserveModalHtml(tasks,selectedId,selectedWinId=''){
+function updateReserveModalPreview(){
+ const form=modal.querySelector('#messager-reserve-form');
+ if(!form)return;
+ const tasks=state.messager?.tasks||[];
+ const pid=form.querySelector('#reserve-preset-id')?.value||'';
+ const target=tasks.find(t=>t.id===pid)||tasks[0];
+ if(!target)return;
+ const modeVal=form.querySelector('input[name="schedule_mode"]:checked')?.value||'once';
+ const wkWrap=form.querySelector('#reserve-weekdays-wrap');
+ if(wkWrap)wkWrap.hidden=modeVal!=='weekly';
+ const weekdays=[...form.querySelectorAll('input[name="weekdays"]:checked')].map(el=>Number(el.value));
+ const st=form.querySelector('#reserve-start-time')?.value||'20:00';
+ const et=form.querySelector('#reserve-end-time')?.value||'20:30';
+ const meta=form.querySelector('#reserve-preset-meta');
+ if(meta)meta.textContent=reservePresetMetaText(target,tasks,{scheduleMode:modeVal,startTime:st,endTime:et,weekdays});
+}
+
+function messagerReserveModalHtml(tasks,selectedId){
  const target=(tasks||[]).find(t=>t.id===selectedId)||tasks?.[0];
  if(!target)return '<h2>预约发言任务</h2><p class="muted">请先填写并保存一个常用发言方案。</p><div class="dialog-actions"><button type="button" data-action="close-modal">关闭</button></div>';
- const winEnabled=target.windows_enabled!==undefined?Boolean(target.windows_enabled):(target.mode==='window');
- const wins=winEnabled&&Array.isArray(target.windows)&&target.windows.length?target.windows:[];
- const win0=(wins.find(w=>String(w.id||'')===String(selectedWinId))||wins[0])||{};
- const activeWinId=wins.length>1?(selectedWinId==='__all__'?'__all__':String(win0.id||'win-1')):'';
- const allWindowsMode=wins.length>1&&activeWinId==='__all__';
- const startVal=String(win0.start_time||target.start_time||'20:00');
- const endVal=String(win0.end_time||target.end_time||'22:00');
- const curMode=allWindowsMode
-  ?(wins.some(w=>w.schedule_mode==='daily'||w.daily_enabled)?'daily':'once')
-  :(win0.schedule_mode==='daily'||win0.daily_enabled?'daily':'once');
+ const resCfg=normalizeSchemeReservation(target.reservation);
+ const startVal=resCfg.start_time||'20:00';
+ const endVal=resCfg.end_time||'20:30';
+ const curMode=resCfg.enabled?resCfg.schedule_mode:'once';
+ const curWeekdays=resCfg.weekdays?.length?resCfg.weekdays:[1,2,3,4,5];
  const sch=resolveCheckinSchedule(state.messager,state.cfg||state.draft,state.status);
- const schTip=sch.enabled?`<p class="small-note">已开启每日签到（${esc(sch.time)}），预约时段须避开 ${esc(sch.avoid_start)}–${esc(sch.avoid_end)}。</p>`:'';
+ const schTip=sch.enabled?`<p class="small-note">已开启每日签到（${esc(sch.time)}），预约启动时间窗须避开 ${esc(sch.avoid_start)}–${esc(sch.avoid_end)}。</p>`:'';
  const draftDirty=state.messagerDraft?.id===target.id&&isMessagerDraftDirty(state.messagerDraft,tasks);
- const winSelectHtml=wins.length>1
-  ?`<label class="field span-full"><span>选择预约时段</span><select id="reserve-window-id" name="window_id">${wins.map((w,i)=>option(String(w.id||`win-${i+1}`),`时段 ${i+1}：${w.start_time}–${w.end_time}（${Number(w.count||0)} 条）`,activeWinId)).join('')}${option('__all__',`全部 ${wins.length} 个时段（沿用各自时间与条数）`,activeWinId)}</select></label>`
-  :'';
  const dirtyHtml=draftDirty
   ?'<label class="check-label span-full"><input type="checkbox" id="reserve-save-before-submit" checked>预约前同步保存当前表单修改到该方案</label>'
   :'';
+ const wkSet=new Set(curWeekdays);
+ const weekdaysHtml=`<div id="reserve-weekdays-wrap" class="field span-full" ${curMode==='weekly'?'':'hidden'}>
+  <div class="messager-weekdays-head"><span>选择每周启动日期（可多选）</span><div class="actions">${button('reserve-weekdays-preset','工作日',{kind:'small ghost',extra:'data-days="1,2,3,4,5"'})}${button('reserve-weekdays-preset','周末',{kind:'small ghost',extra:'data-days="6,7"'})}${button('reserve-weekdays-preset','每天',{kind:'small ghost',extra:'data-days="1,2,3,4,5,6,7"'})}</div></div>
+  <div class="messager-weekdays-picker">${WEEKDAY_OPTIONS.map(([d,lbl])=>`<label class="weekday-chip"><input type="checkbox" name="weekdays" value="${d}" ${wkSet.has(d)?'checked':''}><span>${lbl}</span></label>`).join('')}</div>
+ </div>`;
  return `<form id="messager-reserve-form">
   <h2>预约发言方案按时段执行</h2>
-  <p class="muted">直接沿用已保存方案的发送条数与节奏配置，只需设定开始时间、结束时间与预约模式；到达结束时间自动收口停发。</p>
+  <p class="muted">设置整套发言方案的启动时间窗（如每周周几的几点到几点开始任务），到点启动后完整执行整套方案；不会改动方案内「每日 / 指定时间段定量发送」子任务。</p>
   <div id="reserve-error" class="dialog-error" role="alert" hidden></div>
   <div class="fields">
    <label class="field span-full"><span>选择已保存方案</span><select id="reserve-preset-id" name="preset_id">${tasks.map(t=>option(t.id,`${t.name||t.title||t.chat} (${t.account} → ${t.title||t.chat})`,target.id)).join('')}</select></label>
-   ${winSelectHtml}
-   <label class="field"><span>预约开始时间（HH:MM）</span><input id="reserve-start-time" name="start_time" class="mono" type="text" inputmode="numeric" maxlength="5" placeholder="20:00" value="${esc(startVal)}" ${allWindowsMode?'disabled':'required'}></label>
-   <label class="field"><span>预约结束时间（HH:MM）</span><input id="reserve-end-time" name="end_time" class="mono" type="text" inputmode="numeric" maxlength="5" placeholder="22:00" value="${esc(endVal)}" ${allWindowsMode?'disabled':'required'}></label>
-   <p id="reserve-preset-meta" class="small-note span-full">${esc(reservePresetMetaText(target,wins,activeWinId,tasks))}</p>
+   <label class="field"><span>启动时间窗开始（HH:MM）</span><input id="reserve-start-time" name="start_time" class="mono" type="text" inputmode="numeric" maxlength="5" placeholder="20:00" value="${esc(startVal)}" required></label>
+   <label class="field"><span>启动时间窗结束（HH:MM）</span><input id="reserve-end-time" name="end_time" class="mono" type="text" inputmode="numeric" maxlength="5" placeholder="20:30" value="${esc(endVal)}" required></label>
+   <fieldset class="account-scope span-full"><legend>预约执行模式</legend><div class="actions"><label class="check-label"><input type="radio" name="schedule_mode" value="once" ${curMode==='once'?'checked':''}>单次预约（执行一次后自动复位）</label><label class="check-label"><input type="radio" name="schedule_mode" value="daily" ${curMode==='daily'?'checked':''}>每日预约（每天在此时间窗启动）</label><label class="check-label"><input type="radio" name="schedule_mode" value="weekly" ${curMode==='weekly'?'checked':''}>每周预约（按周几在此时间窗启动）</label></div></fieldset>
+   ${weekdaysHtml}
+   <label class="check-label span-full"><input type="checkbox" id="reserve-random-start" name="random_start" ${resCfg.random_start?'checked':''}>在所选启动时间窗内随机时间点开始任务（更自然拟人）</label>
+   <p id="reserve-preset-meta" class="small-note span-full">${esc(reservePresetMetaText(target,tasks,{scheduleMode:curMode,startTime:startVal,endTime:endVal,weekdays:curWeekdays}))}</p>
    ${dirtyHtml}
-   <fieldset class="account-scope span-full"><legend>预约执行模式</legend><div class="actions"><label class="check-label"><input type="radio" name="schedule_mode" value="once" ${curMode==='once'?'checked':''}>单次预约（到点执行一次后自动复位）</label><label class="check-label"><input type="radio" name="schedule_mode" value="daily" ${curMode==='daily'?'checked':''}>每日定时（每天按该时段自动循环）</label></div></fieldset>
   </div>
   ${schTip}
   <div class="dialog-actions"><button type="button" data-action="close-modal">取消</button><button type="submit" class="primary">确认预约</button></div>
@@ -935,7 +962,9 @@ function messagerStartModalHtml(src,todaySent=0,isPreset=false,{zone='Asia/Hong_
  const dirtySaveHtml=draftDirty
   ?`<label class="check-label"><input type="checkbox" id="messager-save-before-start" checked>启动前同步保存当前修改到预设</label>`
   :'';
- return `<h2>${heading}</h2><p class="muted">本任务将按预设分批节奏向群聊发送自定义内容。</p><div class="plan-list"><p><strong>发送账号</strong>：${esc(src.account)}</p><p><strong>目标群聊</strong>：${esc(src.title||src.chat)}${src.topic?` · 话题「${esc(src.topic)}」`:''}</p><p><strong>发送计划</strong>：${esc(modeDesc)}</p><p><strong>今日已发</strong>：${todaySent} 条 · <strong>候选语料</strong>：共 ${msgCount} 条（${src.order==='sequential'?'按顺序循环':'随机洗牌 · 相邻不重复'}）</p></div>${winBypassHtml}${dirtySaveHtml}<div class="evidence-block draft-warning"><div class="eyebrow">Telegram 官方风控与慢速适配</div><p class="small-note">句间基础间隔 ≥3 秒；发送前后自动备份并无损恢复原会话草稿；遇群聊慢速模式会自动等待冷却后继续，遇每日签到自动避让或续接，若触发 Telegram 官方 FROZEN / PEER_FLOOD / 连续或长时 FLOOD_WAIT / 禁言则安全熔断。</p></div><div class="dialog-actions">${button('close-modal','返回检查')}${button('confirm-start-messager','确认启动',{primary:true,iconName:'play'})}</div>`;
+ const etaNow=estimateMessagerCompletion(src,{nowMs,zone,startMsOverride:nowMs});
+ const etaDesc=`预计总耗时约 ${formatDuration(etaNow.totalSeconds)}${etaNow.clockText?`（若现在启动预计 ${etaNow.clockText} 完成）`:''}`;
+ return `<h2>${heading}</h2><p class="muted">本任务将按预设分批节奏向群聊发送自定义内容。</p><div class="plan-list"><p><strong>发送账号</strong>：${esc(src.account)}</p><p><strong>目标群聊</strong>：${esc(src.title||src.chat)}${src.topic?` · 话题「${esc(src.topic)}」`:''}</p><p><strong>发送计划</strong>：${esc(modeDesc)}</p><p><strong>预计完成</strong>：${esc(etaDesc)}</p><p><strong>今日已发</strong>：${todaySent} 条 · <strong>候选语料</strong>：共 ${msgCount} 条（${src.order==='sequential'?'按顺序循环':'随机洗牌 · 相邻不重复'}）</p></div>${winBypassHtml}${dirtySaveHtml}<div class="evidence-block draft-warning"><div class="eyebrow">Telegram 官方风控与慢速适配</div><p class="small-note">句间基础间隔 ≥3 秒；发送前后自动备份并无损恢复原会话草稿；遇群聊慢速模式会自动等待冷却后继续，遇每日签到自动避让或续接，若触发 Telegram 官方 FROZEN / PEER_FLOOD / 连续或长时 FLOOD_WAIT / 禁言则安全熔断。</p></div><div class="dialog-actions">${button('close-modal','返回检查')}${button('confirm-start-messager','确认启动',{primary:true,iconName:'play'})}</div>`;
 }
 
 async function onAction(el){
@@ -1139,7 +1168,15 @@ async function onAction(el){
     throw new Error('请先填写有效目标群聊与语料，或先保存一个常用发言方案后再预约');
    }
   }
-  showModal(messagerReserveModalHtml(tasks,targetId,el.dataset.winId||''),'预约发言任务');
+  showModal(messagerReserveModalHtml(tasks,targetId),'预约发言任务');
+  return;
+ }
+ if(el.dataset.action==='reserve-weekdays-preset'){
+  const form=modal.querySelector('#messager-reserve-form');
+  if(!form)return;
+  const daySet=new Set(String(el.dataset.days||'').split(',').filter(Boolean));
+  form.querySelectorAll('input[name="weekdays"]').forEach(cb=>{cb.checked=daySet.has(cb.value);});
+  updateReserveModalPreview();
   return;
  }
  if(el.dataset.action==='messager-preset-cancel-reserve'){
@@ -1815,6 +1852,9 @@ document.addEventListener('input',event=>{
   }
   syncMessagerPrecheck();
  }
+ if(el.closest('#messager-reserve-form')&&['start_time','end_time','schedule_mode','weekdays','random_start'].includes(el.name)){
+  updateReserveModalPreview();
+ }
 });
 
 document.addEventListener('change',event=>{
@@ -1825,11 +1865,8 @@ document.addEventListener('change',event=>{
   if(picked)showModal(messagerReserveModalHtml(tasks,picked.id),'预约发言任务');
   return;
  }
- if(el.id==='reserve-window-id'){
-  const tasks=state.messager?.tasks||[];
-  const pid=modal.querySelector('#reserve-preset-id')?.value||'';
-  const picked=tasks.find(t=>t.id===pid)||tasks[0];
-  if(picked)showModal(messagerReserveModalHtml(tasks,picked.id,el.value),'预约发言任务');
+ if(el.closest('#messager-reserve-form')&&['schedule_mode','weekdays','random_start','start_time','end_time'].includes(el.name)){
+  updateReserveModalPreview();
   return;
  }
  if(el.dataset.messager==='account'&&state.messagerDraft){
@@ -1938,17 +1975,16 @@ document.addEventListener('submit',event=>{
   if(formId==='messager-reserve-form'){
    const padTime=v=>{const m=/^(\d{1,2}):(\d{1,2})$/.exec(String(v||'').trim());if(!m)return String(v||'').trim();const h=Number(m[1]),mn=Number(m[2]);return (h>=0&&h<=23&&mn>=0&&mn<=59)?`${String(h).padStart(2,'0')}:${String(mn).padStart(2,'0')}`:String(v||'').trim();};
    const fd=new FormData(form);
-   const winIdVal=String(fd.get('window_id')||'').trim();
-   const isAllWins=winIdVal==='__all__';
-   const startTime=isAllWins?'':padTime(fd.get('start_time'));
-   const endTime=isAllWins?'':padTime(fd.get('end_time'));
+   const startTime=padTime(fd.get('start_time'));
+   const endTime=padTime(fd.get('end_time'));
    const errBox=form.querySelector('#reserve-error');
    const showErr=msg=>{if(errBox){errBox.hidden=false;errBox.textContent=msg;}else throw new Error(msg);};
-   if(!isAllWins){
-    if(!/^(?:[01]\d|2[0-3]):[0-5]\d$/.test(startTime)||!/^(?:[01]\d|2[0-3]):[0-5]\d$/.test(endTime)){return showErr('开始时间与结束时间须为 HH:MM 格式（00:00–23:59）');}
-    if(startTime===endTime){return showErr('预约开始时间与结束时间不能相同');}
-   }
+   if(!/^(?:[01]\d|2[0-3]):[0-5]\d$/.test(startTime)||!/^(?:[01]\d|2[0-3]):[0-5]\d$/.test(endTime)){return showErr('开始时间与结束时间须为 HH:MM 格式（00:00–23:59）');}
+   if(startTime===endTime){return showErr('预约开始时间与结束时间不能相同');}
    const modeVal=String(fd.get('schedule_mode')||'once');
+   const weekdays=modeVal==='weekly'?[...form.querySelectorAll('input[name="weekdays"]:checked')].map(el=>Number(el.value)):[];
+   if(modeVal==='weekly'&&!weekdays.length){return showErr('每周预约请至少选择一天（周一至周日）');}
+   const randomStart=Boolean(form.querySelector('#reserve-random-start')?.checked);
    const saveBefore=Boolean(form.querySelector('#reserve-save-before-submit')?.checked);
    let presetId=String(fd.get('preset_id')||'');
    try{
@@ -1961,7 +1997,10 @@ document.addEventListener('submit',event=>{
     const payload={
      preset_id:presetId,
      schedule_mode:modeVal,
-     ...(isAllWins?{window_id:'__all__'}:{start_time:startTime,end_time:endTime,...(winIdVal?{window_id:winIdVal}:{})}),
+     start_time:startTime,
+     end_time:endTime,
+     weekdays,
+     random_start:randomStart,
     };
     const res=await api('/api/messager/reserve',payload);
     state.messager=res;
@@ -1970,8 +2009,13 @@ document.addEventListener('submit',event=>{
      else state.messagerDraft=createMessagerDraft(state.cfg||state.draft,state.status,res.reserved_task);
     }
     closeModal();await refreshStatus();if(state.page==='messager')render();
-    const spanTxt=isAllWins?'已配置时段':`${startTime}–${endTime}`;
-    notify(modeVal==='once'?`已设置单次预约（${spanTxt}），到点执行后自动复位`:`已设置每日定时（${spanTxt}）`);
+    const spanTxt=`${startTime}–${endTime}`;
+    const msgMap={
+     once:`已设置单次方案预约（${spanTxt} 启动），到点执行一次后自动复位`,
+     daily:`已设置每日方案预约（每天 ${spanTxt} 启动）`,
+     weekly:`已设置每周方案预约（${formatWeekdaysLabel(weekdays)} ${spanTxt} 启动）`,
+    };
+    notify(msgMap[modeVal]||`已设置预约（${spanTxt}）`);
    }catch(err){showErr(err.message);}
    return;
   }
