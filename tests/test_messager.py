@@ -2181,10 +2181,10 @@ class MessagerApiAndRunnerTests(unittest.TestCase):
                 engine_factory=lambda acc, cfg: FrozenEngine({'calls': [], 'sent': [], 'events': []}),
                 sleep_fn=fast_sleep, post_send_settle=0.0, pre_send_settle=(0.0, 0.0),
             )
-            with patch('core.notifications.send', side_effect=lambda title, desp='', **kw: sent_alerts.append((title, desp, kw)) or {'ok': True}):
+            with patch('core.notifications.get_key', return_value='SCT' + 'x' * 24), \
+                 patch('core.notifications.send', side_effect=lambda title, desp='', **kw: sent_alerts.append((title, desp, kw)) or {'ok': True}):
                 svc.start(_valid_task(id='halt1', account='TesterA', chat='-100101', total_count=2), cfg_noti, asyncio.get_running_loop(), visible_ok=False)
                 await svc.wait_all_done()
-                await asyncio.sleep(0.05)
             self.assertEqual(svc.summary(cfg_noti)['status'], 'halted_risk')
             self.assertTrue(any('熔断' in t or '风控' in t for t, _, _ in sent_alerts), sent_alerts)
 
