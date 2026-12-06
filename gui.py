@@ -1482,6 +1482,7 @@ def api_update_apply():
 @app.get('/api/cloud/export')
 def api_cloud_export():
     import tempfile
+    include_messager = request.args.get('include_messager', '1').strip().lower() not in ('0', 'false', 'no')
     with _lock:
         _refresh_login()
         if BOT['busy'] or BOT['scanning'] or MESSAGER.active:
@@ -1489,7 +1490,7 @@ def api_cloud_export():
     tmp_dir = Path(tempfile.mkdtemp(prefix='tg_cloud_exp_'))
     bundle_path = tmp_dir / 'cloud-migration-bundle.zip'
     try:
-        asyncio.run(migration.export_cloud_bundle_async(bundle_path, base_dir=BASE_DIR))
+        asyncio.run(migration.export_cloud_bundle_async(bundle_path, base_dir=BASE_DIR, include_messager=include_messager))
         payload_bytes = bundle_path.read_bytes()
     finally:
         shutil.rmtree(tmp_dir, ignore_errors=True)

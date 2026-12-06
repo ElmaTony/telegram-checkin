@@ -966,9 +966,26 @@ class MessagerServiceTests(unittest.IsolatedAsyncioTestCase):
         corpus_src = (Path(__file__).resolve().parent.parent / 'static' / 'corpus.js').read_text(encoding='utf-8')
         self.assertIn('isLegacySeedCorpus', corpus_src)
         quoted = re.findall(r"^\s*'([^'\r\n]+)',\s*$", corpus_src, re.M)
-        self.assertGreaterEqual(len(quoted), 3800)
-        self.assertEqual(len(quoted), len(set(quoted)))
-        self.assertTrue(all(len(re.findall(r'[\u4e00-\u9fff]', line)) >= 6 for line in quoted))
+        self.assertEqual(quoted, [])
+
+        # Verify optional local-corpus.json loader on demand
+        lc_dir = self.root / 'local_corpus_probe'
+        self.assertEqual(messager.load_local_corpus(lc_dir), {'available': False, 'count': 0, 'categories': {}})
+        (lc_dir / 'data').mkdir(parents=True, exist_ok=True)
+        (lc_dir / 'data' / messager.LOCAL_CORPUS_FILE).write_text(json.dumps({
+            'version': 1,
+            'categories': {
+                'daily': [['合成匿名验证短句一号内容', '合成匿名验证短句二号内容']],
+                'tech': [['合成匿名科技短句三号内容']],
+            },
+            'historical_lines': ['历史指纹不应传到前端展示清单'],
+        }, ensure_ascii=False), encoding='utf-8')
+        loaded_lc = messager.load_local_corpus(lc_dir)
+        self.assertTrue(loaded_lc['available'])
+        self.assertEqual(loaded_lc['count'], 3)
+        self.assertEqual(set(loaded_lc['categories']), {'daily', 'tech'})
+        svc_lc = messager.MessagerService(lambda: self.cfg, lambda: False, base_dir=lc_dir)
+        self.assertEqual(svc_lc.get_payload(self.cfg)['local_corpus']['count'], 3)
 
     async def test_scheduled_delete_after_send_and_transient_retry_without_false_halt(self):
         async def fast_sleep(_):

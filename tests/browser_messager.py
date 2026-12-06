@@ -27,9 +27,20 @@ async def main():
             }
         ],
     }
+    synthetic_cats = {}
+    for cat_key, cat_cn in (('daily', '日常'), ('tech', '效率'), ('food', '茶饮'), ('leisure', '影音'), ('vibe', '心情'), ('fitness', '运动'), ('home', '居家'), ('travel', '出行')):
+        synthetic_cats[cat_key] = [
+            [f'匿名示例{cat_cn}话题第{blk:03d}段第{ln}句测试文案内容' for ln in range(1, 6)]
+            for blk in range(1, 66)
+        ]
     messager_data = {
         'ok': True,
         'tasks': [],
+        'local_corpus': {
+            'available': True,
+            'count': 2600,
+            'categories': synthetic_cats,
+        },
         'today': '2026-12-01',
         'today_counts': {'示例账号甲::-101': 2},
         'today_task_counts': {},
@@ -712,6 +723,17 @@ async def main():
         await page.locator('.messager-multi-head').get_by_role('button', name='全部停止', exact=True).click()
         await page.locator('.messager-runtime-slot[data-run-account="示例账号乙"] .status-badge').filter(has_text='已手动停止').wait_for()
         assert posts[-1]['path'] == '/api/messager/stop' and posts[-1]['body'] == {}, posts[-1]
+
+        # Verify pure public mode (without local-corpus.json): generator/refresh dropdowns hidden, manual tools stay visible
+        messager_data['local_corpus'] = {'available': False, 'count': 0, 'categories': {}}
+        await page.get_by_role('button', name='签到工作台', exact=True).click()
+        await page.get_by_role('button', name='群聊发言', exact=True).click()
+        await page.get_by_text('公开源码不含预置语料', exact=False).wait_for()
+        assert await page.locator('#messager-corpus-category').count() == 0
+        assert await page.locator('[data-action="messager-generate-corpus"]').count() == 0
+        assert await page.locator('[data-action="messager-refresh-corpus"]').count() == 0
+        assert await page.get_by_role('button', name='长文拆句', exact=True).is_visible()
+        assert await page.get_by_role('button', name='导入 .txt', exact=True).is_visible()
 
         await browser.close()
 

@@ -13,26 +13,34 @@ sys.path.insert(0,str(ROOT))
 from tools.package_release import source_files, SECRETS
 
 
-def _builtin_corpus_messages(root=ROOT):
-    pat=re.compile(r"^\s*'([^'\r\n]+)',\s*$",re.M)
-    items=set()
-    path=root/'static/corpus.js'
-    if path.is_file():
-        items.update(m.strip() for m in pat.findall(path.read_text(encoding='utf-8')) if m.strip())
-    if (root/'.git').exists():
-        out=subprocess.run(['git','rev-list','--objects','HEAD','--','static/corpus.js'],cwd=root,capture_output=True,text=True)
-        if out.returncode==0:
-            for row in out.stdout.splitlines():
-                parts=row.split(' ',1)
-                if len(parts)==2 and parts[1]=='static/corpus.js':
-                    blob=subprocess.run(['git','cat-file','-p',parts[0]],cwd=root,capture_output=True)
-                    if blob.returncode==0:
-                        items.update(m.strip() for m in pat.findall(blob.stdout.decode('utf-8',errors='ignore')) if m.strip())
-    return items
+def _iter_local_corpus_values(path):
+    if not path.is_file():
+        return
+    try:
+        payload = json.loads(path.read_text(encoding='utf-8'))
+    except (OSError, ValueError):
+        return
+    if not isinstance(payload, dict):
+        return
+    cats = payload.get('categories')
+    if isinstance(cats, dict):
+        for blocks in cats.values():
+            if not isinstance(blocks, list):
+                continue
+            for item in blocks:
+                if isinstance(item, list):
+                    for line in item:
+                        if isinstance(line, str) and line.strip():
+                            yield line.strip()
+                elif isinstance(item, str) and item.strip():
+                    yield item.strip()
+    for line in (payload.get('historical_lines') or []):
+        if isinstance(line, str) and line.strip():
+            yield line.strip()
 
 
 def private_values(root=ROOT):
-    values=set();builtin_messages=_builtin_corpus_messages(root)
+    values=set()
     if (root/'config.yaml').is_file():
         cfg=yaml.safe_load((root/'config.yaml').read_text(encoding='utf-8')) or {}
         for account in cfg.get('accounts',[]):
@@ -42,6 +50,7 @@ def private_values(root=ROOT):
     if (root/'data/secrets.json').is_file():
         secrets=json.loads((root/'data/secrets.json').read_text(encoding='utf-8'))
         values.update(value for value in secrets.values() if isinstance(value,str) and len(value)>12)
+    values.update(_iter_local_corpus_values(root/'data/local-corpus.json'))
     for rel in ('data/messager.json','data/messager-state.json'):
         path=root/rel
         if not path.is_file():continue
@@ -58,7 +67,7 @@ def private_values(root=ROOT):
                 val=str(task.get(key) or '').strip()
                 if val and val not in builtin_titles:values.add(val)
             for msg in (task.get('messages') or []):
-                if isinstance(msg,str) and msg.strip() and msg.strip() not in builtin_messages:values.add(msg.strip())
+                if isinstance(msg,str) and msg.strip():values.add(msg.strip())
     return [value.encode() for value in values if len(value)>=4]
 
 

@@ -48,6 +48,7 @@ class CloudMigrationTests(unittest.TestCase):
                 encoding='utf-8',
             )
             (src / 'data' / 'secrets.json').write_text(json.dumps({'serverchan_sendkey': 'SCT' + 'fixture' + '0' * 16}), encoding='utf-8')
+            (src / 'data' / 'local-corpus.json').write_text(json.dumps({'version': 1, 'categories': {'daily': [['本地私有语料绝不随云端包导出']]}}), encoding='utf-8')
             (src / 'data' / 'web_profiles' / 'Alpha').mkdir(parents=True)
             (src / 'data' / 'web_profiles' / 'Alpha.loggedin').write_text('ok', encoding='utf-8')
             (src / 'history').mkdir()
@@ -67,6 +68,20 @@ class CloudMigrationTests(unittest.TestCase):
             self.assertTrue(exp['has_messager'])
             self.assertTrue(exp['has_secrets'])
             self.assertTrue(bundle_path.is_file())
+            with ZipFile(bundle_path, 'r') as zf:
+                self.assertNotIn('data/local-corpus.json', zf.namelist())
+
+            no_msg_bundle = root / 'bundle-no-messager.zip'
+            with patch.object(migration, 'extract_profile_local_storage', side_effect=fake_extract):
+                exp_nom = migration.export_cloud_bundle(no_msg_bundle, base_dir=src, include_messager=False)
+            self.assertTrue(exp_nom['ok'])
+            self.assertFalse(exp_nom['has_messager'])
+            with ZipFile(no_msg_bundle, 'r') as zf:
+                names = set(zf.namelist())
+                self.assertNotIn('data/messager.json', names)
+                self.assertNotIn('data/messager-state.json', names)
+                self.assertNotIn('data/local-corpus.json', names)
+                self.assertIn('sessions/Alpha.session.json', names)
 
             with patch.object(sys, 'platform', 'linux'):
                 imp = migration.import_cloud_bundle(bundle_path, base_dir=dst, cloud_adapt=True)

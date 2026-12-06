@@ -4,6 +4,11 @@ import {MESSAGER_CORPUS_CATEGORIES,generateMessagerCorpus,isLegacySeedCorpus,spl
 
 export {MESSAGER_CORPUS_CATEGORIES,generateMessagerCorpus,isLegacySeedCorpus,splitCoherentText};
 
+export function hasAvailableLocalCorpus(messagerPayload){
+ const lc=messagerPayload?.local_corpus;
+ return Boolean(lc&&lc.available&&Number(lc.count)>0&&lc.categories&&typeof lc.categories==='object');
+}
+
 export const MESSAGER_MIN_INTERVAL = 3;
 export const MESSAGER_MAX_INTERVAL = 86400;
 export const MESSAGER_DEFAULT_INTERVAL_MIN = 5;
@@ -760,7 +765,8 @@ export function messagerPrecheckHtml(draft,visibleAvailable=true,messagerPayload
   ?'<li>已加入「每日/手动签到任务」：将在签到工作台集中展示，并在签到完成后自动排队执行今日剩余配额</li>'
   :'';
  const totalTarget=Number(draft?.total_count);
- const canExpandToTarget=Number.isInteger(totalTarget)&&totalTarget>risk.uniqueCount&&risk.uniqueCount<risk.maxPool;
+ const hasLocalCorpus=hasAvailableLocalCorpus(messagerPayload);
+ const canExpandToTarget=hasLocalCorpus&&Number.isInteger(totalTarget)&&totalTarget>risk.uniqueCount&&risk.uniqueCount<risk.maxPool;
  const expandTargetCount=canExpandToTarget?Math.min(risk.maxPool,totalTarget):0;
  return `<div class="messager-precheck ${boxClass}" role="${risk.hasViolations?'alert':'status'}">
   <div class="messager-precheck-head"><strong>${heading}</strong><span>候选文案 ${risk.messageCount} 条（唯一 ${risk.uniqueCount} 条）${esc(countTag)}</span></div>
@@ -1155,7 +1161,20 @@ export function messagerView(state){
     <div class="field span-full"><span>目标群聊 ID 或 @用户名</span><div class="actions"><input id="messager-chat" data-messager="chat" value="${esc(draft.chat||'')}" placeholder="例如：-1001234567890" aria-label="目标群聊 ID 或 @用户名" style="flex:1 1 160px;min-width:0" ${msgActive?'disabled':''}>${button('messager-open-chooser','从会话列表选择',{disabled:msgActive||busy||!draft.account})}${button('messager-probe-target',state.messagerProbe?.loading?'正在检查…':'只读检查此群',{kind:'small',iconName:'shield',disabled:msgActive||busy||state.messagerProbe?.loading||!draft.account||!String(draft.chat||'').trim()})}</div><div id="messager-probe-result">${messagerTargetProbeHtml(state.messagerProbe)}</div></div>
     ${field('群名称备注',`<input id="messager-title" data-messager="title" value="${esc(draft.title||'')}" placeholder="自动填入或自定义" aria-label="群名称备注" ${msgActive?'disabled':''}>`)}
     <div id="messager-topics-wrap" class="messager-topics-wrap">${messagerTopicsFieldHtml(draft,{loading:state.messagerTopicsLoading,error:state.messagerTopicsError,data:state.messagerTopics})}</div>
-    <div class="field span-full"><div class="messager-corpus-head"><span>自定义发言内容池 · 一行一条</span><div class="actions"><span class="small-note messager-corpus-stats">候选 <strong id="messager-corpus-count">${risk.messageCount}</strong> 条 · 唯一 <strong id="messager-corpus-unique">${risk.uniqueCount}</strong> 条</span><select id="messager-corpus-category" data-messager="corpusCategory" aria-label="语料主题分类" ${msgActive?'disabled':''}>${MESSAGER_CORPUS_CATEGORIES.map(c=>option(c.id,c.label,draft.corpusCategory||'all')).join('')}</select>${button('messager-generate-corpus','生成连贯语料',{kind:'small ghost',disabled:msgActive})}${button('messager-refresh-corpus','换一批',{kind:'small ghost',disabled:msgActive})}${button('messager-split-coherent','长文拆句',{kind:'small ghost',disabled:msgActive})}${button('messager-clean-corpus','去重清理',{kind:'small ghost',disabled:msgActive})}${button('messager-import-txt','导入 .txt',{kind:'small ghost',disabled:msgActive})}${button('messager-clear-corpus','清空',{kind:'small ghost',disabled:msgActive})}</div></div><input id="messager-txt-file" type="file" accept=".txt,text/plain" class="file-import" ${msgActive?'disabled':''}><textarea id="messager-messages" data-messager="messagesText" rows="6" aria-label="自定义发言内容" placeholder="可手动编写连贯短句（每行一条）、粘贴一段完整长文后点击「长文拆句」自动分句，或选择分类点击「生成连贯语料 / 换一批」填入日常话题段落（语料库最多 ${risk.maxPool} 条、单条 ≤ ${MESSAGER_MAX_MSG_LEN} 字）" ${msgActive?'disabled':''}>${esc(draft.messagesText||'')}</textarea><small>系统自动过滤空白行；内置语料已扩至 780+ 组（3,945 条），点击「生成连贯语料 / 换一批」会自动切换顺序并在多日运行间尽量避免重复。</small></div>
+    <div class="field span-full">${(() => {
+     const hasLocalCorpus = hasAvailableLocalCorpus(state.messager);
+     const localCount = Number(state.messager?.local_corpus?.count || 0);
+     const corpusTools = hasLocalCorpus
+      ? `<select id="messager-corpus-category" data-messager="corpusCategory" aria-label="语料主题分类" ${msgActive?'disabled':''}>${MESSAGER_CORPUS_CATEGORIES.map(c=>option(c.id,c.label,draft.corpusCategory||'all')).join('')}</select>${button('messager-generate-corpus','生成连贯语料',{kind:'small ghost',disabled:msgActive})}${button('messager-refresh-corpus','换一批',{kind:'small ghost',disabled:msgActive})}`
+      : '';
+     const corpusPlaceholder = hasLocalCorpus
+      ? `可手动编写连贯短句（每行一条）、粘贴一段完整长文后点击「长文拆句」自动分句，或选择分类点击「生成连贯语料 / 换一批」（语料库最多 ${risk.maxPool} 条、单条 ≤ ${MESSAGER_MAX_MSG_LEN} 字）`
+      : `可手动编写发言短句（每行一条）、粘贴完整长文点击「长文拆句」自动分句，或点击「导入 .txt」批量载入（最多 ${risk.maxPool} 条、单条 ≤ ${MESSAGER_MAX_MSG_LEN} 字）`;
+     const corpusNote = hasLocalCorpus
+      ? `系统自动过滤空白行；已加载本地私有语料库（共 ${localCount.toLocaleString()} 条，仅存本机 data/local-corpus.json），点击「生成连贯语料 / 换一批」会自动切换顺序并在多日运行间尽量避免重复。`
+      : '系统自动过滤空白行，公开源码不含预置语料；如需本地分类生成功能，可将私有语料存放在本机 data/local-corpus.json。';
+     return `<div class="messager-corpus-head"><span>自定义发言内容池 · 一行一条</span><div class="actions"><span class="small-note messager-corpus-stats">候选 <strong id="messager-corpus-count">${risk.messageCount}</strong> 条 · 唯一 <strong id="messager-corpus-unique">${risk.uniqueCount}</strong> 条</span>${corpusTools}${button('messager-split-coherent','长文拆句',{kind:'small ghost',disabled:msgActive})}${button('messager-clean-corpus','去重清理',{kind:'small ghost',disabled:msgActive})}${button('messager-import-txt','导入 .txt',{kind:'small ghost',disabled:msgActive})}${button('messager-clear-corpus','清空',{kind:'small ghost',disabled:msgActive})}</div></div><input id="messager-txt-file" type="file" accept=".txt,text/plain" class="file-import" ${msgActive?'disabled':''}><textarea id="messager-messages" data-messager="messagesText" rows="6" aria-label="自定义发言内容" placeholder="${esc(corpusPlaceholder)}" ${msgActive?'disabled':''}>${esc(draft.messagesText||'')}</textarea><small>${esc(corpusNote)}</small>`;
+    })()}</div>
     <fieldset class="account-scope span-full"><legend>抽取顺序</legend><div class="actions"><label class="check-label"><input type="radio" name="messager-order" data-messager="order" value="random" ${draft.order!=='sequential'?'checked':''} ${msgActive?'disabled':''}>随机洗牌（相邻不重复）</label><label class="check-label"><input type="radio" name="messager-order" data-messager="order" value="sequential" ${draft.order==='sequential'?'checked':''} ${msgActive?'disabled':''}>按列表顺序循环（推荐连贯文字分开发送）</label></div></fieldset>
    </div>
   </section>

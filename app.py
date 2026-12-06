@@ -23,16 +23,19 @@ def main():
     mode.add_argument('--notify-test', action='store_true', help='测试 Server酱微信推送')
     mode.add_argument('--check-update', action='store_true', help='检查是否有可用新版本')
     mode.add_argument('--update', action='store_true', help='校验并更新程序文件（保留配置与账号数据）')
-    mode.add_argument('--export-data', metavar='PATH', help='离线导出可跨平台迁移的配置、会话与自定义语料包')
+    mode.add_argument('--export-data', metavar='PATH', help='离线导出可跨平台迁移的配置、会话与可选群聊发言数据')
     mode.add_argument('--import-data', metavar='PATH', help='验证并导入跨平台云端迁移数据包')
     mode.add_argument('--version', action='store_true', help='显示版本')
     parser.add_argument('--browser', action='store_true', help='诊断时实际启动无界面浏览器')
     parser.add_argument('--account', help='只执行指定账号，与 --run、--recheck 或 --probe 配合使用')
+    parser.add_argument('--no-messager', action='store_true', help='导出云端迁移包时不包含群聊发言预设与自定义语料')
     args = parser.parse_args()
     if args.browser and not args.doctor:
         parser.error('--browser 需要同时使用 --doctor')
     if args.account and not (args.run or args.recheck or args.probe):
         parser.error('--account 需要同时使用 --run、--recheck 或 --probe')
+    if args.no_messager and not args.export_data:
+        parser.error('--no-messager 需要同时使用 --export-data')
     if args.home:
         os.environ['CHECKIN_HOME'] = args.home
     from core.paths import RESOURCE_DIR, configure_browser_path
@@ -104,7 +107,7 @@ def main():
         from core import migration
         setup_logging()
         if args.export_data:
-            res = migration.export_cloud_bundle(args.export_data)
+            res = migration.export_cloud_bundle(args.export_data, include_messager=not args.no_messager)
             print(json.dumps({
                 'ok': bool(res.get('ok', True)),
                 'path': str(res.get('path') or args.export_data),

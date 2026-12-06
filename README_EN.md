@@ -11,7 +11,7 @@
   <p>No API ID or API Hash required — includes a local web console, daily scheduler, read-only evidence recheck, lossless draft recovery, and WeChat (ServerChan) summaries.</p>
 
   <p>
-    <a href="#installation"><strong>Download v1.6.0</strong></a> ·
+    <a href="#installation"><strong>Download v1.6.1</strong></a> ·
     <a href="#key-features">Key Features</a> ·
     <a href="#screenshots">Screenshots</a> ·
     <a href="#quick-start">Quick Start</a> ·
@@ -44,9 +44,9 @@
 | **Six Check-in Methods & Multi-Step Flows** | Supports text, command, button-only, command + multi-level buttons, image + text, image-only, chained actions, randomized messages, `{n}` / `X` numeric wildcards, and **shared check-in groups** with primary-first propagation. |
 | **Evidence-Based Anti-Resend** | Monitors bot replies, modal popups, non-modal toasts, and inline button edits (preserving ephemeral bubbles and immediate command-deletion evidence via non-destructive `MutationObserver` capture while prioritizing explicit result keywords) to distinguish **Success**, **Unconfirmed**, and **Failed**. Already-sent or uncertain targets use read-only recheck before any resend. |
 | **Lossless Draft Preservation** | Backs up and clears existing Telegram drafts before sending, then restores them to the exact account, chat, and topic on completion, failure, or cancellation; keeps a local backup with a warning if safe restoration cannot be verified. |
-| **Anti-Flood Group Messager** | Supports **true per-account parallel messaging** (`messager_max_concurrency` `1–10`, default `3`, automatic per-account queuing, staggered browser launch, releasing concurrency slots during inter-batch rests, and independent or global pause/resume/stop/continue); auto-loads saved presets at the top with optional **Join Check-in Task** linking to the Workbench and post-check-in per-account execution; decouples whole-scheme reservations (`once`/`daily`/`weekly`) from specific sub-window tasks with minimum count guarantees (`min_count`) and end-to-end ETA previews; supports up to `5000` messages, `500`-message batches, `5000` corpus lines (`789` built-in blocks / `3,945` unique sentences, `3000`-line cross-run deduplication), official Telegram rate-limit circuit breakers with **ServerChan** alerts, and 8-lock verified delayed auto-deletion. |
+| **Anti-Flood Group Messager** | Supports **true per-account parallel messaging** (`messager_max_concurrency` `1–10`, default `3`, automatic per-account queuing, staggered browser launch, releasing concurrency slots during inter-batch rests, and independent or global pause/resume/stop/continue); auto-loads saved presets at the top with optional **Join Check-in Task** linking to the Workbench and post-check-in per-account execution; decouples whole-scheme reservations (`once`/`daily`/`weekly`) from specific sub-window tasks with minimum count guarantees (`min_count`) and end-to-end ETA previews; supports up to `5000` messages, `500`-message batches, `5000` custom corpus lines (no built-in sample text in public source; edit directly, split paragraphs, import `.txt`, or optionally load private blocks from local `data/local-corpus.json` with `3000`-line cross-run deduplication), official Telegram rate-limit circuit breakers with **ServerChan** alerts, and 8-lock verified delayed auto-deletion. |
 | **Daily Scheduler, Auto-Recheck & Updater** | Runs an independent IANA-timezone daily scheduler with delayed automatic read-only rechecks for eligible unconfirmed chats (never blindly resending) and optional automatic Messager resumption after restarts; includes a built-in `.sha256` & manifest-verified auto-updater for both standalone and source deployments (preserving user data) plus **ServerChan** summaries. |
-| **Cloud Migration & Modern Workbench** | Exports signed offline migration bundles (`--export-data`) containing Telegram `localStorage` sessions, configuration, and custom corpora for seamless Windows → Linux deployment via `--import-data` or `deploy/install-cloud.sh` (automatically stripping desktop browser channels and unreachable loopback proxies); features Day/Night two-button theme toggles and selection-safe live polling. |
+| **Cloud Migration & Modern Workbench** | Exports signed offline migration bundles (`--export-data`, add `--no-messager` to exclude Messager presets & corpora; Web export omits corpora by default) containing Telegram `localStorage` sessions and configuration for seamless Windows/Linux cloud deployment via `--import-data` or `deploy/install-cloud.sh` (automatically stripping desktop browser channels and unreachable loopback proxies on Linux); features Day/Night two-button theme toggles and selection-safe live polling. |
 
 ---
 
@@ -136,7 +136,7 @@ On Linux, use `playwright install --with-deps chromium` to install system browse
 | `--login <account>` | Open a visible browser window to scan and sign in to Telegram Web |
 | `--doctor --browser` | Verify bundled assets, writable data directory, timezone database, and Chromium launch |
 | `--notify-test` | Send a ServerChan test notification from saved results (no check-in triggered) |
-| `--export-data <path>` | Export an offline migration bundle (`.zip`) with config, custom corpora, secrets, and `localStorage` sessions |
+| `--export-data <path>` | Export an offline migration bundle (`.zip`) with config, secrets, and `localStorage` sessions (add `--no-messager` to exclude Messager presets/corpora) |
 | `--import-data <path>` | Verify SHA-256 manifest and import a cloud bundle (adapts Linux browser channel & dead loopback proxies) |
 | `--check-update` / `--update` | Check GitHub Releases and apply a checksum-verified in-place update preserving user data |
 | `--home <path>` | Override the persistent data directory (same as `CHECKIN_HOME`) |
@@ -182,7 +182,7 @@ Source installs store data in the repository directory, while standalone package
 
 ## Cloud Deployment & Seamless Migration
 
-Supports long-running headless deployment on Ubuntu 22.04 / 24.04 (x64 & ARM64) with `deploy/install-cloud.sh` (automatically fetches and verifies the latest standalone package, installs Chromium dependencies, configures systemd with `Restart=always`, and optionally imports your local `cloud-migration-bundle.zip` with Telegram `localStorage` sessions and custom corpora):
+Supports Ubuntu 22.04 / 24.04 (x64 & ARM64) with `deploy/install-cloud.sh` as well as Windows GUI cloud servers (extract the standalone Windows package and import a `--no-messager` migration bundle without copying local private corpora):
 
 ```bash
 sudo bash deploy/install-cloud.sh --bundle /path/to/cloud-migration-bundle.zip

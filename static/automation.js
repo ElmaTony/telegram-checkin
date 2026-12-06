@@ -305,7 +305,10 @@ export function automationView(state){
      ${button('apply-update',state.applyingUpdate?'正在下载校验…':(updAvail?`立即更新到 v${upd.latest_version}`:'下载并应用更新'),{kind:'small',primary:updAvail,iconName:'play',disabled:Boolean(busy||state.checkingUpdate||state.applyingUpdate||!updAvail)})}
      ${button('export-cloud-bundle',state.exportingCloud?'正在导出…':'导出云端迁移数据包',{kind:'small ghost',iconName:'history',disabled:Boolean(busy||state.exportingCloud)})}
     </div>
-    <p class="small-note">自动更新会强制校验官方 <code>.sha256</code> 与清单哈希，并严格保留配置、账号登录与自定义语料。迁移数据包内含账号登录态与自定义语料，请在云服务器通过 <code>--import-data</code> 或一键部署脚本 <code>--bundle</code> 安全导入。</p>
+    <div class="automation-extra-checks" style="margin-top:8px">
+     <label class="check-label"><input id="cloud-export-include-messager" type="checkbox" data-cloud-include-messager="1" ${state.cloudExportIncludeMessager?'checked':''}>导出迁移包附带发言预设与语料</label>
+    </div>
+    <p class="small-note">自动更新会强制校验官方 <code>.sha256</code> 与清单哈希，并严格保留配置与账号登录。迁移数据包默认仅含账号会话与配置（不附带语料），请在云服务器通过 <code>--import-data</code> 或一键部署脚本 <code>--bundle</code> 安全导入。</p>
    </div>
   </div>
  </section>`;

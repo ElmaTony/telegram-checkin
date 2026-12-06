@@ -1,7 +1,7 @@
 import {api,download,notify,copy,esc,icon,button,pages,flatten,keyOf,methods,option,range,words,normalizeValue,actionsOf,lines,formatTime,isRunnableTodo} from './core.js';
 import {accountsView,groupEditor,historyView,statsView,logsView} from './views.js';
 import {automationView,parseTimeParts,renderTimezoneList,tzOffset,timePopoverHtml,timezonePopoverHtml,findCheckinScheduleConflict} from './automation.js';
-import {messagerView,createMessagerDraft,evaluateMessagerRisk,parseMessagerMessages,cleanMessagerMessages,mergeMessagerRuntime,extractMessagerRuns,findMessagerRunForAccount,isMessagerSlotActive,messagerPrecheckHtml,messagerTopicsFieldHtml,messagerRuntimeCardHtml,messagerReservationsBarHtml,messagerPresetsHtml,messagerTargetProbeHtml,messagerWindowsListHtml,messagerWindowsSummaryText,nextWindowSuggestion,resolveCheckinSchedule,suggestMessagerName,generateMessagerCorpus,isLegacySeedCorpus,splitCoherentText,inspectWindowStatusForNow,isMessagerDraftDirty,normalizeSchemeReservation,normalizeWeekdays,formatWeekdaysLabel,estimateMessagerCompletion,formatDuration,WEEKDAY_OPTIONS,MESSAGER_DEFAULT_DELETE_AFTER,MESSAGER_MAX_WINDOWS,MESSAGER_MAX_TOTAL,MESSAGER_MAX_POOL,MESSAGER_MAX_MSG_LEN} from './messager.js';
+import {messagerView,createMessagerDraft,evaluateMessagerRisk,parseMessagerMessages,cleanMessagerMessages,mergeMessagerRuntime,extractMessagerRuns,findMessagerRunForAccount,isMessagerSlotActive,hasAvailableLocalCorpus,messagerPrecheckHtml,messagerTopicsFieldHtml,messagerRuntimeCardHtml,messagerReservationsBarHtml,messagerPresetsHtml,messagerTargetProbeHtml,messagerWindowsListHtml,messagerWindowsSummaryText,nextWindowSuggestion,resolveCheckinSchedule,suggestMessagerName,generateMessagerCorpus,isLegacySeedCorpus,splitCoherentText,inspectWindowStatusForNow,isMessagerDraftDirty,normalizeSchemeReservation,normalizeWeekdays,formatWeekdaysLabel,estimateMessagerCompletion,formatDuration,WEEKDAY_OPTIONS,MESSAGER_DEFAULT_DELETE_AFTER,MESSAGER_MAX_WINDOWS,MESSAGER_MAX_TOTAL,MESSAGER_MAX_POOL,MESSAGER_MAX_MSG_LEN} from './messager.js';
 import {workbench,syncLinkedMessagerDom} from './workbench.js';
 
 const main=document.querySelector('#main'),modal=document.querySelector('#modal'),chooser=document.querySelector('#chooser');
@@ -10,7 +10,7 @@ const state={page:'overview',status:null,selected:null,query:'',accountFilter:''
  history:null,historyFilter:{q:'',account:'',status:'',from:'',to:''},historyPage:1,stats:null,statsDays:30,logs:null,logLevel:'',logQuery:'',logAutoFollow:true,editor:null,
  chooser:{dialogs:[],folders:[],checked:new Set(),query:'',folder:'',loading:false,error:''},chooserTarget:'accounts',pendingPlan:null,pendingDelete:null,dismissedJobKey:null,
  automation:null,automationDraft:null,automationKey:'',automationClearKey:false,prevNotifyEnabled:false,automationScope:'all',automationDirty:false,testingNotification:false,
- automationExtra:null,autoUpdate:null,messagerMaxConcurrency:3,automationHasExtApi:false,automationExtDirty:false,automationExtBaseline:null,updateStatus:null,checkingUpdate:false,applyingUpdate:false,exportingCloud:false,
+ automationExtra:null,autoUpdate:null,messagerMaxConcurrency:3,automationHasExtApi:false,automationExtDirty:false,automationExtBaseline:null,updateStatus:null,checkingUpdate:false,applyingUpdate:false,exportingCloud:false,cloudExportIncludeMessager:false,
  messager:null,messagerDraft:null,messagerTopics:null,messagerTopicsLoading:false,messagerTopicsError:'',messagerTopicReq:null,messagerPrevActive:false,messagerPrevSig:'',messagerProbe:null,
  pendingMessagerPresetId:null,pendingStartPresetId:null,
  openPicker:null,tzQuery:'',tzShowAll:false,lastStartedJobId:null};
@@ -1220,6 +1220,10 @@ async function onAction(el){
  }
  if(el.dataset.action==='messager-generate-corpus'||el.dataset.action==='messager-refresh-corpus'||el.dataset.action==='messager-expand-to-total'){
   const draft=state.messagerDraft;if(!draft)return;
+  if(!hasAvailableLocalCorpus(state.messager)){
+   notify('当前未配置本地私有语料库（data/local-corpus.json），请手动输入或导入 .txt',true);
+   return;
+  }
   const isRefresh=el.dataset.action==='messager-refresh-corpus';
   const isExpand=el.dataset.action==='messager-expand-to-total';
   const catEl=main.querySelector('#messager-corpus-category');
@@ -1230,7 +1234,7 @@ async function onAction(el){
   const target=isRefresh
    ?Math.max(60,Math.min(maxPool,Math.max(beforeCount,Number(draft.total_count)||60)))
    :Math.max(60,Math.min(maxPool,Number(draft.total_count)||60));
-  const res=generateMessagerCorpus(draft.messagesText,target,{category,replaceExisting:isRefresh});
+  const res=generateMessagerCorpus(draft.messagesText,target,{category,replaceExisting:isRefresh,maxPool,categorizedBlocks:state.messager.local_corpus.categories});
   draft.messagesText=res.text;
   draft.order='sequential';
   const ta=main.querySelector('#messager-messages');
@@ -1238,12 +1242,12 @@ async function onAction(el){
   main.querySelectorAll('input[name="messager-order"]').forEach(r=>{r.checked=r.value==='sequential';});
   syncMessagerPrecheck();
   if(isRefresh){
-   notify(res.replacedLegacy?`已清理旧版语料并换一批 ${res.count} 条不重复连贯语料（已切换为顺序发送）`:`已换一批 ${res.count} 条不重复连贯语料（已切换为顺序发送）`);
+   notify(`已换一批 ${res.count} 条不重复连贯语料（已切换为顺序发送）`);
   }else if(isExpand){
    notify(`已补齐并去重至 ${res.count} 条连贯语料（已切换为顺序发送）`);
   }else{
    const added=res.replacedPlaceholder||res.replacedLegacy?res.count:Math.max(0,res.count-beforeCount);
-   notify(res.replacedLegacy?`已清理旧版内置语料并生成 ${res.count} 条连贯日常语料（已切换为顺序发送）`:res.replacedPlaceholder?`已替换占位内容并生成 ${res.count} 条连贯日常语料（已切换为顺序发送）`:added>0?`已新增 ${added} 条连贯日常语料，当前共 ${res.count} 条（已切换为顺序发送）`:`语料池已包含全部 ${res.count} 条内置连贯语料（已切换为顺序发送）`);
+   notify(res.replacedPlaceholder?`已替换占位内容并生成 ${res.count} 条连贯日常语料（已切换为顺序发送）`:added>0?`已新增 ${added} 条连贯日常语料，当前共 ${res.count} 条（已切换为顺序发送）`:`语料池已包含全部 ${res.count} 条本地连贯语料（已切换为顺序发送）`);
   }
   return;
  }
@@ -1610,8 +1614,9 @@ async function onAction(el){
   state.exportingCloud=true;render();
   try{
    const ver=state.updateStatus?.current_version||state.status?.version||'latest';
-   await download('/api/cloud/export',`telegram-checkin-cloud-bundle-${ver}.zip`);
-   notify('云端迁移数据包已导出（内含账号会话与自定义语料）');
+   const incMsg=state.cloudExportIncludeMessager?'1':'0';
+   await download(`/api/cloud/export?include_messager=${incMsg}`,`telegram-checkin-cloud-bundle-${ver}.zip`);
+   notify(state.cloudExportIncludeMessager?'云端迁移数据包已导出（含账号会话、配置与发言语料）':'云端迁移数据包已导出（含账号会话与配置，未包含发言语料）');
   }finally{
    state.exportingCloud=false;
    if(state.page==='automation')render();
@@ -2054,6 +2059,9 @@ document.addEventListener('input',event=>{
  if(el.dataset.maxConcurrency){
   state.messagerMaxConcurrency=el.value===''?3:Number(el.value);
   markAutomationDirty();
+ }
+ if(el.dataset.cloudIncludeMessager){
+  state.cloudExportIncludeMessager=el.checked;
  }
  if(el.id==='serverchan-key'){
   state.automationKey=el.value.trim();

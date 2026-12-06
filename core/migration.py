@@ -42,6 +42,7 @@ _DATA_JSON_FILES = (
     'data/schedule-state.json',
     'data/notification-status.json',
 )
+_MESSAGER_JSON_FILES = frozenset({'data/messager.json', 'data/messager-state.json'})
 _DATA_DIRS = ('history', 'images')
 
 
@@ -236,8 +237,8 @@ def _collect_dir_files(root, rel_dir):
     return out
 
 
-async def export_cloud_bundle_async(output_path, *, base_dir=None):
-    """Export all persistent config, messager presets/corpus, secrets and offline Telegram localStorage sessions."""
+async def export_cloud_bundle_async(output_path, *, base_dir=None, include_messager=True):
+    """Export persistent config, optional messager tasks, secrets and offline Telegram localStorage sessions."""
     root = Path(base_dir or BASE_DIR).resolve()
     out_path = Path(output_path).resolve()
     out_path.parent.mkdir(parents=True, exist_ok=True)
@@ -293,12 +294,14 @@ async def export_cloud_bundle_async(output_path, *, base_dir=None):
             })
 
     manifest_files = {}
-    has_messager = (root / 'data' / 'messager.json').is_file()
+    has_messager = bool(include_messager) and (root / 'data' / 'messager.json').is_file()
     has_secrets = (root / 'data' / 'secrets.json').is_file()
 
     try:
         with ZipFile(tmp_path, 'w', compression=ZIP_DEFLATED) as archive:
             for rel in (*_ROOT_DATA_FILES, *_DATA_JSON_FILES):
+                if not include_messager and rel in _MESSAGER_JSON_FILES:
+                    continue
                 fpath = root / rel
                 if fpath.is_file() and not fpath.is_symlink():
                     mode = 0o600 if rel in ('data/secrets.json', 'config.yaml') else 0o644
@@ -350,9 +353,9 @@ async def export_cloud_bundle_async(output_path, *, base_dir=None):
     }
 
 
-def export_cloud_bundle(output_path, *, base_dir=None):
+def export_cloud_bundle(output_path, *, base_dir=None, include_messager=True):
     """Synchronous wrapper for exporting the cloud migration bundle."""
-    return asyncio.run(export_cloud_bundle_async(output_path, base_dir=base_dir))
+    return asyncio.run(export_cloud_bundle_async(output_path, base_dir=base_dir, include_messager=include_messager))
 
 
 def _validate_arcname(name):

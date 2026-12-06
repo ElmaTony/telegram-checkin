@@ -14,6 +14,7 @@ import uuid
 import weakref
 from contextlib import asynccontextmanager
 from datetime import datetime, time as dt_time, timedelta
+from pathlib import Path
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from . import BASE_DIR as CORE_BASE_DIR
@@ -59,6 +60,7 @@ CLEANUP_SLOT = '__cleanup__'
 BASE_DIR = CORE_BASE_DIR
 TASKS_PATH = BASE_DIR / 'data' / 'messager.json'
 STATE_PATH = BASE_DIR / 'data' / 'messager-state.json'
+LOCAL_CORPUS_FILE = 'local-corpus.json'
 
 _CHAT_RE = re.compile(r'^-?\d+$|^@[A-Za-z0-9_]{3,}$')
 _HHMM_RE = re.compile(r'^(?:[01]\d|2[0-3]):[0-5]\d$')
@@ -103,7 +105,50 @@ def _account_run_lock_file(account, base_dir=None):
 
 
 def _root_dir(base_dir=None):
-    return base_dir if base_dir is not None else BASE_DIR
+    return Path(base_dir) if base_dir is not None else BASE_DIR
+
+
+def load_local_corpus(base_dir=None):
+    """Load optional private categorized corpus from local data/local-corpus.json."""
+    empty = {'available': False, 'count': 0, 'categories': {}}
+    path = _root_dir(base_dir) / 'data' / LOCAL_CORPUS_FILE
+    if not path.is_file() or path.is_symlink():
+        return empty
+    try:
+        payload = json.loads(path.read_text(encoding='utf-8'))
+    except (OSError, ValueError):
+        return empty
+    raw_cats = payload.get('categories') if isinstance(payload, dict) else None
+    if not isinstance(raw_cats, dict):
+        return empty
+    clean_cats = {}
+    unique_lines = set()
+    for cat_key, raw_blocks in raw_cats.items():
+        key = str(cat_key or '').strip().lower()
+        if not key or not isinstance(raw_blocks, list):
+            continue
+        blocks = []
+        for item in raw_blocks:
+            if isinstance(item, list):
+                lines = [
+                    line.strip()
+                    for line in item
+                    if isinstance(line, str) and line.strip() and len(line.strip()) <= MAX_MESSAGE_LENGTH
+                ]
+                if lines:
+                    blocks.append(lines)
+                    unique_lines.update(lines)
+            elif isinstance(item, str):
+                line = item.strip()
+                if line and len(line) <= MAX_MESSAGE_LENGTH:
+                    blocks.append([line])
+                    unique_lines.add(line)
+        if blocks:
+            clean_cats[key] = blocks
+    count = len(unique_lines)
+    if count <= 0:
+        return empty
+    return {'available': True, 'count': count, 'categories': clean_cats}
 
 
 def _safe_int(value, fallback):
@@ -2250,6 +2295,7 @@ class MessagerService:
                 'daily_runs': copy.deepcopy(daily_runs),
                 'upcoming_reservations': upcoming_reservations,
                 'checkin_schedule': checkin_schedule_info(eff_cfg),
+                'local_corpus': load_local_corpus(self._base_dir),
                 'scheduler': {'active': self.scheduler_active, 'error': self.scheduler_error},
                 'guardrails': {
                     'min_interval_seconds': MIN_INTERVAL_SECONDS,

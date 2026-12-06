@@ -3,6 +3,7 @@ import json
 import io
 import hashlib
 import os
+import re
 import subprocess
 import sys
 import tempfile
@@ -311,41 +312,47 @@ class DistributionTests(unittest.TestCase):
         self.assertIn(f'下载 v{version}', zh)
         self.assertIn(f'Download v{version}', en)
 
-    def test_privacy_scan_allows_builtin_corpus_in_local_messager_preset_but_blocks_custom_messages(self):
-        with tempfile.TemporaryDirectory() as directory:
-            root=Path(directory)
-            (root/'static').mkdir()
-            (root/'data').mkdir()
-            builtin='SyntheticFixtureLine4838'
-            custom='CustomPrivateMessagerLine'
-            (root/'static'/'corpus.js').write_text(f"export const MESSAGER_CORPUS_POOL = [\n '{builtin}',\n];\n",encoding='utf-8')
-            (root/'data'/'messager.json').write_text(json.dumps({'tasks':[{'account':'FixturePrivateAcct','messages':[builtin,custom]}]},ensure_ascii=False),encoding='utf-8')
-            (root/'README.md').write_text('Anonymous fixture',encoding='utf-8')
-            subprocess.run(['git','init',str(root)],check=True,capture_output=True)
-            self.assertTrue(privacy_check.check(root)['passed'])
-            (root/'README.md').write_text(custom,encoding='utf-8')
-            with self.assertRaisesRegex(RuntimeError,'private identifier or key detected'):
-                privacy_check.check(root)
+    def test_corpus_js_contains_zero_builtin_sentences(self):
+        src=(ROOT/'static'/'corpus.js').read_text(encoding='utf-8')
+        quoted=re.findall(r"^\s*'([^'\r\n]+)',\s*$",src,re.M)
+        self.assertEqual(quoted, [])
+        self.assertIn('Object.freeze({})', src)
+        self.assertIn('Object.freeze([])', src)
 
-    def test_privacy_scan_allows_historical_builtin_corpus_across_versions(self):
+    def test_privacy_scan_blocks_local_corpus_and_messager_sentences_in_worktree_and_history(self):
         with tempfile.TemporaryDirectory() as directory:
             root=Path(directory)
             (root/'static').mkdir()
             (root/'data').mkdir()
-            old_line='OldPublicCorpusLineOne'
-            new_line='NewPublicCorpusLineTwo'
-            secret_line='SecretUserCustomSentence'
+            hist_line='HistoricalPrivateCorpusLineAlpha'
+            cat_line='LocalPrivateCategoryLineBeta'
+            custom='CustomPrivateMessagerLineGamma'
             env={**os.environ,'GIT_AUTHOR_NAME':'Contributors','GIT_AUTHOR_EMAIL':'contributors@example.invalid','GIT_COMMITTER_NAME':'Contributors','GIT_COMMITTER_EMAIL':'contributors@example.invalid'}
             def git(*args):
                 return subprocess.run(['git',*args],cwd=root,env=env,check=True,capture_output=True)
-            (root/'static'/'corpus.js').write_text(f"export const MESSAGER_CORPUS_POOL = [\n '{old_line}',\n];\n",encoding='utf-8')
-            (root/'README.md').write_text('Anonymous fixture',encoding='utf-8')
-            git('init');git('add','static/corpus.js','README.md');git('commit','-m','v1 corpus')
-            (root/'static'/'corpus.js').write_text(f"export const MESSAGER_CORPUS_POOL = [\n '{new_line}',\n];\n",encoding='utf-8')
-            git('add','static/corpus.js');git('commit','-m','v2 corpus')
-            (root/'data'/'messager.json').write_text(json.dumps({'tasks':[{'account':'FixturePrivateAcct','messages':[old_line,secret_line]}]},ensure_ascii=False),encoding='utf-8')
+            (root/'static'/'corpus.js').write_text('export const MESSAGER_CORPUS_POOL = Object.freeze([]);\n',encoding='utf-8')
+            (root/'README.md').write_text('Clean public readme',encoding='utf-8')
+            git('init');git('add','static/corpus.js','README.md');git('commit','-m','clean base')
+            (root/'data'/'local-corpus.json').write_text(json.dumps({
+                'version':1,
+                'categories':{'daily':[[cat_line]]},
+                'historical_lines':[hist_line],
+            },ensure_ascii=False),encoding='utf-8')
+            (root/'data'/'messager.json').write_text(json.dumps({
+                'tasks':[{'account':'FixturePrivateAcct','messages':[custom]}],
+            },ensure_ascii=False),encoding='utf-8')
             self.assertTrue(privacy_check.check(root,history=True)['passed'])
-            (root/'README.md').write_text(secret_line,encoding='utf-8')
+
+            # Leaking a local-corpus category sentence into worktree must fail
+            (root/'README.md').write_text(cat_line,encoding='utf-8')
+            with self.assertRaisesRegex(RuntimeError,'private identifier or key detected'):
+                privacy_check.check(root,history=False)
+
+            # Leaking a historical corpus line in git history must fail --history
+            (root/'README.md').write_text(hist_line,encoding='utf-8')
+            git('add','README.md');git('commit','-m','accidental leak')
+            (root/'README.md').write_text('Clean public readme',encoding='utf-8')
+            git('add','README.md');git('commit','-m','cleanup attempt without rewrite')
             with self.assertRaisesRegex(RuntimeError,'private identifier or key detected'):
                 privacy_check.check(root,history=True)
 

@@ -1,5 +1,13 @@
 # 更新记录
 
+## 1.6.1 — 2026-12-07
+
+- **彻底移除源码与发布历史中的预置发言语料并支持本地私有按需加载**（`static/corpus.js`、`core/messager.py`、`static/messager.js`、`static/app.js`、`tools/privacy_check.py`）：
+  - 公开源码 `static/corpus.js` 不再内置任何发言句子，仅保留 `splitCoherentText` 长文拆句与通用去重算法；群聊发言界面默认提供手动输入、长文拆句、去重清理与 `.txt` 导入。
+  - 新增 `core/messager.load_local_corpus()`，仅当本机被 `.gitignore` 忽略的 `data/local-corpus.json` 存在时才在本地工作台动态加载分类语料并启用「生成连贯语料 / 换一批 / 补齐语料」按钮；同步强化 `tools/privacy_check.py --history`，将本地私有语料与 `data/messager.json` 全量纳入工作区及 Git 全历史对象黑名单拦截。
+- **支持无语料云端账号迁移包导出与 Windows 云端部署指引**（`core/migration.py`、`app.py`、`gui.py`、`static/automation.js`、`static/app.js`、`docs/CLOUD.md`）：
+  - 新增 `app.py --export-data <路径> --no-messager` 与 `/api/cloud/export?include_messager=0|1`（Web 界面默认不附带发言预设与语料，且 `data/local-corpus.json` 永不被导出），方便只把已保存账号登录态（`localStorage`）、签到配置与密钥安全迁移至 Windows / Linux 云服务器。
+
 ## 1.6.0 — 2026-12-06
 
 - **实现群聊多账号真正并行独立发言与并发调度管控**（`core/messager.py`、`gui.py`、`static/messager.js`、`static/workbench.js`、`static/app.js`、`static/app.css`、`checkin.py`）：
