@@ -345,3 +345,43 @@ def _compile_template(tpl):
 def compile_template(tpl):
     return _compile_template(str(tpl))
 
+
+def collect_recheck_targets(cfg, state, today, *, only=None, accounts=None):
+    """汇总当日尚未确认且符合只读补查条件的 {account: [chat, ...]} 映射。"""
+    last = (state or {}).get("_last") or {}
+    if not isinstance(last, dict):
+        return {}
+    selected = set(accounts) if accounts else None
+    targets = {}
+    for account in (cfg or {}).get("accounts") or []:
+        if not isinstance(account, dict):
+            continue
+        acc_name = account.get("name") or ""
+        if not acc_name:
+            continue
+        if only and acc_name != only:
+            continue
+        if selected is not None and acc_name not in selected:
+            continue
+        acc_last = last.get(acc_name) or {}
+        if not isinstance(acc_last, dict):
+            continue
+        eligible = []
+        for group in account.get("groups") or []:
+            if not isinstance(group, dict):
+                continue
+            chat = str(group.get("chat") or "")
+            if not chat:
+                continue
+            prev = acc_last.get(chat)
+            if (
+                isinstance(prev, dict)
+                and prev.get("date") == today
+                and prev.get("confirm") != "success"
+                and recheck_eligible(prev, today)
+            ):
+                eligible.append(chat)
+        if eligible:
+            targets[acc_name] = eligible
+    return targets
+

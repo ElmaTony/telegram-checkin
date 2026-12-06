@@ -13,14 +13,20 @@ from zipfile import ZipFile, ZIP_DEFLATED
 
 ROOT = Path(__file__).resolve().parents[1]
 TARGETS = ('windows-x64', 'linux-x64', 'linux-arm64', 'macos-x64', 'macos-arm64')
-DEPLOY_FILES = ('telegram-checkin.service', 'telegram-checkin-portable.service', 'telegram-checkin.env.example')
+DEPLOY_FILES = ('telegram-checkin.service', 'telegram-checkin-portable.service', 'telegram-checkin.env.example', 'install-cloud.sh')
 
 
 def copy_deployment_files(folder, root=ROOT):
     destination = folder/'deploy'
     destination.mkdir(exist_ok=True)
     for name in DEPLOY_FILES:
-        shutil.copy2(root/'deploy'/name, destination/name)
+        dst = destination/name
+        shutil.copy2(root/'deploy'/name, dst)
+        if name.endswith('.sh') and hasattr(dst, 'chmod'):
+            try:
+                dst.chmod(dst.stat().st_mode | 0o755)
+            except OSError:
+                pass
 
 
 def artifact_paths(root, version, target):

@@ -1,6 +1,6 @@
 import {esc,icon,button,field,option,empty,keyOf,badge,statusInfo,sendLabel,resultHint,methodLabel,methods,conversationLabels,conversationKind,actionMethods,isMultiStep,configuredRows,matchesSearch,isRunnableTodo} from './core.js';
 import {inspector} from './views.js';
-import {formatEtaClock,formatDuration} from './messager.js';
+import {formatEtaClock,formatDuration,isMessagerSlotActive} from './messager.js';
 
 export function syncLinkedMessagerDom(mainEl,linked,mSummary,mActive,queuedIds,busy,zone='Asia/Hong_Kong',nowMs=Date.now(),hasSelFn=()=>false){
  const cur=mainEl?.querySelector?.('.messager-checkin-surface');
@@ -45,36 +45,41 @@ function linkedMessagerSection(linked,mSummary,mActive,queuedIds,busy,zone='Asia
  if(!linked.length){
   return `<section class="messager-checkin-surface is-empty-compact" aria-label="关联发言任务"><div class="surface-heading messager-checkin-head"><div class="surface-title"><h2>关联发言任务</h2><span class="small-note">需要配置或调整群聊发言任务，可前往「群聊发言」页面并勾选加入签到</span></div><div class="actions">${button('go-messager','去群聊发言配置',{kind:'small ghost',iconName:'send'})}</div></div></section>`;
  }
+ const summaryRuns=Array.isArray(mSummary?.runs)&&mSummary.runs.length?mSummary.runs:(mSummary&&(mSummary.run_id||mSummary.status!=='idle')?[mSummary]:[]);
+ const activeAccs=new Set((Array.isArray(mSummary?.active_accounts)&&mSummary.active_accounts.length?mSummary.active_accounts:summaryRuns.filter(isMessagerSlotActive).map(r=>r.account)).filter(Boolean));
  const pendingCount=linked.filter(t=>Math.max(0,Number(t.total_count||0)-Number(t.today_sent||0))>0).length;
- const runPendingBtn=pendingCount>0&&!busy&&!mActive?button('run-checkin-messager','执行待办发言',{kind:'small',primary:true,iconName:'play'}):'';
+ const idlePending=linked.some(t=>Math.max(0,Number(t.total_count||0)-Number(t.today_sent||0))>0&&!activeAccs.has(t.account)&&!queuedIds.has(t.id));
+ const runPendingBtn=idlePending&&!busy?button('run-checkin-messager','执行待办发言',{kind:'small',primary:true,iconName:'play'}):'';
  const rowsHtml=linked.map(t=>{
   const total=Math.max(1,Number(t.total_count||0)),sentToday=Number(t.today_sent||0),rem=Math.max(0,total-sentToday);
-  const isThis=sameLinkedTarget(mSummary,t);
-  const isRunningThis=Boolean(mActive&&isThis);
+  const slot=summaryRuns.find(r=>sameLinkedTarget(r,t))||null;
+  const isRunningThis=Boolean(slot?isMessagerSlotActive(slot):(mActive&&sameLinkedTarget(mSummary,t)));
+  const accBusy=Boolean(busy||activeAccs.has(t.account)||(mActive&&!summaryRuns.length));
   const isQueuedThis=queuedIds.has(t.id);
-  const paused=Boolean(isRunningThis&&mSummary?.paused);
-  const pausing=Boolean(isRunningThis&&!paused&&mSummary?.pause_requested);
-  const stopping=Boolean(isRunningThis&&mSummary?.status==='stopping');
-  const remToContinue=Math.max(0,Number(mSummary?.remaining_count??(Number(mSummary?.total_count||0)-Number(mSummary?.sent_count||0))));
-  const canContinueThis=Boolean(!mActive&&!isQueuedThis&&isThis&&mSummary?.can_continue&&remToContinue>0);
+  const paused=Boolean(isRunningThis&&(slot?.paused||slot?.status==='paused'));
+  const pausing=Boolean(isRunningThis&&!paused&&slot?.pause_requested);
+  const stopping=Boolean(isRunningThis&&slot?.status==='stopping');
+  const remToContinue=Math.max(0,Number(slot?.remaining_count??(Number(slot?.total_count||0)-Number(slot?.sent_count||0))));
+  const canContinueThis=Boolean(!isRunningThis&&!isQueuedThis&&slot?.can_continue&&remToContinue>0);
   const stCls=isRunningThis?'unconfirmed':isQueuedThis?'unconfirmed':canContinueThis?'unconfirmed':rem<=0?'success':'pending';
   const stLabel=isRunningThis?(stopping?'停止中':paused?'已暂停':pausing?'正在暂停':'正在发送'):isQueuedThis?'排队中':canContinueThis?'待续发':rem<=0?'已完成':'待执行';
-  const liveFinishClk=isRunningThis&&mSummary?.estimated_finish_at?formatEtaClock(mSummary.estimated_finish_at,nowMs,zone):'';
+  const liveFinishClk=isRunningThis&&slot?.estimated_finish_at?formatEtaClock(slot.estimated_finish_at,nowMs,zone):'';
   const presetFinishClk=t.estimate?.finish_at?formatEtaClock(t.estimate.finish_at,nowMs,zone):'';
   const etaInfo=isRunningThis
    ?(liveFinishClk?` · 预计 ${liveFinishClk} 完成`:'')
    :(presetFinishClk?` · 预计耗时 ${formatDuration(Number(t.estimate?.total_seconds||0))}（${t.reservation?.enabled?`按预约预计 ${presetFinishClk} 完成`:`若现在启动预计 ${presetFinishClk} 完成`}）`:'');
-  const phaseSuffix=isRunningThis&&!paused&&!stopping?messagerPhaseNote(mSummary):'';
+  const phaseSuffix=isRunningThis&&!paused&&!stopping?messagerPhaseNote(slot):'';
   const progLine=isRunningThis
-   ?`本轮 ${Number(mSummary?.sent_count||0)}/${Number(mSummary?.total_count||total)} · 今日累计 ${sentToday}/${total}${phaseSuffix}${etaInfo}`
+   ?`本轮 ${Number(slot?.sent_count||0)}/${Number(slot?.total_count||total)} · 今日累计 ${sentToday}/${total}${phaseSuffix}${etaInfo}`
    :isQueuedThis
     ?`排队等待接续 · 今日 ${sentToday}/${total}${etaInfo}`
     :canContinueThis
      ?`上次中断剩余 ${remToContinue} 条可续发 · 今日已发 ${sentToday}/${total}${etaInfo}`
      :`今日已发 ${sentToday} / ${total}${rem>0?`（余 ${rem} 条）`:'（今日已达目标）'}${etaInfo}`;
+  const accAttr=`data-account="${esc(t.account||'')}"${slot?.run_id?` data-run-id="${esc(slot.run_id)}"`:''}`;
   const rowActions=isRunningThis
-   ?`${paused?button('resume-messager','继续',{kind:'small',primary:true,iconName:'play',disabled:stopping}):pausing?`${button('pause-messager','正在暂停',{kind:'small',disabled:true})}${button('resume-messager','继续',{kind:'small',primary:true,iconName:'play',disabled:stopping})}`:button('pause-messager','暂停',{kind:'small',disabled:stopping})}${button('stop-messager','停止',{kind:'small danger',iconName:'stop',disabled:stopping})}${button('go-messager','查看详情',{kind:'small ghost',extra:`data-id="${esc(t.id)}"`})}`
-   :`${canContinueThis?button('continue-messager',`继续剩余 ${remToContinue} 条`,{kind:'small',primary:true,iconName:'play',disabled:busy||mActive}):''}${button('run-messager-preset',rem>0?'立即发言':'再次发言',{kind:'small',disabled:busy||mActive,iconName:'play',extra:`data-id="${esc(t.id)}"`})}${button('go-messager','编辑方案',{kind:'small ghost',extra:`data-id="${esc(t.id)}"`})}`;
+   ?`${paused?button('resume-messager','继续',{kind:'small',primary:true,iconName:'play',disabled:stopping,extra:accAttr}):pausing?`${button('pause-messager','正在暂停',{kind:'small',disabled:true,extra:accAttr})}${button('resume-messager','继续',{kind:'small',primary:true,iconName:'play',disabled:stopping,extra:accAttr})}`:button('pause-messager','暂停',{kind:'small',disabled:stopping,extra:accAttr})}${button('stop-messager','停止',{kind:'small danger',iconName:'stop',disabled:stopping,extra:accAttr})}${button('go-messager','查看详情',{kind:'small ghost',extra:`data-id="${esc(t.id)}"`})}`
+   :`${canContinueThis?button('continue-messager',`继续剩余 ${remToContinue} 条`,{kind:'small',primary:true,iconName:'play',disabled:accBusy,extra:accAttr}):''}${button('run-messager-preset',rem>0?'立即发言':'再次发言',{kind:'small',disabled:accBusy,iconName:'play',extra:`data-id="${esc(t.id)}"`})}${button('go-messager','编辑方案',{kind:'small ghost',extra:`data-id="${esc(t.id)}"`})}`;
   return `<div class="messager-linked-row" data-linked-preset-id="${esc(t.id)}">
    <div class="messager-linked-main">
     <div class="messager-linked-title"><strong>${esc(t.name||t.title||t.chat)}</strong><span class="status-badge ${stCls}">${esc(stLabel)}</span></div>
@@ -100,13 +105,15 @@ export function workbench(state){
  const linkedMessager=mTasks.filter(t=>t.join_checkin&&(!state.accountFilter||t.account===state.accountFilter));
  const queuedIds=new Set(Array.isArray(mSummary.queued_ids)?mSummary.queued_ids:[]);
  const mActive=Boolean(mSummary.active);
- const linkedPendingCount=linkedMessager.filter(t=>Math.max(0,Number(t.total_count||0)-Number(t.today_sent||0))>0).length;
+ const mRuns=Array.isArray(mSummary.runs)&&mSummary.runs.length?mSummary.runs:(mSummary&&(mSummary.run_id||mSummary.status!=='idle')?[mSummary]:[]);
+ const activeAccs=new Set((Array.isArray(mSummary.active_accounts)&&mSummary.active_accounts.length?mSummary.active_accounts:mRuns.filter(isMessagerSlotActive).map(r=>r.account)).filter(Boolean));
+ const idleLinkedPending=linkedMessager.filter(t=>Math.max(0,Number(t.total_count||0)-Number(t.today_sent||0))>0&&!activeAccs.has(t.account)&&!queuedIds.has(t.id)).length;
  const zone=automation?.settings?.timezone||'Asia/Hong_Kong';
  const nowMs=state.status?.server_time?state.status.server_time*1000:Date.now();
  const linkedSection=linkedMessagerSection(linkedMessager,mSummary,mActive,queuedIds,busy,zone,nowMs);
  const primaryLabel=(state.accountFilter?'签到此账号':'签到全部待办')+(todoCount?` <span class="btn-count" aria-hidden="true">${todoCount}</span>`:'');
  const primary=busy?button('cancel','取消任务',{iconName:'stop'}):button(state.accountFilter?'run-account-filter':'run',primaryLabel,{primary:todoCount>0,iconName:'play',disabled:!todoCount,extra:!todoCount?`title="${state.accountFilter?'此账号今日已无待执行会话':'今日全部会话已处理完毕'}"`:''});
- const linkedTopBtn=todoCount===0&&linkedPendingCount>0&&!busy&&!mActive?button('run-checkin-messager',`执行待办发言 <span class="btn-count" aria-hidden="true">${linkedPendingCount}</span>`,{primary:true,iconName:'play'}):'';
+ const linkedTopBtn=todoCount===0&&idleLinkedPending>0&&!busy?button('run-checkin-messager',`执行待办发言 <span class="btn-count" aria-hidden="true">${idleLinkedPending}</span>`,{primary:true,iconName:'play'}):'';
  const recheckAll=recheckCount?button('recheck-all',(state.accountFilter?'补查此账号待核对':'补查全部待核对')+` <span class="btn-count" aria-hidden="true">${recheckCount}</span>`,{iconName:'search',disabled:busy}):'';
  let html=`<div class="overview-page"><div class="page-heading"><div><div class="page-kicker">每日任务 · DAILY CHECK-IN</div><h1>今天的签到</h1><p class="subtitle">${esc(state.status?.today||'')}<span class="heading-divider"></span>${state.accountFilter?esc(state.accountFilter):(state.status?.accounts?.length||0)+' 个账号'} · ${accountRows.length} 个会话</p></div><div class="actions">${recheckAll}${button('probe',state.accountFilter?'体检此账号':'只读体检',{iconName:'shield',disabled:busy||(!accountRows.length&&!hasAccounts)})}${linkedTopBtn}${primary}</div></div>`;
  const metrics=[['success',accountRows.some(row=>row.source==='legacy')?'已完成（含旧版记录）':'已完成',counts.success,`/ ${accountRows.length}`,'check','含共用系统完成'],['pending','待执行',counts.pending,'','play','尚未执行'],['unconfirmed','待核对',counts.unconfirmed,'','search','优先补查，无需重发'],['failed','失败',counts.failed,'','stop','检查原因与发送状态']];

@@ -21,6 +21,10 @@ def main():
     mode.add_argument('--doctor', action='store_true', help='检查本机运行环境，不连接 Telegram')
     mode.add_argument('--selftest', action='store_true', help='执行纯逻辑自检')
     mode.add_argument('--notify-test', action='store_true', help='测试 Server酱微信推送')
+    mode.add_argument('--check-update', action='store_true', help='检查是否有可用新版本')
+    mode.add_argument('--update', action='store_true', help='校验并更新程序文件（保留配置与账号数据）')
+    mode.add_argument('--export-data', metavar='PATH', help='离线导出可跨平台迁移的配置、会话与自定义语料包')
+    mode.add_argument('--import-data', metavar='PATH', help='验证并导入跨平台云端迁移数据包')
     mode.add_argument('--version', action='store_true', help='显示版本')
     parser.add_argument('--browser', action='store_true', help='诊断时实际启动无界面浏览器')
     parser.add_argument('--account', help='只执行指定账号，与 --run、--recheck 或 --probe 配合使用')
@@ -64,6 +68,63 @@ def main():
         setup_logging()
         result = notifications.send_preview(load_config(), load_state())
         return 0 if result['ok'] else 1
+    elif args.check_update or args.update:
+        from core.config import read_config
+        from core.log import setup_logging
+        from core import updater
+        setup_logging()
+        try:
+            cfg = read_config()
+        except (Exception, SystemExit):
+            cfg = {}
+        if args.check_update:
+            result = updater.check_for_updates(cfg)
+            print(json.dumps({
+                'ok': bool(result.get('ok')),
+                'current_version': result.get('current_version', ''),
+                'latest_version': result.get('latest_version', ''),
+                'update_available': bool(result.get('update_available')),
+                'mode': result.get('mode', ''),
+                'target': result.get('target', ''),
+                'last_error': result.get('last_error', ''),
+            }, ensure_ascii=False, indent=2))
+            return 0 if result.get('ok') else 1
+        result = updater.apply_update(cfg)
+        print(json.dumps({
+            'ok': bool(result.get('ok')),
+            'updated': bool(result.get('updated')),
+            'current_version': result.get('current_version', ''),
+            'applied_version': result.get('applied_version', ''),
+            'restart_required': bool(result.get('restart_required')),
+            'warning': result.get('warning', ''),
+        }, ensure_ascii=False, indent=2))
+        return 0
+    elif args.export_data or args.import_data:
+        from core.log import setup_logging
+        from core import migration
+        setup_logging()
+        if args.export_data:
+            res = migration.export_cloud_bundle(args.export_data)
+            print(json.dumps({
+                'ok': bool(res.get('ok', True)),
+                'path': str(res.get('path') or args.export_data),
+                'size_bytes': int(res.get('size_bytes') or 0),
+                'files_count': int(res.get('files_count') or 0),
+                'accounts_total': int(res.get('accounts_total') or 0),
+                'accounts_with_auth': int(res.get('accounts_with_auth') or 0),
+                'has_messager': bool(res.get('has_messager')),
+                'has_secrets': bool(res.get('has_secrets')),
+            }, ensure_ascii=False, indent=2))
+            return 0
+        res = migration.import_cloud_bundle(args.import_data)
+        print(json.dumps({
+            'ok': bool(res.get('ok', True)),
+            'restored_files': int(res.get('restored_files') or 0),
+            'sessions_staged': int(res.get('sessions_staged') or 0),
+            'sessions_with_auth': int(res.get('sessions_with_auth') or 0),
+            'adaptations_count': len(res.get('adaptations') or []),
+        }, ensure_ascii=False, indent=2))
+        return 0
     elif args.run or args.schedule or args.recheck or args.probe:
         from checkin import main as checkin_main, probe_main, recheck_main, scheduled_main
         flag = '--schedule' if args.schedule else '--recheck' if args.recheck else '--probe' if args.probe else None

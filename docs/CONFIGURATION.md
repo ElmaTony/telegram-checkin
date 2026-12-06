@@ -144,8 +144,11 @@ Telegram 输入框有原草稿时，固定先暂存并清空草稿，执行该�
 - `web_browser_channel`：可选 `chrome` 或 `msedge`，使用已安装浏览器；默认 Playwright Chromium，亦可在控制台全局设置中直接切换。
 - `gui_host` / `gui_port`：默认 `127.0.0.1:8577`。
 - `gui_token`：可选访问令牌；前端所有 API、删除操作和下载均携带 `X-Token`。
-- `schedule`：`enabled`、`time`、`timezone`、`headless`、`catch_up` 和 `accounts`；空账号数组表示全部。
-- `notifications`：`enabled`、`only_on_issues`；SendKey 单独保存或由环境变量提供。
+- `schedule`：`enabled`、`time`、`timezone`、`headless`、`catch_up`、`accounts`（空数组代表全部），以及高可用扩展项 `auto_recheck`（默认 `true`，定时签到后对今日未确认且满足只读补查条件的会话延迟一次自动只读补查）、`auto_recheck_delay_seconds`（`10–300`，默认 `45` 秒）和 `auto_resume_messager`（默认 `false`，服务重启时是否自动从断点续发被中断的群聊发言任务）。
+- `notifications`：`enabled`、`only_on_issues`、`messager_alerts`（默认 `true`，群聊发言触发风控熔断或异常停止时经 Server酱推送微信）；SendKey 单独保存或由环境变量提供。
+- `messager_max_concurrency`：多账号同时发言并行浏览器会话上限（`1–10`，默认 `3`）；同账号任务自动排队且互不争抢 `round.lock`。
+- `auto_update`：内置安全自动更新配置对象，含 `enabled`（是否定时检查 GitHub Releases，默认 `false`）、`check_interval_hours`（检查周期 `1–168` 小时，默认 `24`）、`apply_automatically`（空闲时是否自动校验 `.sha256` 与清单并原地升级，systemd 托管下平滑重启，默认 `false`）。
+- `data/update-status.json`：自动更新检查与应用历史状态文件，不含私密配置。
 - 云端环境变量：`CHECKIN_GUI_HOST`、`CHECKIN_GUI_PORT`、`CHECKIN_GUI_TOKEN` 可覆盖配置；非本机监听必须设置令牌。
 
 全局和群级成功 / 失败词是数组，一行一条。支持 `第 X 位签到` 或 `第 {n} 位签到`，

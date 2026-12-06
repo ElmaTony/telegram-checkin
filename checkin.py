@@ -37,13 +37,14 @@ import uuid
 
 from core.config import load_config, read_config, validate_config
 from core.log import setup_logging
-from core.logic import (click_steps, group_actions, infer_method,
-                        judge_replies, merge_action_results, recheck_eligible)
+from core.logic import (click_steps, collect_recheck_targets, group_actions,
+                        infer_method, judge_replies, merge_action_results,
+                        recheck_eligible)
 from core.paths import visible_browser_available
 from core.runner import clean_title, run_probe_round, run_web_round
 from core.state import load_state
 from core.timeutil import now as local_now
-from core import scheduler, notifications, messager
+from core import scheduler, notifications, messager, updater
 
 log = logging.getLogger("checkin")
 
@@ -280,46 +281,52 @@ async def main(only=None):
             )
             if enqueue_res.get('queued'):
                 log.info('[签到联动发言] 签到已完成，已启动 %d 个关联发言任务', enqueue_res['queued'])
-                while True:
-                    task = getattr(msg_svc, '_task', None)
-                    if task is None:
-                        if not msg_svc.active and not getattr(msg_svc, '_pending_queue', None):
-                            break
-                        await asyncio.sleep(0.05)
-                        continue
-                    if task.done():
-                        if not msg_svc.active and not getattr(msg_svc, '_pending_queue', None):
-                            break
-                        await asyncio.sleep(0.05)
-                        continue
-                    try:
-                        await task
-                    except asyncio.CancelledError:
-                        raise
-                    except Exception:
-                        log.exception('[签到联动发言] 关联发言任务执行异常')
+                await msg_svc.wait_all_done()
         finally:
             await msg_svc.shutdown()
     return 1 if retry_map else 0
+
+
+async def maybe_auto_recheck(run_round_fn, cfg, retry_map, *, today, accounts=None, only=None, sleep_fn=asyncio.sleep):
+    """每日定时签到后如仍存在未确认且可安全补查的会话，延迟执行一次只读补查（不重发）。"""
+    schedule = cfg.get('schedule') if isinstance(cfg.get('schedule'), dict) else {}
+    if not retry_map or not bool(schedule.get('auto_recheck', True)):
+        return load_state(), retry_map
+    state = load_state()
+    targets = collect_recheck_targets(cfg, state, today, only=only, accounts=accounts)
+    if not targets:
+        return state, retry_map
+    raw_delay = schedule.get('auto_recheck_delay_seconds', 45)
+    delay = max(0, min(300, int(45 if raw_delay is None else raw_delay)))
+    log.info('[自动补查] 本轮有 %d 个账号存在未确认会话，将在 %d 秒后执行只读补查（不重发消息）', len(targets), delay)
+    if delay > 0:
+        await sleep_fn(delay)
+    state = load_state()
+    targets = collect_recheck_targets(cfg, state, today, only=only, accounts=accounts)
+    if not targets:
+        return state, retry_map
+    try:
+        next_retry = await run_round_fn(
+            cfg,
+            state,
+            only=only,
+            chats_by_account=targets,
+            accounts=accounts,
+            recheck=True,
+        )
+        return load_state(), next_retry
+    except asyncio.CancelledError:
+        raise
+    except Exception:
+        log.exception('[自动补查] 只读补查执行异常，将按当前已确认结果继续')
+        return load_state(), retry_map
 
 
 async def recheck_main(only=None):
     cfg, only = _prepare_account_scope(only)
     state = load_state()
     today = f"{local_now(cfg):%Y-%m-%d}"
-    last = state.get("_last", {})
-    chats_by_account = {}
-    for account in cfg["accounts"]:
-        if only and account["name"] != only:
-            continue
-        eligible = []
-        for group in account.get("groups", []):
-            chat = str(group["chat"])
-            prev = last.get(account["name"], {}).get(chat, {})
-            if isinstance(prev, dict) and prev.get("date") == today and prev.get("confirm") != "success" and recheck_eligible(prev, today):
-                eligible.append(chat)
-        if eligible:
-            chats_by_account[account["name"]] = eligible
+    chats_by_account = collect_recheck_targets(cfg, state, today, only=only)
     if not chats_by_account:
         log.info("今日没有待补查的未确认会话")
         return 0
@@ -355,9 +362,9 @@ async def probe_main(only=None):
 
 async def scheduled_main():
     setup_logging()
-    from core import messager
     checkin_busy = False
     msg_svc = messager.MessagerService(read_config, lambda: checkin_busy)
+    msg_svc.recover_stale_state()
 
     def _sched_visible_ok():
         try:
@@ -366,6 +373,29 @@ async def scheduled_main():
             return (not bool(sch.get('headless', True))) and visible_browser_available()
         except (Exception, SystemExit):
             return False
+
+    try:
+        boot_cfg = read_config()
+    except (Exception, SystemExit):
+        boot_cfg = {}
+    boot_sch = boot_cfg.get('schedule') if isinstance(boot_cfg.get('schedule'), dict) else {}
+    if boot_sch.get('auto_resume_messager'):
+        loop = asyncio.get_running_loop()
+        vis_ok = _sched_visible_ok()
+        for run_item in msg_svc.summary(boot_cfg).get('runs') or []:
+            if run_item.get('status') == 'interrupted' and run_item.get('can_continue'):
+                acc_name = run_item.get('account') or None
+                try:
+                    msg_svc.continue_unfinished(
+                        boot_cfg,
+                        loop,
+                        visible_ok=vis_ok,
+                        show_browser=False if boot_sch.get('headless', True) else None,
+                        account=acc_name,
+                    )
+                    log.info('[断点自动恢复] 已自动接续中断的群聊发言任务（账号：%s）', acc_name or '默认')
+                except Exception as resume_err:
+                    log.warning('[断点自动恢复] 自动接续失败（账号：%s）：%s', acc_name or '默认', resume_err)
 
     async def submit(cfg, current):
         nonlocal checkin_busy
@@ -394,7 +424,11 @@ async def scheduled_main():
             await msg_svc.wait_until_idle_slot(timeout=90.0)
             scheduler.complete(job_id, 'running', cfg=cfg)
             state = load_state()
-            await run_web_round(cfg, state, accounts=selected)
+            retry_map = await run_web_round(cfg, state, accounts=selected)
+            if retry_map:
+                state, _ = await maybe_auto_recheck(
+                    run_web_round, cfg, retry_map, today=round_date, accounts=selected
+                )
         except asyncio.CancelledError:
             status = 'cancelled'
             await notifications.notify_round(cfg, state or {}, accounts=selected, cancelled=True, source='每日定时签到', today=round_date)
@@ -433,12 +467,39 @@ async def scheduled_main():
                     log.exception('[签到联动发言] 每日定时签到后入队关联发言任务失败')
         return True
 
+    restart_exit = False
+    sched_task = None
+    msg_task = None
+    upd_svc = None
+
+    def _request_restart(res):
+        nonlocal restart_exit
+        restart_exit = True
+        log.info('[自动更新] 已完成版本 v%s 升级，准备退出当前定时服务以启用新版本', res.get('applied_version', ''))
+        if upd_svc is not None:
+            upd_svc.stop()
+        if sched_task is not None and not sched_task.done():
+            sched_task.cancel()
+        if msg_task is not None and not msg_task.done():
+            msg_task.cancel()
+
+    upd_svc = updater.AutoUpdateScheduler(
+        read_config,
+        lambda: checkin_busy or msg_svc.active,
+        on_restart_requested=_request_restart,
+    )
+
     log.info('每日定时服务已启动；按配置时间执行，Ctrl+C 停止')
+    sched_task = asyncio.create_task(scheduler.DailyScheduler(read_config, submit).run())
+    msg_task = asyncio.create_task(msg_svc.run_scheduler(visible_ok_fn=_sched_visible_ok))
+    upd_task = asyncio.create_task(upd_svc.run())
     try:
-        await asyncio.gather(
-            scheduler.DailyScheduler(read_config, submit).run(),
-            msg_svc.run_scheduler(visible_ok_fn=_sched_visible_ok),
-        )
+        results = await asyncio.gather(sched_task, msg_task, upd_task, return_exceptions=True)
+        if not restart_exit:
+            for item in results:
+                if isinstance(item, BaseException) and not isinstance(item, asyncio.CancelledError):
+                    raise item
+        return 0
     finally:
         await msg_svc.shutdown()
 

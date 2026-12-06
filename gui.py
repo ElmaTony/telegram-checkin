@@ -39,7 +39,7 @@ from core.runner import ACTIVITY, PROBE, _blocked_systems, run_probe_round, run_
 from core.state import load_state, save_state
 from core.storage import atomic_write
 from core.timeutil import now as local_now
-from core import scheduler, notifications, messager
+from core import scheduler, notifications, messager, updater, migration
 
 HOST = '127.0.0.1'
 GUI_HTML = RESOURCE_DIR / 'gui.html'
@@ -222,6 +222,11 @@ async def bot_loop():
                 if BOT['cancel_requested']:
                     task.cancel()
             result = await task
+            if mode == 'checkin' and scheduled and result and not BOT.get('cancel_requested') and not BOT.get('stopping'):
+                from checkin import maybe_auto_recheck
+                _, result = await maybe_auto_recheck(
+                    run_web_round, cfg, result, today=round_date, accounts=scheduled_accounts
+                )
             if mode != 'probe':
                 with _lock:
                     BOT['job']['retry_map'] = result
@@ -405,6 +410,8 @@ def api_status():
                    progress=progress_snapshot, job=job_snapshot, cfg_error=cfg_error, probe=probe_snapshot,
                    automation={**scheduler.describe(cfg), 'active': bool(SCHEDULER and SCHEDULER.active),
                                'service_error': SCHEDULER.error if SCHEDULER else ''}, notification=notifications.last_status(),
+                   auto_update=copy.deepcopy(cfg.get('auto_update') if isinstance(cfg.get('auto_update'), dict) else {}),
+                   update_status=updater.read_update_status(),
                    messager=MESSAGER.summary(cfg))
 
 
@@ -440,27 +447,39 @@ def api_automation_get():
                 'once_enabled': res.get('schedule_mode') == 'once',
                 'weekly_enabled': res.get('schedule_mode') == 'weekly',
             })
-    rt_state = payload.get('state') or {}
-    rt_task = rt_state.get('task') or {}
-    rt_enabled = rt_task.get('windows_enabled', rt_task.get('mode') == 'window')
-    if rt_state.get('status') in messager.ACTIVE_STATUSES and rt_enabled:
-        rt_label = rt_task.get('name') or rt_task.get('title') or rt_task.get('chat') or '当前活动任务'
-        rt_wins = rt_task.get('windows') if isinstance(rt_task.get('windows'), list) and rt_task.get('windows') else [rt_task]
-        for w in rt_wins:
-            if not isinstance(w, dict) or not w.get('start_time') or not w.get('end_time'):
-                continue
-            messager_windows.append({
-                'id': f"{rt_task.get('id', '')}::{w.get('id', 'active')}",
-                'name': rt_label,
-                'start_time': w.get('start_time', ''),
-                'end_time': w.get('end_time', ''),
-                'daily_enabled': bool(w.get('daily_enabled', rt_task.get('daily_enabled'))),
-                'active_run': True,
-            })
+    active_slots = payload.get('runs') if isinstance(payload.get('runs'), list) and payload.get('runs') else [payload.get('state') or {}]
+    for rt_state in active_slots:
+        if not isinstance(rt_state, dict):
+            continue
+        rt_task = rt_state.get('task') or {}
+        rt_enabled = rt_task.get('windows_enabled', rt_task.get('mode') == 'window')
+        if rt_state.get('status') in messager.ACTIVE_STATUSES and rt_enabled:
+            rt_label = rt_task.get('name') or rt_task.get('title') or rt_task.get('chat') or '当前活动任务'
+            rt_wins = rt_task.get('windows') if isinstance(rt_task.get('windows'), list) and rt_task.get('windows') else [rt_task]
+            for w in rt_wins:
+                if not isinstance(w, dict) or not w.get('start_time') or not w.get('end_time'):
+                    continue
+                messager_windows.append({
+                    'id': f"{rt_task.get('id', '')}::{w.get('id', 'active')}",
+                    'name': rt_label,
+                    'start_time': w.get('start_time', ''),
+                    'end_time': w.get('end_time', ''),
+                    'daily_enabled': bool(w.get('daily_enabled', rt_task.get('daily_enabled'))),
+                    'active_run': True,
+                })
+    sch = cfg.get('schedule') if isinstance(cfg.get('schedule'), dict) else {}
     return jsonify(ok=True, **scheduler.describe(cfg), notifications=cfg.get('notifications', {}),
                    key=notifications.key_status(), notification=notifications.last_status(), revision=revision(cfg),
                    active=bool(SCHEDULER and SCHEDULER.active), service_error=SCHEDULER.error if SCHEDULER else '',
-                   messager_windows=messager_windows)
+                   messager_windows=messager_windows,
+                   schedule_extra={
+                       'auto_recheck': bool(sch.get('auto_recheck', True)),
+                       'auto_recheck_delay_seconds': int(45 if sch.get('auto_recheck_delay_seconds') is None else sch.get('auto_recheck_delay_seconds')),
+                       'auto_resume_messager': bool(sch.get('auto_resume_messager', False)),
+                   },
+                   auto_update=copy.deepcopy(cfg.get('auto_update') if isinstance(cfg.get('auto_update'), dict) else {}),
+                   update_status=updater.read_update_status(),
+                   messager_max_concurrency=int(cfg.get('messager_max_concurrency') or 3))
 
 
 @app.post('/api/automation')
@@ -481,7 +500,27 @@ def api_automation_save():
             raise RuntimeError(_busy_msg())
         cfg = read_cfg()
         _verify_revision(data, cfg)
-        cfg.update(schedule=data.get('schedule', cfg.get('schedule', {})), notifications=data.get('notifications', cfg.get('notifications', {})))
+        old_sch = cfg.get('schedule') if isinstance(cfg.get('schedule'), dict) else {}
+        new_sch = copy.deepcopy(data.get('schedule', old_sch))
+        if isinstance(new_sch, dict):
+            for ext_key in ('auto_recheck', 'auto_recheck_delay_seconds', 'auto_resume_messager'):
+                if ext_key not in new_sch and ext_key in old_sch:
+                    new_sch[ext_key] = old_sch[ext_key]
+            if isinstance(data.get('schedule_extra'), dict):
+                for ext_key in ('auto_recheck', 'auto_recheck_delay_seconds', 'auto_resume_messager'):
+                    if ext_key in data['schedule_extra']:
+                        new_sch[ext_key] = data['schedule_extra'][ext_key]
+        old_noti = cfg.get('notifications') if isinstance(cfg.get('notifications'), dict) else {}
+        new_noti = copy.deepcopy(data.get('notifications', old_noti))
+        if isinstance(new_noti, dict) and 'messager_alerts' not in new_noti and 'messager_alerts' in old_noti:
+            new_noti['messager_alerts'] = old_noti['messager_alerts']
+        cfg.update(schedule=new_sch, notifications=new_noti)
+        if isinstance(data.get('auto_update'), dict):
+            cur_au = dict(cfg.get('auto_update') or {}) if isinstance(cfg.get('auto_update'), dict) else {}
+            cur_au.update(data['auto_update'])
+            cfg['auto_update'] = cur_au
+        if 'messager_max_concurrency' in data and data['messager_max_concurrency'] is not None:
+            cfg['messager_max_concurrency'] = data['messager_max_concurrency']
         error = validate_config(cfg)
         if error:
             raise ValueError(error)
@@ -1319,9 +1358,22 @@ def api_messager_start():
     return jsonify(ok=True, run_id=run_id), 202
 
 
+def _parse_messager_scope(data):
+    account = data.get('account')
+    run_id = data.get('run_id')
+    if account is not None and not isinstance(account, str):
+        raise ValueError('account 必须是字符串')
+    if run_id is not None and not isinstance(run_id, str):
+        raise ValueError('run_id 必须是字符串')
+    acc_val = None if (not account or account == '__all__') else account.strip() or None
+    rid_val = run_id.strip() or None if isinstance(run_id, str) else None
+    return acc_val, rid_val
+
+
 @app.post('/api/messager/continue')
 def api_messager_continue():
     data = body()
+    account, run_id = _parse_messager_scope(data)
     show_browser = data.get('show_browser')
     if show_browser is not None and not isinstance(show_browser, bool):
         raise ValueError('show_browser 必须是布尔值')
@@ -1334,13 +1386,15 @@ def api_messager_continue():
         if error:
             raise ValueError(error)
         normalize_config(cfg)
-        run_id = MESSAGER.continue_unfinished(
+        run_id_res = MESSAGER.continue_unfinished(
             cfg,
             BOT['loop'],
             visible_ok=visible_browser_available(),
             show_browser=show_browser,
+            account=account,
+            run_id=run_id,
         )
-    return jsonify(ok=True, run_id=run_id), 202
+    return jsonify(ok=True, run_id=run_id_res), 202
 
 
 @app.post('/api/messager/run_checkin_linked')
@@ -1379,22 +1433,72 @@ def api_messager_run_checkin_linked():
 
 @app.post('/api/messager/stop')
 def api_messager_stop():
-    body()
-    return jsonify(**MESSAGER.stop())
+    data = body()
+    account, run_id = _parse_messager_scope(data)
+    return jsonify(**MESSAGER.stop(account=account, run_id=run_id))
 
 
 @app.post('/api/messager/pause')
 def api_messager_pause():
-    body()
-    return jsonify(**MESSAGER.pause())
+    data = body()
+    account, run_id = _parse_messager_scope(data)
+    return jsonify(**MESSAGER.pause(account=account, run_id=run_id))
 
 
 @app.post('/api/messager/resume')
 def api_messager_resume():
-    body()
+    data = body()
+    account, run_id = _parse_messager_scope(data)
     cfg = read_cfg()
     normalize_config(cfg)
-    return jsonify(**MESSAGER.resume(cfg=cfg))
+    return jsonify(**MESSAGER.resume(cfg=cfg, account=account, run_id=run_id))
+
+
+_UPDATE_RESTART_CALLBACK = None
+
+
+@app.post('/api/update/check')
+def api_update_check():
+    body()
+    cfg = read_cfg()
+    res = updater.check_for_updates(cfg)
+    return jsonify(**res)
+
+
+@app.post('/api/update/apply')
+def api_update_apply():
+    body()
+    with _lock:
+        _refresh_login()
+        if BOT['busy'] or BOT['scanning'] or MESSAGER.active:
+            raise RuntimeError('当前有正在执行的签到或群聊发言任务，请等待完成后再更新')
+        cfg = read_cfg()
+    res = updater.apply_update(cfg)
+    if res.get('updated') and res.get('restart_required') and os.environ.get('INVOCATION_ID', '').strip() and _UPDATE_RESTART_CALLBACK:
+        threading.Timer(1.5, lambda: _UPDATE_RESTART_CALLBACK(res)).start()
+    return jsonify(**res)
+
+
+@app.get('/api/cloud/export')
+def api_cloud_export():
+    import tempfile
+    with _lock:
+        _refresh_login()
+        if BOT['busy'] or BOT['scanning'] or MESSAGER.active:
+            raise RuntimeError('当前有正在执行的签到或群聊发言任务，请等待完成后再导出迁移数据包')
+    tmp_dir = Path(tempfile.mkdtemp(prefix='tg_cloud_exp_'))
+    bundle_path = tmp_dir / 'cloud-migration-bundle.zip'
+    try:
+        asyncio.run(migration.export_cloud_bundle_async(bundle_path, base_dir=BASE_DIR))
+        payload_bytes = bundle_path.read_bytes()
+    finally:
+        shutil.rmtree(tmp_dir, ignore_errors=True)
+    ver_tag = _app_version() or 'latest'
+    return Response(
+        payload_bytes,
+        mimetype='application/zip',
+        headers={'Content-Disposition': f'attachment; filename=telegram-checkin-cloud-bundle-{ver_tag}.zip'},
+    )
 
 
 @app.post('/api/messager/probe')
@@ -1523,8 +1627,9 @@ def _probe_existing_gui(host, port, token):
 
 
 def run():
-    global SCHEDULER
+    global SCHEDULER, _UPDATE_RESTART_CALLBACK
     setup_logging()
+    updater.cleanup_upgrade_trash()
     logging.getLogger('werkzeug').setLevel(logging.ERROR)
     host, port, token = _gui_listen()
     if host not in ('127.0.0.1', 'localhost', '::1') and not token:
@@ -1560,12 +1665,48 @@ def run():
     BOT['stopping'] = False
     MESSAGER.recover_stale_state()
     SCHEDULER = scheduler.DailyScheduler(read_cfg, _submit_scheduled)
+
+    def _trigger_systemd_restart(res):
+        log.info('[自动更新] 新版本 v%s 已安装完成，正在优雅退出以便服务守护进程重启', res.get('applied_version', ''))
+        try:
+            server.close()
+        except Exception:
+            pass
+
+    _UPDATE_RESTART_CALLBACK = _trigger_systemd_restart
+    auto_updater = updater.AutoUpdateScheduler(
+        read_cfg,
+        lambda: BOT['busy'] or BOT['scanning'] or MESSAGER.active,
+        on_restart_requested=_trigger_systemd_restart if os.environ.get('INVOCATION_ID', '').strip() else None,
+    )
     workers = []
     def background():
         asyncio.set_event_loop(BOT['loop'])
+        try:
+            boot_cfg = read_cfg()
+        except (Exception, SystemExit):
+            boot_cfg = {}
+        boot_sch = boot_cfg.get('schedule') if isinstance(boot_cfg.get('schedule'), dict) else {}
+        if boot_sch.get('auto_resume_messager'):
+            vis_ok = visible_browser_available()
+            for run_item in MESSAGER.summary(boot_cfg).get('runs') or []:
+                if run_item.get('status') == 'interrupted' and run_item.get('can_continue'):
+                    acc_name = run_item.get('account') or None
+                    try:
+                        MESSAGER.continue_unfinished(
+                            boot_cfg,
+                            BOT['loop'],
+                            visible_ok=vis_ok,
+                            show_browser=False if boot_sch.get('headless', True) else None,
+                            account=acc_name,
+                        )
+                        log.info('[断点自动恢复] 已自动接续中断的群聊发言任务（账号：%s）', acc_name or '默认')
+                    except Exception as resume_err:
+                        log.warning('[断点自动恢复] 自动接续失败（账号：%s）：%s', acc_name or '默认', resume_err)
         workers.extend([
             BOT['loop'].create_task(SCHEDULER.run()),
             BOT['loop'].create_task(MESSAGER.run_scheduler(BOT['loop'], visible_ok_fn=visible_browser_available)),
+            BOT['loop'].create_task(auto_updater.run()),
             BOT['loop'].create_task(bot_loop()),
         ])
         BOT['loop'].run_forever()
@@ -1590,12 +1731,13 @@ def run():
                 BOT['login_process'] = None
         async def shutdown():
             BOT['stopping'] = True
+            auto_updater.stop()
             if BOT.get('task') and not BOT['task'].done():
                 BOT['task'].cancel()
             if TRIGGER['event'].is_set() and BOT.get('job'):
                 TRIGGER['event'].clear()
                 _release(BOT['job']['id'], 'cancelled')
-            for idx in range(min(2, len(workers))):
+            for idx in range(max(0, len(workers) - 1)):
                 workers[idx].cancel()
             await MESSAGER.shutdown()
             await asyncio.gather(*workers, return_exceptions=True)

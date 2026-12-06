@@ -284,6 +284,15 @@ async def main():
                 }
                 return await route.fulfill(status=202, json={'ok': True, 'run_id': 'run-1'})
             if url.path == '/api/messager/pause':
+                acc = (body or {}).get('account') if isinstance(body, dict) else None
+                if acc and isinstance(messager_data.get('runs'), list):
+                    for r in messager_data['runs']:
+                        if r.get('account') == acc:
+                            r.update(status='paused', next_send_at=None, phase='已暂停发送（保留当前进度与语料队列）')
+                    for r in (status['messager'].get('runs') or []):
+                        if r.get('account') == acc:
+                            r.update(active=True, paused=True, status='paused', next_send_at=None, phase='已暂停发送（保留当前进度与语料队列）')
+                    return await route.fulfill(json={'ok': True, 'active': True, 'paused': True, 'status': 'paused'})
                 messager_data['state'].update(status='paused', next_send_at=None, phase='已暂停发送（保留当前进度与语料队列）')
                 status['messager'].update(active=True, paused=True, status='paused', next_send_at=None, phase='已暂停发送（保留当前进度与语料队列）')
                 return await route.fulfill(json={'ok': True, 'active': True, 'paused': True, 'status': 'paused'})
@@ -292,6 +301,11 @@ async def main():
                 status['messager'].update(active=True, paused=False, status='waiting', next_send_at='1970-01-01T00:18:40Z', phase='已恢复发言任务，继续准备发送…')
                 return await route.fulfill(json={'ok': True, 'active': True, 'paused': False, 'status': 'waiting'})
             if url.path == '/api/messager/stop':
+                if isinstance(messager_data.get('runs'), list) and not (isinstance(body, dict) and body.get('account')):
+                    for r in messager_data['runs']:
+                        r.update(status='stopped', next_send_at=None, phase='已手动停止')
+                    status['messager'].update(active=False, active_count=0, active_accounts=[], runs=copy.deepcopy(messager_data['runs']))
+                    return await route.fulfill(json={'ok': True, 'active': False, 'status': 'stopped'})
                 cur_sent = int(messager_data['state'].get('sent_count') or 0)
                 cur_total = int(messager_data['state'].get('total_count') or 0)
                 rem_left = max(0, cur_total - cur_sent)
@@ -666,6 +680,39 @@ async def main():
             await page.wait_for_timeout(80)
             bounds = await page.evaluate('''()=>({width:innerWidth,scroll:document.documentElement.scrollWidth,buttons:[...document.querySelectorAll('main button,.sidebar button')].filter(el=>el.getBoundingClientRect().width && el.getBoundingClientRect().right>innerWidth+1).length})''')
             assert bounds['scroll'] <= width + 1 and bounds['buttons'] == 0, bounds
+
+        # Verify multi-account parallel UI cards, per-account pause payload, global stop, and 320px responsiveness
+        await page.set_viewport_size({'width': 1440, 'height': 1020})
+        multi_runs = [
+            {
+                'run_id': 'r-a', 'account': '示例账号甲', 'status': 'running', 'active': True, 'paused': False,
+                'phase': '正在发送下一条…', 'sent_count': 2, 'total_count': 10, 'deleted_count': 0,
+                'target_name': '日常交流群', 'chat': '-101', 'logs': [],
+            },
+            {
+                'run_id': 'r-b', 'account': '示例账号乙', 'status': 'waiting', 'active': True, 'paused': False,
+                'phase': '批间自然休息中', 'sent_count': 3, 'total_count': 15, 'deleted_count': 0,
+                'target_name': '扩展沟通群', 'chat': '-201', 'logs': [],
+            },
+        ]
+        messager_data['runs'] = copy.deepcopy(multi_runs)
+        status['messager'].update(active=True, active_count=2, active_accounts=['示例账号甲', '示例账号乙'], runs=copy.deepcopy(multi_runs))
+        await page.get_by_role('button', name='群聊发言', exact=True).click()
+        await page.locator('.messager-multi-head').wait_for(state='visible')
+        await page.locator('.messager-runtime-slot[data-run-account="示例账号甲"]').wait_for(state='visible')
+        await page.locator('.messager-runtime-slot[data-run-account="示例账号乙"]').wait_for(state='visible')
+        await page.locator('.messager-runtime-slot[data-run-account="示例账号甲"]').get_by_role('button', name='暂停', exact=True).click()
+        await page.locator('.messager-runtime-slot[data-run-account="示例账号甲"] .status-badge').filter(has_text='已暂停').wait_for()
+        assert posts[-1]['path'] == '/api/messager/pause' and posts[-1]['body'].get('account') == '示例账号甲', posts[-1]
+        for width in (390, 320):
+            await page.set_viewport_size({'width': width, 'height': 950})
+            await page.wait_for_timeout(80)
+            bounds = await page.evaluate('''()=>({width:innerWidth,scroll:document.documentElement.scrollWidth,buttons:[...document.querySelectorAll('main button,.sidebar button')].filter(el=>el.getBoundingClientRect().width && el.getBoundingClientRect().right>innerWidth+1).length})''')
+            assert bounds['scroll'] <= width + 1 and bounds['buttons'] == 0, bounds
+        await page.locator('.messager-multi-head').get_by_role('button', name='全部停止', exact=True).click()
+        await page.locator('.messager-runtime-slot[data-run-account="示例账号乙"] .status-badge').filter(has_text='已手动停止').wait_for()
+        assert posts[-1]['path'] == '/api/messager/stop' and posts[-1]['body'] == {}, posts[-1]
+
         await browser.close()
 
     assert not errors, errors
@@ -678,7 +725,7 @@ async def main():
             'risk_block_below_3s', 'total_batch_rest_always_visible', 'optional_multi_windows_add_sync',
             'window_checkin_30m_conflict', 'daily_window_toggle', 'preset_save_duplicate',
             'decoupled_weekly_reservation', 'window_min_count', 'estimated_completion_time',
-            'start_pause_resume_stop', 'halted_risk_banner', 'responsive_320px', 'dark_theme',
+            'start_pause_resume_stop', 'halted_risk_banner', 'multi_account_parallel_cards', 'responsive_320px', 'dark_theme',
         ],
     }
     (OUT / 'results.json').write_text(json.dumps(result, ensure_ascii=False, indent=2), encoding='utf-8')

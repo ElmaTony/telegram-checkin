@@ -1,5 +1,16 @@
 # 更新记录
 
+## 1.6.0 — 2026-12-06
+
+- **实现群聊多账号真正并行独立发言与并发调度管控**（`core/messager.py`、`gui.py`、`static/messager.js`、`static/workbench.js`、`static/app.js`、`static/app.css`、`checkin.py`）：
+  - `MessagerService` 运行状态从单一全局槽位升级为基于账号键的多槽位模型（`runs` + per-account `_ctxs` / `_pending_queues` / `<account>.msg.lock`），彻底解除原先全局只允许一个账号运行及批间占用 `round.lock` 的阻塞，不同账号可真正并发执行、同账号保持自动排队、跨账号预约同刻同时拉起、各账号独立支持 `pause` / `resume` / `stop` / `continue_unfinished`（`__all__` 控制全部），批间长休自动释放浏览器并发槽位（`messager_max_concurrency` 默认 `3`，范围 `1–10`）并错峰启动 Chromium，联动等待升级为 `wait_all_done()`。
+  - 前端「群聊发言」、「签到工作台」关联任务与顶栏横幅支持多账号并行总览卡片（全部暂停／全部停止）与单账号独立控制按钮；切换到空闲账号时可随时编辑并立即并发启动。
+- **新增安全自动更新系统与无缝重启机制**（`core/updater.py`、`gui.py`、`checkin.py`、`app.py`、`static/automation.js`、`deploy/*.service`）：
+  - 支持定时检查 GitHub Releases 最新正式版（直连优先 + 代理回退）与空闲时自动校验更新，强校验 `.sha256` 及 `NATIVE-MANIFEST.json`（独立包）／`MANIFEST.json`（源码包）全部文件哈希，拦截路径穿越与符号链接，原子替换并清理废弃源码文件且**严格保护** `config.yaml`、`state.json*`、`data/`、`history/` 等用户数据目录零覆盖，支持更新失败自动回滚及 systemd（`Restart=always`）下平滑退出自拉起。
+- **实现跨平台云端迁移与一键自动化部署，并加固无人值守稳定性**（`core/migration.py`、`web_engine.py`、`core/notifications.py`、`core/config.py`、`core/logic.py`、`core/storage.py`、`deploy/install-cloud.sh`）：
+  - 新增 `--export-data` / `--import-data` 与 Web「导出云端迁移数据包」，完全离线拦截提取账号 `localStorage`、`config.yaml`、`data/messager.json` 自定义语料与预设、`data/secrets.json` 与历史记录；导入时验证清单哈希并在 Linux 自动清除 `msedge` 等桌面渠道及不可达本地回环代理，新主机启动 `WebEngine` 自动无网注入恢复登录态免重扫，扩展 `atomic_write` 支持安全写入图片等二进制资产。
+  - 新增定时签到未确认且符合条件会话的延迟自动只读补查（`schedule.auto_recheck`、`collect_recheck_targets()`、`maybe_auto_recheck()`）、重启后按 `schedule.auto_resume_messager` 自动接续中断发言任务、群聊发言风控熔断／异常经 Server酱 推送告警（`notifications.messager_alerts`）、Linux 无头 Chromium 启动稳定性参数与缺省渠道回退，以及 `deploy/install-cloud.sh` Linux x64/ARM64 一键安装、依赖配置与自动导入迁移脚本。
+
 ## 1.5.3 — 2026-12-06
 
 - **修复首页「签到工作台」关联发言任务点击暂停无效并实现局部无损刷新**（`static/app.js`、`static/workbench.js`、`static/messager.js`、`core/messager.py`）：

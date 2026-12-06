@@ -25,11 +25,22 @@ schedule:
   timezone: Asia/Hong_Kong
   headless: true
   catch_up: true
+  auto_recheck: true            # 定时签到有未确认项时延迟一次自动只读补查（不重发）
+  auto_recheck_delay_seconds: 45
+  auto_resume_messager: false   # 服务重启恢复后是否自动续发上次中断的发言任务
   accounts: []  # 空数组代表全部；也可填写账号名数组
 # Server酱：在 GUI 的定时与通知中另存密钥，或设置 SERVERCHAN_SENDKEY 环境变量
 notifications:
   enabled: false
   only_on_issues: false
+  messager_alerts: true         # 群聊发言触发风控熔断或异常停止时推送微信
+# 多账号群聊并发发言浏览上限（1-10，默认 3）
+messager_max_concurrency: 3
+# 安全自动更新（强制验证官方 .sha256 与清单哈希，保留用户数据）
+auto_update:
+  enabled: false
+  check_interval_hours: 24
+  apply_automatically: false
 
 # 全局成功/失败判定词（群级配了就以群级为准）
 success_keywords:

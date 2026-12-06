@@ -360,6 +360,9 @@ def send_preview(cfg, state):
     return send('【预览】'+title, description, kind='test', cfg=cfg, short=_card_summary(description))
 
 
+_MESSAGER_SENT_KEYS = []
+
+
 async def notify_round(cfg, state, **kwargs):
     options = cfg.get('notifications') if isinstance(cfg.get('notifications'), dict) else {}
     if not options.get('enabled', False):
@@ -372,3 +375,79 @@ async def notify_round(cfg, state, **kwargs):
     except Exception:
         log.warning('通知未完成，请查看定时与通知页面；签到结果已保留')
         return {'ok': False, 'error': '通知未完成，签到结果已保留'}
+
+
+def notify_messager_event(cfg, run_info):
+    """Send a best-effort ServerChan alert for group messager risk halts, failures, unmet windows, or scheduled completion."""
+    if not isinstance(cfg, dict) or not isinstance(run_info, dict):
+        return {'skipped': True}
+    options = cfg.get('notifications') if isinstance(cfg.get('notifications'), dict) else {}
+    if not options.get('enabled', False) or options.get('messager_alerts') is False:
+        return {'skipped': True}
+    try:
+        if not get_key():
+            return {'skipped': True}
+    except ValueError:
+        return {'skipped': True}
+
+    status = str(run_info.get('status') or '').strip()
+    unmet = [str(x) for x in (run_info.get('unmet_conditions') or []) if str(x).strip()]
+    scheduled = bool(run_info.get('scheduled'))
+    only_on_issues = bool(options.get('only_on_issues', False))
+
+    if status == 'halted_risk':
+        title = '⚠️ 群聊发言风控熔断'
+    elif status == 'failed':
+        title = '❌ 群聊发言异常停止'
+    elif unmet:
+        title = '⚠️ 发言子时段未达标'
+    elif status == 'completed' and scheduled and not only_on_issues:
+        title = '✅ 定时群聊发言完成'
+    else:
+        return {'skipped': True}
+
+    run_id = str(run_info.get('run_id') or '').strip()
+    dedup_key = f'{run_id}:{status}:{bool(unmet)}' if run_id else ''
+    if dedup_key and dedup_key in _MESSAGER_SENT_KEYS:
+        return {'skipped': True, 'duplicate': True}
+
+    current = now(cfg)
+    account = _md(run_info.get('account') or '未知账号', 50)
+    target = _md(run_info.get('target_name') or run_info.get('chat') or '未指定群聊', 80)
+    topic = _md(run_info.get('topic') or '', 60)
+    scheme = _md(run_info.get('task_name') or '', 60)
+    sent_cnt = int(run_info.get('sent_count') or 0)
+    total_cnt = int(run_info.get('total_count') or 0)
+    reason = str(run_info.get('risk_error') or run_info.get('stop_reason') or run_info.get('phase') or '').strip()
+    if len(reason) > 300:
+        reason = reason[:299] + '…'
+
+    lines = [
+        '## 💬 群聊发言状态通知',
+        '',
+        f'{current:%Y-%m-%d %H:%M:%S %Z} · {"自动调度" if scheduled else "手动任务"}',
+        '',
+        f'- **执行账号**：{account}',
+        f'- **目标群聊**：{target}' + (f' / {topic}' if topic else ''),
+    ]
+    if scheme:
+        lines.append(f'- **方案名称**：{scheme}')
+    lines.append(f'- **完成进度**：{sent_cnt} / {total_cnt} 条')
+    if unmet:
+        lines.extend(['', '### ⚠ 未达标明细', ''])
+        for item in unmet[:6]:
+            lines.append(f'- {_md(item, 140)}')
+    if reason:
+        lines.extend(['', '### 📋 说明', '', f'> {_md(reason, 300)}'])
+
+    short = f'{run_info.get("account") or ""} · {sent_cnt}/{total_cnt} 条'
+    try:
+        res = send(title, _fit_description(lines), kind='messager', cfg=cfg, short=short)
+        if dedup_key:
+            _MESSAGER_SENT_KEYS.append(dedup_key)
+            if len(_MESSAGER_SENT_KEYS) > 500:
+                del _MESSAGER_SENT_KEYS[:-500]
+        return res
+    except Exception:
+        log.warning('群聊发言通知未完成，任务状态已保留')
+        return {'ok': False, 'error': '群聊发言通知未完成'}

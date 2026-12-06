@@ -2085,6 +2085,111 @@ class MessagerApiAndRunnerTests(unittest.TestCase):
 
         asyncio.run(_run())
 
+    def test_v160_multi_account_parallel_and_independent_controls(self):
+        async def fast_sleep(_):
+            await asyncio.sleep(0)
+
+        async def _run():
+            gate_a = asyncio.Event()
+            gate_b = asyncio.Event()
+            both_entered = asyncio.Event()
+            entered = []
+
+            class ParallelEngine(FakeEngine):
+                def __init__(self, acc_name):
+                    super().__init__({'calls': [], 'sent': [], 'events': []})
+                    self.acc_name = acc_name
+
+                async def open_chat(self, *args, **kwargs):
+                    await super().open_chat(*args, **kwargs)
+                    entered.append(self.acc_name)
+                    if {'TesterA', 'TesterB'}.issubset(set(entered)):
+                        both_entered.set()
+                    if self.acc_name == 'TesterA':
+                        await asyncio.wait_for(gate_a.wait(), timeout=2.0)
+                    else:
+                        await asyncio.wait_for(gate_b.wait(), timeout=2.0)
+
+            svc = messager.MessagerService(
+                lambda: {**CFG_BASE, 'messager_max_concurrency': 3},
+                lambda: False,
+                base_dir=self.root / 'multi',
+                engine_factory=lambda acc, cfg: ParallelEngine(acc['name']),
+                sleep_fn=fast_sleep,
+                post_send_settle=0.0,
+                pre_send_settle=(0.0, 0.0),
+            )
+            svc.start(_valid_task(id='ta', account='TesterA', chat='-100101', total_count=2, batch_size=1), CFG_BASE, asyncio.get_running_loop(), visible_ok=False)
+            svc.start(_valid_task(id='tb', account='TesterB', chat='-100201', total_count=2, batch_size=1), CFG_BASE, asyncio.get_running_loop(), visible_ok=False)
+
+            await asyncio.wait_for(both_entered.wait(), timeout=2.0)
+            sum_mid = svc.summary(CFG_BASE)
+            self.assertEqual(set(sum_mid['active_accounts']), {'TesterA', 'TesterB'})
+            self.assertEqual(sum_mid['active_count'], 2)
+
+            with self.assertRaisesRegex(RuntimeError, 'TesterA'):
+                svc.start(_valid_task(id='ta2', account='TesterA', chat='-100102'), CFG_BASE, asyncio.get_running_loop(), visible_ok=False)
+
+            pause_a = svc.pause(account='TesterA')
+            self.assertTrue(pause_a['ok'])
+            gate_a.set()
+            gate_b.set()
+            for _ in range(100):
+                runs = {r['account']: r for r in svc.summary(CFG_BASE)['runs']}
+                if runs.get('TesterB', {}).get('status') == 'completed' and runs.get('TesterA', {}).get('status') == 'paused':
+                    break
+                await asyncio.sleep(0.01)
+            runs = {r['account']: r for r in svc.summary(CFG_BASE)['runs']}
+            self.assertEqual(runs['TesterB']['status'], 'completed')
+            self.assertEqual(runs['TesterA']['status'], 'paused')
+
+            svc.stop(account='TesterA')
+            for _ in range(100):
+                if not svc.active:
+                    break
+                await asyncio.sleep(0.01)
+            runs_after = {r['account']: r for r in svc.summary(CFG_BASE)['runs']}
+            self.assertEqual(runs_after['TesterA']['status'], 'stopped')
+            self.assertTrue(runs_after['TesterA']['can_continue'])
+
+            svc.continue_unfinished(CFG_BASE, asyncio.get_running_loop(), visible_ok=False, account='TesterA')
+            await svc.wait_all_done()
+            runs_done = {r['account']: r for r in svc.summary(CFG_BASE)['runs']}
+            self.assertEqual(runs_done['TesterA']['status'], 'completed')
+            self.assertEqual(runs_done['TesterA']['sent_count'], 2)
+            self.assertEqual(runs_done['TesterB']['sent_count'], 2)
+
+        asyncio.run(_run())
+
+    def test_v160_halted_risk_triggers_messager_notification(self):
+        async def fast_sleep(_):
+            await asyncio.sleep(0)
+
+        async def _run():
+            class FrozenEngine(FakeEngine):
+                async def send_text(self, text):
+                    raise AccountFrozenError('您的账号已被冻结')
+
+            sent_alerts = []
+            cfg_noti = {
+                **CFG_BASE,
+                'notifications': {'enabled': True, 'only_on_issues': True, 'messager_alerts': True},
+            }
+            svc = messager.MessagerService(
+                lambda: cfg_noti, lambda: False,
+                base_dir=self.root / 'notify_halt',
+                engine_factory=lambda acc, cfg: FrozenEngine({'calls': [], 'sent': [], 'events': []}),
+                sleep_fn=fast_sleep, post_send_settle=0.0, pre_send_settle=(0.0, 0.0),
+            )
+            with patch('core.notifications.send', side_effect=lambda title, desp='', **kw: sent_alerts.append((title, desp, kw)) or {'ok': True}):
+                svc.start(_valid_task(id='halt1', account='TesterA', chat='-100101', total_count=2), cfg_noti, asyncio.get_running_loop(), visible_ok=False)
+                await svc.wait_all_done()
+                await asyncio.sleep(0.05)
+            self.assertEqual(svc.summary(cfg_noti)['status'], 'halted_risk')
+            self.assertTrue(any('熔断' in t or '风控' in t for t, _, _ in sent_alerts), sent_alerts)
+
+        asyncio.run(_run())
+
 
 if __name__ == '__main__':
     unittest.main()

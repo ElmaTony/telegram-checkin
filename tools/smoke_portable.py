@@ -14,7 +14,7 @@ ROOT=Path(__file__).resolve().parents[1]
 
 def main(binary):
     binary=Path(binary).resolve()
-    for name in ('telegram-checkin.service','telegram-checkin-portable.service','telegram-checkin.env.example'):
+    for name in ('telegram-checkin.service','telegram-checkin-portable.service','telegram-checkin.env.example','install-cloud.sh'):
         assert (binary.parent/'deploy'/name).is_file(), 'Missing deployment template: '+name
     expected=(ROOT/'VERSION').read_text(encoding='utf-8').strip()
     with tempfile.TemporaryDirectory(prefix='portable-smoke-') as directory:

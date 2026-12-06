@@ -56,9 +56,13 @@ def validate_config(cfg):
     notifications = cfg.get('notifications', {})
     if not isinstance(schedule, dict) or not isinstance(notifications, dict):
         return 'schedule 和 notifications 必须是对象'
-    for key in ('enabled', 'headless', 'catch_up'):
+    for key in ('enabled', 'headless', 'catch_up', 'auto_recheck', 'auto_resume_messager'):
         if key in schedule and not isinstance(schedule[key], bool):
             return f'schedule.{key} 必须是布尔值'
+    if 'auto_recheck_delay_seconds' in schedule:
+        delay_val = schedule['auto_recheck_delay_seconds']
+        if isinstance(delay_val, bool) or not isinstance(delay_val, int) or not 10 <= delay_val <= 300:
+            return 'schedule.auto_recheck_delay_seconds 必须是 10–300 的整数'
     if not isinstance(schedule.get('time', '09:00'), str) or not re.fullmatch(r'(?:[01]\d|2[0-3]):[0-5]\d', schedule.get('time', '09:00')):
         return '定时签到时间必须为 HH:MM（00:00–23:59）'
     try:
@@ -74,11 +78,26 @@ def validate_config(cfg):
         return '定时账号不存在，请重新选择'
     if schedule.get('enabled') and not any(a.get('groups') for a in accounts if isinstance(a, dict) and (not selected or a.get('name') in selected)):
         return '启用定时签到前请配置至少一个签到会话'
-    for key in ('enabled', 'only_on_issues'):
+    for key in ('enabled', 'only_on_issues', 'messager_alerts'):
         if key in notifications and not isinstance(notifications[key], bool):
             return f'notifications.{key} 必须是布尔值'
     if any(key in notifications for key in ('sendkey', 'send_key', 'key')):
         return 'SendKey 请在定时与通知页单独保存，或使用 SERVERCHAN_SENDKEY 环境变量'
+    if 'auto_update' in cfg:
+        upd = cfg['auto_update']
+        if not isinstance(upd, dict):
+            return 'auto_update 必须是对象'
+        for key in ('enabled', 'apply_automatically'):
+            if key in upd and not isinstance(upd[key], bool):
+                return f'auto_update.{key} 必须是布尔值'
+        if 'check_interval_hours' in upd:
+            hrs = upd['check_interval_hours']
+            if isinstance(hrs, bool) or not isinstance(hrs, int) or not 1 <= hrs <= 168:
+                return 'auto_update.check_interval_hours 必须是 1–168 的整数'
+    if 'messager_max_concurrency' in cfg:
+        conc = cfg['messager_max_concurrency']
+        if isinstance(conc, bool) or not isinstance(conc, int) or not 1 <= conc <= 10:
+            return 'messager_max_concurrency 必须是 1–10 的整数'
     for key in ('web_proxy', 'web_proxy_host', 'gui_host', 'gui_token'):
         if key in cfg and not isinstance(cfg[key], str):
             return f'{key} 必须是字符串'

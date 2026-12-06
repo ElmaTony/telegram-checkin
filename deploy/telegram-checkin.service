@@ -15,7 +15,7 @@ Environment=CHECKIN_HOME=/var/lib/telegram-checkin
 StateDirectory=telegram-checkin
 EnvironmentFile=-/etc/telegram-checkin.env
 ExecStart=/opt/telegram-checkin/.venv/bin/python app.py --gui
-Restart=on-failure
+Restart=always
 RestartSec=10
 TimeoutStopSec=90
 KillSignal=SIGINT

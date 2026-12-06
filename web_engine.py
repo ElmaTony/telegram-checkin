@@ -189,13 +189,50 @@ class WebEngine:
                 pass  # A disposable navigation hint; never an authority for sending.
             proxy = await asyncio.to_thread(resolve_proxy, self.cfg)
             self.pw = await async_playwright().start()
+            args = ["--disable-blink-features=AutomationControlled"]
+            if sys.platform == "linux" and self.headless:
+                args.extend([
+                    "--disable-dev-shm-usage",
+                    "--no-first-run",
+                    "--no-default-browser-check",
+                    "--disable-gpu",
+                ])
             options = {"headless": self.headless, "proxy": proxy,
                        "viewport": {"width": 1280, "height": 800},
-                       "args": ["--disable-blink-features=AutomationControlled"]}
-            if self.cfg.get("web_browser_channel"):
-                options["channel"] = self.cfg["web_browser_channel"]
-            self.browser = await self.pw.chromium.launch_persistent_context(str(self.profile), **options)
+                       "args": args}
+            channel = self.cfg.get("web_browser_channel")
+            if channel:
+                options["channel"] = channel
+            else:
+                try:
+                    default_exe = getattr(self.pw.chromium, "executable_path", "")
+                    if default_exe and not Path(default_exe).is_file():
+                        from core.migration import find_chromium_executable
+                        alt_exe = find_chromium_executable(PROFILES_DIR.parent.parent)
+                        if alt_exe:
+                            options["executable_path"] = alt_exe
+                except Exception:
+                    pass
+            try:
+                self.browser = await self.pw.chromium.launch_persistent_context(str(self.profile), **options)
+            except Exception as launch_err:
+                if "channel" in options:
+                    log.warning('[%s] 无法使用浏览器渠道 %s（%s），自动回退至内置 Playwright Chromium', self.name, channel, launch_err)
+                    fallback_options = {k: v for k, v in options.items() if k != "channel"}
+                    try:
+                        default_exe = getattr(self.pw.chromium, "executable_path", "")
+                        if default_exe and not Path(default_exe).is_file():
+                            from core.migration import find_chromium_executable
+                            alt_exe = find_chromium_executable(PROFILES_DIR.parent.parent)
+                            if alt_exe:
+                                fallback_options["executable_path"] = alt_exe
+                    except Exception:
+                        pass
+                    self.browser = await self.pw.chromium.launch_persistent_context(str(self.profile), **fallback_options)
+                else:
+                    raise
             self.page = self.browser.pages[0] if self.browser.pages else await self.browser.new_page()
+            await self._restore_migrated_session()
             log.info('[%s] 浏览器已启动：%s', self.name, '后台运行' if self.headless else '显示签到过程')
             if not self.headless:
                 await self.page.bring_to_front()
@@ -203,6 +240,73 @@ class WebEngine:
         except BaseException:
             await self.close()
             raise
+
+    async def _restore_migrated_session(self):
+        """Inject migrated localStorage session into the local origin completely offline and consume the staging file."""
+        session_file = self.profile.parent / f"{self.profile.name}.session.json"
+        if not session_file.is_file() or session_file.is_symlink():
+            return
+        if not (hasattr(self.browser, "route") and hasattr(self.page, "evaluate") and hasattr(self.page, "goto")):
+            return
+        try:
+            payload = json.loads(session_file.read_text(encoding="utf-8"))
+        except (OSError, ValueError) as err:
+            log.warning('[%s] 无法读取待恢复的迁移会话文件：%s', self.name, err)
+            return
+        storage = payload.get("local_storage") if isinstance(payload, dict) else None
+        if not isinstance(storage, dict) or not storage:
+            session_file.unlink(missing_ok=True)
+            return
+
+        async def _offline_route(route):
+            if route.request.url.startswith("https://web.telegram.org/"):
+                await route.fulfill(
+                    status=200,
+                    content_type="text/html; charset=utf-8",
+                    body="<!doctype html><meta charset='utf-8'><title>offline-restore</title>",
+                )
+            else:
+                await route.abort()
+
+        route_installed = False
+        try:
+            await self.browser.route("**/*", _offline_route)
+            route_installed = True
+            await self.page.goto(BASE_URL, wait_until="domcontentloaded", timeout=15000)
+            injected = await self.page.evaluate(
+                """(entries) => {
+                    if (window.localStorage.getItem('user_auth')) {
+                        return false;
+                    }
+                    for (const [k, v] of Object.entries(entries || {})) {
+                        if (typeof k === 'string' && typeof v === 'string') {
+                            window.localStorage.setItem(k, v);
+                        }
+                    }
+                    return true;
+                }""",
+                storage,
+            )
+            await asyncio.sleep(0.3)
+            try:
+                await self.page.goto("about:blank", wait_until="domcontentloaded", timeout=5000)
+            except Exception:
+                pass
+            if injected and storage.get("user_auth"):
+                try:
+                    self.marker().write_text("ok", encoding="utf-8")
+                except OSError:
+                    pass
+            session_file.unlink(missing_ok=True)
+            log.info('[%s] 已从迁移数据包离线恢复 Telegram 登录会话（%d 项存储键）', self.name, len(storage))
+        except Exception as err:
+            log.warning('[%s] 离线恢复迁移会话未完成（保留原文件以便重试）：%s', self.name, err)
+        finally:
+            if route_installed and hasattr(self.browser, "unroute"):
+                try:
+                    await self.browser.unroute("**/*", _offline_route)
+                except Exception:
+                    pass
 
     async def close(self):
         async def _teardown():
