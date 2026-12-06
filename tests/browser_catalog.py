@@ -109,7 +109,8 @@ async def main():
   await page.screenshot(path=str(OUT/'catalog-mobile.png'),full_page=True)
   await page.set_viewport_size({'width':1440,'height':1080})
   await page.evaluate('window.scrollTo(0,0)')
-  await page.get_by_role('combobox',name='外观').select_option('dark')
+  await page.get_by_role('button',name='夜间模式',exact=True).click()
+  assert await page.evaluate('document.documentElement.dataset.theme')=='dark'
   assert await page.locator('.row-run button').first.evaluate("b=>getComputedStyle(b).backgroundColor===getComputedStyle(document.querySelector('.inspector')).backgroundColor")
   assert await page.locator('.metric-success').evaluate("b=>getComputedStyle(b).color!==getComputedStyle(b).backgroundColor")
   await page.screenshot(path=str(OUT/'catalog-dark.png'))

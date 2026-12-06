@@ -273,11 +273,21 @@ async def main():
   await page.get_by_role('button',name='返回会话列表',exact=True).click()
   await page.wait_for_function("document.querySelector('.task-table tr.selected').getBoundingClientRect().top<innerHeight && document.querySelector('.task-table tr.selected').getBoundingClientRect().bottom>0")
   await page.set_viewport_size({'width':1440,'height':1050})
-  await page.get_by_role('combobox',name='外观').select_option('dark')
+  # Verify text selection persists across /api/status polling and inspector chat ID copy works
+  await page.evaluate('''()=>{const h=document.querySelector('.messager-checkin-head h2');const r=document.createRange();r.selectNodeContents(h);const s=window.getSelection();s.removeAllRanges();s.addRange(r);}''')
+  async with page.expect_response('**/api/status'):pass
+  assert (await page.evaluate('window.getSelection().toString()')).strip()=='关联发言任务'
+  await page.evaluate('window.getSelection().removeAllRanges()')
+  await page.locator('.inspector [data-action="copy-text"]').click()
+  await page.get_by_text('已复制到剪贴板',exact=False).wait_for()
+  await page.get_by_role('button',name='夜间模式',exact=True).click()
+  assert await page.locator('#theme-dark').get_attribute('aria-pressed')=='true'
+  assert await page.locator('#theme-light').get_attribute('aria-pressed')=='false'
   await page.screenshot(path=str(OUT/'overview-dark.png'),full_page=True)
-  await page.get_by_role('combobox',name='外观').select_option('light')
+  await page.get_by_role('button',name='日间模式',exact=True).click()
   await page.reload();await page.get_by_role('heading',name='今天的签到').wait_for()
   assert await page.evaluate('document.documentElement.dataset.theme')=='light'
+  assert await page.locator('#theme-light').get_attribute('aria-pressed')=='true'
   status.update(busy=False,job={'id':'completed-job','mode':'checkin','status':'completed','retry_map':{'主账号':['-101','-102']}})
   await page.get_by_role('button',name='查看待处理',exact=True).wait_for(timeout=7000)
   assert '2 个会话需要核对' in await page.locator('#job-banner').inner_text()

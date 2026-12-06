@@ -65,7 +65,7 @@ async def main():
             'max_total_count': 5000,
             'default_batch_size': 10,
             'max_batch_size': 500,
-            'max_messages_pool': 2000,
+            'max_messages_pool': 5000,
             'rest_min_floor': 10,
             'max_rest_seconds': 86400,
             'max_windows': 12,
@@ -438,6 +438,16 @@ async def main():
         await page.locator('#messager-messages').fill('早上好各位\n今天天气不错\n祝大家顺顺利利')
         assert await page.locator('#messager-corpus-count').text_content() == '3'
 
+        # Verify >2000 target triggers low-corpus repeat warning and 1-click expansion to 2048 unique lines
+        await page.locator('#messager-total').fill('2048')
+        await page.locator('#messager-messages').fill('\n'.join(f'示例第{i}条日常群聊发言内容' for i in range(1, 11)))
+        await page.get_by_text('平均每条约重复', exact=False).wait_for()
+        await page.get_by_role('button', name='补齐不重复语料至 2048 条', exact=True).click()
+        assert await page.locator('#messager-corpus-count').text_content() == '2048'
+        assert await page.locator('#messager-corpus-unique').text_content() == '2048'
+        await page.get_by_role('button', name='换一批', exact=True).click()
+        assert await page.locator('#messager-corpus-count').text_content() == '2048'
+
         # Trigger below-3s risk block
         await page.locator('#messager-interval-min').fill('1')
         await page.get_by_text('最低 3 秒', exact=False).wait_for()
@@ -555,10 +565,18 @@ async def main():
         await page.locator('.messager-preset-card').first.get_by_role('button', name='复制', exact=True).click()
         await page.locator('.messager-preset-card').filter(has_text='晚间水群方案（副本）').wait_for()
 
-        # Verify default preset loads automatically on page reload & overview shows linked messager card
+        # Verify default preset loads automatically on page reload & delete confirmation works
         await page.reload()
         await page.get_by_role('heading', name='群聊定量发言', exact=True).wait_for()
         assert await page.locator('#messager-name').input_value() == '晚间水群方案（副本）'
+        dup_card = page.locator('.messager-preset-card').filter(has_text='晚间水群方案（副本）')
+        await dup_card.get_by_role('button', name='删除', exact=True).click()
+        await page.get_by_role('heading', name='删除发言方案？', exact=True).wait_for()
+        await page.get_by_role('button', name='取消保留', exact=True).click()
+        await dup_card.wait_for()
+        await dup_card.get_by_role('button', name='删除', exact=True).click()
+        await page.get_by_role('button', name='确认删除', exact=True).click()
+        await dup_card.wait_for(state='detached')
 
         await page.get_by_role('button', name='签到工作台', exact=True).click()
         await page.locator('.messager-checkin-surface').get_by_text('晚间水群方案', exact=False).first.wait_for()
@@ -603,6 +621,27 @@ async def main():
         await page.get_by_role('button', name='继续发送剩余 268 条', exact=True).wait_for()
         assert any(p['path'] == '/api/messager/cleanup' for p in posts)
 
+        # Verify Pause / Resume / Stop / Continue directly on Overview Workbench linked messager row across live polls
+        await page.get_by_role('button', name='签到工作台', exact=True).click()
+        linked_surface = page.locator('.messager-checkin-surface')
+        await linked_surface.locator('.status-badge').filter(has_text='待续发').wait_for()
+        await linked_surface.get_by_role('button', name='继续剩余 268 条', exact=True).click()
+        await linked_surface.locator('.status-badge').filter(has_text='正在发送').wait_for()
+        status['messager']['estimated_remaining_seconds'] = 2390
+        status['messager']['phase'] = '等待下一句（约 5 秒）'
+        async with page.expect_response('**/api/status'):
+            pass
+        pause_count_before = sum(1 for p in posts if p['path'] == '/api/messager/pause')
+        await linked_surface.get_by_role('button', name='暂停', exact=True).click()
+        await linked_surface.locator('.status-badge').filter(has_text='已暂停').wait_for()
+        assert sum(1 for p in posts if p['path'] == '/api/messager/pause') == pause_count_before + 1
+        await linked_surface.get_by_role('button', name='继续', exact=True).click()
+        await linked_surface.locator('.status-badge').filter(has_text='正在发送').wait_for()
+        await linked_surface.get_by_role('button', name='停止', exact=True).click()
+        await linked_surface.locator('.status-badge').filter(has_text='待续发').wait_for()
+        await page.get_by_role('button', name='群聊发言', exact=True).click()
+        await page.locator('#messager-runtime-card').wait_for(state='visible')
+
         # Simulate halted_risk state update via status poll
         messager_data['state'].update(status='halted_risk', risk_error='检测到慢速模式限制', phase='风控/异常熔断已停止')
         status['messager'].update(run_id='run-risk', active=False, paused=False, status='halted_risk', risk_error='检测到慢速模式限制')
@@ -617,7 +656,8 @@ async def main():
         await page.screenshot(path=str(OUT / 'messager-mobile.png'), full_page=True)
 
         await page.set_viewport_size({'width': 1440, 'height': 1020})
-        await page.get_by_role('combobox', name='外观', exact=True).select_option('dark')
+        await page.get_by_role('button', name='夜间模式', exact=True).click()
+        assert await page.evaluate('document.documentElement.dataset.theme') == 'dark'
         await page.screenshot(path=str(OUT / 'messager-dark.png'), full_page=True)
         await page.get_by_role('button', name='签到工作台', exact=True).click()
         await page.locator('.messager-checkin-surface').wait_for()

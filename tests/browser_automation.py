@@ -106,7 +106,8 @@ async def main():
    assert await page.evaluate('document.documentElement.scrollWidth<=innerWidth+1')
   await page.screenshot(path=str(OUT/'automation-mobile.png'),full_page=True)
   await page.set_viewport_size({'width':1440,'height':1000})
-  await page.get_by_role('combobox',name='外观',exact=True).select_option('dark')
+  await page.get_by_role('button',name='夜间模式',exact=True).click()
+  assert await page.evaluate('document.documentElement.dataset.theme')=='dark'
   await page.screenshot(path=str(OUT/'automation-dark.png'))
   await browser.close()
  assert not errors,errors

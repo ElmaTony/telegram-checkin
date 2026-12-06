@@ -1,5 +1,15 @@
 # 更新记录
 
+## 1.5.3 — 2026-12-06
+
+- **修复首页「签到工作台」关联发言任务点击暂停无效并实现局部无损刷新**（`static/app.js`、`static/workbench.js`、`static/messager.js`、`core/messager.py`）：
+  - `/api/status` 轮询拆分为结构签名对比与关联发言卡片局部对比更新（`overviewStructuralSig` + `syncLinkedMessagerDom` / `patchBannerHtml`），剥离 `phase`、剩余秒数、预计完成时间等秒级易变字段，仅在按钮状态实际切换时更新操作按钮 DOM，彻底解决点击「暂停」被每 1 秒整页重绘吞掉事件的问题；同步暴露 `pause_requested` 状态并在休眠与让步等待中将取消检测步长缩短至 `0.15` 秒，点击暂停立即展示「正在暂停」与取消恢复入口，工作台关联行亦支持直接点击「继续剩余 N 条」与实时阶段提示，同时修复 `320px` 窄屏多按钮操作区换行溢出。
+- **清理早期旧版内置语料、大幅扩充至 3,945 条并消除大目标低语料重复**（`static/corpus.js`、`static/messager.js`、`static/app.js`、`core/messager.py`）：
+  - 移除 `v1.4.3` 早期 260/300 条及首批 `BASE_DAILY_STORY_BLOCKS`（600 条）旧语料，扩充为 `8` 大分类（日常寒暄、职场科技、美食分享、休闲娱乐、心情氛围、运动健康、居家生活、出行见闻）共 `789` 组、`3,945` 条互不重复 `≥ 6` 汉字连贯短句；前后端 `MAX_MESSAGES_POOL` 提升至 `5000`、`MAX_RECENT_TEXTS` 提升至 `3000`，`MessageDeck` 在随机模式下自动保持唯一顺序去重；新增 `isLegacySeedCorpus()` 旧版语料自动替换、高目标低语料循环重复倍数告警及一键「补齐不重复语料至 N 条」功能（「换一批」不再被旧语料条数锁定，自动取 `max(当前唯一条数, 计划总条数)`）。
+- **顶栏主题改为「日 / 夜」双按钮切换、高对比度稳态选字与全端交互打磨**（`gui.html`、`static/app.css`、`static/app.js`、`static/views.js`、`static/core.js`）：
+  - 顶栏「外观」下拉选择框替换为直观的「日 / 夜」分段切换按钮（同步 `aria-pressed`、自动响应系统配色及持久化）；大幅提升浅色/暗色主题下 `::selection` 选中对比度（`--selection-bg` / `--selection-ink`），明确分离纯交互控件 `user-select: none` 与文本区 `user-select: text`，并在鼠标按下或存在有效文本选区期间通过 `isPointerDown` / `hasSelectionIn` / `selectionchange` 推迟整页、横幅与日志重绘，消除跨区拖选及松手后选区立刻消失的问题（`inspect` / `stats-drill` 拖选松手亦不误跳转）。
+  - 删除发言预设新增二次确认弹窗；右侧会话详情新增「会话 ID」展示与一键复制按钮；所有 `H:MM` 时间输入框失焦与提交自动补零为 `HH:MM`；新增 `Ctrl+S`（`Cmd+S`）快捷保存当前配置/预设与搜索框 `Escape` 一键清空快捷键。
+
 ## 1.5.2 — 2026-12-06
 
 - **解耦「整套发言方案预约」与「每日 / 指定时间段定量发送」子任务并新增每周周几启动窗**（`core/messager.py`、`gui.py`、`static/messager.js`、`static/app.js`、`static/app.css`）：

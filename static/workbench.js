@@ -2,6 +2,45 @@ import {esc,icon,button,field,option,empty,keyOf,badge,statusInfo,sendLabel,resu
 import {inspector} from './views.js';
 import {formatEtaClock,formatDuration} from './messager.js';
 
+export function syncLinkedMessagerDom(mainEl,linked,mSummary,mActive,queuedIds,busy,zone='Asia/Hong_Kong',nowMs=Date.now(),hasSelFn=()=>false){
+ const cur=mainEl?.querySelector?.('.messager-checkin-surface');
+ const tpl=document.createElement('template');
+ tpl.innerHTML=linkedMessagerSection(linked,mSummary,mActive,queuedIds,busy,zone,nowMs).trim();
+ const next=tpl.content.firstElementChild;
+ if(!cur||!next)return false;
+ const patch=(a,b)=>{
+  if(!a||!b)return;
+  if(a.isEqualNode(b))return;
+  if(!a.querySelector('button')&&!b.querySelector('button')){
+   if(!hasSelFn(a))a.replaceWith(b.cloneNode(true));
+   return;
+  }
+  if(a.tagName===b.tagName&&a.children.length===b.children.length&&a.children.length>0){
+   for(const {name,value} of [...b.attributes])if(a.getAttribute(name)!==value)a.setAttribute(name,value);
+   for(const {name} of [...a.attributes])if(!b.hasAttribute(name))a.removeAttribute(name);
+   const ac=[...a.children],bc=[...b.children];
+   for(let i=0;i<ac.length;i++)patch(ac[i],bc[i]);
+   return;
+  }
+  if(!hasSelFn(a))a.replaceWith(b.cloneNode(true));
+ };
+ patch(cur,next);
+ return true;
+}
+
+function sameLinkedTarget(summary,preset){
+ if(!summary||!preset)return false;
+ if(summary.task_id)return summary.task_id===preset.id;
+ return summary.account===preset.account&&summary.chat===preset.chat&&String(summary.topic??'')===String(preset.topic??'');
+}
+
+function messagerPhaseNote(summary){
+ const p=String(summary?.phase||'').trim();
+ if(!p)return '';
+ const map={sending:'发送中',waiting:'等待间隔',cooling:'冷却等待',deleting:'待自删',paused:'已暂停',stopping:'停止中',yield:'礼让签到'};
+ return ` · ${map[p]||p}`;
+}
+
 function linkedMessagerSection(linked,mSummary,mActive,queuedIds,busy,zone='Asia/Hong_Kong',nowMs=Date.now()){
  if(!linked.length){
   return `<section class="messager-checkin-surface is-empty-compact" aria-label="关联发言任务"><div class="surface-heading messager-checkin-head"><div class="surface-title"><h2>关联发言任务</h2><span class="small-note">需要配置或调整群聊发言任务，可前往「群聊发言」页面并勾选加入签到</span></div><div class="actions">${button('go-messager','去群聊发言配置',{kind:'small ghost',iconName:'send'})}</div></div></section>`;
@@ -10,25 +49,32 @@ function linkedMessagerSection(linked,mSummary,mActive,queuedIds,busy,zone='Asia
  const runPendingBtn=pendingCount>0&&!busy&&!mActive?button('run-checkin-messager','执行待办发言',{kind:'small',primary:true,iconName:'play'}):'';
  const rowsHtml=linked.map(t=>{
   const total=Math.max(1,Number(t.total_count||0)),sentToday=Number(t.today_sent||0),rem=Math.max(0,total-sentToday);
-  const isRunningThis=Boolean(mActive&&((mSummary?.task_id&&mSummary.task_id===t.id)||(!mSummary?.task_id&&mSummary?.account===t.account&&mSummary?.chat===t.chat)));
+  const isThis=sameLinkedTarget(mSummary,t);
+  const isRunningThis=Boolean(mActive&&isThis);
   const isQueuedThis=queuedIds.has(t.id);
   const paused=Boolean(isRunningThis&&mSummary?.paused);
+  const pausing=Boolean(isRunningThis&&!paused&&mSummary?.pause_requested);
   const stopping=Boolean(isRunningThis&&mSummary?.status==='stopping');
-  const stCls=isRunningThis?'unconfirmed':isQueuedThis?'unconfirmed':rem<=0?'success':'pending';
-  const stLabel=isRunningThis?(stopping?'停止中':paused?'已暂停':'正在发送'):isQueuedThis?'排队中':rem<=0?'已完成':'待执行';
+  const remToContinue=Math.max(0,Number(mSummary?.remaining_count??(Number(mSummary?.total_count||0)-Number(mSummary?.sent_count||0))));
+  const canContinueThis=Boolean(!mActive&&!isQueuedThis&&isThis&&mSummary?.can_continue&&remToContinue>0);
+  const stCls=isRunningThis?'unconfirmed':isQueuedThis?'unconfirmed':canContinueThis?'unconfirmed':rem<=0?'success':'pending';
+  const stLabel=isRunningThis?(stopping?'停止中':paused?'已暂停':pausing?'正在暂停':'正在发送'):isQueuedThis?'排队中':canContinueThis?'待续发':rem<=0?'已完成':'待执行';
   const liveFinishClk=isRunningThis&&mSummary?.estimated_finish_at?formatEtaClock(mSummary.estimated_finish_at,nowMs,zone):'';
   const presetFinishClk=t.estimate?.finish_at?formatEtaClock(t.estimate.finish_at,nowMs,zone):'';
   const etaInfo=isRunningThis
    ?(liveFinishClk?` · 预计 ${liveFinishClk} 完成`:'')
    :(presetFinishClk?` · 预计耗时 ${formatDuration(Number(t.estimate?.total_seconds||0))}（${t.reservation?.enabled?`按预约预计 ${presetFinishClk} 完成`:`若现在启动预计 ${presetFinishClk} 完成`}）`:'');
+  const phaseSuffix=isRunningThis&&!paused&&!stopping?messagerPhaseNote(mSummary):'';
   const progLine=isRunningThis
-   ?`本轮 ${Number(mSummary?.sent_count||0)}/${Number(mSummary?.total_count||total)} · 今日累计 ${sentToday}/${total}${etaInfo}`
+   ?`本轮 ${Number(mSummary?.sent_count||0)}/${Number(mSummary?.total_count||total)} · 今日累计 ${sentToday}/${total}${phaseSuffix}${etaInfo}`
    :isQueuedThis
     ?`排队等待接续 · 今日 ${sentToday}/${total}${etaInfo}`
-    :`今日已发 ${sentToday} / ${total}${rem>0?`（余 ${rem} 条）`:'（今日已达目标）'}${etaInfo}`;
+    :canContinueThis
+     ?`上次中断剩余 ${remToContinue} 条可续发 · 今日已发 ${sentToday}/${total}${etaInfo}`
+     :`今日已发 ${sentToday} / ${total}${rem>0?`（余 ${rem} 条）`:'（今日已达目标）'}${etaInfo}`;
   const rowActions=isRunningThis
-   ?`${paused?button('resume-messager','继续',{kind:'small',primary:true,iconName:'play'}):button('pause-messager','暂停',{kind:'small',disabled:stopping})}${button('stop-messager','停止',{kind:'small danger',iconName:'stop',disabled:stopping})}${button('go-messager','查看详情',{kind:'small ghost',extra:`data-id="${esc(t.id)}"`})}`
-   :`${button('run-messager-preset',rem>0?'立即发言':'再次发言',{kind:'small',disabled:busy||mActive,iconName:'play',extra:`data-id="${esc(t.id)}"`})}${button('go-messager','编辑方案',{kind:'small ghost',extra:`data-id="${esc(t.id)}"`})}`;
+   ?`${paused?button('resume-messager','继续',{kind:'small',primary:true,iconName:'play',disabled:stopping}):pausing?`${button('pause-messager','正在暂停',{kind:'small',disabled:true})}${button('resume-messager','继续',{kind:'small',primary:true,iconName:'play',disabled:stopping})}`:button('pause-messager','暂停',{kind:'small',disabled:stopping})}${button('stop-messager','停止',{kind:'small danger',iconName:'stop',disabled:stopping})}${button('go-messager','查看详情',{kind:'small ghost',extra:`data-id="${esc(t.id)}"`})}`
+   :`${canContinueThis?button('continue-messager',`继续剩余 ${remToContinue} 条`,{kind:'small',primary:true,iconName:'play',disabled:busy||mActive}):''}${button('run-messager-preset',rem>0?'立即发言':'再次发言',{kind:'small',disabled:busy||mActive,iconName:'play',extra:`data-id="${esc(t.id)}"`})}${button('go-messager','编辑方案',{kind:'small ghost',extra:`data-id="${esc(t.id)}"`})}`;
   return `<div class="messager-linked-row" data-linked-preset-id="${esc(t.id)}">
    <div class="messager-linked-main">
     <div class="messager-linked-title"><strong>${esc(t.name||t.title||t.chat)}</strong><span class="status-badge ${stCls}">${esc(stLabel)}</span></div>

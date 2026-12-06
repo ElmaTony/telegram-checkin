@@ -38,10 +38,10 @@ MAX_WINDOWS = 12
 CROSS_RUN_JITTER_RANGE = (1.0, 4.0)
 CHECKIN_BUFFER_MINUTES = 30
 MAX_MESSAGE_LENGTH = 500
-MAX_MESSAGES_POOL = 2000
+MAX_MESSAGES_POOL = 5000
 MAX_TASKS = 50
 MAX_LOG_ENTRIES = 50
-MAX_RECENT_TEXTS = 600
+MAX_RECENT_TEXTS = 3000
 VALID_SCHEDULE_MODES = {'manual', 'once', 'daily'}
 VALID_RESERVATION_MODES = {'manual', 'once', 'daily', 'weekly'}
 WEEKDAY_LABELS = {1: '周一', 2: '周二', 3: '周三', 4: '周四', 5: '周五', 6: '周六', 7: '周日'}
@@ -1286,7 +1286,12 @@ class MessageDeck:
     """Select messages sequentially or from a non-adjacent-duplicate, cross-run-deduped shuffle bag."""
 
     def __init__(self, messages, order='random', rng=None, start_index=0, avoid_recent=None):
-        self.messages = list(messages)
+        raw_msgs = list(messages)
+        if order != 'sequential':
+            deduped = list(dict.fromkeys(raw_msgs))
+            self.messages = deduped if deduped else raw_msgs
+        else:
+            self.messages = raw_msgs
         self.order = order
         self.rng = rng or random
         self._index = max(0, _safe_int(start_index, 0))
@@ -1871,6 +1876,7 @@ class MessagerService:
                 'run_id': s.get('run_id'),
                 'active': st_val in ACTIVE_STATUSES,
                 'paused': st_val == 'paused',
+                'pause_requested': bool(self._pause_requested and st_val != 'paused'),
                 'cleanup_mode': bool(self._cleanup_mode),
                 'status': st_val,
                 'phase': s.get('phase', ''),
@@ -1920,9 +1926,11 @@ class MessagerService:
             today_task_counts = (self._state.get('task_daily_counts') or {}).get(today_str) or {}
             daily_runs = self._state.get('daily_runs') or {}
             upcoming_reservations = compute_upcoming_reservations(tasks, self._state, now_dt=now_dt, cfg=eff_cfg)
+            state_copy = copy.deepcopy(self._state)
+            state_copy['pause_requested'] = bool(self._pause_requested and state_copy.get('status') != 'paused')
             return {
                 'tasks': tasks,
-                'state': copy.deepcopy(self._state),
+                'state': state_copy,
                 'today': today_str,
                 'today_counts': copy.deepcopy(daily_counts),
                 'today_task_counts': copy.deepcopy(today_task_counts),
@@ -3077,16 +3085,16 @@ class MessagerService:
                 raise RuntimeError('待删消息清理不支持暂停，请等待完成或直接停止')
             self._pause_requested = True
             if status == 'paused':
-                return {'ok': True, 'active': True, 'paused': True, 'status': 'paused'}
+                return {'ok': True, 'active': True, 'paused': True, 'pause_requested': False, 'status': 'paused'}
             if self._sending_now:
                 self._state['phase'] = '正在完成本条发送并安全恢复草稿后进入暂停…'
                 self._save_state()
-                return {'ok': True, 'active': True, 'paused': False, 'status': self._state['status']}
+                return {'ok': True, 'active': True, 'paused': False, 'pause_requested': True, 'status': self._state['status']}
             self._state['status'] = 'paused'
             self._state['phase'] = '已暂停发送（保留当前进度与语料队列）'
             self._state['next_send_at'] = None
             self._save_state()
-            return {'ok': True, 'active': True, 'paused': True, 'status': 'paused'}
+            return {'ok': True, 'active': True, 'paused': True, 'pause_requested': False, 'status': 'paused'}
 
     def resume(self, cfg=None):
         with self._lock:
@@ -3320,7 +3328,7 @@ class MessagerService:
                 left = min(left, float(deadline_ts) - local_now(self._safe_cfg()).timestamp())
             if left <= 0:
                 break
-            await self._sleep(min(left, 1.0))
+            await self._sleep(min(left, 0.15))
 
     async def _wait_intra_batch(self, seconds, window_end_ts, *, sent_now, total_count, engine=None, task=None, skip_delete_ids=None):
         """Sleep inside an open batch while reacting quickly to stop/pause/check-in signals and due deletes."""
@@ -3399,7 +3407,7 @@ class MessagerService:
                 if did_delete_touch and engine is not None:
                     await self._best_effort_align_bottom(engine, timeout=2.5)
                 return 'ok'
-            await self._sleep(min(left, 0.25))
+            await self._sleep(min(left, 0.15))
 
     def _buffer_wait(self, cfg, now_dt=None):
         return checkin_buffer_wait_seconds(
@@ -3412,6 +3420,7 @@ class MessagerService:
     async def _yield_for_checkin(self):
         announced_mode = None
         while True:
+            await self._wait_if_paused()
             with self._lock:
                 if self._stop_requested:
                     raise asyncio.CancelledError()
@@ -4166,7 +4175,7 @@ class MessagerService:
                     left = deadline - time.monotonic()
                     if left <= 0:
                         return True
-                    await self._sleep(min(left, 0.25))
+                    await self._sleep(min(left, 0.15))
 
             if (
                 task.get('delete_after_enabled')

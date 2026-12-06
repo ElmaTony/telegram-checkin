@@ -3,6 +3,7 @@ import asyncio
 import copy
 import json
 import random
+import re
 import tempfile
 import threading
 import time
@@ -80,8 +81,8 @@ class MessagerValidationTests(unittest.TestCase):
             messager.validate_messager_task(_valid_task(messages=['a' * 501]), CFG_BASE)
         with self.assertRaisesRegex(ValueError, '1 到 5000'):
             messager.validate_messager_task(_valid_task(total_count=5001), CFG_BASE)
-        with self.assertRaisesRegex(ValueError, '2000 条'):
-            messager.validate_messager_task(_valid_task(messages=[f'msg-{i}' for i in range(2001)]), CFG_BASE)
+        with self.assertRaisesRegex(ValueError, '5000 条'):
+            messager.validate_messager_task(_valid_task(messages=[f'msg-{i}' for i in range(5001)]), CFG_BASE)
         with self.assertRaisesRegex(ValueError, '话题'):
             messager.validate_messager_task(_valid_task(is_forum=True, topic='', topic_id=''), CFG_BASE)
         with self.assertRaisesRegex(ValueError, '批间休息最短时长'):
@@ -89,18 +90,18 @@ class MessagerValidationTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, '批间休息最长时长'):
             messager.validate_messager_task(_valid_task(rest_min_seconds=300, rest_max_seconds=200), CFG_BASE)
 
-        # Up to 5000 messages, 500 batch_size, 2000 corpus pool, and join_checkin are accepted cleanly.
+        # Up to 5000 messages, 500 batch_size, 5000 corpus pool, and join_checkin are accepted cleanly.
         task, _ = messager.validate_messager_task(
             _valid_task(
                 total_count=5000, batch_size=500, daily_limit=50, join_checkin=True,
-                messages=[f'第{i}条交流文案内容' for i in range(1200)],
+                messages=[f'第{i}条交流文案内容' for i in range(2500)],
             ),
             CFG_BASE,
         )
         self.assertEqual(task['total_count'], 5000)
         self.assertEqual(task['batch_size'], 500)
         self.assertTrue(task['join_checkin'])
-        self.assertEqual(len(task['messages']), 1200)
+        self.assertEqual(len(task['messages']), 2500)
         self.assertNotIn('daily_limit', task)
 
         # Fast 3-second minimum works cleanly and PUA glyphs in topic are stripped
@@ -916,6 +917,59 @@ class MessagerServiceTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(svc_pr.summary()['status'], 'completed')
         self.assertEqual(len(pause_script['sent']), 2)
 
+    async def test_pause_requested_while_sending_and_corpus_pool_capacity(self):
+        self.assertEqual(messager.MAX_MESSAGES_POOL, 5000)
+        self.assertEqual(messager.MAX_RECENT_TEXTS, 3000)
+
+        deck = messager.MessageDeck(['句一测试内容', '句一测试内容', '句二测试内容'], order='random')
+        self.assertEqual(deck.messages, ['句一测试内容', '句二测试内容'])
+
+        send_started = asyncio.Event()
+        send_release = asyncio.Event()
+
+        class SlowSendEngine(FakeEngine):
+            async def send_text(self, text):
+                send_started.set()
+                await send_release.wait()
+                await super().send_text(text)
+
+        async def zero_sleep(_):
+            await asyncio.sleep(0)
+
+        script = {'calls': [], 'sent': [], 'events': []}
+        svc = messager.MessagerService(
+            lambda: self.cfg, lambda: False, base_dir=self.root,
+            engine_factory=lambda acc, cfg: SlowSendEngine(script),
+            sleep_fn=zero_sleep, post_send_settle=0.0,
+        )
+        svc.start(_valid_task(account='TesterB', chat='-100201', title='Another Group', total_count=2, batch_size=2, order='sequential'), self.cfg, asyncio.get_running_loop(), visible_ok=False)
+        await asyncio.wait_for(send_started.wait(), timeout=2.0)
+        p_res = svc.pause()
+        self.assertFalse(p_res['paused'])
+        self.assertTrue(p_res['pause_requested'])
+        self.assertTrue(svc.summary()['pause_requested'])
+        self.assertTrue(svc.get_payload()['state']['pause_requested'])
+        send_release.set()
+        for _ in range(100):
+            if svc.summary()['status'] == 'paused':
+                break
+            await asyncio.sleep(0.01)
+        self.assertEqual(svc.summary()['status'], 'paused')
+        self.assertFalse(svc.summary()['pause_requested'])
+        self.assertEqual(len(script['sent']), 1)
+        svc.stop()
+        for _ in range(100):
+            if not svc.active:
+                break
+            await asyncio.sleep(0.01)
+
+        corpus_src = (Path(__file__).resolve().parent.parent / 'static' / 'corpus.js').read_text(encoding='utf-8')
+        self.assertIn('isLegacySeedCorpus', corpus_src)
+        quoted = re.findall(r"^\s*'([^'\r\n]+)',\s*$", corpus_src, re.M)
+        self.assertGreaterEqual(len(quoted), 3800)
+        self.assertEqual(len(quoted), len(set(quoted)))
+        self.assertTrue(all(len(re.findall(r'[\u4e00-\u9fff]', line)) >= 6 for line in quoted))
+
     async def test_scheduled_delete_after_send_and_transient_retry_without_false_halt(self):
         async def fast_sleep(_):
             await asyncio.sleep(0)
@@ -1197,7 +1251,7 @@ class MessagerApiAndRunnerTests(unittest.TestCase):
         self.assertEqual(res.get_json()['guardrails']['min_interval_seconds'], 3)
         self.assertEqual(res.get_json()['guardrails']['max_total_count'], 5000)
         self.assertEqual(res.get_json()['guardrails']['max_batch_size'], 500)
-        self.assertEqual(res.get_json()['guardrails']['max_messages_pool'], 2000)
+        self.assertEqual(res.get_json()['guardrails']['max_messages_pool'], 5000)
         self.assertEqual(res.get_json()['guardrails']['checkin_buffer_minutes'], 30)
 
         # Reject < 3s via API

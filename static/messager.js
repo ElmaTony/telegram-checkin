@@ -1,8 +1,8 @@
 import {esc,button,field,option,empty,formatTime,icon} from './core.js';
 import {timePopoverHtml,windowCheckinGapMinutes,forbiddenCheckinBand} from './automation.js';
-import {MESSAGER_CORPUS_CATEGORIES,generateMessagerCorpus,splitCoherentText} from './corpus.js';
+import {MESSAGER_CORPUS_CATEGORIES,generateMessagerCorpus,isLegacySeedCorpus,splitCoherentText} from './corpus.js';
 
-export {MESSAGER_CORPUS_CATEGORIES,generateMessagerCorpus,splitCoherentText};
+export {MESSAGER_CORPUS_CATEGORIES,generateMessagerCorpus,isLegacySeedCorpus,splitCoherentText};
 
 export const MESSAGER_MIN_INTERVAL = 3;
 export const MESSAGER_MAX_INTERVAL = 86400;
@@ -11,7 +11,7 @@ export const MESSAGER_DEFAULT_INTERVAL_MAX = 15;
 export const MESSAGER_MAX_TOTAL = 5000;
 export const MESSAGER_DEFAULT_BATCH = 10;
 export const MESSAGER_MAX_BATCH = 500;
-export const MESSAGER_MAX_POOL = 2000;
+export const MESSAGER_MAX_POOL = 5000;
 export const MESSAGER_MAX_MSG_LEN = 500;
 export const MESSAGER_REST_MIN_FLOOR = 10;
 export const MESSAGER_DEFAULT_REST_MIN = 300;
@@ -602,8 +602,9 @@ export function evaluateMessagerRisk(draft,messagerPayload=null,cfg=null,status=
 
  const total=numVal(draft?.total_count);
  if(!Number.isInteger(total)||total<1||total>maxTotal)violations.push(`总发送条数必须为 1–${maxTotal} 之间的整数`);
- if(uniqueCount>1&&Number.isInteger(total)&&total>uniqueCount&&uniqueCount<15){
-  warnings.push(`当前仅 ${uniqueCount} 条不同文案但计划发 ${total} 条（循环重复度偏高），建议补充更多语料或使用「生成连贯语料」`);
+ if(uniqueCount>=1&&Number.isInteger(total)&&total>uniqueCount&&(uniqueCount<15||total>=uniqueCount*2)){
+  const avgRepeat=(total/uniqueCount).toFixed(1);
+  warnings.push(`当前仅有 ${uniqueCount} 条不重复文案，计划发送 ${total} 条（平均每条约重复 ${avgRepeat} 次），建议点击「补齐不重复语料」扩充文案库`);
  }
 
  const lo=numVal(draft?.interval_min_seconds),hi=numVal(draft?.interval_max_seconds);
@@ -758,11 +759,15 @@ export function messagerPrecheckHtml(draft,visibleAvailable=true,messagerPayload
  const linkedNote=risk.joinCheckin
   ?'<li>已加入「每日/手动签到任务」：将在签到工作台集中展示，并在签到完成后自动排队执行今日剩余配额</li>'
   :'';
+ const totalTarget=Number(draft?.total_count);
+ const canExpandToTarget=Number.isInteger(totalTarget)&&totalTarget>risk.uniqueCount&&risk.uniqueCount<risk.maxPool;
+ const expandTargetCount=canExpandToTarget?Math.min(risk.maxPool,totalTarget):0;
  return `<div class="messager-precheck ${boxClass}" role="${risk.hasViolations?'alert':'status'}">
   <div class="messager-precheck-head"><strong>${heading}</strong><span>候选文案 ${risk.messageCount} 条（唯一 ${risk.uniqueCount} 条）${esc(countTag)}</span></div>
   ${risk.errors.length?`<ul class="messager-precheck-list">${risk.errors.map(err=>`<li>${esc(err)}</li>`).join('')}</ul>`:''}
   ${!risk.hasViolations&&risk.estimateText?`<p>${esc(risk.estimateText)}</p>`:''}
   ${risk.warnings.length?`<p class="small-note messager-precheck-warn">${esc(risk.warnings.join('；'))}</p>`:''}
+  ${canExpandToTarget?`<div class="messager-precheck-actions">${button('messager-expand-to-total',`补齐不重复语料至 ${expandTargetCount} 条`,{kind:'small',iconName:'spark'})}</div>`:''}
   <ul class="messager-guardrails">
    <li>句间基础间隔下限 <strong>≥ ${MESSAGER_MIN_INTERVAL} 秒</strong>，批内复用单一浏览器并保持发完即走，批间自动释放浏览器与执行锁</li>
    <li>每批发送前后自动备份并无损恢复原会话草稿；连贯语料建议配合「按列表顺序」分句发出</li>
@@ -1013,6 +1018,7 @@ export function messagerView(state){
  const msgActive=Boolean(liveSummary?.active||['running','waiting','waiting_checkin','paused','stopping'].includes(mergedRuntime?.status));
  const isPaused=mergedRuntime?.status==='paused';
  const isStopping=mergedRuntime?.status==='stopping';
+ const pauseRequested=Boolean(!isPaused&&!isStopping&&mergedRuntime?.pause_requested);
  const busy=Boolean(state.status?.busy);
  const risk=evaluateMessagerRisk(draft,state.messager,state.cfg||state.draft,state.status);
  const visibleOk=state.status?.browser?.visible_available!==false;
@@ -1031,7 +1037,7 @@ export function messagerView(state){
  const reservationsHtml=messagerReservationsBarHtml(upcomingReservations,msgActive||busy,{zone,nowMs});
  const hasReservations=Boolean(reservationsHtml);
 
- return `<div class="page-heading"><div><h1>群聊定量发言</h1><p class="subtitle">已保存方案置顶显示并默认载入；支持按周几/每日/单次预约整套方案启动时段，也可在方案内附加特定子时段最低条数任务，并自动展示预计完成时间。</p></div><div class="actions"><span id="messager-dirty-tag" class="tag" ${draftDirty?'':'hidden'}>修改未保存</span>${draft.id&&!msgActive?button('new-messager-draft','新建草稿',{disabled:busy}):''}${draft.id&&!msgActive?button('messager-save-new-preset','另存为新方案',{disabled:msgActive||busy||risk.hasViolations}):''}${button('save-messager-preset','保存为常用预设',{disabled:msgActive||busy||risk.hasViolations})}${button('messager-open-reserve','预约发言任务',{iconName:'clock',disabled:msgActive||busy})}${msgActive?`${isPaused?button('resume-messager','继续发言',{primary:true,iconName:'play',disabled:busy}):button('pause-messager','暂停发言',{disabled:isStopping||busy})}${button('stop-messager','停止发言任务',{kind:'danger',iconName:'stop',disabled:isStopping})}`:button('start-messager','立即启动发送',{primary:true,iconName:'play',disabled:busy||!risk.ok||state.messagerTopicsLoading})}</div></div>
+ return `<div class="page-heading"><div><h1>群聊定量发言</h1><p class="subtitle">已保存方案置顶显示并默认载入；支持按周几/每日/单次预约整套方案启动时段，也可在方案内附加特定子时段最低条数任务，并自动展示预计完成时间。</p></div><div class="actions"><span id="messager-dirty-tag" class="tag" ${draftDirty?'':'hidden'}>修改未保存</span>${draft.id&&!msgActive?button('new-messager-draft','新建草稿',{disabled:busy}):''}${draft.id&&!msgActive?button('messager-save-new-preset','另存为新方案',{disabled:msgActive||busy||risk.hasViolations}):''}${button('save-messager-preset','保存为常用预设',{disabled:msgActive||busy||risk.hasViolations})}${button('messager-open-reserve','预约发言任务',{iconName:'clock',disabled:msgActive||busy})}${msgActive?`${isPaused?button('resume-messager','继续发言',{primary:true,iconName:'play',disabled:busy}):pauseRequested?`${button('pause-messager','正在暂停…',{disabled:true})}${button('resume-messager','继续发言',{primary:true,iconName:'play',disabled:busy})}`:button('pause-messager','暂停发言',{disabled:isStopping||busy})}${button('stop-messager','停止发言任务',{kind:'danger',iconName:'stop',disabled:isStopping})}`:button('start-messager','立即启动发送',{primary:true,iconName:'play',disabled:busy||!risk.ok||state.messagerTopicsLoading})}</div></div>
  <section id="messager-runtime-card" class="panel messager-runtime-card" ${hasRuntime?'':'hidden'}>${hasRuntime?messagerRuntimeCardHtml(mergedRuntime,zone,state.status?.server_time):''}</section>
  <section id="messager-reservations-bar" class="panel messager-reservations-bar" ${hasReservations?'':'hidden'}>${reservationsHtml}</section>
  <section id="messager-presets-panel" class="panel messager-presets-panel"><div class="panel-heading"><div><div class="eyebrow">常用任务预设与预约调度</div><h2>已保存的群聊发言方案（${(state.messager.tasks||[]).length}）</h2></div><div class="actions"><span class="small-note">打开页面默认载入已保存方案；支持改名、按周几/每日/单次预约或立即运行</span>${draft.id&&!msgActive?button('new-messager-draft','新建空白预设',{kind:'small ghost',disabled:busy}):''}</div></div><div id="messager-presets">${messagerPresetsHtml(state.messager.tasks||[],msgActive||busy,draft.id||'',state.messager.today_task_counts||{},liveSummary?.queued_ids||[],{zone,nowMs,summaryMap})}</div></section>
@@ -1045,7 +1051,7 @@ export function messagerView(state){
     <div class="field span-full"><span>目标群聊 ID 或 @用户名</span><div class="actions"><input id="messager-chat" data-messager="chat" value="${esc(draft.chat||'')}" placeholder="例如：-1001234567890" aria-label="目标群聊 ID 或 @用户名" style="flex:1 1 160px;min-width:0" ${msgActive?'disabled':''}>${button('messager-open-chooser','从会话列表选择',{disabled:msgActive||busy||!draft.account})}${button('messager-probe-target',state.messagerProbe?.loading?'正在检查…':'只读检查此群',{kind:'small',iconName:'shield',disabled:msgActive||busy||state.messagerProbe?.loading||!draft.account||!String(draft.chat||'').trim()})}</div><div id="messager-probe-result">${messagerTargetProbeHtml(state.messagerProbe)}</div></div>
     ${field('群名称备注',`<input id="messager-title" data-messager="title" value="${esc(draft.title||'')}" placeholder="自动填入或自定义" aria-label="群名称备注" ${msgActive?'disabled':''}>`)}
     <div id="messager-topics-wrap" class="messager-topics-wrap">${messagerTopicsFieldHtml(draft,{loading:state.messagerTopicsLoading,error:state.messagerTopicsError,data:state.messagerTopics})}</div>
-    <div class="field span-full"><div class="messager-corpus-head"><span>自定义发言内容池 · 一行一条</span><div class="actions"><span class="small-note messager-corpus-stats">候选 <strong id="messager-corpus-count">${risk.messageCount}</strong> 条 · 唯一 <strong id="messager-corpus-unique">${risk.uniqueCount}</strong> 条</span><select id="messager-corpus-category" data-messager="corpusCategory" aria-label="语料主题分类" ${msgActive?'disabled':''}>${MESSAGER_CORPUS_CATEGORIES.map(c=>option(c.id,c.label,draft.corpusCategory||'all')).join('')}</select>${button('messager-generate-corpus','生成连贯语料',{kind:'small ghost',disabled:msgActive})}${button('messager-refresh-corpus','换一批',{kind:'small ghost',disabled:msgActive})}${button('messager-split-coherent','长文拆句',{kind:'small ghost',disabled:msgActive})}${button('messager-clean-corpus','去重清理',{kind:'small ghost',disabled:msgActive})}${button('messager-import-txt','导入 .txt',{kind:'small ghost',disabled:msgActive})}${button('messager-clear-corpus','清空',{kind:'small ghost',disabled:msgActive})}</div></div><input id="messager-txt-file" type="file" accept=".txt,text/plain" class="file-import" ${msgActive?'disabled':''}><textarea id="messager-messages" data-messager="messagesText" rows="6" aria-label="自定义发言内容" placeholder="可手动编写连贯短句（每行一条）、粘贴一段完整长文后点击「长文拆句」自动分句，或选择分类点击「生成连贯语料 / 换一批」填入日常话题段落（语料库最多 ${risk.maxPool} 条、单条 ≤ ${MESSAGER_MAX_MSG_LEN} 字）" ${msgActive?'disabled':''}>${esc(draft.messagesText||'')}</textarea><small>系统自动过滤空白行；内置语料已扩至 458 组（2,290 条），点击「生成连贯语料 / 换一批」会自动切换顺序并在多日运行间尽量避免重复。</small></div>
+    <div class="field span-full"><div class="messager-corpus-head"><span>自定义发言内容池 · 一行一条</span><div class="actions"><span class="small-note messager-corpus-stats">候选 <strong id="messager-corpus-count">${risk.messageCount}</strong> 条 · 唯一 <strong id="messager-corpus-unique">${risk.uniqueCount}</strong> 条</span><select id="messager-corpus-category" data-messager="corpusCategory" aria-label="语料主题分类" ${msgActive?'disabled':''}>${MESSAGER_CORPUS_CATEGORIES.map(c=>option(c.id,c.label,draft.corpusCategory||'all')).join('')}</select>${button('messager-generate-corpus','生成连贯语料',{kind:'small ghost',disabled:msgActive})}${button('messager-refresh-corpus','换一批',{kind:'small ghost',disabled:msgActive})}${button('messager-split-coherent','长文拆句',{kind:'small ghost',disabled:msgActive})}${button('messager-clean-corpus','去重清理',{kind:'small ghost',disabled:msgActive})}${button('messager-import-txt','导入 .txt',{kind:'small ghost',disabled:msgActive})}${button('messager-clear-corpus','清空',{kind:'small ghost',disabled:msgActive})}</div></div><input id="messager-txt-file" type="file" accept=".txt,text/plain" class="file-import" ${msgActive?'disabled':''}><textarea id="messager-messages" data-messager="messagesText" rows="6" aria-label="自定义发言内容" placeholder="可手动编写连贯短句（每行一条）、粘贴一段完整长文后点击「长文拆句」自动分句，或选择分类点击「生成连贯语料 / 换一批」填入日常话题段落（语料库最多 ${risk.maxPool} 条、单条 ≤ ${MESSAGER_MAX_MSG_LEN} 字）" ${msgActive?'disabled':''}>${esc(draft.messagesText||'')}</textarea><small>系统自动过滤空白行；内置语料已扩至 780+ 组（3,945 条），点击「生成连贯语料 / 换一批」会自动切换顺序并在多日运行间尽量避免重复。</small></div>
     <fieldset class="account-scope span-full"><legend>抽取顺序</legend><div class="actions"><label class="check-label"><input type="radio" name="messager-order" data-messager="order" value="random" ${draft.order!=='sequential'?'checked':''} ${msgActive?'disabled':''}>随机洗牌（相邻不重复）</label><label class="check-label"><input type="radio" name="messager-order" data-messager="order" value="sequential" ${draft.order==='sequential'?'checked':''} ${msgActive?'disabled':''}>按列表顺序循环（推荐连贯文字分开发送）</label></div></fieldset>
    </div>
   </section>
