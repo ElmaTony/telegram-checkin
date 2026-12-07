@@ -81,7 +81,7 @@ def read_cfg():
         raise ValueError(f'无法读取配置：{error}') from error
 
 
-MESSAGER = messager.MessagerService(read_cfg, lambda: bool(BOT['busy'] or BOT['scanning']), recover_on_init=False)
+MESSAGER = messager.MessagerService(read_cfg, lambda: bool(BOT['busy'] and not BOT['scanning']), recover_on_init=False)
 
 
 def revision(cfg):
@@ -122,7 +122,7 @@ def _refresh_login():
             BOT['job'].update(status=status, error=error, ended=f'{_safe_now():%H:%M:%S}')
 
 
-def _reserve(mode, scanning=False, show_browser=True):
+def _reserve(mode, scanning=False, show_browser=True, scan_account=''):
     _refresh_login()
     if BOT['busy'] or BOT['scanning']:
         raise RuntimeError(_busy_msg())
@@ -132,6 +132,8 @@ def _reserve(mode, scanning=False, show_browser=True):
     job = {'id': uuid.uuid4().hex, 'mode': mode, 'status': 'queued',
            'created': _safe_now().isoformat(timespec='seconds'), 'error': '', 'retry_map': {},
            'show_browser': show_browser}
+    if scan_account:
+        job['scan_account'] = str(scan_account)
     ACTIVITY.update(act='', accounts={})
     BOT.update(busy=True, scanning=scanning, job=job, cancel_requested=False)
     return job['id']
@@ -240,19 +242,20 @@ async def bot_loop():
                 _, result = await maybe_auto_recheck(
                     run_web_round, cfg, result, today=round_date, accounts=scheduled_accounts
                 )
+            notify_accounts = list(chats_by_account.keys()) if chats_by_account else scheduled_accounts
             if mode != 'probe':
                 with _lock:
                     BOT['job']['retry_map'] = result
             if mode == 'checkin':
                 if should_notify:
-                    notification = await _notify_job(cfg, only=only, chats=chats, accounts=scheduled_accounts, source=source, today=round_date)
+                    notification = await _notify_job(cfg, only=only, chats=chats, accounts=notify_accounts, source=source, today=round_date)
                 else:
                     notification = {'ok': True, 'skipped': True, 'reason': 'single_chat'}
                 with _lock:
                     BOT['job']['notification'] = notification
             _release(job_id)
             if mode == 'checkin' and should_run_messager and not BOT.get('stopping'):
-                linked_accounts = [only] if only else (scheduled_accounts if scheduled_accounts else None)
+                linked_accounts = [only] if only else (list(chats_by_account.keys()) if chats_by_account else (scheduled_accounts if scheduled_accounts else None))
                 try:
                     enqueue_res = MESSAGER.enqueue_checkin_tasks(
                         cfg,
@@ -264,23 +267,27 @@ async def bot_loop():
                     )
                     if enqueue_res.get('queued'):
                         log.info('[签到联动发言] 签到已完成，已自动触发 %d 个关联发言任务', enqueue_res['queued'])
+                    elif enqueue_res.get('deferred'):
+                        log.info('[签到联动发言] 签到已完成，%d 个带预约时间的关联发言方案将按各自预约时间准点执行', enqueue_res['deferred'])
                 except Exception as msg_err:
                     log.warning('[签到联动发言] 触发关联发言任务未完成：%s', msg_err)
         except asyncio.CancelledError:
+            notify_accounts = list(chats_by_account.keys()) if chats_by_account else scheduled_accounts
             if cfg is not None and mode == 'checkin' and not BOT.get('stopping'):
                 if should_notify:
-                    notification = await _notify_job(cfg, only=only, chats=chats, accounts=scheduled_accounts, cancelled=True, source=source, today=round_date)
+                    notification = await _notify_job(cfg, only=only, chats=chats, accounts=notify_accounts, cancelled=True, source=source, today=round_date)
                 else:
                     notification = {'ok': True, 'skipped': True, 'reason': 'single_chat'}
                 with _lock:
                     BOT['job']['notification'] = notification
             _release(job_id, 'cancelled')
         except (Exception, SystemExit) as error:
+            notify_accounts = list(chats_by_account.keys()) if chats_by_account else scheduled_accounts
             BOT['cfg_error'] = str(error) if isinstance(error, SystemExit) else None
             log.exception('任务执行失败')
             if cfg is not None and mode == 'checkin':
                 if should_notify:
-                    notification = await _notify_job(cfg, only=only, chats=chats, accounts=scheduled_accounts, error=str(error), source=source, today=round_date)
+                    notification = await _notify_job(cfg, only=only, chats=chats, accounts=notify_accounts, error=str(error), source=source, today=round_date)
                 else:
                     notification = {'ok': True, 'skipped': True, 'reason': 'single_chat'}
                 with _lock:
@@ -768,34 +775,70 @@ def _queue(mode):
     chats = data.get('chats')
     if chats is not None and (not isinstance(chats, list) or not chats or len(chats)>1000 or any(not isinstance(c, str) for c in chats)):
         raise ValueError('chats 必须是非空字符串数组，最多 1000 项')
+    raw_cba = data.get('chats_by_account')
+    req_cba = None
+    total_cba_chats = 0
+    if raw_cba is not None:
+        if account is not None or chats is not None:
+            raise ValueError('chats_by_account 不能与 account 或 chats 同时指定')
+        if mode == 'probe':
+            raise ValueError('只读体检暂不支持 chats_by_account 参数')
+        if not isinstance(raw_cba, dict) or not raw_cba:
+            raise ValueError('chats_by_account 必须是非空对象')
+        req_cba = {}
+        for acc_k, ch_list in raw_cba.items():
+            if not isinstance(acc_k, str) or not acc_k.strip():
+                raise ValueError('chats_by_account 的账号名必须是非空字符串')
+            if not isinstance(ch_list, list) or not ch_list or any(not isinstance(c, str) or not c.strip() for c in ch_list):
+                raise ValueError(f'账号「{acc_k}」的群聊列表必须是非空字符串数组')
+            dedup_chats = list(dict.fromkeys(c.strip() for c in ch_list))
+            req_cba[acc_k.strip()] = dedup_chats
+            total_cba_chats += len(dedup_chats)
+        if total_cba_chats < 1 or total_cba_chats > 1000:
+            raise ValueError('批量选择的会话总数必须在 1 到 1000 之间')
     notify = data.get('notify')
     if notify is not None and not isinstance(notify, bool):
         raise ValueError('notify 必须是布尔值')
-    should_notify = (not (chats is not None and len(set(chats)) == 1)) if notify is None else notify
+    is_partial_subset = bool((chats is not None and len(set(chats)) == 1) or req_cba is not None)
+    should_notify = (not is_partial_subset) if notify is None else notify
     run_messager = data.get('run_messager')
     if run_messager is not None and not isinstance(run_messager, bool):
         raise ValueError('run_messager 必须是布尔值')
-    is_single_chat = bool(chats is not None and len(set(chats)) == 1)
-    should_run_messager = (mode == 'checkin' and not is_single_chat) if run_messager is None else (bool(run_messager) and mode == 'checkin')
+    is_single_chat = bool((chats is not None and len(set(chats)) == 1) or (req_cba is not None and total_cba_chats == 1))
+    should_run_messager = (mode == 'checkin' and not is_partial_subset) if run_messager is None else (bool(run_messager) and mode == 'checkin')
     with _lock:
         cfg = read_cfg()
         error = validate_config(cfg)
         if error:
             raise ValueError(error)
-        if account is not None and account not in {a['name'] for a in cfg.get('accounts', [])}:
+        acc_map = {a['name']: a for a in cfg.get('accounts', []) if isinstance(a, dict) and a.get('name')}
+        if account is not None and account not in acc_map:
             raise ValueError('找不到指定账号')
-        chosen = [a for a in cfg.get('accounts', []) if not account or a['name'] == account]
+        if req_cba is not None:
+            for acc_k, ch_list in req_cba.items():
+                if acc_k not in acc_map:
+                    raise ValueError(f'找不到指定账号：{acc_k}')
+                valid_set = {str(g['chat']) for g in acc_map[acc_k].get('groups', [])}
+                if not set(ch_list).issubset(valid_set):
+                    raise ValueError(f'账号「{acc_k}」存在不在配置中的指定会话')
+            chosen = [acc_map[acc_k] for acc_k in req_cba]
+        else:
+            chosen = [a for a in cfg.get('accounts', []) if not account or a['name'] == account]
         if not chosen:
             raise ValueError('尚未配置账号，请先添加账号')
         if mode != 'probe' and not any(a.get('groups') for a in chosen):
             raise ValueError('没有可执行的签到会话，请先添加账号和群')
         if chats and not set(chats).issubset({str(g['chat']) for a in chosen for g in a.get('groups', [])}):
             raise ValueError('指定会话不在当前账号配置中')
-        chats_by_account = None
+        chats_by_account = req_cba
         if mode == 'recheck':
             today_str = f'{local_now(cfg):%Y-%m-%d}'
             state_last = load_state().get('_last', {})
-            if chats is not None:
+            if req_cba is not None:
+                for acc_k, ch_list in req_cba.items():
+                    if any(not recheck_eligible(state_last.get(acc_k, {}).get(chat, {}), today_str) for chat in ch_list):
+                        raise ValueError('只能补查今天且保留发送消息 ID 或可靠发送边界的结果；旧记录请先在 Telegram 核对')
+            elif chats is not None:
                 if not account:
                     raise ValueError('补查指定会话时必须提供账号')
                 if any(not recheck_eligible(state_last.get(account, {}).get(chat, {}), today_str) for chat in chats):
@@ -977,20 +1020,20 @@ def _scan(account_name, folder='', refresh=False, folders_only=False, topic_chat
     if topic_chat is None and not refresh and not folders_only and cached_dialogs and all('is_forum' in item for item in cached_dialogs):
         return {'ok': True, 'dialogs': cached_dialogs, 'folders': cache.get('folders', []), 'cached': True, 'updated': cache.get('updated')}
     with _lock:
-        job_id = _reserve('scan', scanning=True, show_browser=False)
+        job_id = _reserve('scan', scanning=True, show_browser=False, scan_account=account_name)
     async def scan():
         from web_engine import WebEngine
         engine = WebEngine(account, {**cfg, 'web_headless': True})
         failed = None
-        round_lock = None
         try:
             with _lock:
                 BOT['task'] = asyncio.current_task()
                 if BOT['cancel_requested']:
                     raise asyncio.CancelledError()
                 BOT['job']['status'] = 'running'
-            await MESSAGER.wait_until_idle_slot(timeout=90.0)
-            round_lock = FileLock(BASE_DIR / 'data' / 'locks' / 'round.lock').acquire()
+            await MESSAGER.wait_account_idle_slot(account_name, timeout=90.0)
+            if not messager._try_lock_free(BASE_DIR / 'data' / 'locks' / 'round.lock'):
+                raise RuntimeError('当前正在执行签到或体检任务，请等待完成后再读取会话列表')
             await engine.launch()
             if topic_chat is not None:
                 result = await engine.list_topics(topic_chat, title, folder or None)
@@ -1027,8 +1070,6 @@ def _scan(account_name, folder='', refresh=False, folders_only=False, topic_chat
             try:
                 await engine.close()
             finally:
-                if round_lock:
-                    round_lock.release()
                 cancelled = isinstance(failed, asyncio.CancelledError)
                 _release(job_id, 'cancelled' if cancelled else ('failed' if failed else 'completed'), '' if cancelled else str(failed or ''))
     try:
@@ -1427,14 +1468,20 @@ def api_messager_start():
     data = body()
     with _lock:
         _refresh_login()
-        if BOT['busy'] or BOT['scanning']:
-            raise RuntimeError('当前正在执行签到或扫描任务，请等待完成后再启动群聊发言')
+        if BOT['busy'] and not BOT['scanning']:
+            raise RuntimeError('当前正在执行签到或体检任务，请等待完成后再启动群聊发言')
         cfg = read_cfg()
         error = validate_config(cfg)
         if error:
             raise ValueError(error)
         normalize_config(cfg)
+        scan_acc = str((BOT.get('job') or {}).get('scan_account') or '') if BOT['scanning'] else ''
         if data.get('preset_id'):
+            if scan_acc:
+                pid_str = str(data.get('preset_id') or '').strip()
+                t_match = next((t for t in messager.load_tasks(cfg, base_dir=BASE_DIR) if isinstance(t, dict) and str(t.get('id') or '') == pid_str), None)
+                if t_match and t_match.get('account') == scan_acc:
+                    raise RuntimeError(f'账号「{scan_acc}」正在读取会话或预检目标群，请等待完成后再启动发言')
             show_browser = data.get('show_browser')
             ignore_windows = data.get('ignore_windows', False)
             if not isinstance(ignore_windows, bool):
@@ -1443,12 +1490,14 @@ def api_messager_start():
                 data.get('preset_id'),
                 cfg,
                 BOT['loop'],
-                visible_ok=visible_browser_available(),
+                visible_ok=visible_browser_available() and not bool(cfg.get('web_headless', False)),
                 show_browser=show_browser,
                 ignore_windows=ignore_windows,
             )
         else:
-            run_id = MESSAGER.start(data, cfg, BOT['loop'], visible_ok=visible_browser_available())
+            if scan_acc and str(data.get('account') or '').strip() == scan_acc:
+                raise RuntimeError(f'账号「{scan_acc}」正在读取会话或预检目标群，请等待完成后再启动发言')
+            run_id = MESSAGER.start(data, cfg, BOT['loop'], visible_ok=visible_browser_available() and not bool(cfg.get('web_headless', False)))
     return jsonify(ok=True, run_id=run_id), 202
 
 
@@ -1473,8 +1522,11 @@ def api_messager_continue():
         raise ValueError('show_browser 必须是布尔值')
     with _lock:
         _refresh_login()
-        if BOT['busy'] or BOT['scanning']:
-            raise RuntimeError('当前正在执行签到或扫描任务，请等待完成后再继续群聊发言')
+        if BOT['busy'] and not BOT['scanning']:
+            raise RuntimeError('当前正在执行签到或体检任务，请等待完成后再继续群聊发言')
+        scan_acc = str((BOT.get('job') or {}).get('scan_account') or '') if BOT['scanning'] else ''
+        if scan_acc and (not account or account == scan_acc):
+            raise RuntimeError(f'账号「{scan_acc}」正在读取会话或预检目标群，请等待完成后再继续发言')
         cfg = read_cfg()
         error = validate_config(cfg)
         if error:
@@ -1483,7 +1535,7 @@ def api_messager_continue():
         run_id_res = MESSAGER.continue_unfinished(
             cfg,
             BOT['loop'],
-            visible_ok=visible_browser_available(),
+            visible_ok=visible_browser_available() and not bool(cfg.get('web_headless', False)),
             show_browser=show_browser,
             account=account,
             run_id=run_id,
@@ -1502,8 +1554,11 @@ def api_messager_run_checkin_linked():
         raise ValueError('show_browser 必须是布尔值')
     with _lock:
         _refresh_login()
-        if BOT['busy'] or BOT['scanning']:
-            raise RuntimeError('当前正在执行签到或扫描任务，请等待完成后再启动群聊发言')
+        if BOT['busy'] and not BOT['scanning']:
+            raise RuntimeError('当前正在执行签到或体检任务，请等待完成后再启动群聊发言')
+        scan_acc = str((BOT.get('job') or {}).get('scan_account') or '') if BOT['scanning'] else ''
+        if scan_acc and (not account or account == scan_acc):
+            raise RuntimeError(f'账号「{scan_acc}」正在读取会话或预检目标群，请等待完成后再启动发言')
         cfg = read_cfg()
         error = validate_config(cfg)
         if error:
@@ -1516,11 +1571,13 @@ def api_messager_run_checkin_linked():
             cfg,
             BOT['loop'],
             accounts=accounts_scope,
-            visible_ok=visible_browser_available(),
+            visible_ok=visible_browser_available() and not bool(cfg.get('web_headless', False)),
             show_browser=show_browser,
             triggered_by_checkin=False,
         )
         if not res.get('queued'):
+            if res.get('deferred'):
+                raise ValueError(f"关联发言方案已配置预约时间（共 {res['deferred']} 个），将在预约时间自动执行；如需破例立即运行请在对应方案行点击「立即发言」")
             raise ValueError('当前范围内没有待执行的签到关联发言任务（或今日配额已完成）')
     return jsonify(ok=True, **res), 202
 
@@ -1561,16 +1618,46 @@ def api_update_check():
 
 @app.post('/api/update/apply')
 def api_update_apply():
-    body()
+    data = body()
+    run_async = bool(data.get('async', False))
+    auto_restart = bool(data.get('auto_restart', True))
     with _lock:
         _refresh_login()
         if BOT['busy'] or BOT['scanning'] or MESSAGER.active:
             raise RuntimeError('当前有正在执行的签到或群聊发言任务，请等待完成后再更新')
         cfg = read_cfg()
+    if run_async:
+        def _after_async(res):
+            cb = _UPDATE_RESTART_CALLBACK
+            if res.get('updated') and res.get('restart_required') and auto_restart and callable(cb):
+                updater._set_progress('restarting', f"v{res.get('applied_version', '')} 安装完成，正在平滑重启服务…", in_progress=True, percent=100)
+                threading.Timer(1.2, lambda: cb(res)).start()
+
+        started = updater.start_async_update(cfg, on_complete=_after_async)
+        return jsonify(**started), 202
     res = updater.apply_update(cfg)
-    if res.get('updated') and res.get('restart_required') and os.environ.get('INVOCATION_ID', '').strip() and _UPDATE_RESTART_CALLBACK:
-        threading.Timer(1.5, lambda: _UPDATE_RESTART_CALLBACK(res)).start()
+    cb = _UPDATE_RESTART_CALLBACK
+    if res.get('updated') and res.get('restart_required') and auto_restart and callable(cb):
+        if os.environ.get('INVOCATION_ID', '').strip() or data.get('auto_restart') is True:
+            threading.Timer(1.5, lambda: cb(res)).start()
     return jsonify(**res)
+
+
+@app.post('/api/update/restart')
+def api_update_restart():
+    body()
+    with _lock:
+        _refresh_login()
+        if BOT['busy'] or BOT['scanning'] or MESSAGER.active:
+            raise RuntimeError('当前有正在执行的签到或群聊发言任务，请等待完成后再重启服务')
+    cb = _UPDATE_RESTART_CALLBACK
+    if not callable(cb):
+        raise RuntimeError('当前嵌入运行环境不支持远程自重启，请在服务器终端手动重启进程')
+    snap = updater.read_update_status()
+    target_ver = snap.get('applied_version') or snap.get('current_version') or _app_version()
+    updater._set_progress('restarting', f'正在平滑重启控制台服务（v{target_ver}）…', in_progress=True, percent=100, target_version=target_ver)
+    threading.Timer(0.8, lambda: cb({'applied_version': target_ver})).start()
+    return jsonify(ok=True, restarting=True, target_version=target_ver), 202
 
 
 @app.get('/api/cloud/export')
@@ -1673,7 +1760,7 @@ def api_messager_probe():
         if error:
             raise ValueError(error)
         normalize_config(cfg)
-        job_id = _reserve('scan', scanning=True, show_browser=False)
+        job_id = _reserve('scan', scanning=True, show_browser=False, scan_account=str(data.get('account') or '').strip())
 
     async def _probe_target():
         failed = None
@@ -1797,47 +1884,70 @@ def run():
     _RUNTIME_LISTEN.update(host=host, token=token)
     url = f'http://{host}:{port}'
     from waitress import create_server
-    try:
-        server = create_server(app, host=host, port=port, threads=8)
-    except OSError as bind_err:
-        cur_ver = _app_version()
-        existing = _probe_existing_gui(host, port, token)
-        if existing.get('auth_required'):
-            log.error(
-                '端口 %s 已被启用访问令牌的 Telegram Checkin 控制台占用，请核对令牌或先关闭旧进程后再启动。',
-                port,
-            )
-        elif existing['is_gui'] and cur_ver and existing['version'] == cur_ver:
-            log.info('本地控制台 v%s 已在 %s 运行', cur_ver, url)
-            if os.environ.get('CHECKIN_NO_BROWSER') != '1':
-                webbrowser.open(url)
-            return
-        elif existing['is_gui']:
-            old_desc = f"v{existing['version']}" if existing['version'] else '早期旧版本'
-            log.error(
-                '端口 %s 已被 %s 控制台占用（当前代码为 v%s）。为避免浏览器连入旧版本界面，未打开网页；请先关闭旧进程后再启动。',
-                port, old_desc, cur_ver or '未知',
-            )
-        else:
-            log.error('端口 %s 已被其他进程占用，无法启动控制台：%s', port, bind_err)
-        raise SystemExit(1) from None
+    restart_wait = os.environ.pop('CHECKIN_RESTART_WAIT', '').strip() == '1'
+    server = None
+    bind_deadline = time.monotonic() + (15.0 if restart_wait else 0.0)
+    while True:
+        try:
+            server = create_server(app, host=host, port=port, threads=8)
+            break
+        except OSError as bind_err:
+            if restart_wait and time.monotonic() < bind_deadline:
+                time.sleep(0.35)
+                continue
+            cur_ver = _app_version()
+            existing = _probe_existing_gui(host, port, token)
+            if existing.get('auth_required'):
+                log.error(
+                    '端口 %s 已被启用访问令牌的 Telegram Checkin 控制台占用，请核对令牌或先关闭旧进程后再启动。',
+                    port,
+                )
+            elif existing['is_gui'] and cur_ver and existing['version'] == cur_ver:
+                log.info('本地控制台 v%s 已在 %s 运行', cur_ver, url)
+                if os.environ.get('CHECKIN_NO_BROWSER') != '1':
+                    webbrowser.open(url)
+                return
+            elif existing['is_gui']:
+                old_desc = f"v{existing['version']}" if existing['version'] else '早期旧版本'
+                log.error(
+                    '端口 %s 已被 %s 控制台占用（当前代码为 v%s）。为避免浏览器连入旧版本界面，未打开网页；请先关闭旧进程后再启动。',
+                    port, old_desc, cur_ver or '未知',
+                )
+            else:
+                log.error('端口 %s 已被其他进程占用，无法启动控制台：%s', port, bind_err)
+            raise SystemExit(1) from None
     BOT['loop'] = asyncio.new_event_loop()
     BOT['stopping'] = False
     MESSAGER.recover_stale_state()
     SCHEDULER = scheduler.DailyScheduler(read_cfg, _submit_scheduled)
+    restart_triggered = {'done': False}
 
-    def _trigger_systemd_restart(res):
-        log.info('[自动更新] 新版本 v%s 已安装完成，正在优雅退出以便服务守护进程重启', res.get('applied_version', ''))
+    def _trigger_service_restart(res):
+        if restart_triggered['done']:
+            return
+        restart_triggered['done'] = True
+        ver_str = res.get('applied_version', '')
+        under_systemd = bool(os.environ.get('INVOCATION_ID', '').strip())
+        if under_systemd:
+            log.info('[自动更新] 新版本 v%s 已就绪，正在优雅退出以便 systemd 重启服务', ver_str)
+        else:
+            try:
+                new_pid = updater.spawn_replacement_process()
+                log.info('[自动更新] 新版本 v%s 已就绪，已拉起接替服务进程（PID=%s），当前旧进程正在释放端口退出', ver_str, new_pid)
+            except Exception:
+                log.exception('[自动更新] 拉起接替进程失败，请手动重启控制台以启用 v%s', ver_str)
+                restart_triggered['done'] = False
+                return
         try:
             server.close()
         except Exception:
             pass
 
-    _UPDATE_RESTART_CALLBACK = _trigger_systemd_restart
+    _UPDATE_RESTART_CALLBACK = _trigger_service_restart
     auto_updater = updater.AutoUpdateScheduler(
         read_cfg,
         lambda: BOT['busy'] or BOT['scanning'] or MESSAGER.active,
-        on_restart_requested=_trigger_systemd_restart if os.environ.get('INVOCATION_ID', '').strip() else None,
+        on_restart_requested=_trigger_service_restart,
     )
     workers = []
     def background():
@@ -1856,16 +1966,24 @@ def run():
                         MESSAGER.continue_unfinished(
                             boot_cfg,
                             BOT['loop'],
-                            visible_ok=vis_ok,
+                            visible_ok=vis_ok and not bool(boot_cfg.get('web_headless', False)),
                             show_browser=False if boot_sch.get('headless', True) else None,
                             account=acc_name,
+                            auto_resume=True,
                         )
                         log.info('[断点自动恢复] 已自动接续中断的群聊发言任务（账号：%s）', acc_name or '默认')
                     except Exception as resume_err:
                         log.warning('[断点自动恢复] 自动接续失败（账号：%s）：%s', acc_name or '默认', resume_err)
+        def _gui_sched_visible_ok():
+            try:
+                cur_c = read_cfg()
+                return visible_browser_available() and not bool(cur_c.get('web_headless', False))
+            except Exception:
+                return visible_browser_available()
+
         workers.extend([
             BOT['loop'].create_task(SCHEDULER.run()),
-            BOT['loop'].create_task(MESSAGER.run_scheduler(BOT['loop'], visible_ok_fn=visible_browser_available)),
+            BOT['loop'].create_task(MESSAGER.run_scheduler(BOT['loop'], visible_ok_fn=_gui_sched_visible_ok)),
             BOT['loop'].create_task(auto_updater.run()),
             BOT['loop'].create_task(bot_loop()),
         ])

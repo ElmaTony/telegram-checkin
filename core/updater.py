@@ -13,6 +13,8 @@ import subprocess
 import sys
 import tarfile
 import tempfile
+import threading
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -88,6 +90,54 @@ def current_version(app_dir=None):
 
 
 BOOT_VERSION = current_version()
+
+_PROGRESS_LOCK = threading.RLock()
+_PROGRESS = {
+    "in_progress": False,
+    "phase": "idle",
+    "phase_text": "",
+    "percent": 0,
+    "downloaded_bytes": 0,
+    "total_bytes": 0,
+    "target_version": "",
+    "error": "",
+    "updated_at": "",
+}
+
+
+def get_update_progress():
+    with _PROGRESS_LOCK:
+        return dict(_PROGRESS)
+
+
+def _set_progress(
+    phase,
+    phase_text="",
+    *,
+    in_progress=None,
+    percent=None,
+    downloaded_bytes=None,
+    total_bytes=None,
+    target_version=None,
+    error=None,
+):
+    with _PROGRESS_LOCK:
+        _PROGRESS["phase"] = str(phase or "idle")
+        _PROGRESS["phase_text"] = str(phase_text or "")
+        if in_progress is not None:
+            _PROGRESS["in_progress"] = bool(in_progress)
+        if percent is not None:
+            _PROGRESS["percent"] = max(0, min(100, int(percent)))
+        if downloaded_bytes is not None:
+            _PROGRESS["downloaded_bytes"] = max(0, int(downloaded_bytes))
+        if total_bytes is not None:
+            _PROGRESS["total_bytes"] = max(0, int(total_bytes))
+        if target_version is not None:
+            _PROGRESS["target_version"] = str(target_version or "")
+        if error is not None:
+            _PROGRESS["error"] = str(error or "")
+        _PROGRESS["updated_at"] = _utc_now_iso()
+        return dict(_PROGRESS)
 
 
 def parse_semver(value):
@@ -195,6 +245,7 @@ def read_update_status(base_dir=None, app_dir=None):
             restart_req = False
     latest_ver = str(data.get("latest_version") or cur_ver)
     update_avail = bool(data.get("update_available") and is_newer_version(latest_ver, cur_ver))
+    prog = get_update_progress()
     return {
         "current_version": cur_ver,
         "latest_version": latest_ver,
@@ -214,8 +265,10 @@ def read_update_status(base_dir=None, app_dir=None):
         "applied_pid": applied_pid,
         "restart_required": restart_req,
         "running_under_systemd": bool(os.environ.get("INVOCATION_ID", "").strip()),
+        "can_self_restart": True,
         "app_writable": _is_dir_writable(adir),
         "app_dir": str(adir),
+        "progress": prog,
     }
 
 
@@ -278,11 +331,31 @@ def _default_fetch_json(url, cfg=None):
         return json.loads(resp.read().decode("utf-8"))
 
 
-def _default_download(url, dest_path, cfg=None):
+def _default_download(url, dest_path, cfg=None, *, on_progress=None):
     dest = Path(dest_path)
     dest.parent.mkdir(parents=True, exist_ok=True)
     with _http_open(url, cfg=cfg, timeout=DOWNLOAD_TIMEOUT) as resp, open(dest, "wb") as fh:
-        shutil.copyfileobj(resp, fh, length=1024 * 64)
+        total = 0
+        try:
+            cl = resp.headers.get("Content-Length") if hasattr(resp, "headers") and resp.headers else None
+            total = int(cl) if cl and str(cl).isdigit() else 0
+        except Exception:
+            total = 0
+        downloaded = 0
+        last_report = 0.0
+        if on_progress is not None:
+            on_progress(0, total)
+        while True:
+            chunk = resp.read(1024 * 64)
+            if not chunk:
+                break
+            fh.write(chunk)
+            downloaded += len(chunk)
+            if on_progress is not None:
+                now_m = time.monotonic()
+                if now_m - last_report >= 0.2 or (total > 0 and downloaded >= total):
+                    last_report = now_m
+                    on_progress(downloaded, total)
 
 
 def _match_release_asset(release, version, *, frozen_mode, target):
@@ -584,18 +657,33 @@ def apply_update(
     downloader = download_fn or _default_download
 
     with FileLock(updater_lock_path(bdir)):
-        info = dict(check_data) if isinstance(check_data, dict) else check_for_updates(
-            cfg,
-            base_dir=bdir,
-            app_dir=adir,
-            repo=repo,
-            frozen_mode=frozen,
-            target=tgt,
-            fetch_json=fetch_json,
+        _set_progress(
+            "checking",
+            "正在连接 GitHub 检查并核验新版本发布信息…",
+            in_progress=True,
+            percent=8,
+            downloaded_bytes=0,
+            total_bytes=0,
+            target_version="",
+            error="",
         )
+        try:
+            info = dict(check_data) if isinstance(check_data, dict) else check_for_updates(
+                cfg,
+                base_dir=bdir,
+                app_dir=adir,
+                repo=repo,
+                frozen_mode=frozen,
+                target=tgt,
+                fetch_json=fetch_json,
+            )
+        except Exception as chk_err:
+            _set_progress("failed", f"检查新版本失败：{chk_err}", in_progress=False, error=str(chk_err))
+            raise
         cur_ver = current_version(app_dir=adir)
         latest_ver = str(info.get("latest_version") or cur_ver)
         if not info.get("update_available") or not is_newer_version(latest_ver, cur_ver):
+            _set_progress("idle", "当前已是最新版本", in_progress=False, percent=100, target_version=cur_ver, error="")
             return {
                 "ok": True,
                 "updated": False,
@@ -609,7 +697,9 @@ def apply_update(
         default_ext = ".zip" if (not frozen or str(tgt).startswith("windows")) else ".tar.gz"
         asset_name = str(info.get("asset_name") or f"telegram-checkin-v{latest_ver}{default_ext}")
         if not asset_url or not sha_url:
-            raise RuntimeError(f"新版本 v{latest_ver} 缺少安装包或 .sha256 校验文件，已拒绝升级")
+            msg_missing = f"新版本 v{latest_ver} 缺少安装包或 .sha256 校验文件，已拒绝升级"
+            _set_progress("failed", msg_missing, in_progress=False, target_version=latest_ver, error=msg_missing)
+            raise RuntimeError(msg_missing)
         if not _is_dir_writable(adir):
             msg = (
                 f"程序目录 {adir} 当前运行用户无写权限，无法原地更新；"
@@ -617,6 +707,7 @@ def apply_update(
             )
             err_status = {**read_update_status(base_dir=bdir, app_dir=adir), "last_error": msg}
             _save_update_status(err_status, base_dir=bdir)
+            _set_progress("failed", msg, in_progress=False, target_version=latest_ver, error=msg)
             raise PermissionError(msg)
 
         req_before = _sha256_file(adir / "requirements.lock.txt") if (not frozen and (adir / "requirements.lock.txt").is_file()) else ""
@@ -625,8 +716,44 @@ def apply_update(
         try:
             archive_file = tmp_work / asset_name
             sha_file = tmp_work / (asset_name + ".sha256")
-            downloader(asset_url, archive_file, cfg)
-            downloader(sha_url, sha_file, cfg)
+            _set_progress(
+                "downloading",
+                f"正在下载更新包 v{latest_ver}（{asset_name}）…",
+                in_progress=True,
+                percent=15,
+                downloaded_bytes=0,
+                total_bytes=0,
+                target_version=latest_ver,
+            )
+
+            def _on_dl_progress(done_b, total_b):
+                mb_done = done_b / (1024 * 1024)
+                if total_b > 0:
+                    mb_tot = total_b / (1024 * 1024)
+                    ratio = min(1.0, done_b / total_b)
+                    pct = 15 + int(round(ratio * 60))
+                    txt = f"正在下载 v{latest_ver}（{mb_done:.1f} / {mb_tot:.1f} MB · {int(round(ratio * 100))}%）…"
+                else:
+                    pct = min(72, 15 + int(mb_done * 2))
+                    txt = f"正在下载 v{latest_ver}（已下载 {mb_done:.1f} MB）…"
+                _set_progress(
+                    "downloading",
+                    txt,
+                    in_progress=True,
+                    percent=pct,
+                    downloaded_bytes=done_b,
+                    total_bytes=total_b,
+                    target_version=latest_ver,
+                )
+
+            if download_fn is None:
+                _default_download(asset_url, archive_file, cfg, on_progress=_on_dl_progress)
+                _default_download(sha_url, sha_file, cfg)
+            else:
+                downloader(asset_url, archive_file, cfg)
+                downloader(sha_url, sha_file, cfg)
+
+            _set_progress("verifying", f"正在校验 v{latest_ver} SHA-256 签名与包内文件哈希清单…", in_progress=True, percent=80, target_version=latest_ver)
             expected_sha = _parse_sha256_text(sha_file.read_text(encoding="utf-8"))
             actual_sha = _sha256_file(archive_file)
             if actual_sha != expected_sha:
@@ -636,11 +763,13 @@ def apply_update(
             staging_root, verified_files, manifest_name = _locate_staging_root(
                 extract_dir, latest_ver, frozen_mode=frozen, target=tgt
             )
+            _set_progress("installing", f"正在原子安装 v{latest_ver}（保留全部账号会话与配置）…", in_progress=True, percent=90, target_version=latest_ver)
             _install_staging_files(staging_root, verified_files, manifest_name, adir)
 
             if not frozen and (adir / "requirements.lock.txt").is_file():
                 req_after = _sha256_file(adir / "requirements.lock.txt")
                 if req_after != req_before:
+                    _set_progress("dependencies", "正在同步更新 Python 依赖库…", in_progress=True, percent=95, target_version=latest_ver)
                     cmd = [sys.executable, "-m", "pip", "install", "-r", str(adir / "requirements.lock.txt")]
                     try:
                         if pip_runner is not None:
@@ -656,6 +785,7 @@ def apply_update(
                 "last_error": str(err),
             }
             _save_update_status(err_status, base_dir=bdir)
+            _set_progress("failed", f"更新未完成：{err}", in_progress=False, target_version=latest_ver, error=str(err))
             raise
         finally:
             shutil.rmtree(tmp_work, ignore_errors=True)
@@ -675,6 +805,7 @@ def apply_update(
             "last_error": warning,
         }
         _save_update_status(new_status, base_dir=bdir)
+        _set_progress("completed", f"已安装 v{latest_ver}，即将重启启用新版本", in_progress=False, percent=100, target_version=latest_ver, error="")
         return {
             "ok": True,
             "updated": True,
@@ -684,7 +815,68 @@ def apply_update(
             "restart_required": True,
             "warning": warning,
             "running_under_systemd": bool(os.environ.get("INVOCATION_ID", "").strip()),
+            "can_self_restart": True,
         }
+
+
+def spawn_replacement_process(*, extra_env=None):
+    """Spawn a detached replacement process using current command line for non-systemd cloud/local restarts."""
+    if is_frozen_install():
+        cmd = [str(Path(sys.executable).resolve()), *sys.argv[1:]]
+    else:
+        script = Path(sys.argv[0]).resolve() if sys.argv and sys.argv[0] else (app_root_dir() / "app.py")
+        cmd = [sys.executable, str(script), *sys.argv[1:]]
+    env = dict(os.environ)
+    env["CHECKIN_RESTART_WAIT"] = "1"
+    env["CHECKIN_NO_BROWSER"] = "1"
+    if extra_env:
+        env.update(extra_env)
+    popen_kw = {
+        "cwd": str(app_root_dir()),
+        "env": env,
+        "stdin": subprocess.DEVNULL,
+        "stdout": subprocess.DEVNULL,
+        "stderr": subprocess.DEVNULL,
+        "close_fds": True,
+    }
+    if os.name == "nt":
+        flags = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0) | getattr(subprocess, "DETACHED_PROCESS", 0)
+        popen_kw["creationflags"] = flags
+    else:
+        popen_kw["start_new_session"] = True
+    proc = subprocess.Popen(cmd, **popen_kw)
+    return proc.pid
+
+
+def start_async_update(cfg=None, *, base_dir=None, app_dir=None, on_complete=None):
+    """Run apply_update in a background worker thread so reverse-proxied cloud Web UIs never hit 504 timeout."""
+    with _PROGRESS_LOCK:
+        if _PROGRESS.get("in_progress"):
+            return {"ok": True, "started": False, "already_running": True, "progress": dict(_PROGRESS)}
+        _set_progress(
+            "checking",
+            "正在准备下载并校验新版本…",
+            in_progress=True,
+            percent=5,
+            downloaded_bytes=0,
+            total_bytes=0,
+            error="",
+        )
+
+    def _worker():
+        try:
+            res = apply_update(cfg, base_dir=base_dir, app_dir=app_dir)
+            if callable(on_complete):
+                try:
+                    on_complete(res)
+                except Exception:
+                    log.exception("[自动更新] 执行升级后回调异常")
+        except Exception as exc:
+            log.warning("[自动更新] 后台升级任务失败：%s", exc)
+            _set_progress("failed", f"更新失败：{exc}", in_progress=False, error=str(exc))
+
+    threading.Thread(target=_worker, name="async-updater", daemon=True).start()
+    return {"ok": True, "started": True, "progress": get_update_progress()}
 
 
 class AutoUpdateScheduler:

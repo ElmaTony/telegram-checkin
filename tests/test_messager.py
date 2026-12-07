@@ -2207,6 +2207,127 @@ class MessagerApiAndRunnerTests(unittest.TestCase):
 
         asyncio.run(_run())
 
+    def test_v164_checkin_linked_respects_reservation_times_queues_same_account_and_multi_account_cleanup(self):
+        tz = ZoneInfo('Asia/Hong_Kong')
+
+        async def fast_sleep(_):
+            await asyncio.sleep(0)
+
+        async def _run():
+            script_by_acc = {
+                'TesterA': {'calls': [], 'sent': [], 'events': []},
+                'TesterB': {'calls': [], 'sent': [], 'events': []},
+            }
+            svc = messager.MessagerService(
+                lambda: self.cfg, lambda: False,
+                base_dir=self.root / 'v164_sched',
+                engine_factory=lambda acc, cfg: FakeEngine(script_by_acc[acc['name']]),
+                sleep_fn=fast_sleep, post_send_settle=0.0, pre_send_settle=(0.0, 0.0),
+            )
+            # Save two join_checkin=True tasks:
+            # 1) Whole-scheme weekly reservation on Wed/Fri 20:00-20:20
+            # 2) Timed window task at 21:00-22:00 (join_checkin=True, manual window auto-treated as daily scheduled)
+            svc.save_tasks([
+                _valid_task(
+                    id='res-wk', name='周三五晚间方案', account='TesterA', chat='-100101',
+                    total_count=2, batch_size=2, join_checkin=True,
+                ),
+                _valid_task(
+                    id='win-lnk', name='每晚九点联动方案', account='TesterB', chat='-100201',
+                    total_count=2, batch_size=2, join_checkin=True,
+                    windows_enabled=True,
+                    windows=[{'id': 'w1', 'start_time': '21:00', 'end_time': '22:00', 'count': 2, 'schedule_mode': 'manual'}],
+                ),
+            ], self.cfg)
+            loop = asyncio.get_running_loop()
+
+            # Monday 2026-12-07 09:05: reserve res-wk for Wed(3) & Fri(5) 20:00-20:20
+            with patch.object(messager, 'local_now', return_value=datetime(2026, 12, 7, 9, 5, 0, tzinfo=tz)):
+                svc.reserve_preset('res-wk', self.cfg, start_time='20:00', end_time='20:20', schedule_mode='weekly', weekdays=[3, 5], random_start=False)
+                # Check-in completes on Monday morning -> NEITHER task may fire early!
+                enq_mon = svc.enqueue_checkin_tasks(self.cfg, loop, visible_ok=False, triggered_by_checkin=True)
+                self.assertEqual(enq_mon['queued'], 0)
+                self.assertEqual(enq_mon['deferred'], 2)
+                self.assertEqual(script_by_acc['TesterA']['sent'], [])
+                self.assertEqual(script_by_acc['TesterB']['sent'], [])
+
+            # Wednesday 2026-12-09 09:05: check-in completes on reservation day morning -> still must wait until 20:00 / 21:00!
+            with patch.object(messager, 'local_now', return_value=datetime(2026, 12, 9, 9, 5, 0, tzinfo=tz)):
+                enq_wed_am = svc.enqueue_checkin_tasks(self.cfg, loop, visible_ok=False, triggered_by_checkin=True)
+                self.assertEqual(enq_wed_am['queued'], 0)
+                self.assertEqual(enq_wed_am['deferred'], 2)
+                self.assertFalse(svc.scheduler_tick(loop, visible_ok=False))
+                self.assertEqual(script_by_acc['TesterA']['sent'], [])
+
+            # Wednesday 2026-12-09 20:02: scheduler_tick fires res-wk on time
+            with patch.object(messager, 'local_now', return_value=datetime(2026, 12, 9, 20, 2, 0, tzinfo=tz)):
+                self.assertTrue(svc.scheduler_tick(loop, visible_ok=False))
+                await svc.wait_all_done()
+                self.assertEqual(len(script_by_acc['TesterA']['sent']), 2)
+                self.assertEqual(len(script_by_acc['TesterB']['sent']), 0)
+
+            # Wednesday 2026-12-09 21:05: scheduler_tick fires win-lnk on time even without explicit daily_enabled checkbox
+            with patch.object(messager, 'local_now', return_value=datetime(2026, 12, 9, 21, 5, 0, tzinfo=tz)):
+                self.assertTrue(svc.scheduler_tick(loop, visible_ok=False))
+                await svc.wait_all_done()
+                self.assertEqual(len(script_by_acc['TesterB']['sent']), 2)
+
+            # Same-account overlapping reservations: second reservation queues instead of missing window,
+            # while idle TesterB pending deletes & target probe work concurrently without blocking TesterA!
+            hold_a = asyncio.Event()
+
+            class GatedAEngine(FakeEngine):
+                async def send_text(self, text):
+                    if self.acc == 'TesterA' and not hold_a.is_set():
+                        await hold_a.wait()
+                    return await super().send_text(text)
+
+            script2 = {
+                'TesterA': {'calls': [], 'sent': [], 'events': []},
+                'TesterB': {'calls': [], 'sent': [], 'events': []},
+            }
+            svc2 = messager.MessagerService(
+                lambda: self.cfg, lambda: False,
+                base_dir=self.root / 'v164_overlap',
+                engine_factory=lambda acc, cfg: (lambda e: (setattr(e, 'acc', acc['name']), e)[1])(GatedAEngine(script2[acc['name']])),
+                sleep_fn=fast_sleep, post_send_settle=0.0, pre_send_settle=(0.0, 0.0),
+            )
+            svc2.save_tasks([
+                _valid_task(id='ov-1', name='同号预约1', account='TesterA', chat='-100101', total_count=1, batch_size=1),
+                _valid_task(id='ov-2', name='同号预约2', account='TesterA', chat='-100102', total_count=1, batch_size=1),
+            ], self.cfg)
+            with patch.object(messager, 'local_now', return_value=datetime(2026, 12, 10, 19, 0, 0, tzinfo=tz)):
+                svc2.reserve_preset('ov-1', self.cfg, start_time='20:00', end_time='20:05', schedule_mode='daily', random_start=False)
+                svc2.reserve_preset('ov-2', self.cfg, start_time='20:01', end_time='20:05', schedule_mode='daily', random_start=False)
+
+            with patch.object(messager, 'local_now', return_value=datetime(2026, 12, 10, 20, 2, 0, tzinfo=tz)):
+                # Tick triggers ov-1 immediately and claims+queues ov-2 for TesterA
+                self.assertTrue(svc2.scheduler_tick(loop, visible_ok=False))
+                self.assertEqual(len(svc2._pending_queues.get('TesterA') or []), 1)
+                # While TesterA is actively running, TesterB probe_target and idle-account delete cleanup succeed without conflict!
+                probe_b = await svc2.probe_target({'account': 'TesterB', 'chat': '-100201'}, self.cfg)
+                self.assertTrue(probe_b['ok'])
+                with svc2._lock:
+                    svc2._state['pending_deletes'] = [{
+                        'id': 'del-b1', 'mid': '501', 'text': '待删B', 'sent_ts': time.time(),
+                        'due_ts': svc2._wall_ts() - 5, 'account': 'TesterB', 'chat': '-100201', 'attempts': 0,
+                    }]
+                    svc2._save_state()
+                svc2.cleanup_pending_deletes(self.cfg, loop, visible_ok=False)
+                for _ in range(80):
+                    if not svc2._cleanup_active_locked():
+                        break
+                    await asyncio.sleep(0.01)
+                self.assertEqual(svc2._state.get('pending_deletes'), [])
+
+            # Even after time advances past 20:05 window end (e.g. 20:20), releasing ov-1 drains and completes queued ov-2!
+            with patch.object(messager, 'local_now', return_value=datetime(2026, 12, 10, 20, 20, 0, tzinfo=tz)):
+                hold_a.set()
+                await svc2.wait_all_done()
+            self.assertEqual(len(script2['TesterA']['sent']), 2)
+
+        asyncio.run(_run())
+
 
 if __name__ == '__main__':
     unittest.main()

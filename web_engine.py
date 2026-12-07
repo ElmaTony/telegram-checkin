@@ -3179,19 +3179,32 @@ class WebEngine:
             const r = el.getBoundingClientRect ? el.getBoundingClientRect() : {width: 0, height: 0};
             return r.width > 0 || r.height > 0 || el.offsetParent !== null;
         };
+        const matchMid = (bMid, target) => {
+            const s = String(bMid || ''), t = String(target || '');
+            if (!s || !t) return false;
+            if (s === t) return true;
+            if (String(peer || '').startsWith('-') && /^\d+$/.test(t) && /^\d+$/.test(s)) {
+                const n = Number(t);
+                if (n < 4294967296) return s === String(4294967296 + n);
+                return s === String(n - 4294967296);
+            }
+            return false;
+        };
         const activeChats = [...document.querySelectorAll('.chat.active')].filter(visible);
         const root = (peer && activeChats.find(c =>
             c.querySelector(`.peer-title[data-peer-id="${peer}"], [data-peer-id="${peer}"]`)
         )) || activeChats[0] || document;
         document.querySelectorAll('[data-checkin-del-target]').forEach(el => el.removeAttribute('data-checkin-del-target'));
-        const allBubbles = [...root.querySelectorAll(`.bubbles .bubble[data-mid="${CSS.escape(String(mid))}"]`)].filter(b => {
+        const allBubbles = [...root.querySelectorAll('.bubbles .bubble[data-mid]')].filter(b => {
             if (!visible(b)) return false;
             const bp = b.dataset.peerId;
-            return !bp || !peer || bp === String(peer);
+            if (bp && peer && bp !== String(peer)) return false;
+            return matchMid(b.dataset.mid, mid);
         });
         const pane = [...root.querySelectorAll('.bubbles')].find(visible);
         const hasLoader = [...root.querySelectorAll('.bubbles .preloader, .bubbles .bubbles-loading, .bubbles .preloader-container')].some(e => !e.closest('.bubble') && visible(e));
-        const chatReady = !!(pane && !hasLoader && (root.querySelector('.bubbles-inner') || root.querySelector('.bubble[data-mid]') || root.querySelector('.no-messages')));
+        const hasLoadedSlice = !!(root.querySelector('.bubbles .bubble[data-mid]') || root.querySelector('.no-messages, .empty-placeholder, .bubbles-empty'));
+        const chatReady = !!(pane && !hasLoader && hasLoadedSlice);
         if (!allBubbles.length) return {found: false, chatReady};
         if (allBubbles.length > 1) return {found: true, match: false, reason: '存在多个同 ID 气泡，安全拒绝删除'};
         const b = allBubbles[0];
@@ -3199,7 +3212,8 @@ class WebEngine:
         if (b.classList.contains('is-sending') || b.classList.contains('is-error') || b.classList.contains('is-forwarded')) {
             return {found: true, match: false, reason: '目标气泡处于发送中/错误/转发状态，安全拒绝删除'};
         }
-        if (b.querySelector('.attachment, media-photo, media-video, audio-element, poll-element, .document-container, .document')) {
+        const hasRealMedia = [...b.querySelectorAll('.attachment, media-photo, media-video, audio-element, poll-element, .document-container, .document')].some(el => !el.closest('.webpage, .reply'));
+        if (hasRealMedia) {
             return {found: true, match: false, reason: '目标气泡包含附件或媒体组件，与纯文本记录不符'};
         }
         const ts = Number(b.dataset.timestamp || 0);
@@ -3229,7 +3243,11 @@ class WebEngine:
         if (actualNorm !== expectedText) {
             return {found: true, match: false, reason: `气泡正文与发送记录不一致（期望「${expectedText.slice(0, 30)}」，实际「${actualNorm.slice(0, 30)}」）`};
         }
-        b.scrollIntoView({block: 'center'});
+        try {
+            b.scrollIntoView({block: 'center', behavior: 'instant'});
+        } catch (_) {
+            b.scrollIntoView({block: 'center'});
+        }
         b.setAttribute('data-checkin-del-target', token);
         return {found: true, match: true};
     }"""
@@ -3242,6 +3260,18 @@ class WebEngine:
             const r = el.getBoundingClientRect ? el.getBoundingClientRect() : {width: 0, height: 0};
             return r.width > 0 || r.height > 0 || el.offsetParent !== null;
         };
+        const itemLabel = el => {
+            const textNode = el.querySelector('.btn-menu-item-text');
+            if (textNode) {
+                const clone = textNode.cloneNode(true);
+                clone.querySelectorAll('.btn-menu-item-shortcut, .tgico, .btn-menu-item-icon, svg, .c-ripple').forEach(n => n.remove());
+                const t = norm(clone.textContent || '');
+                if (t) return t;
+            }
+            const clone = el.cloneNode(true);
+            clone.querySelectorAll('.btn-menu-item-shortcut, .tgico, .tgico-delete, .btn-menu-item-icon, svg, .c-ripple').forEach(n => n.remove());
+            return norm(clone.textContent || '');
+        };
         const menus = [...document.querySelectorAll('.btn-menu.contextmenu, .btn-menu.active')].filter(visible);
         if (!menus.length) return {ready: false};
         if (menus.length > 1) return {ready: true, ok: false, reason: '存在多个上下文菜单，安全中止'};
@@ -3251,18 +3281,31 @@ class WebEngine:
         }
         const menu = menus[0];
         const items = [...menu.querySelectorAll('.btn-menu-item')].filter(el => visible(el) && !el.disabled && el.getAttribute('aria-disabled') !== 'true');
+        if (!items.length) return {ready: false};
+        const isDelText = s => /^(?:delete|删除|刪除|撤回|удалить)(?:\s+message)?$/i.test(s);
         const isDelItem = el => {
-            const t = norm(el.innerText || el.textContent || '');
-            if (!t || /all|chat|history|clear|全部|所有|清空|对话|会话/i.test(t)) return false;
-            const exactText = /^(?:delete|删除|刪除|撤回)(?:\s+message)?$/i.test(t);
+            const t = itemLabel(el);
+            const i18nKeys = [el, ...el.querySelectorAll('[data-i18n]')].map(n => n.getAttribute('data-i18n') || '').filter(Boolean);
+            const hasBulkI18n = i18nKeys.some(k => /all|chat|history|clear/i.test(k));
+            if (hasBulkI18n || (t && /all|chat|history|clear|全部|所有|清空|对话|会话/i.test(t))) return false;
+            const hasDeleteI18n = i18nKeys.some(k => /^(?:Delete|Message\.Delete)$/i.test(k));
+            const exactText = isDelText(t) || hasDeleteI18n;
+            if (!t && !hasDeleteI18n) return false;
             const hasDanger = el.classList.contains('danger') || el.classList.contains('is-danger');
-            const hasIcon = !!el.querySelector('.tgico-delete, [class*="delete"]');
-            return (exactText && (hasDanger || hasIcon || items.filter(x => /^(?:delete|删除|刪除)$/i.test(norm(x.innerText || x.textContent))).length === 1))
-                || (hasDanger && hasIcon && /delete|删除|刪除/i.test(t));
+            const iconNodes = [...el.querySelectorAll('.tgico, .btn-menu-item-icon, [class*="tgico-"]')];
+            const hasIcon = !!el.querySelector('.tgico-delete, [class*="delete"]')
+                || iconNodes.some(n => /^(?:delete|trash)$/i.test(norm(n.textContent || '')) || /delete/i.test(n.dataset?.icon || ''));
+            return (exactText && (hasDanger || hasIcon || items.filter(x => isDelText(itemLabel(x))).length === 1))
+                || (hasDanger && hasIcon && (hasDeleteI18n || /delete|删除|刪除|撤回|удалить/i.test(t)));
         };
         const matches = items.filter(isDelItem);
         if (matches.length !== 1) {
-            return {ready: true, ok: false, reason: `上下文菜单中删除项不唯一（命中 ${matches.length} 项），安全中止`};
+            return {
+                ready: true,
+                ok: false,
+                zeroMatch: matches.length === 0,
+                reason: `上下文菜单中删除项不唯一（命中 ${matches.length} 项），安全中止`,
+            };
         }
         return {ready: true, ok: true, el: matches[0]};
     }"""
@@ -3275,17 +3318,35 @@ class WebEngine:
             const r = el.getBoundingClientRect ? el.getBoundingClientRect() : {width: 0, height: 0};
             return r.width > 0 || r.height > 0 || el.offsetParent !== null;
         };
+        const btnLabel = el => {
+            const clone = el.cloneNode(true);
+            clone.querySelectorAll('.tgico, .btn-menu-item-icon, svg, .c-ripple').forEach(n => n.remove());
+            return norm(clone.textContent || '');
+        };
         const mega = [...document.querySelectorAll('.popup-delete-megagroup-messages')].some(visible);
         if (mega) return {ready: true, ok: false, reason: '检测到群管删除他人消息弹窗，安全中止'};
-        const popups = [...document.querySelectorAll('.popup.popup-delete-chat')].filter(visible);
+        let popups = [...document.querySelectorAll('.popup.popup-delete-chat, .popup.popup-delete-messages')].filter(visible);
         if (!popups.length) {
-            const anyPopup = [...document.querySelectorAll('.popup.active, .popup-confirmation')].some(visible);
-            if (anyPopup) return {ready: true, ok: false, reason: '弹出框类型非单条撤回确认框，安全中止'};
-            return {ready: false};
+            const peerPopups = [...document.querySelectorAll('.popup.popup-peer.active, .popup.popup-confirmation.active')].filter(visible);
+            const singleDelPopups = peerPopups.filter(p => {
+                const txt = norm(p.innerText || p.textContent || '');
+                if (!/delete|删除|刪除|撤回|удалить/i.test(txt)) return false;
+                if (/clear\s+history|delete\s+chat|leave|清空|删除对话|删除会话|退出群/i.test(txt)) return false;
+                return true;
+            });
+            if (singleDelPopups.length) {
+                popups = singleDelPopups;
+            } else {
+                const anyPopup = [...document.querySelectorAll('.popup.active, .popup-confirmation')].some(visible);
+                if (anyPopup) return {ready: true, ok: false, reason: '弹出框类型非单条撤回确认框，安全中止'};
+                return {ready: false};
+            }
         }
         if (popups.length > 1) return {ready: true, ok: false, reason: '存在多个删除弹窗，安全中止'};
         const popup = popups[0];
-        const bodyTxt = norm(popup.innerText || '');
+        const allBtns = [...popup.querySelectorAll('.popup-buttons button, .popup-buttons .popup-button, .popup-footer button, .popup-footer .popup-button')].filter(visible);
+        if (!allBtns.length) return {ready: false};
+        const bodyTxt = norm(popup.innerText || popup.textContent || '');
         if (/(?:^|\s)([2-9]\d*|\d{2,})\s*(?:messages?|条消息|則訊息)/i.test(bodyTxt)) {
             return {ready: true, ok: false, reason: '删除确认框包含多条消息提示，安全中止'};
         }
@@ -3297,7 +3358,7 @@ class WebEngine:
         if (checkboxes.length === 1) {
             const cb = checkboxes[0];
             const row = cb.closest('.popup-peer-checkbox-row, label, .checkbox-field') || cb.parentElement;
-            const rowTxt = norm(row?.innerText || '');
+            const rowTxt = norm(row?.innerText || row?.textContent || '');
             if (/ban|report|spam|封禁|举报|禁言/i.test(rowTxt)) {
                 return {ready: true, ok: false, reason: '删除弹窗包含封禁或举报选项，安全中止'};
             }
@@ -3305,9 +3366,9 @@ class WebEngine:
                 checkTarget = cb.closest('.checkbox-field, label') || cb;
             }
         }
-        const dangerBtns = [...popup.querySelectorAll('.popup-buttons button, .popup-footer button')].filter(btn => {
-            if (!visible(btn) || btn.disabled) return false;
-            const t = norm(btn.innerText || btn.textContent || '');
+        const dangerBtns = allBtns.filter(btn => {
+            if (btn.disabled || btn.getAttribute('aria-disabled') === 'true') return false;
+            const t = btnLabel(btn);
             if (/cancel|取消/i.test(t)) return false;
             return btn.classList.contains('danger') || btn.classList.contains('is-danger');
         });
@@ -3315,6 +3376,42 @@ class WebEngine:
             return {ready: true, ok: false, reason: `删除弹窗确认按钮不唯一（命中 ${dangerBtns.length} 个），安全中止`};
         }
         return {ready: true, ok: true, checkTarget, confirmBtn: dangerBtns[0]};
+    }"""
+
+    _DISPATCH_SYNTHETIC_CONTEXTMENU_JS = r"""(token) => {
+        const bubble = document.querySelector(`[data-checkin-del-target="${token}"]`);
+        if (!bubble) return false;
+        try {
+            bubble.scrollIntoView({block: 'center', behavior: 'instant'});
+        } catch (_) {
+            bubble.scrollIntoView({block: 'center'});
+        }
+        const target = bubble.querySelector('.bubble-content') || bubble.querySelector('.message') || bubble;
+        const r = target.getBoundingClientRect();
+        if (!(r.width > 0 && r.height > 0)) return false;
+        const cx = Math.round(r.left + Math.min(Math.max(16, r.width * 0.45), r.width - 8));
+        const cy = Math.round(r.top + Math.min(Math.max(10, r.height * 0.5), r.height - 6));
+        const common = {
+            bubbles: true,
+            cancelable: true,
+            composed: true,
+            view: window,
+            clientX: cx,
+            clientY: cy,
+            screenX: cx,
+            screenY: cy,
+            button: 2,
+            buttons: 2,
+        };
+        try {
+            if (typeof PointerEvent === 'function') {
+                target.dispatchEvent(new PointerEvent('pointerdown', {...common, pointerId: 1, pointerType: 'mouse', isPrimary: true}));
+            }
+        } catch (_) {}
+        target.dispatchEvent(new MouseEvent('mousedown', common));
+        target.dispatchEvent(new MouseEvent('mouseup', {...common, buttons: 0}));
+        target.dispatchEvent(new MouseEvent('contextmenu', {...common, buttons: 0}));
+        return true;
     }"""
 
     async def delete_own_message(self, mid, expected_text, *, sent_ts=None, allow_hash_jump=True):
@@ -3366,15 +3463,22 @@ class WebEngine:
                 if not allow_hash_jump:
                     return {'ok': False, 'status': 'not_in_view', 'reason': '目标气泡当前未在屏幕视口，留待批外跳转清理'}
                 jumped = True
-                route = f"{peer_str}?message={mid_str}" + (f"&thread={topic_id_str}" if topic_id_str else "")
-                await self.page.evaluate('r => { location.hash = r; }', route)
-                jump_deadline = time.monotonic() + 3.5
-                while time.monotonic() < jump_deadline:
-                    await self.assert_destination(require_composer=False)
-                    prep = await self.page.evaluate(self._PREPARE_DELETE_BUBBLE_JS, prep_args)
+                mid_num = int(mid_str)
+                # Telegram Web K Hash 路由在超级群/频道（负数 peer）中使用短服务器消息 ID（减去 2^32 偏移）
+                route_mids = [str(mid_num - 4294967296), mid_str] if (peer_str.startswith('-') and mid_num >= 4294967296) else [mid_str]
+                for idx_r, r_mid in enumerate(route_mids):
+                    route = f"{peer_str}?message={r_mid}" + (f"&thread={topic_id_str}" if topic_id_str else "")
+                    await self.page.evaluate('r => { location.hash = r; }', route)
+                    wait_sec = 2.6 if (len(route_mids) > 1 and idx_r == 0) else (1.4 if len(route_mids) > 1 else 3.5)
+                    jump_deadline = time.monotonic() + wait_sec
+                    while time.monotonic() < jump_deadline:
+                        await self.assert_destination(require_composer=False)
+                        prep = await self.page.evaluate(self._PREPARE_DELETE_BUBBLE_JS, prep_args)
+                        if prep.get('found'):
+                            break
+                        await asyncio.sleep(0.15)
                     if prep.get('found'):
                         break
-                    await asyncio.sleep(0.15)
                 if not prep.get('found'):
                     if prep.get('chatReady'):
                         return {'ok': True, 'status': 'already_gone', 'reason': '消息已不存在，安全跳过'}
@@ -3383,7 +3487,7 @@ class WebEngine:
             if not prep.get('match'):
                 return {'ok': False, 'status': 'skipped_mismatch', 'reason': prep.get('reason') or '气泡核验不一致，安全拒绝删除'}
 
-            await asyncio.sleep(0.05)
+            await asyncio.sleep(0.06)
             target_sel = f'[data-checkin-del-target="{token}"]'
             click_target = None
             for sub in (f'{target_sel} .bubble-content', f'{target_sel} .message', target_sel):
@@ -3418,16 +3522,33 @@ class WebEngine:
                         await recheck.dispose()
 
             await self._dismiss_transient_overlays()
-            await click_target.click(button='right', timeout=2000)
+            right_clicked = False
+            try:
+                await click_target.click(button='right', timeout=1800)
+                right_clicked = True
+            except Exception:
+                pass
+            if not right_clicked:
+                await self.page.evaluate(self._DISPATCH_SYNTHETIC_CONTEXTMENU_JS, token)
 
-            menu_deadline = time.monotonic() + 2.0
+            menu_started = time.monotonic()
+            menu_deadline = menu_started + 2.4
+            synthetic_retried = not right_clicked
+            zero_match_since = None
             menu_res = None
             while time.monotonic() < menu_deadline:
                 handle = await self.page.evaluate_handle(self._FIND_DELETE_MENU_JS, token)
                 try:
-                    info = await handle.evaluate('v => ({ready: v.ready, ok: v.ok, reason: v.reason || ""})')
+                    info = await handle.evaluate('v => ({ready: v.ready, ok: v.ok, zeroMatch: !!v.zeroMatch, reason: v.reason || ""})')
                     if info.get('ready'):
                         if not info.get('ok'):
+                            # 兼容 Web K 异步追加权限菜单项：0 命中时给予最多 0.35s 渲染宽限期，多命中（>=2）则立即拦截
+                            if info.get('zeroMatch'):
+                                if zero_match_since is None:
+                                    zero_match_since = time.monotonic()
+                                if time.monotonic() - zero_match_since < 0.35 and time.monotonic() + 0.08 < menu_deadline:
+                                    await asyncio.sleep(0.08)
+                                    continue
                             try:
                                 await self.page.keyboard.press('Escape')
                             except Exception:
@@ -3445,6 +3566,12 @@ class WebEngine:
                         break
                 finally:
                     await handle.dispose()
+                if not synthetic_retried and time.monotonic() - menu_started >= 0.55:
+                    synthetic_retried = True
+                    try:
+                        await self.page.evaluate(self._DISPATCH_SYNTHETIC_CONTEXTMENU_JS, token)
+                    except Exception:
+                        pass
                 await asyncio.sleep(0.08)
 
             if not menu_res:
@@ -3452,9 +3579,9 @@ class WebEngine:
                     await self.page.keyboard.press('Escape')
                 except Exception:
                     pass
-                return {'ok': False, 'status': 'skipped_mismatch', 'reason': '右键删除菜单未弹出或未找到单条删除选项，安全中止'}
+                return {'ok': False, 'status': 'error', 'reason': '右键删除菜单超时未弹出，暂缓重试'}
 
-            popup_deadline = time.monotonic() + 2.5
+            popup_deadline = time.monotonic() + 2.8
             confirmed = False
             while time.monotonic() < popup_deadline:
                 handle = await self.page.evaluate_handle(self._INSPECT_DELETE_POPUP_JS)
@@ -3472,6 +3599,14 @@ class WebEngine:
                             cb_el = cb_prop.as_element()
                             if cb_el is not None:
                                 await _safe_click_rechecked(cb_el, self._INSPECT_DELETE_POPUP_JS, None, 'checkTarget', timeout=1200, allow_none=True)
+                                try:
+                                    await self.page.evaluate(r"""() => {
+                                        const p = [...document.querySelectorAll('.popup.popup-delete-chat, .popup.popup-delete-messages, .popup.popup-peer.active')].find(el => typeof el.checkVisibility !== 'function' || el.checkVisibility());
+                                        const cb = p && p.querySelector('input[type="checkbox"]');
+                                        if (cb && !cb.checked) cb.click();
+                                    }""")
+                                except Exception:
+                                    pass
                         finally:
                             await cb_prop.dispose()
                         btn_prop = await handle.get_property('confirmBtn')

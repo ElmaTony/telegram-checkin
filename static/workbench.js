@@ -1,6 +1,20 @@
 import {esc,icon,button,field,option,empty,keyOf,badge,statusInfo,sendLabel,resultHint,methodLabel,methods,conversationLabels,conversationKind,actionMethods,isMultiStep,configuredRows,matchesSearch,isRunnableTodo} from './core.js';
 import {inspector} from './views.js';
-import {formatEtaClock,formatDuration,isMessagerSlotActive} from './messager.js';
+import {formatEtaClock,formatDuration,formatWeekdaysLabel,isMessagerSlotActive} from './messager.js';
+
+function linkedReservationLabel(t){
+ if(t?.reservation?.enabled){
+  const r=t.reservation;
+  const st=r.start_time||'';
+  if(r.schedule_mode==='weekly')return `${formatWeekdaysLabel(r.weekdays)||'每周'} ${st}`.trim();
+  if(r.schedule_mode==='daily')return `每日 ${st}`.trim();
+  return `预约 ${st}`.trim();
+ }
+ if(t?.has_reservation&&t?.next_reservation&&!t.next_reservation.active_now){
+  return `定时 ${t.next_reservation.start_time||''}`.trim();
+ }
+ return '';
+}
 
 export function syncLinkedMessagerDom(mainEl,linked,mSummary,mActive,queuedIds,busy,zone='Asia/Hong_Kong',nowMs=Date.now(),hasSelFn=()=>false){
  const cur=mainEl?.querySelector?.('.messager-checkin-surface');
@@ -48,7 +62,7 @@ function linkedMessagerSection(linked,mSummary,mActive,queuedIds,busy,zone='Asia
  const summaryRuns=Array.isArray(mSummary?.runs)&&mSummary.runs.length?mSummary.runs:(mSummary&&(mSummary.run_id||mSummary.status!=='idle')?[mSummary]:[]);
  const activeAccs=new Set((Array.isArray(mSummary?.active_accounts)&&mSummary.active_accounts.length?mSummary.active_accounts:summaryRuns.filter(isMessagerSlotActive).map(r=>r.account)).filter(Boolean));
  const pendingCount=linked.filter(t=>Math.max(0,Number(t.total_count||0)-Number(t.today_sent||0))>0).length;
- const idlePending=linked.some(t=>Math.max(0,Number(t.total_count||0)-Number(t.today_sent||0))>0&&!activeAccs.has(t.account)&&!queuedIds.has(t.id));
+ const idlePending=linked.some(t=>Math.max(0,Number(t.total_count||0)-Number(t.today_sent||0))>0&&!linkedReservationLabel(t)&&!activeAccs.has(t.account)&&!queuedIds.has(t.id));
  const runPendingBtn=idlePending&&!busy?button('run-checkin-messager','执行待办发言',{kind:'small',primary:true,iconName:'play'}):'';
  const rowsHtml=linked.map(t=>{
   const total=Math.max(1,Number(t.total_count||0)),sentToday=Number(t.today_sent||0),rem=Math.max(0,total-sentToday);
@@ -61,8 +75,9 @@ function linkedMessagerSection(linked,mSummary,mActive,queuedIds,busy,zone='Asia
   const stopping=Boolean(isRunningThis&&slot?.status==='stopping');
   const remToContinue=Math.max(0,Number(slot?.remaining_count??(Number(slot?.total_count||0)-Number(slot?.sent_count||0))));
   const canContinueThis=Boolean(!isRunningThis&&!isQueuedThis&&slot?.can_continue&&remToContinue>0);
+  const resWaitLabel=(!isRunningThis&&!isQueuedThis&&!canContinueThis&&rem>0)?linkedReservationLabel(t):'';
   const stCls=isRunningThis?'unconfirmed':isQueuedThis?'unconfirmed':canContinueThis?'unconfirmed':rem<=0?'success':'pending';
-  const stLabel=isRunningThis?(stopping?'停止中':paused?'已暂停':pausing?'正在暂停':'正在发送'):isQueuedThis?'排队中':canContinueThis?'待续发':rem<=0?'已完成':'待执行';
+  const stLabel=isRunningThis?(stopping?'停止中':paused?'已暂停':pausing?'正在暂停':'正在发送'):isQueuedThis?'排队中':canContinueThis?'待续发':rem<=0?'已完成':(resWaitLabel||'待执行');
   const liveFinishClk=isRunningThis&&slot?.estimated_finish_at?formatEtaClock(slot.estimated_finish_at,nowMs,zone):'';
   const presetFinishClk=t.estimate?.finish_at?formatEtaClock(t.estimate.finish_at,nowMs,zone):'';
   const etaInfo=isRunningThis
@@ -107,7 +122,7 @@ export function workbench(state){
  const mActive=Boolean(mSummary.active);
  const mRuns=Array.isArray(mSummary.runs)&&mSummary.runs.length?mSummary.runs:(mSummary&&(mSummary.run_id||mSummary.status!=='idle')?[mSummary]:[]);
  const activeAccs=new Set((Array.isArray(mSummary.active_accounts)&&mSummary.active_accounts.length?mSummary.active_accounts:mRuns.filter(isMessagerSlotActive).map(r=>r.account)).filter(Boolean));
- const idleLinkedPending=linkedMessager.filter(t=>Math.max(0,Number(t.total_count||0)-Number(t.today_sent||0))>0&&!activeAccs.has(t.account)&&!queuedIds.has(t.id)).length;
+ const idleLinkedPending=linkedMessager.filter(t=>Math.max(0,Number(t.total_count||0)-Number(t.today_sent||0))>0&&!linkedReservationLabel(t)&&!activeAccs.has(t.account)&&!queuedIds.has(t.id)).length;
  const zone=automation?.settings?.timezone||'Asia/Hong_Kong';
  const nowMs=state.status?.server_time?state.status.server_time*1000:Date.now();
  const linkedSection=linkedMessagerSection(linkedMessager,mSummary,mActive,queuedIds,busy,zone,nowMs);
@@ -139,11 +154,23 @@ export function workbench(state){
  if(state.focus){const rank=row=>row.draft_warning||row.confirm==='failed'?0:row.confirm==='unconfirmed'?1:row.confirm==='success'?3:2;filtered.sort((a,b)=>rank(a)-rank(b));}
  const selected=filtered.find(row=>keyOf(row)===state.selected)||filtered.find(row=>row.confirm==='failed')||filtered[0];
  state.selected=selected?keyOf(selected):null;
- html+=`<section class="scope-bar" aria-label="会话范围"><label class="account-scope-label"><span>${icon('users')}当前账号</span><select id="account-filter" data-control="account-filter" aria-label="筛选账号">${option('','全部账号',state.accountFilter)}${(state.status?.accounts||[]).map(a=>option(a.name,`${a.name} · ${a.done}/${a.total}`,state.accountFilter)).join('')}</select></label><div class="scope-tools"><label class="search-input">${icon('search')}<input id="overview-search" data-control="search" aria-label="搜索会话或账号" placeholder="搜索会话、话题或系统" value="${esc(state.query)}"></label>${button('toggle-catalog',`分类筛选${active.length?' · '+active.length:''}`,{iconName:'settings',extra:`id="toggle-catalog" aria-expanded="${state.catalogOpen}" aria-controls="catalog-panel"`})}</div></section><div id="catalog-panel" ${state.catalogOpen?'':'hidden'}><div class="classification-bar" aria-label="会话分类筛选">${classification}</div><p class="classification-note">多个分类可组合；多步会话可按其中任一签到方式筛选。</p></div>${active.length?`<div class="active-filters" aria-label="已选分类">${active.map(([key,label])=>button('clear-filter',esc(label)+' <span aria-hidden="true">×</span>',{kind:'filter-chip',extra:`data-field="${key}" aria-label="移除分类：${esc(label)}"`})).join('')}</div>`:''}<div class="workspace"><div class="task-column">${linkedSection}<section class="task-surface" aria-label="签到会话"><div class="surface-heading"><div class="surface-title"><h2>会话任务</h2><span class="count-pill">${filtered.length}<span> / ${accountRows.length}</span></span></div>${button('toggle-focus','异常优先',{kind:'small ghost',extra:`id="toggle-focus" aria-pressed="${state.focus}"`})}</div><div class="filters" aria-label="筛选会话">${[['all','全部会话'],['attention','需要处理'],['pending','待执行'],['unconfirmed','待核对'],['failed','失败'],['success','已完成']].map(([key,label])=>`<button type="button" id="status-${key}" data-filter="${key}" aria-pressed="${state.filter===key}">${label}</button>`).join('')}</div>${state.focus?`<div class="focus-notice">${icon('shield')}<span>需要处理的会话优先显示，点击名称查看详情。</span></div>`:''}<div class="table-scroll"><table class="task-table"><thead><tr><th>会话 / 方式</th><th class="account-column">账号</th><th>今日结果</th><th class="operation-column">操作</th></tr></thead><tbody>${filtered.map(row=>taskRow(row,state,busy)).join('')||'<tr><td colspan="4">'+empty('没有匹配的会话','调整关键词或清除筛选后查看其他会话。')+'<div class="empty-actions">'+button('reset-filters','清除筛选',{kind:'small'})+'</div></td></tr>'}</tbody></table></div></section><p class="small-note">已发未确认请优先补查。签到按钮的执行范围以发送预览为准。</p></div>${selected?inspector(selected,busy):''}</div></div>`;
+ const checkedSet=state.checkedOverview instanceof Set?state.checkedOverview:new Set();
+ const validRowKeys=new Set(rows.map(r=>keyOf(r)));
+ for(const k of [...checkedSet]){if(!validRowKeys.has(k))checkedSet.delete(k);}
+ const checkedRows=rows.filter(r=>checkedSet.has(keyOf(r)));
+ const checkedAccCount=new Set(checkedRows.map(r=>r.account)).size;
+ const checkedRecheckRows=checkedRows.filter(r=>r.confirm!=='success'&&r.can_recheck);
+ const filteredUnfinished=filtered.filter(r=>r.confirm!=='success');
+ const allFilteredChecked=filtered.length>0&&filtered.every(r=>checkedSet.has(keyOf(r)));
+ const quickSelectBtn=filteredUnfinished.length?button('select-unfinished-chats',`勾选未完成（${filteredUnfinished.length}）`,{kind:'small ghost',extra:'id="select-unfinished-chats"'}):'';
+ const bulkBarHtml=`<div id="overview-bulk-bar" class="bulk-bar overview-bulk-bar" ${checkedRows.length?'':'hidden'}><span class="overview-bulk-summary">已选 <strong>${checkedRows.length}</strong> 个群聊${checkedAccCount>1?`（跨 ${checkedAccCount} 个账号）`:checkedAccCount===1?`（${esc(checkedRows[0].account)}）`:''}</span><div class="actions">${button('run-selected-chats',`批量补签选中（${checkedRows.length}）`,{kind:'small',primary:true,iconName:'play',disabled:busy})}${checkedRecheckRows.length?button('recheck-selected-chats',`批量补查反馈（${checkedRecheckRows.length}）`,{kind:'small',iconName:'search',disabled:busy}):''}${button('clear-selected-chats','清空选择',{kind:'small ghost'})}</div></div>`;
+ html+=`<section class="scope-bar" aria-label="会话范围"><label class="account-scope-label"><span>${icon('users')}当前账号</span><select id="account-filter" data-control="account-filter" aria-label="筛选账号">${option('','全部账号',state.accountFilter)}${(state.status?.accounts||[]).map(a=>option(a.name,`${a.name} · ${a.done}/${a.total}`,state.accountFilter)).join('')}</select></label><div class="scope-tools"><label class="search-input">${icon('search')}<input id="overview-search" data-control="search" aria-label="搜索会话或账号" placeholder="搜索会话、话题或系统" value="${esc(state.query)}"></label>${button('toggle-catalog',`分类筛选${active.length?' · '+active.length:''}`,{iconName:'settings',extra:`id="toggle-catalog" aria-expanded="${state.catalogOpen}" aria-controls="catalog-panel"`})}</div></section><div id="catalog-panel" ${state.catalogOpen?'':'hidden'}><div class="classification-bar" aria-label="会话分类筛选">${classification}</div><p class="classification-note">多个分类可组合；多步会话可按其中任一签到方式筛选。</p></div>${active.length?`<div class="active-filters" aria-label="已选分类">${active.map(([key,label])=>button('clear-filter',esc(label)+' <span aria-hidden="true">×</span>',{kind:'filter-chip',extra:`data-field="${key}" aria-label="移除分类：${esc(label)}"`})).join('')}</div>`:''}<div class="workspace"><div class="task-column">${linkedSection}<section class="task-surface" aria-label="签到会话"><div class="surface-heading"><div class="surface-title"><h2>会话任务</h2><span class="count-pill">${filtered.length}<span> / ${accountRows.length}</span></span></div><div class="actions">${quickSelectBtn}${button('toggle-focus','异常优先',{kind:'small ghost',extra:`id="toggle-focus" aria-pressed="${state.focus}"`})}</div></div><div class="filters" aria-label="筛选会话">${[['all','全部会话'],['attention','需要处理'],['pending','待执行'],['unconfirmed','待核对'],['failed','失败'],['success','已完成']].map(([key,label])=>`<button type="button" id="status-${key}" data-filter="${key}" aria-pressed="${state.filter===key}">${label}</button>`).join('')}</div>${bulkBarHtml}${state.focus?`<div class="focus-notice">${icon('shield')}<span>需要处理的会话优先显示，点击名称查看详情。</span></div>`:''}<div class="table-scroll"><table class="task-table"><thead><tr><th><label class="overview-select-all"><input type="checkbox" data-control="select-all-overview" aria-label="全选当前筛选会话" ${allFilteredChecked?'checked':''} ${filtered.length?'':'disabled'}><span>会话 / 方式</span></label></th><th class="account-column">账号</th><th>今日结果</th><th class="operation-column">操作</th></tr></thead><tbody>${filtered.map(row=>taskRow(row,state,busy,checkedSet)).join('')||'<tr><td colspan="4">'+empty('没有匹配的会话','调整关键词或清除筛选后查看其他会话。')+'<div class="empty-actions">'+button('reset-filters','清除筛选',{kind:'small'})+'</div></td></tr>'}</tbody></table></div></section><p class="small-note">支持勾选多个群聊跨账号批量补签或批量补查；已发未确认请优先补查，勿盲目重发。</p></div>${selected?inspector(selected,busy):''}</div></div>`;
  return html;
 }
 
-function taskRow(row,state,busy){
+function taskRow(row,state,busy,checkedSet){
+ const rKey=keyOf(row);
+ const isChecked=Boolean(checkedSet?.has(rKey));
  const glyph={group:'users',forum:'layout',private:'terminal',unknown:'search'}[conversationKind(row)];
- return `<tr data-row-key="${esc(keyOf(row))}" class="${keyOf(row)===state.selected?'selected':''}"><td class="conversation-cell"><div class="row-identity"><span class="account-avatar kind-${conversationKind(row)}" aria-hidden="true">${icon(glyph)}</span><div><button type="button" class="row-title" data-action="inspect" data-key="${esc(keyOf(row))}">${esc(row.name)}</button><div class="task-meta"><span class="mobile-row-account">${esc(row.account)} · </span>${esc(methodLabel(row))}${row.topic?' · '+esc(row.topic):''}</div><div class="task-meta row-reference"><span class="kind-label">${esc(conversationLabels[conversationKind(row)])}</span> · ${esc(row.chat)}${row.share_group?' · <span class="tag">'+esc(row.share_group)+'</span>':''}</div></div></div></td><td class="account-column"><span class="row-account">${esc(row.account)}</span></td><td class="result-cell">${badge(row)}<span class="row-stage" hidden aria-live="polite"></span>${resultHint(row)?`<div class="task-meta result-hint">${esc(resultHint(row))}</div>`:''}${row.time?`<div class="task-meta row-time">${esc(row.time)}</div>`:''}</td><td class="operation-cell"><div class="row-run">${row.confirm==='unconfirmed'&&row.can_recheck?button('recheck','补查反馈',{kind:'small',iconName:'search',disabled:busy,extra:`data-key="${esc(keyOf(row))}" aria-label="仅补查反馈：${esc(row.account)} / ${esc(row.name)}"`}):''}${button('run-chat',sendLabel(row),{kind:'small',disabled:busy,extra:`data-key="${esc(keyOf(row))}" aria-label="${sendLabel(row)}：${esc(row.account)} / ${esc(row.name)}"`})}</div></td></tr>`;
+ return `<tr data-row-key="${esc(rKey)}" class="${rKey===state.selected?'selected':''}${isChecked?' is-checked':''}"><td class="conversation-cell"><div class="row-identity"><input type="checkbox" class="overview-row-check" data-overview-check="${esc(rKey)}" aria-label="选择会话：${esc(row.account)} / ${esc(row.name)}" ${isChecked?'checked':''}><span class="account-avatar kind-${conversationKind(row)}" aria-hidden="true">${icon(glyph)}</span><div><button type="button" class="row-title" data-action="inspect" data-key="${esc(rKey)}">${esc(row.name)}</button><div class="task-meta"><span class="mobile-row-account">${esc(row.account)} · </span>${esc(methodLabel(row))}${row.topic?' · '+esc(row.topic):''}</div><div class="task-meta row-reference"><span class="kind-label">${esc(conversationLabels[conversationKind(row)])}</span> · ${esc(row.chat)}${row.share_group?' · <span class="tag">'+esc(row.share_group)+'</span>':''}</div></div></div></td><td class="account-column"><span class="row-account">${esc(row.account)}</span></td><td class="result-cell">${badge(row)}<span class="row-stage" hidden aria-live="polite"></span>${resultHint(row)?`<div class="task-meta result-hint">${esc(resultHint(row))}</div>`:''}${row.time?`<div class="task-meta row-time">${esc(row.time)}</div>`:''}</td><td class="operation-cell"><div class="row-run">${row.confirm==='unconfirmed'&&row.can_recheck?button('recheck','补查反馈',{kind:'small',iconName:'search',disabled:busy,extra:`data-key="${esc(rKey)}" aria-label="仅补查反馈：${esc(row.account)} / ${esc(row.name)}"`}):''}${button('run-chat',sendLabel(row),{kind:'small',disabled:busy,extra:`data-key="${esc(rKey)}" aria-label="${sendLabel(row)}：${esc(row.account)} / ${esc(row.name)}"`})}</div></td></tr>`;
 }

@@ -293,6 +293,15 @@ async def main():
   assert '2 个会话需要核对' in await page.locator('#job-banner').inner_text()
   await page.get_by_role('button',name='查看待处理',exact=True).click()
   assert await page.locator('.task-table tbody tr').count()==2
+  # Multi-select chats batch补签 across rows
+  await page.locator('[data-control="select-all-overview"]').check()
+  await page.locator('#overview-bulk-bar').wait_for(state='visible')
+  await page.locator('[data-action="run-selected-chats"]').click()
+  await page.locator('#modal').get_by_role('heading',name='确认批量补签（已选 2 个会话）',exact=True).wait_for()
+  await click_api(page,page.get_by_role('button',name='确认发送',exact=True),'/api/checkin_now')
+  batch_sub=[p for p in posts if p['path']=='/api/checkin_now'][-1]['body']
+  assert batch_sub.get('chats_by_account')=={'主账号':['-101','-102']},batch_sub
+  await page.get_by_role('button',name='取消任务',exact=True).first.click()
   await browser.close()
  assert not errors,errors
  result={'passed':True,'js_errors':errors,'tested':['filters','search','filtered_inspector','progress_without_repaint','live_row_stage','single_chat_probe','row_feedback_recheck','evidence_expansion_preserved','completion_summary','scalar_delay','draft_preservation','group_field_roundtrip','multilevel_buttons','random_messages','quoted_chat_title','account_card_checkin','filtered_account_checkin','config_single_chat','successful_chat_recheck_send','processed_account_no_send','busy_execution_buttons','run_preview','cancel','history_filter','stats','logs','responsive_1024_736_390_320','theme_persistence','mobile_inspector_return'],'writes_intercepted':len(posts)}

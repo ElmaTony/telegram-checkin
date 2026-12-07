@@ -282,6 +282,8 @@ async def main(only=None):
             if enqueue_res.get('queued'):
                 log.info('[签到联动发言] 签到已完成，已启动 %d 个关联发言任务', enqueue_res['queued'])
                 await msg_svc.wait_all_done()
+            elif enqueue_res.get('deferred'):
+                log.info('[签到联动发言] %d 个关联发言方案已配置预约时段，请保持后台定时服务（--gui 或 --schedule）运行以按预约时间自动发送', enqueue_res['deferred'])
         finally:
             await msg_svc.shutdown()
     return 1 if retry_map else 0
@@ -392,6 +394,7 @@ async def scheduled_main():
                         visible_ok=vis_ok,
                         show_browser=False if boot_sch.get('headless', True) else None,
                         account=acc_name,
+                        auto_resume=True,
                     )
                     log.info('[断点自动恢复] 已自动接续中断的群聊发言任务（账号：%s）', acc_name or '默认')
                 except Exception as resume_err:
@@ -463,6 +466,8 @@ async def scheduled_main():
                     )
                     if enqueue_res.get('queued'):
                         log.info('[签到联动发言] 每日定时签到已完成，已自动入队 %d 个关联发言任务', enqueue_res['queued'])
+                    elif enqueue_res.get('deferred'):
+                        log.info('[签到联动发言] 每日定时签到已完成，%d 个带预约时间的关联发言方案将按各自预约时间准点执行', enqueue_res['deferred'])
                 except Exception:
                     log.exception('[签到联动发言] 每日定时签到后入队关联发言任务失败')
         return True
@@ -499,9 +504,15 @@ async def scheduled_main():
             for item in results:
                 if isinstance(item, BaseException) and not isinstance(item, asyncio.CancelledError):
                     raise item
-        return 0
     finally:
         await msg_svc.shutdown()
+    if restart_exit and not os.environ.get('INVOCATION_ID', '').strip():
+        try:
+            new_pid = updater.spawn_replacement_process()
+            log.info('[自动更新] 已拉起新版本定时守护进程（PID=%s）', new_pid)
+        except Exception:
+            log.exception('[自动更新] 拉起新版本定时守护进程失败，请手动重启 --schedule')
+    return 0
 
 
 def _parse_cli(argv):

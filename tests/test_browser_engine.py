@@ -2541,5 +2541,88 @@ class EngineDOMTests(_SharedChromiumTestCase):
         clicked_mid = await self.engine.click_existing_button('点我打卡', 'https://t.me/c/100123456/7/42', 0)
         self.assertEqual(clicked_mid, str(4294967296 + 42))
 
+    async def test_cloud_delete_supergroup_hash_jump_ligature_icon_async_menu_and_unloaded_guard(self):
+        self.engine._expected_peer = self.engine._mids_chat = '-100555'
+        self.engine._expected_topic_id = ''
+        now = int(time.time())
+        sg_mid = str(4294967296 + 125)
+
+        # 1) Empty .bubbles-inner before cloud history finishes loading must NOT report already_gone
+        await self.page.set_content('''
+          <div class="chat active">
+            <div class="topbar"><div class="chat-info"><span class="peer-title" data-peer-id="-100555">CloudSupergroup</span></div></div>
+            <div class="bubbles"><div class="bubbles-scrollable" style="height:300px;overflow:auto"><div class="bubbles-inner"></div></div></div>
+            <div class="chat-input"><div contenteditable="true" class="input-message-input" data-peer-id="-100555"></div></div>
+          </div>
+        ''')
+        r_unloaded = await self.engine.delete_own_message(sg_mid, '云端慢加载待删消息', sent_ts=now, allow_hash_jump=True)
+        self.assertFalse(r_unloaded['ok'])
+        self.assertEqual(r_unloaded['status'], 'error')
+
+        # 2) Supergroup +4294967296 hash jump (?message=125) + Web K 2.0 ligature icon + async menu items + webpage preview media
+        await self.page.set_content(f'''
+          <div class="chat active">
+            <div class="topbar"><div class="chat-info"><span class="peer-title" data-peer-id="-100555">CloudSupergroup</span></div></div>
+            <div class="bubbles"><div class="bubbles-scrollable" style="height:300px;overflow:auto"><div class="bubbles-inner">
+              <div class="bubble is-in" data-mid="{4294967296 + 200}" data-peer-id="-100555" data-timestamp="{now}"><div class="bubble-content"><span class="message">最新群友消息<span class="time">12:10</span></span></div></div>
+            </div></div></div>
+            <div class="chat-input"><div contenteditable="true" class="input-message-input" data-peer-id="-100555"></div></div>
+          </div>
+          <script>
+            window.observedHashes = [];
+            window.cloudDeleted = [];
+            const bindBubbleMenu = bubble => {{
+              bubble.addEventListener('contextmenu', e => {{
+                e.preventDefault();
+                document.querySelectorAll('.btn-menu,.popup').forEach(el => el.remove());
+                bubble.classList.add('menu-open');
+                const menu = document.createElement('div');
+                menu.className = 'btn-menu contextmenu active';
+                document.body.append(menu);
+                // Simulate Web K async permission check populating ligature-icon menu items after 100ms
+                setTimeout(() => {{
+                  menu.innerHTML = `
+                    <div class="btn-menu-item rp-overflow"><span class="tgico btn-menu-item-icon">reply</span><span class="btn-menu-item-text"><span class="i18n">回复</span></span></div>
+                    <div class="btn-menu-item rp-overflow danger"><span class="tgico btn-menu-item-icon">delete</span><span class="btn-menu-item-text"><span class="i18n">删除</span></span><span class="btn-menu-item-shortcut">Del</span></div>
+                  `;
+                  menu.querySelector('.btn-menu-item.danger').onclick = () => {{
+                    menu.remove();
+                    bubble.classList.remove('menu-open');
+                    const popup = document.createElement('div');
+                    popup.className = 'popup popup-peer popup-delete-messages active';
+                    document.body.append(popup);
+                    setTimeout(() => {{
+                      popup.innerHTML = '<div class="popup-header">删除消息</div><p>确定要删除这条消息吗？</p><div class="popup-buttons"><button type="button" class="popup-button btn primary-text">取消</button><button type="button" class="popup-button btn danger"><span class="i18n">删除</span><div class="c-ripple"></div></button></div>';
+                      popup.querySelector('.popup-button.danger').onclick = () => {{
+                        window.cloudDeleted.push(bubble.dataset.mid);
+                        popup.remove();
+                        bubble.remove();
+                      }};
+                    }}, 80);
+                  }};
+                }}, 100);
+              }});
+            }};
+            window.addEventListener('hashchange', () => {{
+              window.observedHashes.push(location.hash);
+              if (location.hash === '#-100555?message=125') {{
+                const b = document.createElement('div');
+                b.className = 'bubble is-out';
+                b.dataset.mid = '{sg_mid}';
+                b.dataset.peerId = '-100555';
+                b.dataset.timestamp = '{now}';
+                b.innerHTML = '<div class="bubble-content"><span class="message">云端链接交流 https://example.org<div class="webpage"><media-photo></media-photo></div><span class="time">12:05</span></span></div>';
+                document.querySelector('.bubbles-inner').prepend(b);
+                bindBubbleMenu(b);
+              }}
+            }});
+          </script>
+        ''')
+        r_del = await self.engine.delete_own_message(sg_mid, '云端链接交流 https://example.org', sent_ts=now, allow_hash_jump=True)
+        self.assertTrue(r_del['ok'], r_del)
+        self.assertEqual(r_del['status'], 'deleted')
+        self.assertIn('#-100555?message=125', await self.page.evaluate('window.observedHashes'))
+        self.assertEqual(await self.page.evaluate('window.cloudDeleted'), [sg_mid])
+
 
 if __name__=='__main__': unittest.main()

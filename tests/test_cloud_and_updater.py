@@ -742,13 +742,14 @@ class CloudExperienceEnhancementsTests(unittest.TestCase):
                 migration.export_cloud_bundle(bundle, base_dir=src, include_messager=False)
 
             client = gui.app.test_client()
+            isolated_msg = gui.messager.MessagerService(gui.read_cfg, lambda: False, base_dir=dst, recover_on_init=False)
             with (
                 patch.object(gui, 'BASE_DIR', dst),
                 patch.object(gui, 'CONFIG_PATH', dst / 'config.yaml'),
+                patch.object(gui, 'MESSAGER', isolated_msg),
                 patch.object(gui, 'visible_browser_available', return_value=False),
                 patch.object(gui, '_RUNTIME_LISTEN', {'host': '127.0.0.1', 'token': ''}),
                 patch.dict(gui.BOT, {'busy': False, 'scanning': False, 'qr_session': None, 'login_process': None, 'job': None}),
-                patch.object(gui.MESSAGER, 'recover_stale_state'),
                 patch('core.config.CONFIG_PATH', dst / 'config.yaml'),
             ):
                 resp = client.post(
@@ -930,6 +931,74 @@ class CloudExperienceEnhancementsTests(unittest.TestCase):
                 self.assertIn('TelegramCheckin/user_data/data/web_profiles/AcctOne.session.json', rnames)
                 self.assertNotIn('TelegramCheckin/user_data/data/local-corpus.json', rnames)
                 self.assertFalse(any(n.endswith('.lock') for n in rnames))
+
+    def test_v164_multi_select_batch_checkin_and_async_update_progress(self):
+        import gui
+        from core import runner
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cfg_obj = {
+                'accounts': [
+                    {'name': 'AcctA', 'groups': [{'chat': '-101', 'title': 'G1', 'message': '签到'}, {'chat': '-102', 'title': 'G2', 'message': '签到'}]},
+                    {'name': 'AcctB', 'groups': [{'chat': '-201', 'title': 'G3', 'message': '签到'}, {'chat': '-202', 'title': 'G4', 'message': '签到'}]},
+                    {'name': 'AcctC', 'groups': [{'chat': '-301', 'title': 'G5', 'message': '签到'}]},
+                ],
+            }
+            cfg_path = root / 'config.yaml'
+            cfg_path.write_text(yaml.safe_dump(cfg_obj, allow_unicode=True), encoding='utf-8')
+
+            # 1) runner.run_web_round with chats_by_account ONLY executes accounts present in chats_by_account
+            called_workers = []
+
+            async def fake_worker(account, cfg, state, today, lo, hi, wait, selected, recheck):
+                called_workers.append((account['name'], list(selected), recheck))
+                return {}
+
+            with (
+                patch.object(runner, 'BASE_DIR', root),
+                patch.object(runner, 'load_state', return_value={}),
+                patch.object(runner, 'save_capture'),
+                patch.object(runner, '_web_account_worker', side_effect=fake_worker),
+            ):
+                asyncio.run(runner.run_web_round(cfg_obj, {}, chats_by_account={'AcctA': ['-101'], 'AcctB': ['-202']}, recheck=False))
+            self.assertEqual(called_workers, [('AcctA', ['-101'], False), ('AcctB', ['-202'], False)])
+
+            # 2) GUI /api/checkin_now validates chats_by_account and /api/update/restart triggers callback cleanly
+            client = gui.app.test_client()
+            restarted_payloads = []
+            isolated_msg2 = gui.messager.MessagerService(gui.read_cfg, lambda: False, base_dir=root, recover_on_init=False)
+            with (
+                patch.object(gui, 'BASE_DIR', root),
+                patch.object(gui, 'CONFIG_PATH', cfg_path),
+                patch.object(gui, 'MESSAGER', isolated_msg2),
+                patch.object(gui, 'load_state', return_value={}),
+                patch.object(gui, 'visible_browser_available', return_value=False),
+                patch.object(gui, '_RUNTIME_LISTEN', {'host': '127.0.0.1', 'token': ''}),
+                patch.object(gui, '_UPDATE_RESTART_CALLBACK', lambda res: restarted_payloads.append(res)),
+                patch.dict(gui.BOT, {'busy': False, 'scanning': False, 'qr_session': None, 'login_process': None, 'job': None}),
+                patch('core.config.CONFIG_PATH', cfg_path),
+            ):
+                # Reject mixing account and chats_by_account
+                r_mix = client.post('/api/checkin_now', json={'account': 'AcctA', 'chats_by_account': {'AcctA': ['-101']}})
+                self.assertEqual(r_mix.status_code, 400)
+                # Reject unknown chat for AcctA
+                r_bad = client.post('/api/checkin_now', json={'chats_by_account': {'AcctA': ['-999']}})
+                self.assertEqual(r_bad.status_code, 400)
+                # Accept valid cross-account multi-select batch checkin
+                r_ok = client.post('/api/checkin_now', json={'chats_by_account': {'AcctA': ['-101'], 'AcctB': ['-202']}, 'show_browser': False})
+                self.assertEqual(r_ok.status_code, 202)
+                self.assertEqual(gui.TRIGGER['chats_by_account'], {'AcctA': ['-101'], 'AcctB': ['-202']})
+                gui.TRIGGER['event'].clear()
+                gui.BOT.update(busy=False, scanning=False, job=None)
+
+                # Remote restart endpoint
+                r_rst = client.post('/api/update/restart', json={})
+                self.assertEqual(r_rst.status_code, 202)
+                self.assertTrue(r_rst.get_json()['restarting'])
+                prog = updater.get_update_progress()
+                self.assertEqual(prog['phase'], 'restarting')
+                updater._set_progress('idle', '', in_progress=False, percent=0)
 
 
 if __name__ == '__main__':

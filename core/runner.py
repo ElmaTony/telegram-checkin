@@ -765,6 +765,8 @@ async def run_web_round(cfg, state, only=None, chats=None, chats_by_account=None
                 continue
             if accounts and account['name'] not in accounts:
                 continue
+            if chats_by_account is not None and account['name'] not in chats_by_account:
+                continue
             selected = (chats_by_account or {}).get(account['name'], chats)
             if selected is None and not recheck:
                 _sync_completed_systems(account.get('groups', []), state, account['name'], today)
