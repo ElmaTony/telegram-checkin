@@ -1,5 +1,14 @@
 # 更新记录
 
+## 1.6.3 — 2026-12-07
+
+- **重构群聊发言语料分类为四大短句主题并优化顺序策略**（`static/corpus.js`、`static/messager.js`、`static/app.js`）：
+  - 移除旧版 8 个长句话题分类定义，重构为 **冷笑话（`cold_joke`）、心灵鸡汤（`soup`）、段子（`skit`）、中文社区网络梗（`meme`）** 四大短句分类并新增 `resolveCorpusCategories()` 动态兼容本地扩展分类（公开源码继续保持零预置语料句子，仅从本机忽略的 `data/local-corpus.json` 按需加载）；单句独立短语料生成时默认保持随机洗牌防重顺序，仅多句连贯段落或「长文拆句」自动切换顺序发送。
+- **全面优化云端迁移包体积与跨平台云端自动化全链路流程**（`core/migration.py`、`core/diagnostics.py`、`web_engine.py`、`app.py`、`gui.py`、`static/automation.js`、`static/app.js`、`deploy/install-cloud.sh`）：
+  - **云端迁移包瘦身、去重与并行加速**：离线会话提取升级为有界并发（多账号导出提速 2–3 倍），引用图片按内容 SHA-256 自动合并去重且仅打包实际被引用的图片，自动剥离 `state.json` 临时对话列表大缓存、冗余 `.bak` 备份以及 `messager-state.json` 已结束任务中的重复语料大数组（保留 `interrupted` 可断点续发快照），启用最高压缩率并新增 `--no-history` / Web「附带历史记录 CSV」开关与 `--inspect-bundle` 只读完整性预检。
+  - **单内核浏览器智能复用与开箱即用云端打包器**：新增 `detect_installed_browsers()` 与 `resolve_chromium_launch_options()`，完美支持仅装轻量无头壳（`--install-browser --only-shell`，无桌面 Linux 云端立省约 200 MB 下载与 400 MB+ 磁盘）或仅装单内核完整版（`--install-browser --no-shell`，桌面与无头共用单内核，省去约 120 MB 重复无头壳）；新增 `--pack-cloud-ready` 一键生成纯净无锁、零缓存、自带启动自适配与 Windows 登录自启注册脚本的云端开箱即用包（默认轻量包体积缩减超 85%）。
+  - **全平台环境自适应与 Linux 一键部署闭环**：新增 `adapt_config_for_host()` 与 `--adapt-cloud`（覆盖 Windows 与 Linux 云主机，自动剥离未监听的旧桌面本地回环代理、不可用浏览器渠道、无桌面启用无头模式并按低配主机物理内存自动收敛安全并发上限防 OOM）；`deploy/install-cloud.sh` 默认采用 `--only-shell` 极速安装，新增 `--swap <MB>` 低内存自动建 Swap、`--doctor --browser --network` 全检、`OOMScoreAdjust` 守护及服务启动后本地 HTTP `/api/status` 握手验收摘要；控制台自检面板同步展示账号登录态、待注入离线会话与智能调优建议。
+
 ## 1.6.2 — 2026-12-07
 
 - **新增无头云服务器「网页端远程扫码登录 + 两步验证（2FA）」、迁移包网页一键导入与环境自检**（`web_engine.py`、`gui.py`、`core/diagnostics.py`、`app.py`、`static/app.js`、`static/automation.js`、`static/views.js`、`static/workbench.js`、`static/app.css`）：

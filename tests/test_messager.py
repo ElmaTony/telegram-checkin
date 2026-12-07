@@ -973,17 +973,17 @@ class MessagerServiceTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(messager.load_local_corpus(lc_dir), {'available': False, 'count': 0, 'categories': {}})
         (lc_dir / 'data').mkdir(parents=True, exist_ok=True)
         (lc_dir / 'data' / messager.LOCAL_CORPUS_FILE).write_text(json.dumps({
-            'version': 1,
+            'version': 2,
             'categories': {
-                'daily': [['合成匿名验证短句一号内容', '合成匿名验证短句二号内容']],
-                'tech': [['合成匿名科技短句三号内容']],
+                'cold_joke': [['合成匿名冷笑短句一号'], ['合成匿名冷笑短句二号']],
+                'meme': [['合成匿名网梗短句三号']],
             },
             'historical_lines': ['历史指纹不应传到前端展示清单'],
         }, ensure_ascii=False), encoding='utf-8')
         loaded_lc = messager.load_local_corpus(lc_dir)
         self.assertTrue(loaded_lc['available'])
         self.assertEqual(loaded_lc['count'], 3)
-        self.assertEqual(set(loaded_lc['categories']), {'daily', 'tech'})
+        self.assertEqual(set(loaded_lc['categories']), {'cold_joke', 'meme'})
         svc_lc = messager.MessagerService(lambda: self.cfg, lambda: False, base_dir=lc_dir)
         self.assertEqual(svc_lc.get_payload(self.cfg)['local_corpus']['count'], 3)
 

@@ -1576,6 +1576,7 @@ def api_update_apply():
 @app.get('/api/cloud/export')
 def api_cloud_export():
     include_messager = request.args.get('include_messager', '1').strip().lower() not in ('0', 'false', 'no')
+    include_history = request.args.get('include_history', '1').strip().lower() not in ('0', 'false', 'no')
     with _lock:
         _refresh_login()
         if BOT['busy'] or BOT['scanning'] or MESSAGER.active:
@@ -1583,7 +1584,14 @@ def api_cloud_export():
     tmp_dir = Path(tempfile.mkdtemp(prefix='tg_cloud_exp_'))
     bundle_path = tmp_dir / 'cloud-migration-bundle.zip'
     try:
-        asyncio.run(migration.export_cloud_bundle_async(bundle_path, base_dir=BASE_DIR, include_messager=include_messager))
+        asyncio.run(
+            migration.export_cloud_bundle_async(
+                bundle_path,
+                base_dir=BASE_DIR,
+                include_messager=include_messager,
+                include_history=include_history,
+            )
+        )
         payload_bytes = bundle_path.read_bytes()
     finally:
         shutil.rmtree(tmp_dir, ignore_errors=True)
@@ -1616,10 +1624,9 @@ def api_cloud_import():
             old_token = str(old_cfg.get('gui_token') or _RUNTIME_LISTEN.get('token') or '').strip()
             listen_host = _RUNTIME_LISTEN.get('host')
             env_token = os.environ.get('CHECKIN_GUI_TOKEN', '').strip()
-            cloud_adapt = (sys.platform == 'linux') or (not visible_browser_available())
             from zipfile import BadZipFile
             try:
-                res = migration.import_cloud_bundle(bundle_path, base_dir=BASE_DIR, cloud_adapt=cloud_adapt)
+                res = migration.import_cloud_bundle(bundle_path, base_dir=BASE_DIR, cloud_adapt=True)
             except BadZipFile:
                 raise ValueError('上传的文件不是有效的 .zip 压缩包') from None
             if (listen_host and listen_host not in ('127.0.0.1', 'localhost', '::1')

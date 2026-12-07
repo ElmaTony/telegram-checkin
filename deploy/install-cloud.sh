@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Telegram Checkin Linux 云端一键部署脚本
+# Telegram Checkin Linux 云端一键自动化部署脚本
 # 支持 x86_64 (linux-x64) 与 aarch64 (linux-arm64)
 
 DEFAULT_REPO_URL="https://github.com/ElmaTony/telegram-checkin"
@@ -17,6 +17,8 @@ BUNDLE_PATH=""
 TARGET_TAG=""
 AUTO_START=1
 WITH_TOKEN=0
+FULL_BROWSER=0
+SWAP_MB=0
 
 usage() {
   cat <<'EOF'
@@ -28,10 +30,12 @@ usage() {
   --host <地址>           控制台监听地址（默认: 127.0.0.1；设置非回环地址时自动生成访问令牌）
   --public                便捷开启公网/局域网监听（等价于 --host 0.0.0.0，并自动生成访问令牌）
   --with-token            即使监听 127.0.0.1 也生成控制台访问令牌 CHECKIN_GUI_TOKEN
+  --full-browser          下载完整版桌面 Chromium（默认仅装轻量无头内核 --only-shell，立省约 200 MB）
+  --swap <MB>             当主机未启用 Swap 时自动创建指定 MB 的 /swapfile（如 --swap 2048 防低配主机 OOM）
   --install-dir <目录>    程序安装目录（默认: /opt/telegram-checkin）
   --home <目录>           配置、会话、历史数据目录（默认: /var/lib/telegram-checkin）
   --user <用户名>         运行服务的系统用户（默认: telegram-checkin）
-  --version <标签>        指定版本如 v1.6.2（默认拉取最新正式版）
+  --version <标签>        指定版本如 v1.6.3（默认拉取最新正式版）
   --repo <owner/repo>     指定 GitHub 仓库（默认官方发行仓库）
   --no-start              仅安装配置，暂不启动 systemd 服务
   -h, --help              显示此帮助信息
@@ -45,6 +49,8 @@ while [[ $# -gt 0 ]]; do
     --host) GUI_HOST="${2:-}"; shift 2 ;;
     --public) GUI_HOST="0.0.0.0"; WITH_TOKEN=1; shift ;;
     --with-token) WITH_TOKEN=1; shift ;;
+    --full-browser) FULL_BROWSER=1; shift ;;
+    --swap) SWAP_MB="${2:-0}"; shift 2 ;;
     --install-dir) INSTALL_DIR="${2:-}"; shift 2 ;;
     --home) DATA_DIR="${2:-}"; shift 2 ;;
     --user) SERVICE_USER="${2:-}"; shift 2 ;;
@@ -78,6 +84,24 @@ done
 if [[ -n "$BUNDLE_PATH" && ! -f "$BUNDLE_PATH" ]]; then
   echo "找不到指定的迁移数据包: $BUNDLE_PATH" >&2
   exit 1
+fi
+
+# 低配云主机内存与 Swap 检测 / 自动初始化
+MEM_TOTAL_MB="$(awk '/^MemTotal:/ {print int($2/1024)}' /proc/meminfo 2>/dev/null || echo 0)"
+SWAP_TOTAL_MB="$(awk '/^SwapTotal:/ {print int($2/1024)}' /proc/meminfo 2>/dev/null || echo 0)"
+if [[ "$SWAP_MB" =~ ^[0-9]+$ ]] && [[ "$SWAP_MB" -ge 256 ]] && [[ "$SWAP_TOTAL_MB" -lt 256 ]]; then
+  if [[ ! -f /swapfile ]]; then
+    echo "==> 检测到主机内存 ${MEM_TOTAL_MB} MB 且无活跃 Swap，正在创建 ${SWAP_MB} MB /swapfile..."
+    (fallocate -l "${SWAP_MB}M" /swapfile 2>/dev/null || dd if=/dev/zero of=/swapfile bs=1M count="$SWAP_MB" status=none)
+    chmod 600 /swapfile
+    mkswap /swapfile >/dev/null
+    swapon /swapfile || true
+    if ! grep -q '^/swapfile ' /etc/fstab 2>/dev/null; then
+      echo '/swapfile none swap sw 0 0' >> /etc/fstab
+    fi
+  fi
+elif [[ "$MEM_TOTAL_MB" -gt 0 && "$MEM_TOTAL_MB" -le 2200 && "$SWAP_TOTAL_MB" -lt 256 ]]; then
+  echo "==> [提示] 当前云主机内存仅 ${MEM_TOTAL_MB} MB 且未开启 Swap；如需防多进程峰值内存溢出，可追加 --swap 2048"
 fi
 
 if [[ -z "$TARGET_TAG" ]]; then
@@ -161,17 +185,24 @@ chmod 755 "$INSTALL_DIR" "${INSTALL_DIR}/telegram-checkin"
 echo "==> 正在安装 Chromium 系统依赖..."
 "${INSTALL_DIR}/telegram-checkin" --install-browser-deps
 
-echo "==> 正在为服务账号安装无头 Chromium 浏览器内核..."
-runuser -u "$SERVICE_USER" -- "${INSTALL_DIR}/telegram-checkin" --home "$DATA_DIR" --install-browser
+if [[ "$FULL_BROWSER" -eq 1 ]]; then
+  echo "==> 正在为服务账号安装完整单内核 Chromium 浏览器 (--no-shell)..."
+  runuser -u "$SERVICE_USER" -- "${INSTALL_DIR}/telegram-checkin" --home "$DATA_DIR" --install-browser --no-shell
+else
+  echo "==> 正在为服务账号安装轻量无头 Chromium 内核 (--only-shell，立省约 200 MB)..."
+  runuser -u "$SERVICE_USER" -- "${INSTALL_DIR}/telegram-checkin" --home "$DATA_DIR" --install-browser --only-shell
+fi
 
 if [[ -n "$BUNDLE_PATH" ]]; then
-  echo "==> 正在导入跨平台迁移数据包..."
+  echo "==> 正在校验并导入跨平台迁移数据包..."
   TMP_BUNDLE="${DATA_DIR}/.import-bundle.zip"
   cp "$BUNDLE_PATH" "$TMP_BUNDLE"
   chown "${SERVICE_USER}:${SERVICE_USER}" "$TMP_BUNDLE"
   chmod 600 "$TMP_BUNDLE"
   runuser -u "$SERVICE_USER" -- "${INSTALL_DIR}/telegram-checkin" --home "$DATA_DIR" --import-data "$TMP_BUNDLE"
   rm -f "$TMP_BUNDLE"
+else
+  runuser -u "$SERVICE_USER" -- "${INSTALL_DIR}/telegram-checkin" --home "$DATA_DIR" --adapt-cloud >/dev/null 2>&1 || true
 fi
 
 NEED_TOKEN="$WITH_TOKEN"
@@ -203,8 +234,11 @@ else
   CREATED_ENV=0
 fi
 
-echo "==> 正在执行环境与无头浏览器自检 (--doctor --browser)..."
-runuser -u "$SERVICE_USER" -- "${INSTALL_DIR}/telegram-checkin" --home "$DATA_DIR" --doctor --browser
+echo "==> 正在执行环境、无头浏览器与 Telegram 网络连通性自检 (--doctor --browser --network)..."
+if ! runuser -u "$SERVICE_USER" -- "${INSTALL_DIR}/telegram-checkin" --home "$DATA_DIR" --doctor --browser --network; then
+  echo "==> [警告] 网络或环境自检存在未通过项（若服务器需代理访问 Telegram，启动后可在网页控制台设置 web_proxy）"
+  runuser -u "$SERVICE_USER" -- "${INSTALL_DIR}/telegram-checkin" --home "$DATA_DIR" --doctor --browser
+fi
 
 UNIT_FILE="/etc/systemd/system/${SERVICE_NAME}.service"
 cat > "$UNIT_FILE" <<EOF
@@ -229,6 +263,7 @@ Restart=always
 RestartSec=3
 TimeoutStopSec=90
 KillSignal=SIGINT
+OOMScoreAdjust=-200
 UMask=0077
 
 [Install]
@@ -237,8 +272,28 @@ EOF
 
 systemctl daemon-reload
 systemctl enable "$SERVICE_NAME"
+TOKEN_VAL="$(grep '^CHECKIN_GUI_TOKEN=' "$ENV_FILE" 2>/dev/null | cut -d= -f2- || true)"
+HEALTH_MSG="未自动启动 (--no-start)"
 if [[ $AUTO_START -eq 1 ]]; then
   systemctl restart "$SERVICE_NAME"
+  PROBE_ADDR="127.0.0.1"
+  if [[ "$GUI_HOST" == "::1" ]]; then PROBE_ADDR="[::1]"; fi
+  HEALTH_MSG="等待服务端口响应超时，请用 journalctl 查看日志"
+  for _ in $(seq 1 20); do
+    if STATUS_JSON="$(curl -fsS -m 2 ${TOKEN_VAL:+-H "X-Token: ${TOKEN_VAL}"} "http://${PROBE_ADDR}:${GUI_PORT}/api/status" 2>/dev/null)"; then
+      HEALTH_MSG="$(printf '%s' "$STATUS_JSON" | python3 -c '
+import json, sys
+d = json.load(sys.stdin)
+accs = d.get("accounts") or []
+logged = sum(1 for a in accs if a.get("status") == "上次已登录")
+sch = (d.get("automation") or {}).get("settings") or {}
+sch_txt = f"每日 {sch.get(\"time\")} ({sch.get(\"timezone\")})" if sch.get("enabled") else "未启用"
+print(f"HTTP 握手成功 · 账号 {logged}/{len(accs)} 已就绪 · 定时计划: {sch_txt}")
+' 2>/dev/null || echo "HTTP 握手成功")"
+      break
+    fi
+    sleep 0.5
+  done
 fi
 
 echo ""
@@ -248,8 +303,8 @@ echo "程序目录: ${INSTALL_DIR}"
 echo "数据目录: ${DATA_DIR}"
 echo "环境变量: ${ENV_FILE}"
 echo "系统服务: ${SERVICE_NAME}.service"
+echo "服务自检: ${HEALTH_MSG}"
 echo "监听地址: http://${GUI_HOST}:${GUI_PORT}"
-TOKEN_VAL="$(grep '^CHECKIN_GUI_TOKEN=' "$ENV_FILE" 2>/dev/null | cut -d= -f2- || true)"
 if [[ -n "$TOKEN_VAL" ]]; then
   if [[ $CREATED_ENV -eq 1 ]]; then
     echo "控制台初始访问令牌: ${TOKEN_VAL}"

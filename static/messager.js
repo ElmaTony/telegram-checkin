@@ -1,8 +1,8 @@
 import {esc,button,field,option,empty,formatTime,icon} from './core.js';
 import {timePopoverHtml,windowCheckinGapMinutes,forbiddenCheckinBand} from './automation.js';
-import {MESSAGER_CORPUS_CATEGORIES,generateMessagerCorpus,isLegacySeedCorpus,splitCoherentText} from './corpus.js';
+import {MESSAGER_CORPUS_CATEGORIES,resolveCorpusCategories,generateMessagerCorpus,isLegacySeedCorpus,splitCoherentText} from './corpus.js';
 
-export {MESSAGER_CORPUS_CATEGORIES,generateMessagerCorpus,isLegacySeedCorpus,splitCoherentText};
+export {MESSAGER_CORPUS_CATEGORIES,resolveCorpusCategories,generateMessagerCorpus,isLegacySeedCorpus,splitCoherentText};
 
 export function hasAvailableLocalCorpus(messagerPayload){
  const lc=messagerPayload?.local_corpus;
@@ -1164,14 +1164,16 @@ export function messagerView(state){
     <div class="field span-full">${(() => {
      const hasLocalCorpus = hasAvailableLocalCorpus(state.messager);
      const localCount = Number(state.messager?.local_corpus?.count || 0);
+     const catOptions = resolveCorpusCategories(state.messager?.local_corpus);
+     const activeCat = catOptions.some(c => c.id === draft.corpusCategory) ? draft.corpusCategory : 'all';
      const corpusTools = hasLocalCorpus
-      ? `<select id="messager-corpus-category" data-messager="corpusCategory" aria-label="语料主题分类" ${msgActive?'disabled':''}>${MESSAGER_CORPUS_CATEGORIES.map(c=>option(c.id,c.label,draft.corpusCategory||'all')).join('')}</select>${button('messager-generate-corpus','生成连贯语料',{kind:'small ghost',disabled:msgActive})}${button('messager-refresh-corpus','换一批',{kind:'small ghost',disabled:msgActive})}`
+      ? `<select id="messager-corpus-category" data-messager="corpusCategory" aria-label="语料主题分类" ${msgActive?'disabled':''}>${catOptions.map(c=>option(c.id,c.label,activeCat)).join('')}</select>${button('messager-generate-corpus','生成语料',{kind:'small ghost',disabled:msgActive})}${button('messager-refresh-corpus','换一批',{kind:'small ghost',disabled:msgActive})}`
       : '';
      const corpusPlaceholder = hasLocalCorpus
-      ? `可手动编写连贯短句（每行一条）、粘贴一段完整长文后点击「长文拆句」自动分句，或选择分类点击「生成连贯语料 / 换一批」（语料库最多 ${risk.maxPool} 条、单条 ≤ ${MESSAGER_MAX_MSG_LEN} 字）`
+      ? `可手动编写发言短句（每行一条）、选择分类点击「生成语料 / 换一批」，或粘贴长文点击「长文拆句」（语料库最多 ${risk.maxPool} 条、单条 ≤ ${MESSAGER_MAX_MSG_LEN} 字）`
       : `可手动编写发言短句（每行一条）、粘贴完整长文点击「长文拆句」自动分句，或点击「导入 .txt」批量载入（最多 ${risk.maxPool} 条、单条 ≤ ${MESSAGER_MAX_MSG_LEN} 字）`;
      const corpusNote = hasLocalCorpus
-      ? `系统自动过滤空白行；已加载本地私有语料库（共 ${localCount.toLocaleString()} 条，仅存本机 data/local-corpus.json），点击「生成连贯语料 / 换一批」会自动切换顺序并在多日运行间尽量避免重复。`
+      ? `系统自动过滤空白行；已加载本地私有短句语料库（共 ${localCount.toLocaleString()} 条，仅存本机 data/local-corpus.json），支持按分类生成、换一批及跨轮防重。`
       : '系统自动过滤空白行，公开源码不含预置语料；如需本地分类生成功能，可将私有语料存放在本机 data/local-corpus.json。';
      return `<div class="messager-corpus-head"><span>自定义发言内容池 · 一行一条</span><div class="actions"><span class="small-note messager-corpus-stats">候选 <strong id="messager-corpus-count">${risk.messageCount}</strong> 条 · 唯一 <strong id="messager-corpus-unique">${risk.uniqueCount}</strong> 条</span>${corpusTools}${button('messager-split-coherent','长文拆句',{kind:'small ghost',disabled:msgActive})}${button('messager-clean-corpus','去重清理',{kind:'small ghost',disabled:msgActive})}${button('messager-import-txt','导入 .txt',{kind:'small ghost',disabled:msgActive})}${button('messager-clear-corpus','清空',{kind:'small ghost',disabled:msgActive})}</div></div><input id="messager-txt-file" type="file" accept=".txt,text/plain" class="file-import" ${msgActive?'disabled':''}><textarea id="messager-messages" data-messager="messagesText" rows="6" aria-label="自定义发言内容" placeholder="${esc(corpusPlaceholder)}" ${msgActive?'disabled':''}>${esc(draft.messagesText||'')}</textarea><small>${esc(corpusNote)}</small>`;
     })()}</div>

@@ -275,10 +275,12 @@ export function automationView(state){
    :`运行模式：${upd.mode==='portable'?'独立可运行程序':'源码部署'}${upd.target?` (${upd.target})`:''} · 上次检查：${checkedText}`;
  const writableWarn=upd.app_writable===false?`<div class="dialog-error" role="alert">当前运行用户对程序目录（${esc(upd.app_dir||'')}）无写权限，原地自动更新将无法写入；请在服务器执行 <code>sudo chown -R &lt;服务用户&gt; ${esc(upd.app_dir||'')}</code> 授权。</div>`:'';
  const diag=state.cloudDiagnose;
+ const cr=diag?.cloud_readiness;
  const diagHtml=diag?`<div class="cloud-diagnose-box" role="status">
   <div class="eyebrow">环境与网络自检 · ${diag.ok?'全部通过':'存在异常项'}</div>
   <div class="cloud-diag-list">${(diag.checks||[]).map(c=>`<div class="cloud-diag-item"><span class="status-badge ${c.ok?'success':'failed'}">${c.ok?'✓ 通过':'! 异常'}</span><strong>${esc({web_resources:'网页资源',data_writable:'数据目录',timezone:'时区数据',chromium_installed:'Chromium 内核',browser_launch:'无头浏览器',playwright_driver:'浏览器驱动',telegram_network:'Telegram 连通性'}[c.name]||c.name)}</strong><span class="muted">${esc(c.detail||'')}</span></div>`).join('')}</div>
-  ${diag.resources?`<div class="cloud-diag-resources"><span>磁盘余量：${diag.resources.disk_free_gb!=null?esc(diag.resources.disk_free_gb)+' GB':'未知'}</span><span>可用内存：${diag.resources.memory_available_mb!=null?`${esc(diag.resources.memory_available_mb)} / ${esc(diag.resources.memory_total_mb)} MB`:'未探测'}</span><span>运行方式：${diag.resources.service_manager==='systemd'?'systemd 服务托管':'前台进程'}</span><span>程序目录可写：${diag.resources.app_writable?'是':'否'}</span></div>`:''}
+  ${diag.resources?`<div class="cloud-diag-resources"><span>磁盘余量：${diag.resources.disk_free_gb!=null?esc(diag.resources.disk_free_gb)+' GB':'未知'}</span><span>可用内存：${diag.resources.memory_available_mb!=null?`${esc(diag.resources.memory_available_mb)} / ${esc(diag.resources.memory_total_mb)} MB`:'未探测'}</span><span>运行方式：${diag.resources.service_manager==='systemd'?'systemd 服务托管':'前台进程'}</span><span>程序目录可写：${diag.resources.app_writable?'是':'否'}</span>${cr?`<span>账号登录态：${Number(cr.accounts_logged_in||0)} / ${Number(cr.accounts_total||0)}${cr.staged_sessions?`（含 ${Number(cr.staged_sessions)} 个待注入离线会话）`:''}</span>`:''}</div>`:''}
+  ${Array.isArray(cr?.advisories)&&cr.advisories.length?`<div class="plan-list" style="margin-top:8px">${cr.advisories.map(tip=>`<p class="small-note">• ${esc(tip)}</p>`).join('')}</div>`:''}
  </div>`:'';
  return `<div class="page-heading"><div><h1>定时与微信通知</h1><p class="subtitle">设置按天执行的签到计划，整轮结束后合并推送结果；同时管理云端自动更新、自检与迁移数据包。</p></div><div class="actions"><span class="save-state">${state.automationDirty?'有未保存修改':'设置已保存'}</span>${button('reload-automation',state.automationDirty?'放弃修改并载入':'重新载入')}${button('save-automation','保存设置',{primary:true,disabled:busy})}</div></div>
  <div class="automation-grid"><section class="panel ${s.enabled?'':'is-disabled-module'}"><div class="panel-heading"><div><div class="eyebrow">每日计划</div><h2>每天自动签到</h2></div><label class="check-label switch-toggle"><input type="checkbox" data-schedule="enabled" ${s.enabled?'checked':''}><span>启用</span></label></div>
@@ -317,6 +319,7 @@ export function automationView(state){
     </div>
     <div class="automation-extra-checks" style="margin-top:8px">
      <label class="check-label"><input id="cloud-export-include-messager" type="checkbox" data-cloud-include-messager="1" ${state.cloudExportIncludeMessager?'checked':''}>导出迁移包附带发言预设与语料</label>
+     <label class="check-label"><input id="cloud-export-include-history" type="checkbox" data-cloud-include-history="1" ${state.cloudExportIncludeHistory!==false?'checked':''}>导出迁移包附带历史记录 CSV</label>
     </div>
     ${diagHtml}
     <p class="small-note">自动更新会强制校验官方 <code>.sha256</code> 与清单哈希，并严格保留配置与账号登录。迁移数据包默认仅含账号会话与配置（不附带语料），可直接在本页导入或通过服务器命令 <code>--import-data</code> 恢复。</p>

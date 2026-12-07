@@ -10,7 +10,7 @@ const state={page:'overview',status:null,selected:null,query:'',accountFilter:''
  history:null,historyFilter:{q:'',account:'',status:'',from:'',to:''},historyPage:1,stats:null,statsDays:30,logs:null,logLevel:'',logQuery:'',logAutoFollow:true,editor:null,
  chooser:{dialogs:[],folders:[],checked:new Set(),query:'',folder:'',loading:false,error:''},chooserTarget:'accounts',pendingPlan:null,pendingDelete:null,dismissedJobKey:null,
  automation:null,automationDraft:null,automationKey:'',automationClearKey:false,prevNotifyEnabled:false,automationScope:'all',automationDirty:false,testingNotification:false,
- automationExtra:null,autoUpdate:null,messagerMaxConcurrency:3,automationHasExtApi:false,automationExtDirty:false,automationExtBaseline:null,updateStatus:null,checkingUpdate:false,applyingUpdate:false,exportingCloud:false,cloudExportIncludeMessager:false,
+ automationExtra:null,autoUpdate:null,messagerMaxConcurrency:3,automationHasExtApi:false,automationExtDirty:false,automationExtBaseline:null,updateStatus:null,checkingUpdate:false,applyingUpdate:false,exportingCloud:false,cloudExportIncludeMessager:false,cloudExportIncludeHistory:true,
  messager:null,messagerDraft:null,messagerTopics:null,messagerTopicsLoading:false,messagerTopicsError:'',messagerTopicReq:null,messagerPrevActive:false,messagerPrevSig:'',messagerProbe:null,
  pendingMessagerPresetId:null,pendingStartPresetId:null,
  openPicker:null,tzQuery:'',tzShowAll:false,lastStartedJobId:null,qrLogin:null,cloudDiagnose:null,cloudDiagnosing:false,importingCloud:false,reconnectingUntil:0};
@@ -1388,18 +1388,20 @@ async function onAction(el){
    :Math.max(60,Math.min(maxPool,Number(draft.total_count)||60));
   const res=generateMessagerCorpus(draft.messagesText,target,{category,replaceExisting:isRefresh,maxPool,categorizedBlocks:state.messager.local_corpus.categories});
   draft.messagesText=res.text;
-  draft.order='sequential';
+  if(res.multiLineBlocks){
+   draft.order='sequential';
+   main.querySelectorAll('input[name="messager-order"]').forEach(r=>{r.checked=r.value==='sequential';});
+  }
   const ta=main.querySelector('#messager-messages');
   if(ta)ta.value=res.text;
-  main.querySelectorAll('input[name="messager-order"]').forEach(r=>{r.checked=r.value==='sequential';});
   syncMessagerPrecheck();
   if(isRefresh){
-   notify(`已换一批 ${res.count} 条不重复连贯语料（已切换为顺序发送）`);
+   notify(`已换一批 ${res.count} 条不重复短句语料`);
   }else if(isExpand){
-   notify(`已补齐并去重至 ${res.count} 条连贯语料（已切换为顺序发送）`);
+   notify(`已补齐并去重至 ${res.count} 条短句语料`);
   }else{
    const added=res.replacedPlaceholder||res.replacedLegacy?res.count:Math.max(0,res.count-beforeCount);
-   notify(res.replacedPlaceholder?`已替换占位内容并生成 ${res.count} 条连贯日常语料（已切换为顺序发送）`:added>0?`已新增 ${added} 条连贯日常语料，当前共 ${res.count} 条（已切换为顺序发送）`:`语料池已包含全部 ${res.count} 条本地连贯语料（已切换为顺序发送）`);
+   notify(res.replacedPlaceholder?`已替换占位内容并生成 ${res.count} 条分类短句语料`:added>0?`已新增 ${added} 条分类短句语料，当前共 ${res.count} 条`:`语料池已包含全部 ${res.count} 条所选语料`);
   }
   return;
  }
@@ -1798,8 +1800,12 @@ async function onAction(el){
   try{
    const ver=state.updateStatus?.current_version||state.status?.version||'latest';
    const incMsg=state.cloudExportIncludeMessager?'1':'0';
-   await download(`/api/cloud/export?include_messager=${incMsg}`,`telegram-checkin-cloud-bundle-${ver}.zip`);
-   notify(state.cloudExportIncludeMessager?'云端迁移数据包已导出（含账号会话、配置与发言语料）':'云端迁移数据包已导出（含账号会话与配置，未包含发言语料）');
+   const incHist=state.cloudExportIncludeHistory!==false?'1':'0';
+   await download(`/api/cloud/export?include_messager=${incMsg}&include_history=${incHist}`,`telegram-checkin-cloud-bundle-${ver}.zip`);
+   const parts=['账号会话与配置'];
+   if(state.cloudExportIncludeMessager)parts.push('发言预设');
+   if(state.cloudExportIncludeHistory!==false)parts.push('历史记录');
+   notify(`云端迁移数据包已导出（含${parts.join('、')}${state.cloudExportIncludeMessager?'':'，未包含发言语料'}）`);
   }finally{
    state.exportingCloud=false;
    if(state.page==='automation')render();
@@ -2261,6 +2267,9 @@ document.addEventListener('input',event=>{
  }
  if(el.dataset.cloudIncludeMessager){
   state.cloudExportIncludeMessager=el.checked;
+ }
+ if(el.dataset.cloudIncludeHistory){
+  state.cloudExportIncludeHistory=el.checked;
  }
  if(el.id==='serverchan-key'){
   state.automationKey=el.value.trim();

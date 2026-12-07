@@ -85,6 +85,7 @@ async def main():
                         {'name': 'telegram_network', 'ok': True, 'detail': '连接正常（HTTP 200，耗时 95 ms）'},
                     ],
                     'resources': {'disk_free_gb': 18.5, 'memory_available_mb': 1420, 'memory_total_mb': 2048, 'service_manager': 'systemd', 'app_writable': True},
+                    'cloud_readiness': {'accounts_total': 1, 'accounts_logged_in': 1, 'staged_sessions': 1, 'max_concurrency': 2, 'browser_kernel_mode': 'headless_shell', 'advisories': ['建议开启每日自动补查']},
                 })
             data = request.post_data_json
             posts.append({'path': path, 'data': data})
@@ -170,6 +171,8 @@ async def main():
         await page.locator('#nav-automation').click()
         await page.get_by_role('button', name='环境与网络自检', exact=True).click()
         await page.locator('.cloud-diagnose-box').filter(has_text='Telegram 连通性').wait_for()
+        await page.locator('.cloud-diagnose-box').filter(has_text='待注入离线会话').wait_for()
+        assert await page.locator('#cloud-export-include-history').is_checked()
         bundle_bytes_path = output / 'dummy-cloud-bundle.zip'
         with ZipFile(bundle_bytes_path, 'w') as zf:
             zf.writestr('BUNDLE-MANIFEST.json', '{}')

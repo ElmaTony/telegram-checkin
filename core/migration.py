@@ -1,6 +1,7 @@
-"""Offline cross-platform session extraction and cloud migration bundle export/import."""
+"""Offline cross-platform session extraction, cloud migration bundle and cloud-ready package builder."""
 import asyncio
 import copy
+import ctypes
 import hashlib
 import json
 import logging
@@ -9,6 +10,7 @@ import re
 import shutil
 import socket
 import sys
+import tempfile
 import urllib.parse
 from datetime import datetime, timezone
 from pathlib import Path
@@ -19,7 +21,7 @@ import yaml
 from . import BASE_DIR
 from .config import normalize_config, safe_name
 from .locks import FileLock
-from .paths import account_lock_path, configure_browser_path, resolve_image_path
+from .paths import RESOURCE_DIR, account_lock_path, configure_browser_path, resolve_image_path, visible_browser_available
 from .storage import atomic_write
 
 log = logging.getLogger('checkin.migration')
@@ -32,7 +34,11 @@ _LINUX_HEADLESS_ARGS = (
     '--no-default-browser-check',
     '--disable-gpu',
 )
-_ROOT_DATA_FILES = (
+_ROOT_EXPORT_FILES = (
+    'config.yaml',
+    'state.json',
+)
+_ROOT_IMPORT_ALLOWED_FILES = (
     'config.yaml',
     'state.json',
     'state.json.bak',
@@ -45,9 +51,26 @@ _DATA_JSON_FILES = (
     'data/notification-status.json',
 )
 _MESSAGER_JSON_FILES = frozenset({'data/messager.json', 'data/messager-state.json'})
-_DATA_DIRS = ('history', 'images')
+_MESSAGER_RESUMABLE_STATUSES = frozenset({'running', 'waiting', 'waiting_checkin', 'paused', 'stopping', 'interrupted'})
 _ALLOWED_IMAGE_EXTS = {'.png', '.jpg', '.jpeg', '.webp', '.gif', '.bmp', '.avif'}
 _LINUX_CHROME_BINS = ('google-chrome', 'google-chrome-stable', 'chromium', 'chromium-browser')
+
+_FULL_CHROMIUM_REL_BINS = (
+    ('chrome-win64', 'chrome.exe'),
+    ('chrome-win', 'chrome.exe'),
+    ('chrome-linux64', 'chrome'),
+    ('chrome-linux', 'chrome'),
+    ('chrome-mac-arm64', 'Chromium.app', 'Contents', 'MacOS', 'Chromium'),
+    ('chrome-mac', 'Chromium.app', 'Contents', 'MacOS', 'Chromium'),
+)
+_HEADLESS_SHELL_REL_BINS = (
+    ('chrome-headless-shell-win64', 'chrome-headless-shell.exe'),
+    ('chrome-headless-shell-win', 'chrome-headless-shell.exe'),
+    ('chrome-headless-shell-linux64', 'chrome-headless-shell'),
+    ('chrome-headless-shell-linux', 'chrome-headless-shell'),
+    ('chrome-headless-shell-mac-arm64', 'chrome-headless-shell'),
+    ('chrome-headless-shell-mac', 'chrome-headless-shell'),
+)
 
 
 def _normalize_rel_image_str(raw):
@@ -60,34 +83,73 @@ def _normalize_rel_image_str(raw):
     return text
 
 
+def _collect_dir_files(root, rel_dir):
+    base = (root / rel_dir).resolve()
+    if not base.is_dir() or (root / rel_dir).is_symlink():
+        return []
+    out = []
+    for path in sorted(base.rglob('*')):
+        if path.is_symlink() or not path.is_file():
+            continue
+        resolved = path.resolve()
+        if not resolved.is_relative_to(base):
+            continue
+        out.append((resolved.relative_to(root.resolve()).as_posix(), resolved))
+    return out
+
+
 def _prepare_export_config_and_images(root, cfg):
-    """Copy cfg for bundle export, normalize relative image separators and pack external referenced images."""
+    """Copy cfg for bundle export, deduplicate referenced images by SHA-256 and normalize image paths."""
     if not isinstance(cfg, dict) or not cfg:
         return None, []
     cloned = copy.deepcopy(cfg)
-    images_root = (root / 'images').resolve()
-    extra_images = {}  # arcname -> Path
+    root_resolved = root.resolve()
+    images_root = (root_resolved / 'images').resolve()
+
+    existing_sha_to_arc = {}
+    for arcname, fpath in _collect_dir_files(root_resolved, 'images'):
+        if fpath.suffix.lower() not in _ALLOWED_IMAGE_EXTS:
+            continue
+        try:
+            digest_full = hashlib.sha256(fpath.read_bytes()).hexdigest()
+        except OSError:
+            continue
+        existing_sha_to_arc.setdefault(digest_full, (arcname, fpath))
+
+    selected_images = {}  # arcname -> Path
+    sha_to_selected_arc = {}  # full_sha -> arcname
 
     def _remap_single(raw_val):
         text = str(raw_val or '').strip()
         if not text:
             return raw_val
         norm = _normalize_rel_image_str(text)
-        src = resolve_image_path(text, base_dir=root)
+        src = resolve_image_path(text, base_dir=root_resolved)
         try:
             resolved = src.resolve()
         except OSError:
             return norm
         if not resolved.is_file() or resolved.is_symlink() or resolved.suffix.lower() not in _ALLOWED_IMAGE_EXTS:
             return norm
+        try:
+            raw_bytes = resolved.read_bytes()
+        except OSError:
+            return norm
+        full_sha = hashlib.sha256(raw_bytes).hexdigest()
+        if full_sha in sha_to_selected_arc:
+            return sha_to_selected_arc[full_sha]
         if resolved.is_relative_to(images_root):
-            return resolved.relative_to(root.resolve()).as_posix()
-        digest = hashlib.sha256(resolved.read_bytes()).hexdigest()[:8]
-        safe_stem = re.sub(r'[^A-Za-z0-9._-]+', '_', resolved.name).strip('._') or 'image'
-        if not safe_stem.lower().endswith(resolved.suffix.lower()):
-            safe_stem = f'{safe_stem}{resolved.suffix.lower()}'
-        arcname = f'images/{digest}_{safe_stem}'
-        extra_images[arcname] = resolved
+            arcname = resolved.relative_to(root_resolved).as_posix()
+        elif full_sha in existing_sha_to_arc:
+            arcname, resolved = existing_sha_to_arc[full_sha]
+        else:
+            short_sha = full_sha[:8]
+            safe_stem = re.sub(r'[^A-Za-z0-9._-]+', '_', resolved.name).strip('._') or 'image'
+            if not safe_stem.lower().endswith(resolved.suffix.lower()):
+                safe_stem = f'{safe_stem}{resolved.suffix.lower()}'
+            arcname = f'images/{short_sha}_{safe_stem}'
+        selected_images[arcname] = resolved
+        sha_to_selected_arc[full_sha] = arcname
         return arcname
 
     for acc in (cloned.get('accounts') or []):
@@ -104,11 +166,54 @@ def _prepare_export_config_and_images(root, cfg):
                     act['image'] = [_remap_single(item) for item in act['image']]
                 elif isinstance(act['image'], str):
                     act['image'] = _remap_single(act['image'])
-    return cloned, sorted(extra_images.items())
+    return cloned, sorted(selected_images.items())
 
 
-def find_chromium_executable(base_dir=None):
-    """Best-effort lookup for an installed Chromium executable across local caches."""
+def _slim_checkin_state_bytes(raw_bytes):
+    """Strip bulky transient dialog lists (_chat_cache) while preserving daily anti-resend ledgers and evidence."""
+    try:
+        payload = json.loads(raw_bytes.decode('utf-8'))
+    except (UnicodeDecodeError, ValueError):
+        return raw_bytes
+    if not isinstance(payload, dict) or '_chat_cache' not in payload:
+        return raw_bytes
+    slimmed = {k: v for k, v in payload.items() if k != '_chat_cache'}
+    return json.dumps(slimmed, ensure_ascii=False, indent=2).encode('utf-8')
+
+
+def _slim_messager_state_bytes(raw_bytes):
+    """Drop duplicated thousand-line message pools from finished run snapshots while keeping resumable runs intact."""
+    try:
+        payload = json.loads(raw_bytes.decode('utf-8'))
+    except (UnicodeDecodeError, ValueError):
+        return raw_bytes
+    if not isinstance(payload, dict):
+        return raw_bytes
+    cloned = copy.deepcopy(payload)
+    changed = False
+    top_status = str(cloned.get('status') or '').strip().lower()
+    if top_status not in _MESSAGER_RESUMABLE_STATUSES:
+        top_task = cloned.get('task')
+        if isinstance(top_task, dict) and top_task.get('messages'):
+            top_task['messages'] = []
+            changed = True
+    runs = cloned.get('runs')
+    if isinstance(runs, dict):
+        for r_item in runs.values():
+            if not isinstance(r_item, dict):
+                continue
+            r_status = str(r_item.get('status') or '').strip().lower()
+            if r_status not in _MESSAGER_RESUMABLE_STATUSES:
+                r_task = r_item.get('task')
+                if isinstance(r_task, dict) and r_task.get('messages'):
+                    r_task['messages'] = []
+                    changed = True
+    if not changed:
+        return raw_bytes
+    return json.dumps(cloned, ensure_ascii=False, indent=2).encode('utf-8')
+
+
+def _browser_cache_candidates(base_dir=None):
     candidates = []
     env_path = os.environ.get('PLAYWRIGHT_BROWSERS_PATH', '').strip()
     if env_path:
@@ -122,24 +227,98 @@ def find_chromium_executable(base_dir=None):
         candidates.append(Path.home() / 'Library' / 'Caches' / 'ms-playwright')
     else:
         candidates.append((Path(os.environ.get('XDG_CACHE_HOME') or Path.home() / '.cache')) / 'ms-playwright')
+    seen = set()
+    unique = []
+    for c in candidates:
+        key = str(c)
+        if key not in seen:
+            seen.add(key)
+            unique.append(c)
+    return unique
 
-    rel_bins = (
-        ('chrome-win64', 'chrome.exe'),
-        ('chrome-win', 'chrome.exe'),
-        ('chrome-linux', 'chrome'),
-        ('chrome-linux64', 'chrome'),
-        ('chrome-mac', 'Chromium.app', 'Contents', 'MacOS', 'Chromium'),
-        ('chrome-mac-arm64', 'Chromium.app', 'Contents', 'MacOS', 'Chromium'),
-    )
+
+def _scan_browser_kind(candidates, glob_pattern, rel_bins):
     for cache_dir in candidates:
         if not cache_dir.is_dir():
             continue
-        for sub in sorted(cache_dir.glob('chromium-*'), reverse=True):
+        for sub in sorted(cache_dir.glob(glob_pattern), reverse=True):
             for rel in rel_bins:
                 exe = sub.joinpath(*rel)
                 if exe.is_file():
                     return str(exe)
     return None
+
+
+def _has_windows_browser(kind):
+    if sys.platform != 'win32':
+        return False
+    prog_roots = [
+        os.environ.get('ProgramFiles', r'C:\Program Files'),
+        os.environ.get('ProgramFiles(x86)', r'C:\Program Files (x86)'),
+        os.environ.get('LOCALAPPDATA', ''),
+    ]
+    rel = (
+        r'Microsoft\Edge\Application\msedge.exe'
+        if kind == 'msedge'
+        else r'Google\Chrome\Application\chrome.exe'
+    )
+    return any(root and (Path(root) / rel).is_file() for root in prog_roots)
+
+
+def detect_installed_browsers(base_dir=None):
+    """Inspect available Playwright Chromium (full & headless_shell) and system browsers."""
+    candidates = _browser_cache_candidates(base_dir=base_dir)
+    full_exe = _scan_browser_kind(candidates, 'chromium-*', _FULL_CHROMIUM_REL_BINS)
+    shell_exe = _scan_browser_kind(candidates, 'chromium_headless_shell-*', _HEADLESS_SHELL_REL_BINS)
+    if sys.platform == 'win32':
+        sys_edge = _has_windows_browser('msedge') or bool(shutil.which('msedge'))
+        sys_chrome = _has_windows_browser('chrome') or bool(shutil.which('chrome'))
+    elif sys.platform == 'darwin':
+        sys_edge = Path('/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge').is_file()
+        sys_chrome = Path('/Applications/Google Chrome.app/Contents/MacOS/Google Chrome').is_file()
+    else:
+        sys_edge = bool(shutil.which('microsoft-edge') or shutil.which('microsoft-edge-stable'))
+        sys_chrome = any(bool(shutil.which(b)) for b in _LINUX_CHROME_BINS)
+    return {
+        'full_chromium': full_exe,
+        'headless_shell': shell_exe,
+        'system_edge': sys_edge,
+        'system_chrome': sys_chrome,
+    }
+
+
+def find_chromium_executable(base_dir=None, *, allow_headless_shell=False, prefer_headless_shell=False):
+    """Lookup an installed Chromium or headless-shell executable across local caches."""
+    info = detect_installed_browsers(base_dir=base_dir)
+    if prefer_headless_shell and allow_headless_shell:
+        return info['headless_shell'] or info['full_chromium']
+    if allow_headless_shell:
+        return info['full_chromium'] or info['headless_shell']
+    return info['full_chromium']
+
+
+def resolve_chromium_launch_options(pw, *, headless=True, channel=None, base_dir=None):
+    """Resolve Playwright launch kwargs so single-kernel installs (only full or only headless-shell) work seamlessly."""
+    if channel:
+        return {'channel': str(channel).strip()}
+    default_exe = getattr(getattr(pw, 'chromium', None), 'executable_path', '')
+    default_exists = bool(isinstance(default_exe, str) and default_exe and Path(default_exe).is_file())
+    info = detect_installed_browsers(base_dir=base_dir)
+    if headless:
+        # Playwright 1.49+ defaults headless=True to chromium_headless_shell; if only full chromium is bundled,
+        # pass its executable_path explicitly so we never need to bundle both kernels (~120 MB saved).
+        if info['headless_shell']:
+            return {} if default_exists else {'executable_path': info['headless_shell']}
+        if info['full_chromium']:
+            return {'executable_path': info['full_chromium']}
+        if default_exists:
+            return {'executable_path': default_exe}
+    else:
+        if default_exists:
+            return {}
+        if info['full_chromium']:
+            return {'executable_path': info['full_chromium']}
+    return {}
 
 
 def _launch_attempts(pw, channel=None, base_dir=None):
@@ -161,16 +340,21 @@ def _launch_attempts(pw, channel=None, base_dir=None):
 
     if channel:
         _add(ch=str(channel).strip())
+    info = detect_installed_browsers(base_dir=base_dir)
+    if info['headless_shell']:
+        _add(exe=info['headless_shell'])
+    if info['full_chromium']:
+        _add(exe=info['full_chromium'])
     default_exe = getattr(pw.chromium, 'executable_path', '')
     if default_exe and Path(default_exe).is_file():
+        _add(exe=default_exe)
         _add()
-    found_exe = find_chromium_executable(base_dir=base_dir)
-    if found_exe:
-        _add(exe=found_exe)
     if not attempts:
         _add()
     if sys.platform == 'win32':
         _add(ch='msedge')
+        _add(ch='chrome')
+    elif sys.platform == 'linux' and info['system_chrome']:
         _add(ch='chrome')
     return attempts
 
@@ -254,7 +438,7 @@ def _safe_add_bytes(archive, arcname, data, manifest_files, mode=0o644):
     info = ZipInfo(arcname, date_time=(2024, 1, 1, 0, 0, 0))
     info.compress_type = ZIP_DEFLATED
     info.external_attr = (0o100000 | mode) << 16
-    archive.writestr(info, data)
+    archive.writestr(info, data, compress_type=ZIP_DEFLATED, compresslevel=9)
     manifest_files[arcname] = hashlib.sha256(data).hexdigest()
 
 
@@ -280,26 +464,69 @@ def _collect_profile_dirs(root, cfg):
                 if key not in seen:
                     seen.add(key)
                     ordered.append(entry.name)
+            elif entry.is_file() and not entry.is_symlink() and entry.name.endswith('.session.json'):
+                sname = entry.name[:-len('.session.json')]
+                key = sname.casefold()
+                if sname and key not in seen:
+                    seen.add(key)
+                    ordered.append(sname)
     return ordered
 
 
-def _collect_dir_files(root, rel_dir):
-    base = (root / rel_dir).resolve()
-    if not base.is_dir() or (root / rel_dir).is_symlink():
-        return []
-    out = []
-    for path in sorted(base.rglob('*')):
-        if path.is_symlink() or not path.is_file():
-            continue
-        resolved = path.resolve()
-        if not resolved.is_relative_to(base):
-            continue
-        out.append((resolved.relative_to(root.resolve()).as_posix(), resolved))
-    return out
+async def _export_single_account_session(sname, profiles_root, root, channel, sem):
+    pdir = profiles_root / sname
+    marker_file = profiles_root / f'{sname}.loggedin'
+    staged_file = profiles_root / f'{sname}.session.json'
+    has_marker = marker_file.is_file()
+    storage = {}
+    if pdir.is_dir() and not pdir.is_symlink():
+        async with sem:
+            storage = await extract_profile_local_storage(pdir, lock_base_dir=root, channel=channel)
+    if not storage and staged_file.is_file() and not staged_file.is_symlink():
+        try:
+            staged_payload = json.loads(staged_file.read_text(encoding='utf-8'))
+            if isinstance(staged_payload, dict) and isinstance(staged_payload.get('local_storage'), dict):
+                storage = staged_payload['local_storage']
+        except (OSError, ValueError):
+            pass
+    has_auth = bool(storage.get('user_auth'))
+    topics_data = None
+    topics_path = pdir / 'checkin-topics.json'
+    if topics_path.is_file() and not topics_path.is_symlink():
+        try:
+            topics_data = json.loads(topics_path.read_text(encoding='utf-8'))
+        except (OSError, ValueError):
+            topics_data = None
+    drafts = {}
+    drafts_dir = pdir / 'checkin-drafts'
+    if drafts_dir.is_dir() and not drafts_dir.is_symlink():
+        for dfile in sorted(drafts_dir.iterdir()):
+            if dfile.is_file() and not dfile.is_symlink():
+                try:
+                    drafts[dfile.name] = dfile.read_text(encoding='utf-8')
+                except OSError:
+                    pass
+    if storage or has_marker or topics_data is not None or drafts or pdir.is_dir():
+        return {
+            'account_safe_name': sname,
+            'local_storage': storage,
+            'has_user_auth': has_auth,
+            'loggedin_marker': has_marker,
+            'topics': topics_data,
+            'drafts': drafts,
+        }
+    return None
 
 
-async def export_cloud_bundle_async(output_path, *, base_dir=None, include_messager=True):
-    """Export persistent config, optional messager tasks, secrets and offline Telegram localStorage sessions."""
+async def export_cloud_bundle_async(
+    output_path,
+    *,
+    base_dir=None,
+    include_messager=True,
+    include_history=True,
+    max_parallel=3,
+):
+    """Export persistent config, deduplicated images, optional messager/history, secrets and offline sessions."""
     root = Path(base_dir or BASE_DIR).resolve()
     out_path = Path(output_path).resolve()
     out_path.parent.mkdir(parents=True, exist_ok=True)
@@ -316,52 +543,24 @@ async def export_cloud_bundle_async(output_path, *, base_dir=None, include_messa
     profile_names = _collect_profile_dirs(root, cfg)
     profiles_root = root / 'data' / 'web_profiles'
 
-    sessions = []
-    accounts_with_auth = 0
-    for sname in profile_names:
-        pdir = profiles_root / sname
-        marker_file = profiles_root / f'{sname}.loggedin'
-        has_marker = marker_file.is_file()
-        storage = {}
-        if pdir.is_dir() and not pdir.is_symlink():
-            storage = await extract_profile_local_storage(pdir, lock_base_dir=root, channel=channel)
-        has_auth = bool(storage.get('user_auth'))
-        if has_auth:
-            accounts_with_auth += 1
-        topics_data = None
-        topics_path = pdir / 'checkin-topics.json'
-        if topics_path.is_file() and not topics_path.is_symlink():
-            try:
-                topics_data = json.loads(topics_path.read_text(encoding='utf-8'))
-            except (OSError, ValueError):
-                topics_data = None
-        drafts = {}
-        drafts_dir = pdir / 'checkin-drafts'
-        if drafts_dir.is_dir() and not drafts_dir.is_symlink():
-            for dfile in sorted(drafts_dir.iterdir()):
-                if dfile.is_file() and not dfile.is_symlink():
-                    try:
-                        drafts[dfile.name] = dfile.read_text(encoding='utf-8')
-                    except OSError:
-                        pass
-        if storage or has_marker or topics_data is not None or drafts or pdir.is_dir():
-            sessions.append({
-                'account_safe_name': sname,
-                'local_storage': storage,
-                'has_user_auth': has_auth,
-                'loggedin_marker': has_marker,
-                'topics': topics_data,
-                'drafts': drafts,
-            })
+    sem = asyncio.Semaphore(max(1, min(6, int(max_parallel or 3))))
+    extracted_list = await asyncio.gather(
+        *(_export_single_account_session(sname, profiles_root, root, channel, sem) for sname in profile_names)
+    )
+    sessions = [item for item in extracted_list if item is not None]
+    accounts_with_auth = sum(1 for item in sessions if item.get('has_user_auth'))
 
     manifest_files = {}
     has_messager = bool(include_messager) and (root / 'data' / 'messager.json').is_file()
     has_secrets = (root / 'data' / 'secrets.json').is_file()
-    export_cfg, extra_images = _prepare_export_config_and_images(root, cfg)
+    export_cfg, referenced_images = _prepare_export_config_and_images(root, cfg)
+    history_entries = _collect_dir_files(root, 'history') if include_history else []
+    history_csvs = [(arc, fp) for arc, fp in history_entries if fp.suffix.lower() == '.csv']
+    has_history = bool(history_csvs)
 
     try:
-        with ZipFile(tmp_path, 'w', compression=ZIP_DEFLATED) as archive:
-            for rel in (*_ROOT_DATA_FILES, *_DATA_JSON_FILES):
+        with ZipFile(tmp_path, 'w', compression=ZIP_DEFLATED, compresslevel=9) as archive:
+            for rel in (*_ROOT_EXPORT_FILES, *_DATA_JSON_FILES):
                 if not include_messager and rel in _MESSAGER_JSON_FILES:
                     continue
                 fpath = root / rel
@@ -369,20 +568,21 @@ async def export_cloud_bundle_async(output_path, *, base_dir=None, include_messa
                     mode = 0o600 if rel in ('data/secrets.json', 'config.yaml') else 0o644
                     if rel == 'config.yaml' and export_cfg is not None:
                         data_bytes = yaml.safe_dump(export_cfg, allow_unicode=True, sort_keys=False).encode('utf-8')
+                    elif rel == 'state.json':
+                        data_bytes = _slim_checkin_state_bytes(fpath.read_bytes())
+                    elif rel == 'data/messager-state.json':
+                        data_bytes = _slim_messager_state_bytes(fpath.read_bytes())
                     else:
                         data_bytes = fpath.read_bytes()
                     _safe_add_bytes(archive, rel, data_bytes, manifest_files, mode=mode)
-            for rel_dir in _DATA_DIRS:
-                for arcname, fpath in _collect_dir_files(root, rel_dir):
-                    if rel_dir == 'history' and fpath.suffix.lower() != '.csv':
-                        continue
-                    _safe_add_bytes(archive, arcname, fpath.read_bytes(), manifest_files, mode=0o644)
-            for arcname, fpath in extra_images:
+            for arcname, fpath in history_csvs:
+                _safe_add_bytes(archive, arcname, fpath.read_bytes(), manifest_files, mode=0o644)
+            for arcname, fpath in referenced_images:
                 if arcname not in manifest_files:
                     _safe_add_bytes(archive, arcname, fpath.read_bytes(), manifest_files, mode=0o644)
             for sess in sessions:
                 arcname = f"sessions/{sess['account_safe_name']}.session.json"
-                payload = json.dumps(sess, ensure_ascii=False, indent=2).encode('utf-8')
+                payload = json.dumps(sess, ensure_ascii=False, separators=(',', ':')).encode('utf-8')
                 _safe_add_bytes(archive, arcname, payload, manifest_files, mode=0o600)
 
             manifest = {
@@ -391,7 +591,9 @@ async def export_cloud_bundle_async(output_path, *, base_dir=None, include_messa
                 'source_platform': sys.platform,
                 'accounts_exported': len(sessions),
                 'accounts_with_auth': accounts_with_auth,
+                'account_names': [s['account_safe_name'] for s in sessions],
                 'has_messager_tasks': has_messager,
+                'has_history': has_history,
                 'has_secrets': has_secrets,
                 'files': manifest_files,
             }
@@ -399,7 +601,7 @@ async def export_cloud_bundle_async(output_path, *, base_dir=None, include_messa
             info = ZipInfo('BUNDLE-MANIFEST.json', date_time=(2024, 1, 1, 0, 0, 0))
             info.compress_type = ZIP_DEFLATED
             info.external_attr = (0o100644) << 16
-            archive.writestr(info, manifest_bytes)
+            archive.writestr(info, manifest_bytes, compress_type=ZIP_DEFLATED, compresslevel=9)
         os.replace(tmp_path, out_path)
         if os.name != 'nt':
             os.chmod(out_path, 0o600)
@@ -417,14 +619,23 @@ async def export_cloud_bundle_async(output_path, *, base_dir=None, include_messa
         'accounts_total': len(sessions),
         'accounts_with_auth': accounts_with_auth,
         'files_count': len(manifest_files),
+        'images_count': len(referenced_images),
         'has_messager': has_messager,
+        'has_history': has_history,
         'has_secrets': has_secrets,
     }
 
 
-def export_cloud_bundle(output_path, *, base_dir=None, include_messager=True):
+def export_cloud_bundle(output_path, *, base_dir=None, include_messager=True, include_history=True):
     """Synchronous wrapper for exporting the cloud migration bundle."""
-    return asyncio.run(export_cloud_bundle_async(output_path, base_dir=base_dir, include_messager=include_messager))
+    return asyncio.run(
+        export_cloud_bundle_async(
+            output_path,
+            base_dir=base_dir,
+            include_messager=include_messager,
+            include_history=include_history,
+        )
+    )
 
 
 def _validate_arcname(name):
@@ -434,6 +645,76 @@ def _validate_arcname(name):
     if any(part in ('', '.', '..') for part in parts):
         raise ValueError(f'压缩包包含不安全路径段：{name!r}')
     return '/'.join(parts)
+
+
+def _verify_bundle_entries(bundle_path):
+    src = Path(bundle_path).resolve()
+    if not src.is_file():
+        raise FileNotFoundError(f'找不到迁移数据包：{src}')
+    with ZipFile(src, 'r') as archive:
+        if 'BUNDLE-MANIFEST.json' not in archive.namelist():
+            raise ValueError('迁移包缺少 BUNDLE-MANIFEST.json 清单')
+        manifest = json.loads(archive.read('BUNDLE-MANIFEST.json').decode('utf-8'))
+        if not isinstance(manifest, dict) or manifest.get('format') != BUNDLE_FORMAT:
+            raise ValueError('不支持的迁移包格式')
+        files_sha = manifest.get('files')
+        if not isinstance(files_sha, dict):
+            raise ValueError('迁移包清单损坏')
+
+        verified_entries = {}
+        for info in archive.infolist():
+            if info.is_dir():
+                continue
+            if ((info.external_attr >> 16) & 0o170000) == 0o120000:
+                raise ValueError(f'迁移包不允许包含符号链接：{info.filename}')
+            clean_name = _validate_arcname(info.filename)
+            if clean_name == 'BUNDLE-MANIFEST.json':
+                continue
+            if clean_name not in files_sha:
+                raise ValueError(f'迁移包包含未登记文件：{clean_name}')
+            data = archive.read(info.filename)
+            if hashlib.sha256(data).hexdigest() != files_sha[clean_name]:
+                raise ValueError(f'迁移包文件校验失败（SHA-256 不匹配）：{clean_name}')
+            verified_entries[clean_name] = data
+
+        if set(verified_entries) != set(files_sha):
+            missing = sorted(set(files_sha) - set(verified_entries))
+            raise ValueError(f'迁移包缺少清单登记的文件：{", ".join(missing)}')
+    return src, manifest, verified_entries
+
+
+def inspect_cloud_bundle(bundle_path):
+    """Read-only integrity check and content summary for a cloud migration bundle."""
+    src, manifest, verified_entries = _verify_bundle_entries(bundle_path)
+    session_names = []
+    auth_names = []
+    for arcname, data in sorted(verified_entries.items()):
+        if arcname.startswith('sessions/') and arcname.endswith('.session.json'):
+            sname = arcname[len('sessions/'):-len('.session.json')]
+            session_names.append(sname)
+            try:
+                sess = json.loads(data.decode('utf-8'))
+                if sess.get('has_user_auth') or (isinstance(sess.get('local_storage'), dict) and sess['local_storage'].get('user_auth')):
+                    auth_names.append(sname)
+            except ValueError:
+                pass
+    return {
+        'ok': True,
+        'path': str(src),
+        'size_bytes': src.stat().st_size,
+        'format': manifest.get('format'),
+        'exported_at': manifest.get('exported_at', ''),
+        'source_platform': manifest.get('source_platform', ''),
+        'files_count': len(verified_entries),
+        'accounts_exported': len(session_names),
+        'accounts_with_auth': len(auth_names),
+        'account_names': session_names,
+        'authenticated_accounts': auth_names,
+        'has_messager': bool('data/messager.json' in verified_entries),
+        'has_history': any(k.startswith('history/') for k in verified_entries),
+        'has_secrets': bool('data/secrets.json' in verified_entries),
+        'images_count': sum(1 for k in verified_entries if k.startswith('images/')),
+    }
 
 
 def _is_loopback_proxy(proxy_url):
@@ -460,30 +741,105 @@ def _port_listening(host, port):
         return False
 
 
-def _adapt_imported_config_for_cloud(cfg_path):
-    """Adjust Windows-only browser channel, dead loopback proxies and relative image paths on Linux cloud hosts."""
+def _detect_host_memory_mb():
+    if sys.platform == 'linux':
+        try:
+            for line in Path('/proc/meminfo').read_text(encoding='utf-8').splitlines():
+                if line.startswith('MemTotal:'):
+                    parts = line.split(':', 1)[1].strip().split()
+                    if parts and parts[0].isdigit():
+                        return int(parts[0]) // 1024
+        except OSError:
+            return None
+    elif sys.platform == 'win32':
+        try:
+            class _MEMORYSTATUSEX(ctypes.Structure):
+                _fields_ = [
+                    ('dwLength', ctypes.c_ulong),
+                    ('dwMemoryLoad', ctypes.c_ulong),
+                    ('ullTotalPhys', ctypes.c_ulonglong),
+                    ('ullAvailPhys', ctypes.c_ulonglong),
+                    ('ullTotalPageFile', ctypes.c_ulonglong),
+                    ('ullAvailPageFile', ctypes.c_ulonglong),
+                    ('ullTotalVirtual', ctypes.c_ulonglong),
+                    ('ullAvailVirtual', ctypes.c_ulonglong),
+                    ('ullAvailExtendedVirtual', ctypes.c_ulonglong),
+                ]
+            stat = _MEMORYSTATUSEX()
+            stat.dwLength = ctypes.sizeof(_MEMORYSTATUSEX)
+            if ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(stat)):
+                return int(stat.ullTotalPhys // (1024 * 1024))
+        except Exception:
+            return None
+    return None
+
+
+def adapt_config_for_host(cfg_path, *, target_platform=None, headless_env=None, memory_total_mb=None):
+    """Idempotently adapt browser channel, dead loopback proxies, headless flags, low-RAM limits and image slashes."""
     adaptations = []
-    if not cfg_path.is_file():
+    cfg_file = Path(cfg_path)
+    if not cfg_file.is_file():
         return adaptations
-    raw = yaml.safe_load(cfg_path.read_text(encoding='utf-8')) or {}
+    raw = yaml.safe_load(cfg_file.read_text(encoding='utf-8')) or {}
     if not isinstance(raw, dict):
         return adaptations
+    plat = target_platform or sys.platform
+    is_headless_host = (not visible_browser_available()) if headless_env is None else bool(headless_env)
+    mem_mb = _detect_host_memory_mb() if memory_total_mb is None else memory_total_mb
+
     changed = False
     channel = str(raw.get('web_browser_channel') or '').strip().lower()
     if channel == 'msedge':
-        raw.pop('web_browser_channel', None)
-        changed = True
-        adaptations.append('已移除仅限桌面的 web_browser_channel=msedge，云端将自动使用内置 Playwright Chromium')
-    elif channel == 'chrome' and not any(shutil.which(b) for b in _LINUX_CHROME_BINS):
-        raw.pop('web_browser_channel', None)
-        changed = True
-        adaptations.append('服务器未安装系统 Google Chrome，已自动移除 web_browser_channel=chrome 并切换为内置 Chromium')
+        if plat != 'win32':
+            raw.pop('web_browser_channel', None)
+            changed = True
+            adaptations.append('已移除仅限 Windows 的 web_browser_channel=msedge，云端将自动使用内置 Playwright Chromium')
+        elif not (_has_windows_browser('msedge') or shutil.which('msedge')):
+            raw.pop('web_browser_channel', None)
+            changed = True
+            adaptations.append('当前 Windows 主机未检测到 Microsoft Edge，已自动切换为内置 Playwright Chromium')
+    elif channel == 'chrome':
+        has_chrome = (
+            (_has_windows_browser('chrome') or bool(shutil.which('chrome')))
+            if plat == 'win32'
+            else (
+                Path('/Applications/Google Chrome.app/Contents/MacOS/Google Chrome').is_file()
+                if plat == 'darwin'
+                else any(bool(shutil.which(b)) for b in _LINUX_CHROME_BINS)
+            )
+        )
+        if not has_chrome:
+            raw.pop('web_browser_channel', None)
+            changed = True
+            adaptations.append('服务器未安装系统 Google Chrome，已自动移除 web_browser_channel=chrome 并切换为内置 Chromium')
+
     proxy = str(raw.get('web_proxy') or '').strip()
     is_loopback, host, port = _is_loopback_proxy(proxy)
     if is_loopback and not _port_listening(host, port):
         raw.pop('web_proxy', None)
         changed = True
-        adaptations.append(f'检测到桌面本地回环代理端口 {port} 在本机未监听，已清除旧 web_proxy 以便云端直连或按服务器环境变量代理')
+        adaptations.append(f'检测到旧本地回环代理端口 {port} 在当前主机未监听，已自动清除旧 web_proxy 以便云端直连')
+
+    if is_headless_host:
+        if not raw.get('web_headless'):
+            raw['web_headless'] = True
+            changed = True
+            adaptations.append('检测到无可视桌面服务器环境，已自动启用后台无头浏览器模式 (web_headless=true)')
+        sch = raw.get('schedule')
+        if isinstance(sch, dict) and sch.get('headless') is False:
+            sch['headless'] = True
+            changed = True
+            adaptations.append('已将每日定时任务切换为后台无头浏览器执行')
+
+    if isinstance(mem_mb, int) and mem_mb > 0:
+        safe_cap = 1 if mem_mb <= 1600 else (2 if mem_mb <= 2600 else None)
+        cur_conc = raw.get('messager_max_concurrency')
+        cur_val = int(cur_conc) if isinstance(cur_conc, int) and not isinstance(cur_conc, bool) else 3
+        if safe_cap is not None and cur_val > safe_cap:
+            raw['messager_max_concurrency'] = safe_cap
+            changed = True
+            adaptations.append(f'检测到主机物理内存为 {mem_mb} MB，已将最大并发浏览器上限收敛为 {safe_cap} 以防内存溢出')
+
     img_fixed = 0
     for acc in (raw.get('accounts') or []):
         if not isinstance(acc, dict):
@@ -507,51 +863,22 @@ def _adapt_imported_config_for_cloud(cfg_path):
                         img_fixed += 1
     if img_fixed:
         changed = True
-        adaptations.append(f'已将 {img_fixed} 处签到图片相对路径中的反斜杠统一转换为 Linux 兼容格式')
+        adaptations.append(f'已将 {img_fixed} 处签到图片相对路径中的反斜杠统一转换为跨平台兼容格式')
     if changed:
         normalize_config(raw)
-        atomic_write(cfg_path, yaml.safe_dump(raw, allow_unicode=True, sort_keys=False))
+        atomic_write(cfg_file, yaml.safe_dump(raw, allow_unicode=True, sort_keys=False))
     return adaptations
+
+
+def _adapt_imported_config_for_cloud(cfg_path):
+    return adapt_config_for_host(cfg_path)
 
 
 def import_cloud_bundle(bundle_path, *, base_dir=None, cloud_adapt=True):
     """Verify and import a cloud migration bundle into base_dir without overwriting with invalid data."""
     root = Path(base_dir or BASE_DIR).resolve()
-    src = Path(bundle_path).resolve()
-    if not src.is_file():
-        raise FileNotFoundError(f'找不到迁移数据包：{src}')
-
+    _, _, verified_entries = _verify_bundle_entries(bundle_path)
     root.mkdir(parents=True, exist_ok=True)
-    with ZipFile(src, 'r') as archive:
-        if 'BUNDLE-MANIFEST.json' not in archive.namelist():
-            raise ValueError('迁移包缺少 BUNDLE-MANIFEST.json 清单')
-        manifest = json.loads(archive.read('BUNDLE-MANIFEST.json').decode('utf-8'))
-        if not isinstance(manifest, dict) or manifest.get('format') != BUNDLE_FORMAT:
-            raise ValueError('不支持的迁移包格式')
-        files_sha = manifest.get('files')
-        if not isinstance(files_sha, dict):
-            raise ValueError('迁移包清单损坏')
-
-        verified_entries = {}
-        for info in archive.infolist():
-            if info.is_dir():
-                continue
-            # Reject symlinks stored inside zip external attributes
-            if ((info.external_attr >> 16) & 0o170000) == 0o120000:
-                raise ValueError(f'迁移包不允许包含符号链接：{info.filename}')
-            clean_name = _validate_arcname(info.filename)
-            if clean_name == 'BUNDLE-MANIFEST.json':
-                continue
-            if clean_name not in files_sha:
-                raise ValueError(f'迁移包包含未登记文件：{clean_name}')
-            data = archive.read(info.filename)
-            if hashlib.sha256(data).hexdigest() != files_sha[clean_name]:
-                raise ValueError(f'迁移包文件校验失败（SHA-256 不匹配）：{clean_name}')
-            verified_entries[clean_name] = data
-
-        if set(verified_entries) != set(files_sha):
-            missing = sorted(set(files_sha) - set(verified_entries))
-            raise ValueError(f'迁移包缺少清单登记的文件：{", ".join(missing)}')
 
     for rel in ('config.yaml', 'state.json', 'data/messager.json', 'data/secrets.json'):
         existing = root / rel
@@ -562,6 +889,7 @@ def import_cloud_bundle(bundle_path, *, base_dir=None, cloud_adapt=True):
     restored_files = 0
     sessions_staged = 0
     sessions_with_auth = 0
+    account_names = []
     for arcname, data in verified_entries.items():
         if arcname.startswith('sessions/') and arcname.endswith('.session.json'):
             sname = arcname[len('sessions/'):-len('.session.json')]
@@ -573,6 +901,7 @@ def import_cloud_bundle(bundle_path, *, base_dir=None, cloud_adapt=True):
             pdir = (profiles_root / sname).resolve()
             if not pdir.is_relative_to(profiles_root.resolve()):
                 raise ValueError(f'非法会话路径：{sname}')
+            account_names.append(sname)
             with FileLock(account_lock_path(root, sname)):
                 storage = sess.get('local_storage') or {}
                 has_fresh_auth = bool(sess.get('has_user_auth') or (isinstance(storage, dict) and storage.get('user_auth')))
@@ -625,7 +954,7 @@ def import_cloud_bundle(bundle_path, *, base_dir=None, cloud_adapt=True):
             continue
 
         allowed_prefix = (
-            arcname in _ROOT_DATA_FILES
+            arcname in _ROOT_IMPORT_ALLOWED_FILES
             or arcname in _DATA_JSON_FILES
             or arcname.startswith(('history/', 'images/'))
         )
@@ -640,9 +969,7 @@ def import_cloud_bundle(bundle_path, *, base_dir=None, cloud_adapt=True):
             dst.chmod(0o600)
         restored_files += 1
 
-    adaptations = []
-    if cloud_adapt and sys.platform == 'linux':
-        adaptations = _adapt_imported_config_for_cloud(root / 'config.yaml')
+    adaptations = adapt_config_for_host(root / 'config.yaml') if cloud_adapt else []
 
     return {
         'ok': True,
@@ -650,5 +977,230 @@ def import_cloud_bundle(bundle_path, *, base_dir=None, cloud_adapt=True):
         'restored_files': restored_files,
         'sessions_staged': sessions_staged,
         'sessions_with_auth': sessions_with_auth,
+        'account_names': sorted(account_names),
         'adaptations': adaptations,
     }
+
+
+def _windows_cloud_scripts(version):
+    start_bat = (
+        '@echo off\r\n'
+        'chcp 65001 >nul\r\n'
+        'set "CHECKIN_HOME=%~dp0user_data"\r\n'
+        'set "PLAYWRIGHT_BROWSERS_PATH=%~dp0user_data\\data\\browsers"\r\n'
+        '"%~dp0app\\telegram-checkin.exe" --home "%~dp0user_data" --adapt-cloud >nul 2>nul\r\n'
+        '"%~dp0app\\telegram-checkin.exe" --home "%~dp0user_data" --doctor >nul 2>nul\r\n'
+        'if errorlevel 1 (\r\n'
+        '  echo [1/2] 首次运行：正在按需下载单内核 Chromium 浏览器（免安装双内核）...\r\n'
+        '  "%~dp0app\\telegram-checkin.exe" --home "%~dp0user_data" --install-browser --no-shell\r\n'
+        ')\r\n'
+        'echo 正在启动 Telegram Checkin 控制台: http://127.0.0.1:8577 ...\r\n'
+        '"%~dp0app\\telegram-checkin.exe" --home "%~dp0user_data" --gui\r\n'
+        'if errorlevel 1 pause\r\n'
+    )
+    doctor_bat = (
+        '@echo off\r\n'
+        'chcp 65001 >nul\r\n'
+        'set "CHECKIN_HOME=%~dp0user_data"\r\n'
+        'set "PLAYWRIGHT_BROWSERS_PATH=%~dp0user_data\\data\\browsers"\r\n'
+        '"%~dp0app\\telegram-checkin.exe" --home "%~dp0user_data" --adapt-cloud\r\n'
+        '"%~dp0app\\telegram-checkin.exe" --home "%~dp0user_data" --doctor --browser --network\r\n'
+        'echo.\r\n'
+        'pause\r\n'
+    )
+    probe_bat = (
+        '@echo off\r\n'
+        'chcp 65001 >nul\r\n'
+        'set "CHECKIN_HOME=%~dp0user_data"\r\n'
+        'set "PLAYWRIGHT_BROWSERS_PATH=%~dp0user_data\\data\\browsers"\r\n'
+        '"%~dp0app\\telegram-checkin.exe" --home "%~dp0user_data" --adapt-cloud >nul 2>nul\r\n'
+        '"%~dp0app\\telegram-checkin.exe" --home "%~dp0user_data" --probe\r\n'
+        'echo.\r\n'
+        'pause\r\n'
+    )
+    autostart_on = (
+        '@echo off\r\n'
+        'chcp 65001 >nul\r\n'
+        'set "APP_EXE=%~dp0app\\telegram-checkin.exe"\r\n'
+        'set "DATA_HOME=%~dp0user_data"\r\n'
+        'schtasks /Create /F /TN "TelegramCheckinWorkbench" /SC ONLOGON /RL HIGHEST '
+        '/TR "\\"%APP_EXE%\\" --home \\"%DATA_HOME%\\" --gui"\r\n'
+        'if errorlevel 1 (\r\n'
+        '  echo 注册开机自启失败，请右键「以管理员身份运行」本脚本。\r\n'
+        ') else (\r\n'
+        '  echo 已注册登录自动启动任务 TelegramCheckinWorkbench。\r\n'
+        ')\r\n'
+        'pause\r\n'
+    )
+    autostart_off = (
+        '@echo off\r\n'
+        'chcp 65001 >nul\r\n'
+        'schtasks /Delete /F /TN "TelegramCheckinWorkbench"\r\n'
+        'pause\r\n'
+    )
+    readme_txt = (
+        f'Telegram Checkin Windows 云服务器开箱即用包 (v{version})\r\n'
+        '========================================================\r\n\r\n'
+        '一、推荐部署位置\r\n'
+        '请将本压缩包整体解压至英文路径（例如 C:\\TelegramCheckin），\r\n'
+        '保持 app\\、user_data\\ 与根目录启动脚本同级。\r\n\r\n'
+        '二、快速上线步骤\r\n'
+        '1. 先在旧本机退出 Telegram Checkin 控制台与定时任务，避免双端同时调度同一账号。\r\n'
+        '2. 双击 Start-GUI.bat：\r\n'
+        '   - 自动检测并清理云端未监听的旧本机回环代理，按云服务器内存自动收敛安全并发数；\r\n'
+        '   - 若包内未内置浏览器内核，首次启动会自动下载精简版单内核 Chromium（省去约 120 MB 冗余 headless_shell）；\r\n'
+        '   - 自动在 http://127.0.0.1:8577 打开控制台并托管每日定时计划。\r\n'
+        '3. 可选核验：双击 Check-Doctor.bat 自检环境与网络；双击 Probe-Accounts-ReadOnly.bat 只读核验免扫码登录会话。\r\n'
+        '4. 常驻自启：右键以管理员身份运行 Install-AutoStart-Task.bat 可注册系统登录自动拉起。\r\n'
+    )
+    return {
+        'Start-GUI.bat': start_bat.encode('utf-8'),
+        'Check-Doctor.bat': doctor_bat.encode('utf-8'),
+        'Probe-Accounts-ReadOnly.bat': probe_bat.encode('utf-8'),
+        'Install-AutoStart-Task.bat': autostart_on.encode('utf-8'),
+        'Uninstall-AutoStart-Task.bat': autostart_off.encode('utf-8'),
+        'README-Windows-Cloud.txt': readme_txt.encode('utf-8'),
+    }
+
+
+def _resolve_portable_app_dir(app_dir=None, base_dir=None):
+    if app_dir:
+        p = Path(app_dir).resolve()
+        if p.is_dir() and ((p / 'telegram-checkin.exe').is_file() or (p / 'telegram-checkin').is_file()):
+            return p
+        raise FileNotFoundError(f'指定的独立程序目录无效或缺少可执行文件：{p}')
+    if getattr(sys, 'frozen', False):
+        return Path(sys.executable).resolve().parent
+    root = Path(base_dir or RESOURCE_DIR).resolve()
+    candidate = root / 'build' / 'native' / 'dist' / 'telegram-checkin'
+    if candidate.is_dir() and ((candidate / 'telegram-checkin.exe').is_file() or (candidate / 'telegram-checkin').is_file()):
+        return candidate
+    raise FileNotFoundError('未找到已构建的独立程序目录（请先构建独立包或通过 --app-dir 指定）')
+
+
+async def build_cloud_ready_package_async(
+    output_path,
+    *,
+    app_dir=None,
+    base_dir=None,
+    include_messager=False,
+    include_history=True,
+    include_browser=False,
+):
+    """Build a clean, deduplicated, lock-free Windows/portable Cloud-Ready package with staged offline sessions."""
+    root = Path(base_dir or BASE_DIR).resolve()
+    portable_dir = _resolve_portable_app_dir(app_dir=app_dir, base_dir=root)
+    out_path = Path(output_path).resolve()
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_zip = out_path.with_name(f'.{out_path.name}.tmp-{os.getpid()}')
+
+    ver_file = portable_dir / 'VERSION'
+    version = ver_file.read_text(encoding='utf-8').strip() if ver_file.is_file() else 'latest'
+
+    tmp_stage = Path(tempfile.mkdtemp(prefix='tg_cloud_ready_'))
+    try:
+        bundle_tmp = tmp_stage / 'bundle.zip'
+        exp_res = await export_cloud_bundle_async(
+            bundle_tmp,
+            base_dir=root,
+            include_messager=include_messager,
+            include_history=include_history,
+        )
+        user_data_stage = tmp_stage / 'user_data'
+        # Unpack verified bundle cleanly into user_data_stage without running host-specific port checks yet;
+        # Start-GUI.bat runs --adapt-cloud on the actual target cloud server at first boot!
+        import_cloud_bundle(bundle_tmp, base_dir=user_data_stage, cloud_adapt=False)
+        for bak in user_data_stage.rglob('*.pre-import.bak'):
+            bak.unlink(missing_ok=True)
+        locks_dir = user_data_stage / 'data' / 'locks'
+        if locks_dir.is_dir():
+            shutil.rmtree(locks_dir, ignore_errors=True)
+        # Normalize image slashes ahead of time without touching loopback proxy on build machine
+        cfg_stage = user_data_stage / 'config.yaml'
+        if cfg_stage.is_file():
+            cfg_obj = yaml.safe_load(cfg_stage.read_text(encoding='utf-8')) or {}
+            if isinstance(cfg_obj, dict):
+                cfg_obj['web_headless'] = bool(cfg_obj.get('web_headless', False))
+                atomic_write(cfg_stage, yaml.safe_dump(cfg_obj, allow_unicode=True, sort_keys=False))
+
+        browser_included = None
+        with ZipFile(tmp_zip, 'w', compression=ZIP_DEFLATED, compresslevel=9) as zf:
+            prefix = 'TelegramCheckin'
+            for name, content in _windows_cloud_scripts(version).items():
+                info = ZipInfo(f'{prefix}/{name}', date_time=(2024, 1, 1, 0, 0, 0))
+                info.compress_type = ZIP_DEFLATED
+                info.external_attr = (0o100755 if name.endswith('.bat') else 0o100644) << 16
+                zf.writestr(info, content, compress_type=ZIP_DEFLATED, compresslevel=9)
+
+            for p in sorted(portable_dir.rglob('*')):
+                if p.is_file() and not p.is_symlink() and '.upgrade_trash' not in p.parts:
+                    rel = p.relative_to(portable_dir).as_posix()
+                    zf.write(p, f'{prefix}/app/{rel}')
+
+            for p in sorted(user_data_stage.rglob('*')):
+                if p.is_file() and not p.is_symlink():
+                    rel = p.relative_to(user_data_stage).as_posix()
+                    zf.write(p, f'{prefix}/user_data/{rel}')
+
+            if include_browser:
+                b_info = detect_installed_browsers(base_dir=root)
+                chosen_exe = b_info['full_chromium'] or b_info['headless_shell']
+                if chosen_exe:
+                    exe_path = Path(chosen_exe).resolve()
+                    # Locate the top chromium-<rev> directory (parent of chrome-win64 / chrome-linux64)
+                    kernel_dir = next(
+                        (anc for anc in exe_path.parents if anc.name.startswith(('chromium-', 'chromium_headless_shell-'))),
+                        None,
+                    )
+                    if kernel_dir and kernel_dir.is_dir():
+                        browser_included = kernel_dir.name
+                        for p in sorted(kernel_dir.rglob('*')):
+                            if p.is_file() and not p.is_symlink():
+                                rel = p.relative_to(kernel_dir.parent).as_posix()
+                                zf.write(p, f'{prefix}/user_data/data/browsers/{rel}')
+
+        os.replace(tmp_zip, out_path)
+    finally:
+        if tmp_zip.exists():
+            tmp_zip.unlink(missing_ok=True)
+        shutil.rmtree(tmp_stage, ignore_errors=True)
+
+    sha_hex = hashlib.sha256(out_path.read_bytes()).hexdigest()
+    sha_path = out_path.with_name(out_path.name + '.sha256')
+    sha_path.write_text(f'{sha_hex}  {out_path.name}\n', encoding='ascii')
+
+    return {
+        'ok': True,
+        'path': str(out_path),
+        'sha256_path': str(sha_path),
+        'sha256': sha_hex,
+        'size_bytes': out_path.stat().st_size,
+        'version': version,
+        'accounts_total': exp_res['accounts_total'],
+        'accounts_with_auth': exp_res['accounts_with_auth'],
+        'has_messager': exp_res['has_messager'],
+        'has_history': exp_res['has_history'],
+        'browser_included': browser_included,
+    }
+
+
+def build_cloud_ready_package(
+    output_path,
+    *,
+    app_dir=None,
+    base_dir=None,
+    include_messager=False,
+    include_history=True,
+    include_browser=False,
+):
+    """Synchronous wrapper for building a standalone Cloud-Ready deployment zip."""
+    return asyncio.run(
+        build_cloud_ready_package_async(
+            output_path,
+            app_dir=app_dir,
+            base_dir=base_dir,
+            include_messager=include_messager,
+            include_history=include_history,
+            include_browser=include_browser,
+        )
+    )

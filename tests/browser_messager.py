@@ -28,10 +28,10 @@ async def main():
         ],
     }
     synthetic_cats = {}
-    for cat_key, cat_cn in (('daily', '日常'), ('tech', '效率'), ('food', '茶饮'), ('leisure', '影音'), ('vibe', '心情'), ('fitness', '运动'), ('home', '居家'), ('travel', '出行')):
+    for cat_key, cat_cn in (('cold_joke', '冷笑'), ('soup', '鸡汤'), ('skit', '段子'), ('meme', '热梗')):
         synthetic_cats[cat_key] = [
-            [f'匿名示例{cat_cn}话题第{blk:03d}段第{ln}句测试文案内容' for ln in range(1, 6)]
-            for blk in range(1, 66)
+            [f'匿名夹具{cat_cn}第{idx:03d}条短句']
+            for idx in range(1, 651)
         ]
     messager_data = {
         'ok': True,
@@ -432,13 +432,13 @@ async def main():
 
         await page.locator('#messager-total').fill('1200')
         await page.locator('#messager-messages').fill('1111111111111111111')
-        await page.get_by_role('button', name='生成连贯语料', exact=True).click()
+        await page.get_by_role('button', name='生成语料', exact=True).click()
         gen_text = await page.locator('#messager-messages').input_value()
         gen_lines = [line.strip() for line in gen_text.splitlines() if line.strip()]
         assert len(gen_lines) == 1200 and all(len(re.findall(r'[\u4e00-\u9fff]', line)) >= 6 for line in gen_lines), len(gen_lines)
         assert '1111111111111111111' not in gen_lines
-        assert await page.locator('input[name="messager-order"][value="sequential"]').is_checked()
-        await page.locator('#messager-corpus-category').select_option('tech')
+        assert await page.locator('input[name="messager-order"][value="random"]').is_checked()
+        await page.locator('#messager-corpus-category').select_option('meme')
         await page.get_by_role('button', name='换一批', exact=True).click()
         refreshed_lines = [line.strip() for line in (await page.locator('#messager-messages').input_value()).splitlines() if line.strip()]
         assert len(refreshed_lines) == 1200 and len(set(refreshed_lines)) == 1200

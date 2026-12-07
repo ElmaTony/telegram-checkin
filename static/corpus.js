@@ -5,15 +5,34 @@
 // Category metadata for UI dropdown selection when optional local corpus blocks are loaded.
 export const MESSAGER_CORPUS_CATEGORIES = [
  { id: 'all', label: '全部分类' },
- { id: 'daily', label: '日常闲聊' },
- { id: 'tech', label: '数码效率' },
- { id: 'food', label: '饮食茶点' },
- { id: 'leisure', label: '影音休闲' },
- { id: 'vibe', label: '天气心情' },
- { id: 'fitness', label: '运动健康' },
- { id: 'home', label: '居家好物' },
- { id: 'travel', label: '出行见闻' },
+ { id: 'cold_joke', label: '冷笑话' },
+ { id: 'soup', label: '心灵鸡汤' },
+ { id: 'skit', label: '段子' },
+ { id: 'meme', label: '中文社区网络梗' },
 ];
+
+export function resolveCorpusCategories(localCorpus = null) {
+ const rawCats = localCorpus && typeof localCorpus === 'object' ? localCorpus.categories : null;
+ if (!rawCats || typeof rawCats !== 'object') return MESSAGER_CORPUS_CATEGORIES;
+ const availableKeys = Object.keys(rawCats).filter(k => Array.isArray(rawCats[k]) && rawCats[k].length > 0);
+ if (!availableKeys.length) return MESSAGER_CORPUS_CATEGORIES;
+ const knownMap = new Map(MESSAGER_CORPUS_CATEGORIES.filter(c => c.id !== 'all').map(c => [c.id, c.label]));
+ const ordered = [{ id: 'all', label: '全部分类' }];
+ const seen = new Set(['all']);
+ for (const item of MESSAGER_CORPUS_CATEGORIES) {
+  if (item.id !== 'all' && availableKeys.includes(item.id)) {
+   ordered.push(item);
+   seen.add(item.id);
+  }
+ }
+ for (const key of availableKeys) {
+  if (!seen.has(key)) {
+   ordered.push({ id: key, label: knownMap.get(key) || key });
+   seen.add(key);
+  }
+ }
+ return ordered;
+}
 
 export const MESSAGER_CATEGORIZED_BLOCKS = Object.freeze({});
 export const MESSAGER_STORY_BLOCKS = Object.freeze([]);
@@ -136,11 +155,15 @@ export function generateMessagerCorpus(existingText = '', targetCount = 60, pool
  const replacedLegacy = !replaceExisting && !isPlaceholder && rawLines.length > 0 && isLegacySeedCorpus(rawLines, opts.legacyHashes);
  const existingLines = (isPlaceholder || replacedLegacy) ? [] : rawLines;
  const hasSource = Object.keys(categorizedBlocks).length > 0 || pool.length > 0;
+ const hasMultiLineBlocks = Object.values(categorizedBlocks).some(
+  blocks => Array.isArray(blocks) && blocks.some(b => Array.isArray(b) && b.length > 1)
+ );
  if (!hasSource) {
   return {
    text: existingLines.join('\n'),
    count: existingLines.length,
    category,
+   multiLineBlocks: false,
    replacedPlaceholder: !replaceExisting && isPlaceholder && Boolean(rawLines.length),
    replacedLegacy: false,
   };
@@ -188,6 +211,7 @@ export function generateMessagerCorpus(existingText = '', targetCount = 60, pool
   text: out.join('\n'),
   count: out.length,
   category,
+  multiLineBlocks: hasMultiLineBlocks,
   replacedPlaceholder: !replaceExisting && isPlaceholder && Boolean(rawLines.length),
   replacedLegacy,
  };

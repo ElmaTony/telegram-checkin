@@ -790,6 +790,147 @@ class CloudExperienceEnhancementsTests(unittest.TestCase):
             self.assertEqual(st['accounts_total'], 1)
             self.assertIn('today_counts', st)
 
+    def test_bundle_dedup_slimming_inspect_host_adapt_single_kernel_and_cloud_ready_pack(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            src = root / 'src_home'
+            src.mkdir()
+            (src / 'images').mkdir()
+            same_img_bytes = b'\x89PNG\r\n\x1a\ndeduplicated-fixture-image'
+            (src / 'images' / 'shared.png').write_bytes(same_img_bytes)
+            (src / 'images' / 'unreferenced_junk.png').write_bytes(b'\x89PNG\r\n\x1a\njunk')
+            ext_dup = root / 'outside_same.png'
+            ext_dup.write_bytes(same_img_bytes)
+
+            cfg_obj = {
+                'web_proxy': 'http://127.0.0.1:59997',
+                'web_headless': False,
+                'messager_max_concurrency': 5,
+                'schedule': {'enabled': True, 'time': '09:00', 'timezone': 'Asia/Hong_Kong', 'headless': False},
+                'accounts': [
+                    {
+                        'name': 'AcctOne',
+                        'groups': [
+                            {'chat': '-301', 'method': 'image_only', 'image': 'images/shared.png'},
+                            {'chat': '-302', 'method': 'image_only', 'image': str(ext_dup)},
+                        ],
+                    }
+                ],
+            }
+            (src / 'config.yaml').write_text(yaml.safe_dump(cfg_obj, allow_unicode=True), encoding='utf-8')
+            (src / 'state.json').write_text(
+                json.dumps({'AcctOne': {'-301': '2026-12-07'}, '_chat_cache': {'AcctOne': {'lists': {'all': [{'id': '-301'}]}}}}),
+                encoding='utf-8',
+            )
+            (src / 'state.json.bak').write_text('{}', encoding='utf-8')
+            (src / 'data' / 'web_profiles' / 'AcctOne').mkdir(parents=True)
+            (src / 'data' / 'messager.json').write_text(json.dumps({'tasks': [{'id': 't1', 'messages': ['短句一']}]}), encoding='utf-8')
+            (src / 'data' / 'messager-state.json').write_text(
+                json.dumps({
+                    'status': 'stopped',
+                    'task': {'id': 't1', 'messages': ['已停止冗余句子A', '已停止冗余句子B']},
+                    'runs': {
+                        'AcctOne': {'status': 'stopped', 'task': {'messages': ['已停止冗余句子C']}},
+                        'AcctTwo': {'status': 'interrupted', 'task': {'messages': ['待续发保留句子']}},
+                    },
+                }, ensure_ascii=False),
+                encoding='utf-8',
+            )
+            (src / 'history').mkdir()
+            (src / 'history' / '2026-12.csv').write_text('time,account,group,status,detail\n', encoding='utf-8')
+
+            async def fake_extract(pdir, *, lock_base_dir=None, channel=None):
+                return {'user_auth': '{"id":9001,"dcID":4}', 'dc': '4'}
+
+            slim_bundle = root / 'slim.zip'
+            with patch.object(migration, 'extract_profile_local_storage', side_effect=fake_extract):
+                exp = migration.export_cloud_bundle(slim_bundle, base_dir=src, include_messager=True, include_history=False)
+            self.assertTrue(exp['ok'])
+            self.assertEqual(exp['images_count'], 1)
+            self.assertFalse(exp['has_history'])
+
+            summary = migration.inspect_cloud_bundle(slim_bundle)
+            self.assertTrue(summary['ok'])
+            self.assertEqual(summary['accounts_with_auth'], 1)
+            self.assertEqual(summary['images_count'], 1)
+            self.assertFalse(summary['has_history'])
+
+            with ZipFile(slim_bundle, 'r') as zf:
+                names = set(zf.namelist())
+                self.assertNotIn('state.json.bak', names)
+                self.assertNotIn('images/unreferenced_junk.png', names)
+                self.assertEqual([n for n in names if n.startswith('images/')], ['images/shared.png'])
+                exported_cfg = yaml.safe_load(zf.read('config.yaml').decode('utf-8'))
+                self.assertEqual(exported_cfg['accounts'][0]['groups'][1]['image'], 'images/shared.png')
+                exported_state = json.loads(zf.read('state.json').decode('utf-8'))
+                self.assertNotIn('_chat_cache', exported_state)
+                self.assertEqual(exported_state['AcctOne']['-301'], '2026-12-07')
+                exported_mstate = json.loads(zf.read('data/messager-state.json').decode('utf-8'))
+                self.assertEqual(exported_mstate['task']['messages'], [])
+                self.assertEqual(exported_mstate['runs']['AcctOne']['task']['messages'], [])
+                self.assertEqual(exported_mstate['runs']['AcctTwo']['task']['messages'], ['待续发保留句子'])
+
+            # Host adaptation works on Windows cloud hosts too (dead loopback proxy, low RAM cap, headless flag)
+            win_cloud_cfg = root / 'win_cloud_config.yaml'
+            win_cloud_cfg.write_text(yaml.safe_dump(cfg_obj, allow_unicode=True), encoding='utf-8')
+            adapts = migration.adapt_config_for_host(
+                win_cloud_cfg,
+                target_platform='win32',
+                headless_env=True,
+                memory_total_mb=1500,
+            )
+            self.assertGreaterEqual(len(adapts), 3)
+            adapted = yaml.safe_load(win_cloud_cfg.read_text(encoding='utf-8'))
+            self.assertNotIn('web_proxy', adapted)
+            self.assertTrue(adapted['web_headless'])
+            self.assertTrue(adapted['schedule']['headless'])
+            self.assertEqual(adapted['messager_max_concurrency'], 1)
+
+            # Single-kernel browser resolution (full-only vs headless-shell-only)
+            fake_browsers_dir = root / 'browsers_single'
+            full_bin = fake_browsers_dir / 'chromium-9999' / 'chrome-win64' / 'chrome.exe'
+            full_bin.parent.mkdir(parents=True)
+            full_bin.write_bytes(b'MZ')
+
+            class DummyPw:
+                class chromium:
+                    executable_path = str(root / 'missing_default_chrome.exe')
+
+            with patch.dict(os.environ, {'PLAYWRIGHT_BROWSERS_PATH': str(fake_browsers_dir)}):
+                with patch.object(migration, '_browser_cache_candidates', return_value=[fake_browsers_dir]):
+                    opts_hl = migration.resolve_chromium_launch_options(DummyPw, headless=True)
+                    self.assertEqual(opts_hl, {'executable_path': str(full_bin)})
+
+            # Cloud-Ready standalone package builder (lock-free, no local-corpus leak, includes scripts & sha256)
+            fake_app = root / 'portable_app'
+            fake_app.mkdir()
+            (fake_app / 'VERSION').write_text('1.6.3\n', encoding='utf-8')
+            (fake_app / 'telegram-checkin.exe').write_bytes(b'MZ-portable')
+            (src / 'data' / 'local-corpus.json').write_text('{"version":2,"categories":{"meme":[["私密梗"]]}}', encoding='utf-8')
+            (src / 'data' / 'locks').mkdir(parents=True, exist_ok=True)
+            (src / 'data' / 'locks' / 'stale.lock').write_text('123', encoding='utf-8')
+
+            ready_zip = root / 'CloudReady.zip'
+            with patch.object(migration, 'extract_profile_local_storage', side_effect=fake_extract):
+                pack_res = migration.build_cloud_ready_package(
+                    ready_zip,
+                    app_dir=fake_app,
+                    base_dir=src,
+                    include_messager=False,
+                    include_history=False,
+                    include_browser=False,
+                )
+            self.assertTrue(pack_res['ok'])
+            self.assertTrue(Path(pack_res['sha256_path']).is_file())
+            with ZipFile(ready_zip, 'r') as zf:
+                rnames = set(zf.namelist())
+                self.assertIn('TelegramCheckin/Start-GUI.bat', rnames)
+                self.assertIn('TelegramCheckin/Install-AutoStart-Task.bat', rnames)
+                self.assertIn('TelegramCheckin/app/telegram-checkin.exe', rnames)
+                self.assertIn('TelegramCheckin/user_data/data/web_profiles/AcctOne.session.json', rnames)
+                self.assertNotIn('TelegramCheckin/user_data/data/local-corpus.json', rnames)
+                self.assertFalse(any(n.endswith('.lock') for n in rnames))
+
 
 if __name__ == '__main__':
     unittest.main()

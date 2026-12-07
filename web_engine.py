@@ -203,18 +203,19 @@ class WebEngine:
                        "viewport": {"width": 1280, "height": 800},
                        "args": args}
             channel = self.cfg.get("web_browser_channel")
-            if channel:
-                options["channel"] = channel
-            else:
-                try:
-                    default_exe = getattr(self.pw.chromium, "executable_path", "")
-                    if default_exe and not Path(default_exe).is_file():
-                        from core.migration import find_chromium_executable
-                        alt_exe = find_chromium_executable(PROFILES_DIR.parent.parent)
-                        if alt_exe:
-                            options["executable_path"] = alt_exe
-                except Exception:
-                    pass
+            try:
+                from core.migration import resolve_chromium_launch_options
+                options.update(
+                    resolve_chromium_launch_options(
+                        self.pw,
+                        headless=self.headless,
+                        channel=channel,
+                        base_dir=PROFILES_DIR.parent.parent,
+                    )
+                )
+            except Exception:
+                if channel:
+                    options["channel"] = channel
             try:
                 self.browser = await self.pw.chromium.launch_persistent_context(str(self.profile), **options)
             except Exception as launch_err:
@@ -222,12 +223,15 @@ class WebEngine:
                     log.warning('[%s] 无法使用浏览器渠道 %s（%s），自动回退至内置 Playwright Chromium', self.name, channel, launch_err)
                     fallback_options = {k: v for k, v in options.items() if k != "channel"}
                     try:
-                        default_exe = getattr(self.pw.chromium, "executable_path", "")
-                        if default_exe and not Path(default_exe).is_file():
-                            from core.migration import find_chromium_executable
-                            alt_exe = find_chromium_executable(PROFILES_DIR.parent.parent)
-                            if alt_exe:
-                                fallback_options["executable_path"] = alt_exe
+                        from core.migration import resolve_chromium_launch_options
+                        fallback_options.update(
+                            resolve_chromium_launch_options(
+                                self.pw,
+                                headless=self.headless,
+                                channel=None,
+                                base_dir=PROFILES_DIR.parent.parent,
+                            )
+                        )
                     except Exception:
                         pass
                     self.browser = await self.pw.chromium.launch_persistent_context(str(self.profile), **fallback_options)

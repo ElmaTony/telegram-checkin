@@ -26,11 +26,20 @@ def main():
     mode.add_argument('--update', action='store_true', help='校验并更新程序文件（保留配置与账号数据）')
     mode.add_argument('--export-data', metavar='PATH', help='离线导出可跨平台迁移的配置、会话与可选群聊发言数据')
     mode.add_argument('--import-data', metavar='PATH', help='验证并导入跨平台云端迁移数据包')
+    mode.add_argument('--inspect-bundle', metavar='PATH', help='只读校验云端迁移数据包完整性并查看内容摘要')
+    mode.add_argument('--adapt-cloud', action='store_true', help='幂等适配当前主机环境（清理未监听回环代理、不可用浏览器渠道与低内存并发）')
+    mode.add_argument('--pack-cloud-ready', metavar='PATH', help='一键生成纯净无锁的 Windows/独立版云端开箱即用包 (.zip)')
     mode.add_argument('--version', action='store_true', help='显示版本')
     parser.add_argument('--browser', action='store_true', help='诊断时实际启动无界面浏览器')
     parser.add_argument('--network', action='store_true', help='诊断时检测 Telegram Web 网络与代理连通性')
     parser.add_argument('--account', help='只执行指定账号，与 --run、--recheck 或 --probe 配合使用')
-    parser.add_argument('--no-messager', action='store_true', help='导出云端迁移包时不包含群聊发言预设与自定义语料')
+    parser.add_argument('--no-messager', action='store_true', help='导出云端包时不包含群聊发言预设与自定义语料')
+    parser.add_argument('--no-history', action='store_true', help='导出云端包时不包含历史记录 CSV')
+    parser.add_argument('--no-cloud-adapt', action='store_true', help='导入云端迁移包时不自动改写浏览器渠道与死代理配置')
+    parser.add_argument('--only-shell', action='store_true', help='安装浏览器时仅下载轻量无头内核（适合无桌面云服务器，立省约 200 MB）')
+    parser.add_argument('--no-shell', action='store_true', help='安装浏览器时仅下载单内核完整 Chromium（省去重复 headless_shell）')
+    parser.add_argument('--app-dir', metavar='DIR', help='构建云端开箱即用包时指定已编译独立程序目录')
+    parser.add_argument('--with-browser', action='store_true', help='构建云端开箱即用包时内嵌单一浏览器内核供纯离线启动')
     args = parser.parse_args()
     if args.browser and not args.doctor:
         parser.error('--browser 需要同时使用 --doctor')
@@ -38,8 +47,18 @@ def main():
         parser.error('--network 需要同时使用 --doctor')
     if args.account and not (args.run or args.recheck or args.probe):
         parser.error('--account 需要同时使用 --run、--recheck 或 --probe')
-    if args.no_messager and not args.export_data:
-        parser.error('--no-messager 需要同时使用 --export-data')
+    if args.no_messager and not (args.export_data or args.pack_cloud_ready):
+        parser.error('--no-messager 需要同时使用 --export-data 或 --pack-cloud-ready')
+    if args.no_history and not (args.export_data or args.pack_cloud_ready):
+        parser.error('--no-history 需要同时使用 --export-data 或 --pack-cloud-ready')
+    if args.no_cloud_adapt and not args.import_data:
+        parser.error('--no-cloud-adapt 需要同时使用 --import-data')
+    if (args.only_shell or args.no_shell) and not args.install_browser:
+        parser.error('--only-shell / --no-shell 需要同时使用 --install-browser')
+    if args.only_shell and args.no_shell:
+        parser.error('--only-shell 与 --no-shell 不能同时使用')
+    if (args.app_dir or args.with_browser) and not args.pack_cloud_ready:
+        parser.error('--app-dir / --with-browser 需要同时使用 --pack-cloud-ready')
     if args.home:
         os.environ['CHECKIN_HOME'] = args.home
     from core.paths import BASE_DIR, RESOURCE_DIR, configure_browser_path
@@ -48,7 +67,13 @@ def main():
         print((RESOURCE_DIR/'VERSION').read_text(encoding='utf-8').strip())
     elif args.install_browser or args.install_browser_deps:
         from playwright.__main__ import main as playwright_main
-        sys.argv = ['playwright', 'install-deps' if args.install_browser_deps else 'install', 'chromium']
+        pw_cmd = ['playwright', 'install-deps' if args.install_browser_deps else 'install']
+        if args.install_browser and args.only_shell:
+            pw_cmd.append('--only-shell')
+        elif args.install_browser and args.no_shell:
+            pw_cmd.append('--no-shell')
+        pw_cmd.append('chromium')
+        sys.argv = pw_cmd
         return playwright_main() or 0
     elif args.doctor:
         from core.config import read_config
@@ -84,6 +109,7 @@ def main():
         accounts = cfg.get('accounts') or []
         profiles_dir = BASE_DIR / 'data' / 'web_profiles'
         logged_in_count = 0
+        staged_sessions = 0
         counts = {'success': 0, 'unconfirmed': 0, 'failed': 0, 'pending': 0}
         total_groups = 0
         for acc in accounts:
@@ -95,6 +121,8 @@ def main():
                 sname = ''
             if sname and (profiles_dir / f'{sname}.loggedin').is_file():
                 logged_in_count += 1
+            if sname and (profiles_dir / f'{sname}.session.json').is_file():
+                staged_sessions += 1
             for grp in acc.get('groups') or []:
                 total_groups += 1
                 chat = str(grp.get('chat') or '')
@@ -116,6 +144,7 @@ def main():
             'today': today,
             'accounts_total': len(accounts),
             'accounts_logged_in': logged_in_count,
+            'staged_sessions': staged_sessions,
             'groups_total': total_groups,
             'today_counts': counts,
             'schedule': scheduler.describe(cfg),
@@ -172,30 +201,62 @@ def main():
             'warning': result.get('warning', ''),
         }, ensure_ascii=False, indent=2))
         return 0
-    elif args.export_data or args.import_data:
+    elif args.export_data or args.import_data or args.inspect_bundle or args.adapt_cloud or args.pack_cloud_ready:
+        from core.config import CONFIG_PATH
         from core.log import setup_logging
         from core import migration
         setup_logging()
+        if args.inspect_bundle:
+            res = migration.inspect_cloud_bundle(args.inspect_bundle)
+            print(json.dumps(res, ensure_ascii=False, indent=2))
+            return 0
+        if args.adapt_cloud:
+            adapts = migration.adapt_config_for_host(CONFIG_PATH)
+            print(json.dumps({
+                'ok': True,
+                'config_path': str(CONFIG_PATH),
+                'adaptations_count': len(adapts),
+                'adaptations': adapts,
+            }, ensure_ascii=False, indent=2))
+            return 0
+        if args.pack_cloud_ready:
+            res = migration.build_cloud_ready_package(
+                args.pack_cloud_ready,
+                app_dir=args.app_dir,
+                include_messager=not args.no_messager,
+                include_history=not args.no_history,
+                include_browser=args.with_browser,
+            )
+            print(json.dumps(res, ensure_ascii=False, indent=2))
+            return 0
         if args.export_data:
-            res = migration.export_cloud_bundle(args.export_data, include_messager=not args.no_messager)
+            res = migration.export_cloud_bundle(
+                args.export_data,
+                include_messager=not args.no_messager,
+                include_history=not args.no_history,
+            )
             print(json.dumps({
                 'ok': bool(res.get('ok', True)),
                 'path': str(res.get('path') or args.export_data),
                 'size_bytes': int(res.get('size_bytes') or 0),
                 'files_count': int(res.get('files_count') or 0),
+                'images_count': int(res.get('images_count') or 0),
                 'accounts_total': int(res.get('accounts_total') or 0),
                 'accounts_with_auth': int(res.get('accounts_with_auth') or 0),
                 'has_messager': bool(res.get('has_messager')),
+                'has_history': bool(res.get('has_history')),
                 'has_secrets': bool(res.get('has_secrets')),
             }, ensure_ascii=False, indent=2))
             return 0
-        res = migration.import_cloud_bundle(args.import_data)
+        res = migration.import_cloud_bundle(args.import_data, cloud_adapt=not args.no_cloud_adapt)
         print(json.dumps({
             'ok': bool(res.get('ok', True)),
             'restored_files': int(res.get('restored_files') or 0),
             'sessions_staged': int(res.get('sessions_staged') or 0),
             'sessions_with_auth': int(res.get('sessions_with_auth') or 0),
+            'account_names': res.get('account_names') or [],
             'adaptations_count': len(res.get('adaptations') or []),
+            'adaptations': res.get('adaptations') or [],
         }, ensure_ascii=False, indent=2))
         return 0
     elif args.run or args.schedule or args.recheck or args.probe:
