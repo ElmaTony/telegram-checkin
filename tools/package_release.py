@@ -51,6 +51,8 @@ def build(root=ROOT):
         for source in sources:
             name = source.relative_to(root).as_posix()
             data = source.read_bytes()
+            if source.suffix in ('.sh', '.service'):
+                data = data.replace(b'\r\n', b'\n')
             manifest[name] = hashlib.sha256(data).hexdigest()
             add(name, data)
         add('MANIFEST.json', json.dumps({'version':version,'sha256':manifest}, ensure_ascii=False, indent=2))

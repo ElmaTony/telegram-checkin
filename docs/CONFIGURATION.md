@@ -71,7 +71,7 @@ Telegram 输入框有原草稿时，固定先暂存并清空草稿，执行该�
 
 仅按钮模式直接点击机器人消息中的按钮，默认选择最新的匹配按钮消息，兼容无发送输入框的公告频道或禁言群。按钮文字须完整，包含按钮上的表情。点击后在等待窗口内联合监测机器人结果弹窗、非模态提示、原按钮消息更新与新回复，并按成功词和失败词判定。未取得可信反馈时显示待确认，可先在 Telegram 核对。点击后若进入待确认状态，在调整判定词或后续观察窗口内支持只读补查与判定词重判，无需再次点击。
 
-图片相对路径基于项目目录，如 `images/checkin.jpg`。当前仍使用本地图片路径。
+图片相对路径基于项目目录，如 `images/checkin.jpg`（程序自动兼容 Windows `\` 与 Linux `/` 路径分隔符，且导出云端迁移包时会自动收集外部引用图片至 `images/`）。当前仍使用本地图片路径。
 添加多个动作可按顺序发送，每步有独立反馈边界与判定；必需按钮失败或发送失败会停止后续动作。
 所有必需动作都确认成功，整组才成功。只找到第一步的成功回复不会掩盖第二步未确认。
 口令发送回执不确定时，尚未执行完的必需按钮仍计为待确认；只读补查不会替代点击或重新发送口令。
@@ -140,14 +140,14 @@ Telegram 输入框有原草稿时，固定先暂存并清空草稿，执行该�
 - `reply_wait_seconds`：从实际发送后计算反馈观察上限，默认 6 秒（`command_button`、`image_text`、`image_only` 在 `reply_wait_seconds >= 1` 时最少观察 8 秒）；收到可判定的可信结果后静默 0.8 秒可提前结束。处理中或待确认提示会继续观察到配置上限，不额外延长时限。
 - `reply_second_pass`：是否在本轮后补查未确认项；不会重新发送。
 - `web_proxy`：留空探测系统代理和常见本地端口，也可指定 `http://127.0.0.1:7890`（支持带认证代理 URL），填 `direct` 或 `none` 显式直连。
-- `web_headless`：命令行默认是否后台运行；控制台手动签到在发送预览中独立选择“显示签到过程”，默认显示。体检与补查默认也显示浏览器，扫码始终显示。读取会话列表使用后台浏览器。
+- `web_headless`：命令行默认是否后台运行；控制台手动签到在发送预览中独立选择“显示签到过程”，默认显示。体检与补查默认也显示浏览器，在无图形桌面服务器或控制台「远程扫码登录」模式下自动使用后台浏览器提取二维码与验证两步密码（2FA）。读取会话列表使用后台浏览器。
 - `reply_mode`：全局默认反馈采集范围（`reply_only` 或 `after`），亦可在控制台全局设置中调整。
 - `web_browser_channel`：可选 `chrome` 或 `msedge`，使用已安装浏览器；默认 Playwright Chromium，亦可在控制台全局设置中直接切换。
 - `gui_host` / `gui_port`：默认 `127.0.0.1:8577`。
-- `gui_token`：可选访问令牌；前端所有 API、删除操作和下载均携带 `X-Token`。
+- `gui_token`：可选访问令牌；前端所有 API、导入导出和下载均携带 `X-Token`，支持网页记住令牌、`#token=` 一次性导入与顶栏「锁定工作台」。
 - `schedule`：`enabled`、`time`、`timezone`、`headless`、`catch_up`、`accounts`（空数组代表全部），以及高可用扩展项 `auto_recheck`（默认 `true`，定时签到后对今日未确认且满足只读补查条件的会话延迟一次自动只读补查）、`auto_recheck_delay_seconds`（`10–300`，默认 `45` 秒）和 `auto_resume_messager`（默认 `false`，服务重启时是否自动从断点续发被中断的群聊发言任务）。
 - `notifications`：`enabled`、`only_on_issues`、`messager_alerts`（默认 `true`，群聊发言触发风控熔断或异常停止时经 Server酱推送微信）；SendKey 单独保存或由环境变量提供。
-- `messager_max_concurrency`：多账号同时发言并行浏览器会话上限（`1–10`，默认 `3`）；同账号任务自动排队且互不争抢 `round.lock`。
+- `messager_max_concurrency`：多账号并行运行的 Chromium 浏览器会话上限（`1–10`，默认 `3`），同时约束多账号并发发言、并发签到与并发体检（低内存云主机建议设为 `1–2`）；同账号任务自动排队且互不争抢 `round.lock`。
 - `auto_update`：内置安全自动更新配置对象，含 `enabled`（是否定时检查 GitHub Releases，默认 `false`）、`check_interval_hours`（检查周期 `1–168` 小时，默认 `24`）、`apply_automatically`（空闲时是否自动校验 `.sha256` 与清单并原地升级，systemd 托管下平滑重启，默认 `false`）。
 - `data/update-status.json`：自动更新检查与应用历史状态文件，不含私密配置。
 - 云端环境变量：`CHECKIN_GUI_HOST`、`CHECKIN_GUI_PORT`、`CHECKIN_GUI_TOKEN` 可覆盖配置；非本机监听必须设置令牌。

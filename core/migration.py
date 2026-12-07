@@ -1,9 +1,11 @@
 """Offline cross-platform session extraction and cloud migration bundle export/import."""
 import asyncio
+import copy
 import hashlib
 import json
 import logging
 import os
+import re
 import shutil
 import socket
 import sys
@@ -17,7 +19,7 @@ import yaml
 from . import BASE_DIR
 from .config import normalize_config, safe_name
 from .locks import FileLock
-from .paths import account_lock_path, configure_browser_path
+from .paths import account_lock_path, configure_browser_path, resolve_image_path
 from .storage import atomic_write
 
 log = logging.getLogger('checkin.migration')
@@ -44,6 +46,65 @@ _DATA_JSON_FILES = (
 )
 _MESSAGER_JSON_FILES = frozenset({'data/messager.json', 'data/messager-state.json'})
 _DATA_DIRS = ('history', 'images')
+_ALLOWED_IMAGE_EXTS = {'.png', '.jpg', '.jpeg', '.webp', '.gif', '.bmp', '.avif'}
+_LINUX_CHROME_BINS = ('google-chrome', 'google-chrome-stable', 'chromium', 'chromium-browser')
+
+
+def _normalize_rel_image_str(raw):
+    text = str(raw or '').strip()
+    if not text:
+        return ''
+    is_win_abs = bool(len(text) >= 3 and text[0].isalpha() and text[1] == ':' and text[2] in ('\\', '/'))
+    if not is_win_abs and not text.startswith('\\\\') and not text.startswith('/'):
+        return text.replace('\\', '/')
+    return text
+
+
+def _prepare_export_config_and_images(root, cfg):
+    """Copy cfg for bundle export, normalize relative image separators and pack external referenced images."""
+    if not isinstance(cfg, dict) or not cfg:
+        return None, []
+    cloned = copy.deepcopy(cfg)
+    images_root = (root / 'images').resolve()
+    extra_images = {}  # arcname -> Path
+
+    def _remap_single(raw_val):
+        text = str(raw_val or '').strip()
+        if not text:
+            return raw_val
+        norm = _normalize_rel_image_str(text)
+        src = resolve_image_path(text, base_dir=root)
+        try:
+            resolved = src.resolve()
+        except OSError:
+            return norm
+        if not resolved.is_file() or resolved.is_symlink() or resolved.suffix.lower() not in _ALLOWED_IMAGE_EXTS:
+            return norm
+        if resolved.is_relative_to(images_root):
+            return resolved.relative_to(root.resolve()).as_posix()
+        digest = hashlib.sha256(resolved.read_bytes()).hexdigest()[:8]
+        safe_stem = re.sub(r'[^A-Za-z0-9._-]+', '_', resolved.name).strip('._') or 'image'
+        if not safe_stem.lower().endswith(resolved.suffix.lower()):
+            safe_stem = f'{safe_stem}{resolved.suffix.lower()}'
+        arcname = f'images/{digest}_{safe_stem}'
+        extra_images[arcname] = resolved
+        return arcname
+
+    for acc in (cloned.get('accounts') or []):
+        if not isinstance(acc, dict):
+            continue
+        for grp in (acc.get('groups') or []):
+            if not isinstance(grp, dict):
+                continue
+            targets = grp.get('actions') if isinstance(grp.get('actions'), list) and grp.get('actions') else [grp]
+            for act in targets:
+                if not isinstance(act, dict) or 'image' not in act or act['image'] is None:
+                    continue
+                if isinstance(act['image'], list):
+                    act['image'] = [_remap_single(item) for item in act['image']]
+                elif isinstance(act['image'], str):
+                    act['image'] = _remap_single(act['image'])
+    return cloned, sorted(extra_images.items())
 
 
 def find_chromium_executable(base_dir=None):
@@ -296,6 +357,7 @@ async def export_cloud_bundle_async(output_path, *, base_dir=None, include_messa
     manifest_files = {}
     has_messager = bool(include_messager) and (root / 'data' / 'messager.json').is_file()
     has_secrets = (root / 'data' / 'secrets.json').is_file()
+    export_cfg, extra_images = _prepare_export_config_and_images(root, cfg)
 
     try:
         with ZipFile(tmp_path, 'w', compression=ZIP_DEFLATED) as archive:
@@ -305,11 +367,18 @@ async def export_cloud_bundle_async(output_path, *, base_dir=None, include_messa
                 fpath = root / rel
                 if fpath.is_file() and not fpath.is_symlink():
                     mode = 0o600 if rel in ('data/secrets.json', 'config.yaml') else 0o644
-                    _safe_add_bytes(archive, rel, fpath.read_bytes(), manifest_files, mode=mode)
+                    if rel == 'config.yaml' and export_cfg is not None:
+                        data_bytes = yaml.safe_dump(export_cfg, allow_unicode=True, sort_keys=False).encode('utf-8')
+                    else:
+                        data_bytes = fpath.read_bytes()
+                    _safe_add_bytes(archive, rel, data_bytes, manifest_files, mode=mode)
             for rel_dir in _DATA_DIRS:
                 for arcname, fpath in _collect_dir_files(root, rel_dir):
                     if rel_dir == 'history' and fpath.suffix.lower() != '.csv':
                         continue
+                    _safe_add_bytes(archive, arcname, fpath.read_bytes(), manifest_files, mode=0o644)
+            for arcname, fpath in extra_images:
+                if arcname not in manifest_files:
                     _safe_add_bytes(archive, arcname, fpath.read_bytes(), manifest_files, mode=0o644)
             for sess in sessions:
                 arcname = f"sessions/{sess['account_safe_name']}.session.json"
@@ -392,7 +461,7 @@ def _port_listening(host, port):
 
 
 def _adapt_imported_config_for_cloud(cfg_path):
-    """Adjust Windows-only browser channel or dead loopback proxies when importing onto Linux cloud hosts."""
+    """Adjust Windows-only browser channel, dead loopback proxies and relative image paths on Linux cloud hosts."""
     adaptations = []
     if not cfg_path.is_file():
         return adaptations
@@ -401,16 +470,44 @@ def _adapt_imported_config_for_cloud(cfg_path):
         return adaptations
     changed = False
     channel = str(raw.get('web_browser_channel') or '').strip().lower()
-    if channel and channel == 'msedge':
+    if channel == 'msedge':
         raw.pop('web_browser_channel', None)
         changed = True
         adaptations.append('已移除仅限桌面的 web_browser_channel=msedge，云端将自动使用内置 Playwright Chromium')
+    elif channel == 'chrome' and not any(shutil.which(b) for b in _LINUX_CHROME_BINS):
+        raw.pop('web_browser_channel', None)
+        changed = True
+        adaptations.append('服务器未安装系统 Google Chrome，已自动移除 web_browser_channel=chrome 并切换为内置 Chromium')
     proxy = str(raw.get('web_proxy') or '').strip()
     is_loopback, host, port = _is_loopback_proxy(proxy)
     if is_loopback and not _port_listening(host, port):
         raw.pop('web_proxy', None)
         changed = True
         adaptations.append(f'检测到桌面本地回环代理端口 {port} 在本机未监听，已清除旧 web_proxy 以便云端直连或按服务器环境变量代理')
+    img_fixed = 0
+    for acc in (raw.get('accounts') or []):
+        if not isinstance(acc, dict):
+            continue
+        for grp in (acc.get('groups') or []):
+            if not isinstance(grp, dict):
+                continue
+            targets = grp.get('actions') if isinstance(grp.get('actions'), list) and grp.get('actions') else [grp]
+            for act in targets:
+                if not isinstance(act, dict) or 'image' not in act or act['image'] is None:
+                    continue
+                if isinstance(act['image'], list):
+                    updated_list = [_normalize_rel_image_str(x) if isinstance(x, str) else x for x in act['image']]
+                    if updated_list != act['image']:
+                        act['image'] = updated_list
+                        img_fixed += 1
+                elif isinstance(act['image'], str):
+                    norm = _normalize_rel_image_str(act['image'])
+                    if norm != act['image']:
+                        act['image'] = norm
+                        img_fixed += 1
+    if img_fixed:
+        changed = True
+        adaptations.append(f'已将 {img_fixed} 处签到图片相对路径中的反斜杠统一转换为 Linux 兼容格式')
     if changed:
         normalize_config(raw)
         atomic_write(cfg_path, yaml.safe_dump(raw, allow_unicode=True, sort_keys=False))
@@ -476,28 +573,55 @@ def import_cloud_bundle(bundle_path, *, base_dir=None, cloud_adapt=True):
             pdir = (profiles_root / sname).resolve()
             if not pdir.is_relative_to(profiles_root.resolve()):
                 raise ValueError(f'非法会话路径：{sname}')
-            pdir.mkdir(parents=True, exist_ok=True)
-            storage = sess.get('local_storage') or {}
-            if isinstance(storage, dict) and storage:
-                staged_file = profiles_root / f'{sname}.session.json'
-                atomic_write(staged_file, json.dumps({'local_storage': storage}, ensure_ascii=False))
-                if os.name != 'nt':
-                    staged_file.chmod(0o600)
-                sessions_staged += 1
-            if sess.get('has_user_auth'):
-                sessions_with_auth += 1
-            if sess.get('has_user_auth') or sess.get('loggedin_marker'):
-                atomic_write(profiles_root / f'{sname}.loggedin', 'ok')
-            if sess.get('topics') is not None:
-                atomic_write(pdir / 'checkin-topics.json', json.dumps(sess['topics'], ensure_ascii=False, indent=2))
-            drafts = sess.get('drafts')
-            if isinstance(drafts, dict) and drafts:
-                ddir = pdir / 'checkin-drafts'
-                ddir.mkdir(parents=True, exist_ok=True)
-                for dname, dval in drafts.items():
-                    clean_dname = Path(str(dname)).name
-                    if clean_dname and isinstance(dval, str):
-                        atomic_write(ddir / clean_dname, dval)
+            with FileLock(account_lock_path(root, sname)):
+                storage = sess.get('local_storage') or {}
+                has_fresh_auth = bool(sess.get('has_user_auth') or (isinstance(storage, dict) and storage.get('user_auth')))
+                preserved_topics = None
+                preserved_drafts = {}
+                if has_fresh_auth and pdir.is_dir() and not pdir.is_symlink():
+                    t_path = pdir / 'checkin-topics.json'
+                    if t_path.is_file() and not t_path.is_symlink():
+                        try:
+                            preserved_topics = t_path.read_text(encoding='utf-8')
+                        except OSError:
+                            preserved_topics = None
+                    d_dir = pdir / 'checkin-drafts'
+                    if d_dir.is_dir() and not d_dir.is_symlink():
+                        for df in sorted(d_dir.iterdir()):
+                            if df.is_file() and not df.is_symlink():
+                                try:
+                                    preserved_drafts[df.name] = df.read_text(encoding='utf-8')
+                                except OSError:
+                                    pass
+                    shutil.rmtree(pdir, ignore_errors=True)
+                pdir.mkdir(parents=True, exist_ok=True)
+                if preserved_topics is not None and sess.get('topics') is None:
+                    atomic_write(pdir / 'checkin-topics.json', preserved_topics)
+                if preserved_drafts:
+                    ddir = pdir / 'checkin-drafts'
+                    ddir.mkdir(parents=True, exist_ok=True)
+                    for dname, dval in preserved_drafts.items():
+                        atomic_write(ddir / dname, dval)
+                if isinstance(storage, dict) and storage:
+                    staged_file = profiles_root / f'{sname}.session.json'
+                    atomic_write(staged_file, json.dumps({'local_storage': storage}, ensure_ascii=False))
+                    if os.name != 'nt':
+                        staged_file.chmod(0o600)
+                    sessions_staged += 1
+                if sess.get('has_user_auth'):
+                    sessions_with_auth += 1
+                if sess.get('has_user_auth') or sess.get('loggedin_marker'):
+                    atomic_write(profiles_root / f'{sname}.loggedin', 'ok')
+                if sess.get('topics') is not None:
+                    atomic_write(pdir / 'checkin-topics.json', json.dumps(sess['topics'], ensure_ascii=False, indent=2))
+                drafts = sess.get('drafts')
+                if isinstance(drafts, dict) and drafts:
+                    ddir = pdir / 'checkin-drafts'
+                    ddir.mkdir(parents=True, exist_ok=True)
+                    for dname, dval in drafts.items():
+                        clean_dname = Path(str(dname)).name
+                        if clean_dname and isinstance(dval, str):
+                            atomic_write(ddir / clean_dname, dval)
             continue
 
         allowed_prefix = (

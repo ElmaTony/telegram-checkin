@@ -11,11 +11,12 @@ DATA_DIR="/var/lib/telegram-checkin"
 SERVICE_USER="telegram-checkin"
 ENV_FILE="/etc/telegram-checkin.env"
 SERVICE_NAME="telegram-checkin"
-GUI_HOST="0.0.0.0"
-GUI_PORT="8765"
+GUI_HOST="127.0.0.1"
+GUI_PORT="8577"
 BUNDLE_PATH=""
 TARGET_TAG=""
 AUTO_START=1
+WITH_TOKEN=0
 
 usage() {
   cat <<'EOF'
@@ -23,12 +24,14 @@ usage() {
 
 选项:
   --bundle <zip路径>      安装后立即导入从本机导出的 cloud-migration-bundle.zip
-  --port <端口>           控制台监听端口（默认: 8765）
-  --host <地址>           控制台监听地址（默认: 0.0.0.0；设置非回环地址时自动生成访问令牌）
+  --port <端口>           控制台监听端口（默认: 8577）
+  --host <地址>           控制台监听地址（默认: 127.0.0.1；设置非回环地址时自动生成访问令牌）
+  --public                便捷开启公网/局域网监听（等价于 --host 0.0.0.0，并自动生成访问令牌）
+  --with-token            即使监听 127.0.0.1 也生成控制台访问令牌 CHECKIN_GUI_TOKEN
   --install-dir <目录>    程序安装目录（默认: /opt/telegram-checkin）
   --home <目录>           配置、会话、历史数据目录（默认: /var/lib/telegram-checkin）
   --user <用户名>         运行服务的系统用户（默认: telegram-checkin）
-  --version <标签>        指定版本如 v1.6.0（默认拉取最新正式版）
+  --version <标签>        指定版本如 v1.6.2（默认拉取最新正式版）
   --repo <owner/repo>     指定 GitHub 仓库（默认官方发行仓库）
   --no-start              仅安装配置，暂不启动 systemd 服务
   -h, --help              显示此帮助信息
@@ -40,6 +43,8 @@ while [[ $# -gt 0 ]]; do
     --bundle) BUNDLE_PATH="${2:-}"; shift 2 ;;
     --port) GUI_PORT="${2:-}"; shift 2 ;;
     --host) GUI_HOST="${2:-}"; shift 2 ;;
+    --public) GUI_HOST="0.0.0.0"; WITH_TOKEN=1; shift ;;
+    --with-token) WITH_TOKEN=1; shift ;;
     --install-dir) INSTALL_DIR="${2:-}"; shift 2 ;;
     --home) DATA_DIR="${2:-}"; shift 2 ;;
     --user) SERVICE_USER="${2:-}"; shift 2 ;;
@@ -150,7 +155,7 @@ if [[ -d "$INSTALL_DIR" ]]; then
 fi
 mv "${INSTALL_DIR}.new" "$INSTALL_DIR"
 rm -rf "${INSTALL_DIR}.bak"
-chown -R root:root "$INSTALL_DIR"
+chown -R "${SERVICE_USER}:${SERVICE_USER}" "$INSTALL_DIR"
 chmod 755 "$INSTALL_DIR" "${INSTALL_DIR}/telegram-checkin"
 
 echo "==> 正在安装 Chromium 系统依赖..."
@@ -169,12 +174,25 @@ if [[ -n "$BUNDLE_PATH" ]]; then
   rm -f "$TMP_BUNDLE"
 fi
 
+NEED_TOKEN="$WITH_TOKEN"
+case "$GUI_HOST" in
+  127.0.0.1|localhost|::1) ;;
+  *) NEED_TOKEN=1 ;;
+esac
+
 if [[ ! -f "$ENV_FILE" ]]; then
-  GEN_TOKEN="$(python3 -c 'import secrets; print(secrets.token_urlsafe(24))')"
+  if [[ $NEED_TOKEN -eq 1 ]]; then
+    GEN_TOKEN="$(python3 -c 'import secrets; print(secrets.token_urlsafe(24))')"
+    TOKEN_LINE="CHECKIN_GUI_TOKEN=${GEN_TOKEN}"
+  else
+    TOKEN_LINE="# CHECKIN_GUI_TOKEN="
+  fi
   cat > "$ENV_FILE" <<EOF
 CHECKIN_GUI_HOST=${GUI_HOST}
 CHECKIN_GUI_PORT=${GUI_PORT}
-CHECKIN_GUI_TOKEN=${GEN_TOKEN}
+CHECKIN_HOME=${DATA_DIR}
+PLAYWRIGHT_BROWSERS_PATH=${DATA_DIR}/data/browsers
+${TOKEN_LINE}
 # 可选：通过环境变量配置 Server酱 SendKey
 # SERVERCHAN_SENDKEY=
 EOF
@@ -204,10 +222,11 @@ Environment=PYTHONUNBUFFERED=1
 Environment=PYTHONUTF8=1
 Environment=CHECKIN_NO_BROWSER=1
 Environment=CHECKIN_HOME=${DATA_DIR}
+Environment=PLAYWRIGHT_BROWSERS_PATH=${DATA_DIR}/data/browsers
 EnvironmentFile=-${ENV_FILE}
 ExecStart=${INSTALL_DIR}/telegram-checkin --gui
 Restart=always
-RestartSec=10
+RestartSec=3
 TimeoutStopSec=90
 KillSignal=SIGINT
 UMask=0077
@@ -229,12 +248,27 @@ echo "程序目录: ${INSTALL_DIR}"
 echo "数据目录: ${DATA_DIR}"
 echo "环境变量: ${ENV_FILE}"
 echo "系统服务: ${SERVICE_NAME}.service"
-if [[ $CREATED_ENV -eq 1 ]]; then
-  TOKEN_VAL="$(grep '^CHECKIN_GUI_TOKEN=' "$ENV_FILE" | cut -d= -f2-)"
-  echo "控制台初始访问令牌: ${TOKEN_VAL}"
+echo "监听地址: http://${GUI_HOST}:${GUI_PORT}"
+TOKEN_VAL="$(grep '^CHECKIN_GUI_TOKEN=' "$ENV_FILE" 2>/dev/null | cut -d= -f2- || true)"
+if [[ -n "$TOKEN_VAL" ]]; then
+  if [[ $CREATED_ENV -eq 1 ]]; then
+    echo "控制台初始访问令牌: ${TOKEN_VAL}"
+  else
+    echo "控制台已配置访问令牌（详见 ${ENV_FILE}）"
+  fi
 fi
+case "$GUI_HOST" in
+  127.0.0.1|localhost|::1)
+    echo "访问方式: 请在本机执行 SSH 隧道后打开 http://127.0.0.1:${GUI_PORT}"
+    echo "  ssh -L ${GUI_PORT}:127.0.0.1:${GUI_PORT} <用户>@<服务器IP>"
+    ;;
+  *)
+    echo "访问方式: 已监听非回环地址，请配合 HTTPS 反向代理及访问令牌使用"
+    ;;
+esac
 echo "管理命令:"
 echo "  查看状态: sudo systemctl status ${SERVICE_NAME}"
+echo "  快速巡检: sudo -u ${SERVICE_USER} ${INSTALL_DIR}/telegram-checkin --home ${DATA_DIR} --status"
 echo "  查看日志: sudo journalctl -u ${SERVICE_NAME} -f"
 echo "  导入迁移: sudo -u ${SERVICE_USER} ${INSTALL_DIR}/telegram-checkin --home ${DATA_DIR} --import-data /path/to/cloud-migration-bundle.zip"
 echo "=========================================================="

@@ -13,6 +13,8 @@ import re
 import secrets
 import shutil
 import subprocess
+import sys
+import tempfile
 import threading
 import urllib.error
 import urllib.parse
@@ -44,11 +46,11 @@ from core import scheduler, notifications, messager, updater, migration
 HOST = '127.0.0.1'
 GUI_HTML = RESOURCE_DIR / 'gui.html'
 app = Flask(__name__, static_folder=str(RESOURCE_DIR/'static'))
-app.config['MAX_CONTENT_LENGTH'] = 2 * 1024 * 1024
+app.config['MAX_CONTENT_LENGTH'] = 32 * 1024 * 1024
 app.json.ensure_ascii = False
 log = logging.getLogger('checkin')
 BOT = {'loop': None, 'busy': False, 'scanning': False, 'cfg_error': None, 'task': None,
-       'cancel_requested': False, 'login_process': None, 'job': None}
+       'cancel_requested': False, 'login_process': None, 'qr_session': None, 'job': None}
 TRIGGER = {'event': threading.Event(), 'only': None, 'chats': None, 'chats_by_account': None, 'mode': 'checkin', 'notify': True, 'run_messager': True}
 _lock = threading.RLock()
 _test_push_lock = threading.Lock()
@@ -87,6 +89,8 @@ def revision(cfg):
 
 
 def body():
+    if request.content_length and request.content_length > 2 * 1024 * 1024:
+        raise ValueError('请求正文过大（上限 2 MB）')
     value = request.get_json(silent=True)
     if not isinstance(value, dict):
         raise ValueError('请求正文必须是 JSON 对象')
@@ -106,6 +110,15 @@ def _refresh_login():
         if BOT.get('job'):
             status = 'completed' if returncode == 0 else ('cancelled' if cancelled else 'failed')
             error = '' if status != 'failed' else '登录未完成，请重试扫码'
+            BOT['job'].update(status=status, error=error, ended=f'{_safe_now():%H:%M:%S}')
+    qr = BOT.get('qr_session')
+    if qr is not None and qr.is_finished():
+        snap = qr.snapshot()
+        BOT.update(busy=False, scanning=False, qr_session=None, cancel_requested=False)
+        if BOT.get('job'):
+            st = snap.get('status')
+            status = 'completed' if st == 'completed' else ('cancelled' if st == 'cancelled' else 'failed')
+            error = snap.get('error') or ('' if status != 'failed' else '登录未完成，请重试扫码')
             BOT['job'].update(status=status, error=error, ended=f'{_safe_now():%H:%M:%S}')
 
 
@@ -835,6 +848,16 @@ def api_cancel():
                 BOT['job']['status'] = 'cancelling'
             BOT['login_process'].terminate()
             return jsonify(ok=True)
+        if BOT.get('qr_session'):
+            BOT['cancel_requested'] = True
+            if BOT.get('job'):
+                BOT['job']['status'] = 'cancelling'
+            qr = BOT['qr_session']
+            if BOT.get('loop') and BOT['loop'].is_running():
+                BOT['loop'].call_soon_threadsafe(qr.cancel)
+            else:
+                qr.cancel()
+            return jsonify(ok=True)
         if not BOT['busy']:
             return jsonify(ok=True)
         BOT['cancel_requested'] = True
@@ -851,19 +874,90 @@ def api_cancel():
 def api_web_login():
     data = body()
     account = data.get('account')
+    mode = data.get('mode', 'auto')
+    if not isinstance(mode, str) or mode not in ('auto', 'qr', 'window'):
+        raise ValueError('登录模式无效（auto / qr / window）')
+    use_qr = mode == 'qr' or (mode == 'auto' and not visible_browser_available())
     with _lock:
-        if not isinstance(account, str) or account not in {a['name'] for a in read_cfg().get('accounts', [])}:
+        cfg = read_cfg()
+        acc_obj = next((a for a in cfg.get('accounts', []) if a.get('name') == account), None)
+        if not isinstance(account, str) or not acc_obj:
             raise ValueError('找不到指定账号，请先保存配置')
-        job_id = _reserve('login')
+        if not use_qr:
+            job_id = _reserve('login')
+            try:
+                process = subprocess.Popen(login_command(account),
+                                           cwd=BASE_DIR, creationflags=0x08000000 if os.name == 'nt' else 0)
+                BOT.update(login_process=process)
+                BOT['job'].update(status='running', account=account)
+            except Exception:
+                _release(job_id, 'failed', '登录浏览器启动失败')
+                raise
+            return jsonify(ok=True, job_id=job_id, login_mode='window'), 202
+
+        if not BOT['loop'] or not BOT['loop'].is_running():
+            raise _LoopNotReadyError('后台尚未就绪，请稍后重试')
+        from web_engine import HeadlessQrLoginSession
+        job_id = _reserve('qr_login', scanning=True, show_browser=False)
+
+        def _on_qr_done(session):
+            with _lock:
+                if BOT.get('qr_session') is session:
+                    _refresh_login()
+
+        session = HeadlessQrLoginSession(acc_obj, cfg, on_done=_on_qr_done)
+        BOT.update(qr_session=session)
+        BOT['job'].update(status='running', account=account)
         try:
-            process = subprocess.Popen(login_command(account),
-                                       cwd=BASE_DIR, creationflags=0x08000000 if os.name == 'nt' else 0)
-            BOT.update(login_process=process)
-            BOT['job'].update(status='running', account=account)
+            BOT['loop'].call_soon_threadsafe(lambda: BOT['loop'].create_task(session.run()))
         except Exception:
-            _release(job_id, 'failed', '登录浏览器启动失败')
+            BOT.update(qr_session=None)
+            _release(job_id, 'failed', '网页扫码会话启动失败')
             raise
-    return jsonify(ok=True, job_id=job_id), 202
+    return jsonify(ok=True, job_id=job_id, login_mode='qr'), 202
+
+
+@app.get('/api/web_login/state')
+def api_web_login_state():
+    with _lock:
+        _refresh_login()
+        qr = BOT.get('qr_session')
+        job = copy.deepcopy(BOT.get('job'))
+    if qr is not None:
+        return jsonify(qr.snapshot())
+    if job and job.get('mode') == 'qr_login':
+        return jsonify({
+            'ok': True,
+            'active': job.get('status') in ('queued', 'running', 'cancelling'),
+            'account': job.get('account', ''),
+            'status': job.get('status', 'idle'),
+            'phase': job.get('error') or ('登录成功，已保存离线会话' if job.get('status') == 'completed' else '扫码登录已结束'),
+            'qr_image': '',
+            'qr_seq': 0,
+            'password_hint': '',
+            'password_submitting': False,
+            'password_error': '',
+            'error': job.get('error', ''),
+            'remaining_seconds': 0,
+        })
+    return jsonify({'ok': True, 'active': False, 'status': 'idle'})
+
+
+@app.post('/api/web_login/password')
+def api_web_login_password():
+    data = body()
+    pwd = data.get('password')
+    if not isinstance(pwd, str) or not pwd:
+        raise ValueError('请输入两步验证密码')
+    with _lock:
+        _refresh_login()
+        qr = BOT.get('qr_session')
+    if qr is None:
+        raise RuntimeError('当前没有进行中的网页扫码登录会话')
+    snap = call(qr.submit_password(pwd), timeout=25)
+    with _lock:
+        _refresh_login()
+    return jsonify(snap)
 
 
 def _scan(account_name, folder='', refresh=False, folders_only=False, topic_chat=None, title=''):
@@ -1481,7 +1575,6 @@ def api_update_apply():
 
 @app.get('/api/cloud/export')
 def api_cloud_export():
-    import tempfile
     include_messager = request.args.get('include_messager', '1').strip().lower() not in ('0', 'false', 'no')
     with _lock:
         _refresh_login()
@@ -1500,6 +1593,65 @@ def api_cloud_export():
         mimetype='application/zip',
         headers={'Content-Disposition': f'attachment; filename=telegram-checkin-cloud-bundle-{ver_tag}.zip'},
     )
+
+
+@app.post('/api/cloud/import')
+def api_cloud_import():
+    uploaded = request.files.get('file') if request.files else None
+    raw_bytes = uploaded.read() if uploaded is not None else request.get_data()
+    if not raw_bytes:
+        raise ValueError('请提供非空的云端迁移数据包 (.zip)')
+    tmp_dir = Path(tempfile.mkdtemp(prefix='tg_cloud_imp_'))
+    bundle_path = tmp_dir / 'cloud-migration-bundle.zip'
+    try:
+        bundle_path.write_bytes(raw_bytes)
+        with _lock, FileLock(BASE_DIR / 'data' / 'locks' / 'round.lock'):
+            _refresh_login()
+            if BOT['busy'] or BOT['scanning'] or MESSAGER.active:
+                raise RuntimeError('当前有正在执行的签到或群聊发言任务，请等待完成后再导入迁移数据包')
+            try:
+                old_cfg = read_cfg()
+            except ValueError:
+                old_cfg = {}
+            old_token = str(old_cfg.get('gui_token') or _RUNTIME_LISTEN.get('token') or '').strip()
+            listen_host = _RUNTIME_LISTEN.get('host')
+            env_token = os.environ.get('CHECKIN_GUI_TOKEN', '').strip()
+            cloud_adapt = (sys.platform == 'linux') or (not visible_browser_available())
+            from zipfile import BadZipFile
+            try:
+                res = migration.import_cloud_bundle(bundle_path, base_dir=BASE_DIR, cloud_adapt=cloud_adapt)
+            except BadZipFile:
+                raise ValueError('上传的文件不是有效的 .zip 压缩包') from None
+            if (listen_host and listen_host not in ('127.0.0.1', 'localhost', '::1')
+                    and not env_token and old_token):
+                try:
+                    new_cfg = read_cfg()
+                    if not str(new_cfg.get('gui_token') or '').strip():
+                        new_cfg['gui_token'] = old_token
+                        save_config(new_cfg)
+                        res.setdefault('adaptations', []).append('已保留当前控制台访问令牌以确保远程连接不中断')
+                except ValueError:
+                    pass
+            MESSAGER.recover_stale_state()
+    finally:
+        shutil.rmtree(tmp_dir, ignore_errors=True)
+    return jsonify(**res)
+
+
+@app.post('/api/cloud/diagnose')
+def api_cloud_diagnose():
+    body()
+    with _lock:
+        _refresh_login()
+        if BOT['busy'] or BOT['scanning'] or MESSAGER.active:
+            raise RuntimeError('当前有正在执行的任务，请等待结束后再运行环境与网络自检')
+        try:
+            cfg = read_cfg()
+        except ValueError:
+            cfg = {}
+    from core.diagnostics import diagnose
+    report = asyncio.run(diagnose(browser=True, network=True, cfg=cfg))
+    return jsonify(**report)
 
 
 @app.post('/api/messager/probe')
@@ -1733,6 +1885,9 @@ def run():
         async def shutdown():
             BOT['stopping'] = True
             auto_updater.stop()
+            qr = BOT.get('qr_session')
+            if qr is not None:
+                qr.cancel()
             if BOT.get('task') and not BOT['task'].done():
                 BOT['task'].cancel()
             if TRIGGER['event'].is_set() and BOT.get('job'):
@@ -1740,6 +1895,8 @@ def run():
                 _release(BOT['job']['id'], 'cancelled')
             for idx in range(max(0, len(workers) - 1)):
                 workers[idx].cancel()
+            if qr is not None:
+                await qr.wait_closed(timeout=10)
             await MESSAGER.shutdown()
             await asyncio.gather(*workers, return_exceptions=True)
         try:

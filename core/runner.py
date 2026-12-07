@@ -12,7 +12,7 @@ from contextvars import ContextVar
 from datetime import datetime
 from pathlib import Path
 
-from . import BASE_DIR
+from .paths import BASE_DIR, resolve_image_path
 from .config import clean_title
 from .history import append_history
 from .locks import FileLock
@@ -28,6 +28,7 @@ ACTIVITY = {'act': '', 'accounts': {}}
 CAPTURE = {'items': [], 'window': 0}
 PROBE = {'running': False, 'progress': '', 'result': None, 'started': ''}
 _LAUNCH_SEM = ContextVar('checkin_launch_sem', default=None)
+_WORKER_SEM = ContextVar('checkin_worker_sem', default=None)
 
 
 def ui_snapshot():
@@ -580,7 +581,20 @@ async def _web_account_worker(account, cfg, state, today, lo, hi, wait_seconds, 
     engine = WebEngine(account, cfg)
     results, pending = {}, []
     launch_sem = _LAUNCH_SEM.get()
-    try:
+    worker_sem = _WORKER_SEM.get()
+    engine_closed = False
+
+    async def _close_once():
+        nonlocal engine_closed
+        if engine_closed:
+            return
+        engine_closed = True
+        try:
+            await engine.close()
+        except Exception:
+            log.exception('[%s] 关闭浏览器失败', name)
+
+    async def _run_body():
         if launch_sem is not None:
             async with launch_sem:
                 _progress(name, '启动浏览器')
@@ -696,6 +710,17 @@ async def _web_account_worker(account, cfg, state, today, lo, hi, wait_seconds, 
                     result['recheck_error'] = str(error)
                     record_last(state, name, result['chat'], result, today=today)
                     append_history(name, result)
+
+    try:
+        if worker_sem is not None:
+            _progress(name, '排队等待并发槽位')
+            async with worker_sem:
+                try:
+                    await _run_body()
+                finally:
+                    await _close_once()
+        else:
+            await _run_body()
     except asyncio.CancelledError:
         _progress(name, '已取消')
         raise
@@ -707,10 +732,7 @@ async def _web_account_worker(account, cfg, state, today, lo, hi, wait_seconds, 
                 results[result['chat']] = (group, result)
                 _store(state, name, group, result, today)
     finally:
-        try:
-            await engine.close()
-        except Exception:
-            log.exception('[%s] 关闭浏览器失败', name)
+        await _close_once()
     for group, result in results.values():
         CAPTURE['items'].append({'account': name, **result})
     _progress(name, '已完成')
@@ -722,6 +744,7 @@ async def run_web_round(cfg, state, only=None, chats=None, chats_by_account=None
     lock = FileLock(BASE_DIR / 'data' / 'locks' / 'round.lock').acquire()
     zone_token = set_timezone(cfg)
     sem_token = None
+    worker_token = None
     tasks = []
     try:
         state.clear()
@@ -735,6 +758,8 @@ async def run_web_round(cfg, state, only=None, chats=None, chats_by_account=None
             ACTIVITY.update(act='', accounts={})
         delay_lo, delay_hi = delay_range(cfg.get('account_delay_seconds'), (0, 0))
         sem_token = _LAUNCH_SEM.set(asyncio.Semaphore(1))
+        max_workers = max(1, min(10, int(cfg.get('messager_max_concurrency') or 3)))
+        worker_token = _WORKER_SEM.set(asyncio.Semaphore(max_workers))
         for account in cfg.get('accounts', []):
             if only and account['name'] != only:
                 continue
@@ -787,6 +812,8 @@ async def run_web_round(cfg, state, only=None, chats=None, chats_by_account=None
             reset_timezone(zone_token)
             if sem_token is not None:
                 _LAUNCH_SEM.reset(sem_token)
+            if worker_token is not None:
+                _WORKER_SEM.reset(worker_token)
 
 
 async def _probe_account(account, cfg, chats=None):
@@ -796,7 +823,20 @@ async def _probe_account(account, cfg, chats=None):
     result = {'account': name, 'login': None, 'chats': [], 'error': None, 'elapsed': 0}
     engine = WebEngine(account, cfg)
     launch_sem = _LAUNCH_SEM.get()
-    try:
+    worker_sem = _WORKER_SEM.get()
+    engine_closed = False
+
+    async def _close_once():
+        nonlocal engine_closed
+        if engine_closed:
+            return
+        engine_closed = True
+        try:
+            await engine.close()
+        except Exception:
+            log.exception('[%s] 关闭校验浏览器会话失败', name)
+
+    async def _run_probe():
         if launch_sem is not None:
             async with launch_sem:
                 _progress(name, '启动浏览器')
@@ -833,24 +873,31 @@ async def _probe_account(account, cfg, chats=None):
                     raw_img = act.get('image')
                     img_items = list(raw_img) if isinstance(raw_img, (list, tuple)) else ([raw_img] if raw_img is not None else [])
                     for item in img_items:
-                        p = Path(str(item))
-                        full = p if p.is_absolute() else (BASE_DIR / p)
+                        full = resolve_image_path(item)
                         if not full.is_file():
                             chat_res.update(ok=False, error=f'配置的图片不存在：{full}')
                             break
                     if not chat_res.get('ok'):
                         break
             result['chats'].append(chat_res)
+
+    try:
+        if worker_sem is not None:
+            _progress(name, '排队等待并发槽位')
+            async with worker_sem:
+                try:
+                    await _run_probe()
+                finally:
+                    await _close_once()
+        else:
+            await _run_probe()
     except asyncio.CancelledError:
         result['error'] = '用户取消体检'
         raise
     except Exception as error:
         result['error'] = str(error)
     finally:
-        try:
-            await engine.close()
-        except Exception:
-            log.exception('[%s] 关闭校验浏览器会话失败', name)
+        await _close_once()
         result['elapsed'] = round(time.monotonic() - start, 2)
     return result
 
@@ -859,11 +906,14 @@ async def run_probe_round(cfg, only=None, chats=None):
     lock = FileLock(BASE_DIR / 'data' / 'locks' / 'round.lock').acquire()
     zone_token = set_timezone(cfg)
     sem_token = None
+    worker_token = None
     with _UI_LOCK:
         ACTIVITY.update(act='', accounts={})
         PROBE.update(running=True, progress='准备体检', result=None, started=f'{local_now():%Y-%m-%d %H:%M:%S}')
     try:
         sem_token = _LAUNCH_SEM.set(asyncio.Semaphore(1))
+        max_workers = max(1, min(10, int(cfg.get('messager_max_concurrency') or 3)))
+        worker_token = _WORKER_SEM.set(asyncio.Semaphore(max_workers))
         candidates = [a for a in cfg.get('accounts', []) if not only or a['name'] == only]
         if chats is not None:
             targets = [a for a in candidates if any(str(g['chat']) in chats for g in a.get('groups', []))]
@@ -885,3 +935,5 @@ async def run_probe_round(cfg, only=None, chats=None):
         reset_timezone(zone_token)
         if sem_token is not None:
             _LAUNCH_SEM.reset(sem_token)
+        if worker_token is not None:
+            _WORKER_SEM.reset(worker_token)

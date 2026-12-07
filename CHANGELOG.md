@@ -1,5 +1,16 @@
 # 更新记录
 
+## 1.6.2 — 2026-12-07
+
+- **新增无头云服务器「网页端远程扫码登录 + 两步验证（2FA）」、迁移包网页一键导入与环境自检**（`web_engine.py`、`gui.py`、`core/diagnostics.py`、`app.py`、`static/app.js`、`static/automation.js`、`static/views.js`、`static/workbench.js`、`static/app.css`）：
+  - 新增 `HeadlessQrLoginSession` 与 `/api/web_login`（`mode=qr|window|auto`）、`/api/web_login/state`、`/api/web_login/password`：在没有 X11/VNC 桌面的 Linux 云服务器上，直接在网页控制台即可实时获取 Telegram 二维码完成扫码授权，并在开启 Cloud Password 时在网页端直接完成 2FA 两步验证与错误重试；桌面端亦可一键切换独立浏览器窗口扫码。
+  - 新增 `POST /api/cloud/import`（提升上传上限至 32 MB、导入时自动保留非回环监听下的原有 `gui_token`）及空状态页／定时通知页的「导入云端迁移数据包」上传交互，免去云端手动 `scp` 与命令行导入。
+  - 扩展 `core/diagnostics.py` 与 `POST /api/cloud/diagnose` / `--doctor --browser --network`，在控制台一键体检网页资源、数据目录、时区、无头 Chromium 启动、Telegram Web 网络延迟、磁盘与内存余量、`systemd` 托管及程序目录可写状态；新增 `--status` CLI 命令实现秒级本地状态巡检。
+- **修复多项云服务器部署权限、并发 OOM、跨平台迁移与访问令牌体验问题**（`deploy/install-cloud.sh`、`deploy/*.service`、`core/updater.py`、`core/runner.py`、`core/paths.py`、`core/migration.py`、`tools/package_release.py`、`tools/build_portable.py`、`gui.html`、`static/core.js`、`static/app.js`）：
+  - 修复 `deploy/install-cloud.sh` 将安装目录属主设为 `root:root` 导致 `systemd` 普通用户无法执行在线原地自动更新的问题，将默认监听端口与地址统一为安全的回环 `127.0.0.1:8577`（新增 `--public` 与 `--with-token`），显式注入 `PLAYWRIGHT_BROWSERS_PATH` 并缩短服务重启延迟为 3 秒；`core/updater.py` 新增程序目录写权限前置预检与可读提示。
+  - 在 `core/runner.py` 新增 `_WORKER_SEM` 并发浏览器槽位信号量（复用 `messager_max_concurrency`）并保障 `engine.close()` 幂等释放，防止多账号同发导致低配云主机 OOM；新增 `resolve_image_path()` 修复 Windows 反斜杠图片路径在 Linux 报错，导出迁移包自动收集外部图片并适配缺失系统 Chrome 渠道与二次导入覆盖旧失效会话（清理旧 `IndexedDB` 并清空覆盖 `localStorage`）；源码及便携打包强制将 `.sh`/`.service` 转换为 LF 换行。
+  - 优化远程网页访问令牌体验：支持持久化记住令牌（不再关闭页面即重输）、提交前校验并弹窗内报错、URL `#token=` 一次性导入并支持同页 `hashchange` 即刻洗白地址栏、顶栏新增「锁定工作台」按钮；`systemd` 下应用在线更新后触发平滑重连提示并按新版本自动刷新界面。
+
 ## 1.6.1 — 2026-12-07
 
 - **彻底移除源码与发布历史中的预置发言语料并支持本地私有按需加载**（`static/corpus.js`、`core/messager.py`、`static/messager.js`、`static/app.js`、`tools/privacy_check.py`）：

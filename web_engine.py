@@ -11,6 +11,8 @@
 """
 
 import asyncio
+import base64
+import hashlib
 import json
 import logging
 import re
@@ -36,7 +38,7 @@ from core.config import clean_title, safe_name
 from core.logic import _EXPLICIT_RESULT, button_message_ref
 from core.locks import FileLock
 from core.storage import atomic_write
-from core.paths import BASE_DIR, account_lock_path, configure_browser_path, visible_browser_available
+from core.paths import BASE_DIR, account_lock_path, configure_browser_path, resolve_image_path, visible_browser_available
 from core.timeutil import timezone_name
 
 log = logging.getLogger("checkin.web")
@@ -275,8 +277,12 @@ class WebEngine:
             await self.page.goto(BASE_URL, wait_until="domcontentloaded", timeout=15000)
             injected = await self.page.evaluate(
                 """(entries) => {
-                    if (window.localStorage.getItem('user_auth')) {
+                    const hasFreshAuth = Boolean(entries && typeof entries.user_auth === 'string' && entries.user_auth.trim());
+                    if (!hasFreshAuth && window.localStorage.getItem('user_auth')) {
                         return false;
+                    }
+                    if (hasFreshAuth) {
+                        window.localStorage.clear();
                     }
                     for (const [k, v] of Object.entries(entries || {})) {
                         if (typeof k === 'string' && typeof v === 'string') {
@@ -1981,10 +1987,7 @@ class WebEngine:
         """
         await self.assert_destination(require_composer=True)
         self._automation_text = str(caption) if caption else None
-        import pathlib
-        path = pathlib.Path(str(image_path))
-        if not path.is_absolute():
-            path = BASE_DIR / path
+        path = resolve_image_path(image_path)
         if not path.is_file():
             raise FileNotFoundError(f"图片不存在：{path}")
         if path.suffix.lower() not in _ALLOWED_IMAGE_EXTS:
@@ -3570,6 +3573,346 @@ async def cmd_test(name):
             eng.marker().write_text("ok", encoding="utf-8")
     finally:
         await eng.close()
+
+
+class HeadlessQrLoginSession:
+    """In-memory headless QR + 2FA login bridge for remote/cloud web console use."""
+
+    _QR_SELECTORS = (
+        '.page-signQR .qr-container',
+        '.page-signQR .auth-image',
+        '.qr-container',
+        'canvas.qr-canvas',
+        '.auth-image svg',
+        '.auth-image canvas',
+        '.auth-image',
+    )
+    _QR_SWITCH_SELECTORS = (
+        '.page-sign button.btn-secondary',
+        '.page-sign button:has-text("Log in by QR Code")',
+        '.page-sign button:has-text("QR Code")',
+        '.page-sign button:has-text("二维码")',
+        'button:has-text("Log in by QR Code")',
+        'button:has-text("使用二维码")',
+    )
+    _PASSWORD_SELECTORS = (
+        '.page-password input[type="password"]',
+        '#auth-pages input[type="password"]',
+        'input[name="notsearch_password"]',
+        'input[type="password"]',
+    )
+
+    def __init__(self, account, cfg, *, timeout_seconds=300, on_done=None, engine_cls=None):
+        self.account_name = str(account['name'])
+        self.account = dict(account)
+        self.cfg = {**dict(cfg or {}), 'web_headless': True}
+        self.timeout_seconds = max(30, min(600, int(timeout_seconds)))
+        self.on_done = on_done
+        self._engine_cls = engine_cls or WebEngine
+        self.engine = self._engine_cls(self.account, self.cfg)
+
+        self.status = 'starting'
+        self.phase = '正在启动无头浏览器并连接 Telegram Web…'
+        self.qr_image = ''
+        self.qr_seq = 0
+        self.password_hint = ''
+        self.password_submitting = False
+        self.password_error = ''
+        self.error = ''
+        self.started_monotonic = time.monotonic()
+        self._last_qr_hash = ''
+        self._cancel_requested = False
+        self._task = None
+        self._action_lock = asyncio.Lock()
+        self._done_event = asyncio.Event()
+
+    def is_active(self):
+        return self.status in ('starting', 'waiting_qr', 'awaiting_password')
+
+    def is_finished(self):
+        return (not self.is_active()) and self._done_event.is_set()
+
+    def snapshot(self):
+        remaining = max(0, int(round(self.timeout_seconds - (time.monotonic() - self.started_monotonic))))
+        return {
+            'ok': True,
+            'account': self.account_name,
+            'active': self.is_active(),
+            'status': self.status,
+            'phase': self.phase,
+            'qr_image': self.qr_image,
+            'qr_seq': self.qr_seq,
+            'password_hint': self.password_hint,
+            'password_submitting': self.password_submitting,
+            'password_error': self.password_error,
+            'error': self.error,
+            'remaining_seconds': remaining if self.is_active() else 0,
+        }
+
+    async def _confirm_logged_in(self):
+        page = self.engine.page
+        if page and hasattr(page, 'wait_for_function'):
+            try:
+                await page.wait_for_function(
+                    "() => Boolean(document.querySelector('.chatlist-chat[data-peer-id]') && localStorage.getItem('user_auth'))",
+                    timeout=3500,
+                )
+            except Exception:
+                pass
+        await asyncio.sleep(0.5)
+        if self.engine.profile.exists():
+            try:
+                self.engine.marker().write_text('ok', encoding='utf-8')
+            except OSError:
+                pass
+        self.status = 'completed'
+        self.qr_image = ''
+        self.password_error = ''
+        self.password_submitting = False
+        self.phase = '登录成功，已保存离线会话'
+        self.error = ''
+
+    async def _visible_first(self, selectors):
+        page = self.engine.page
+        if not page:
+            return None
+        for sel in selectors:
+            try:
+                loc = page.locator(sel)
+                cnt = await loc.count()
+                for idx in range(min(cnt, 8)):
+                    cand = loc.nth(idx)
+                    if await cand.is_visible():
+                        return cand
+            except Exception:
+                continue
+        return None
+
+    async def _detect_password_hint(self):
+        page = self.engine.page
+        if not page or not hasattr(page, 'evaluate'):
+            return ''
+        try:
+            hint = await page.evaluate(r"""() => {
+                const selectors = ['.page-password input[type="password"]', '#auth-pages input[type="password"]', 'input[name="notsearch_password"]', 'input[type="password"]'];
+                for (const sel of selectors) {
+                    for (const inp of document.querySelectorAll(sel)) {
+                        if (!inp.checkVisibility || !inp.checkVisibility()) continue;
+                        const field = inp.closest('.input-field');
+                        const lbl = field?.querySelector('.input-field-label, label');
+                        const lblTxt = String(lbl?.textContent || '').trim();
+                        const ph = String(inp.getAttribute('placeholder') || '').trim();
+                        const sub = String(document.querySelector('.page-password .subtitle, .page-password p')?.textContent || '').trim();
+                        const chosen = lblTxt && !/^(password|密码)$/i.test(lblTxt) ? lblTxt : (ph && !/^(password|密码)$/i.test(ph) ? ph : '');
+                        return chosen || sub.slice(0, 80);
+                    }
+                }
+                return '';
+            }""")
+            return str(hint or '').strip()
+        except Exception:
+            return ''
+
+    async def _capture_qr_once(self):
+        page = self.engine.page
+        if not page:
+            return False
+        qr_el = None
+        for sel in self._QR_SELECTORS:
+            try:
+                loc = page.locator(sel)
+                cnt = await loc.count()
+                for idx in range(min(cnt, 5)):
+                    cand = loc.nth(idx)
+                    if await cand.is_visible():
+                        box = await cand.bounding_box()
+                        if box and box.get('width', 0) >= 80 and box.get('height', 0) >= 80:
+                            qr_el = cand
+                            break
+                if qr_el is not None:
+                    break
+            except Exception:
+                continue
+
+        if qr_el is None:
+            btn = await self._visible_first(self._QR_SWITCH_SELECTORS)
+            if btn is not None:
+                try:
+                    await btn.click(timeout=1500)
+                    await asyncio.sleep(0.6)
+                except Exception:
+                    pass
+                return False
+            return False
+
+        raw_png = None
+        try:
+            raw_png = await qr_el.screenshot(type='png')
+        except Exception:
+            try:
+                box = await qr_el.bounding_box()
+                if box and box.get('width', 0) >= 80 and box.get('height', 0) >= 80:
+                    raw_png = await page.screenshot(type='png', clip=box)
+            except Exception:
+                raw_png = None
+        if not raw_png:
+            return False
+        digest = hashlib.sha256(raw_png).hexdigest()
+        if digest != self._last_qr_hash:
+            self._last_qr_hash = digest
+            self.qr_image = 'data:image/png;base64,' + base64.b64encode(raw_png).decode('ascii')
+            self.qr_seq += 1
+        self.status = 'waiting_qr'
+        self.phase = '请使用手机 Telegram 扫描下方二维码（设置 → 设备 → 连接桌面设备）'
+        return True
+
+    async def run(self):
+        self._task = asyncio.current_task()
+        self.started_monotonic = time.monotonic()
+        try:
+            await self.engine.launch()
+            if await self.engine.is_logged_in():
+                await self._confirm_logged_in()
+                return self.snapshot()
+
+            deadline = self.started_monotonic + self.timeout_seconds
+            while not self._cancel_requested and time.monotonic() < deadline:
+                if self.status == 'completed':
+                    return self.snapshot()
+                async with self._action_lock:
+                    if self._cancel_requested or self.status == 'completed':
+                        break
+                    try:
+                        if await self.engine._looks_logged_in_now():
+                            await self._confirm_logged_in()
+                            return self.snapshot()
+                        pwd_el = await self._visible_first(self._PASSWORD_SELECTORS)
+                        if pwd_el is not None:
+                            if self.status != 'awaiting_password':
+                                self.password_hint = await self._detect_password_hint()
+                                self.qr_image = ''
+                                self.status = 'awaiting_password'
+                                self.phase = '扫码已确认，请输入 Telegram 两步验证密码'
+                        else:
+                            await self._capture_qr_once()
+                    except asyncio.CancelledError:
+                        raise
+                    except Exception as poll_err:
+                        log.debug('[%s] 远程扫码轮询瞬态异常：%s', self.account_name, poll_err)
+                await asyncio.sleep(1.2)
+
+            if self._cancel_requested:
+                self.status = 'cancelled'
+                self.qr_image = ''
+                self.phase = '用户已取消扫码登录'
+            elif self.status not in ('completed', 'failed', 'cancelled'):
+                self.status = 'failed'
+                self.qr_image = ''
+                self.error = '扫码登录超时，请关闭弹窗后重试'
+                self.phase = self.error
+        except asyncio.CancelledError:
+            self.status = 'cancelled'
+            self.qr_image = ''
+            self.phase = '用户已取消扫码登录'
+        except Exception as err:
+            self.status = 'failed'
+            self.qr_image = ''
+            self.error = str(err) or '无头浏览器登录启动失败'
+            self.phase = self.error
+            log.warning('[%s] 无头网页扫码异常：%s', self.account_name, err)
+        finally:
+            try:
+                await self.engine.close()
+            except Exception:
+                pass
+            self._done_event.set()
+            if self.on_done:
+                try:
+                    self.on_done(self)
+                except Exception:
+                    pass
+        return self.snapshot()
+
+    async def submit_password(self, password):
+        pwd = str(password or '')
+        if not pwd:
+            raise ValueError('请输入两步验证密码')
+        if self.status == 'completed':
+            return self.snapshot()
+        if self.status != 'awaiting_password':
+            raise RuntimeError('当前不处于两步验证密码输入阶段')
+        if self.password_submitting:
+            raise RuntimeError('正在提交验证密码，请稍候')
+
+        async with self._action_lock:
+            if self.status == 'completed':
+                return self.snapshot()
+            if self.status != 'awaiting_password':
+                raise RuntimeError('当前登录状态已变化，请核对弹窗状态')
+            self.password_submitting = True
+            self.password_error = ''
+            self.phase = '正在校验两步验证密码…'
+            try:
+                pwd_el = await self._visible_first(self._PASSWORD_SELECTORS)
+                if pwd_el is None:
+                    if await self.engine._looks_logged_in_now():
+                        await self._confirm_logged_in()
+                        return self.snapshot()
+                    raise RuntimeError('页面上未找到两步验证密码输入框')
+                await pwd_el.click(timeout=1500)
+                await pwd_el.fill('')
+                await pwd_el.fill(pwd)
+                await self.engine.page.keyboard.press('Enter')
+                submit_btn = await self._visible_first(('.page-password button.btn-primary', '.page-password button[type="submit"]'))
+                if submit_btn is not None:
+                    try:
+                        await submit_btn.click(timeout=1000)
+                    except Exception:
+                        pass
+
+                wait_until = time.monotonic() + 10.0
+                while time.monotonic() < wait_until and not self._cancel_requested:
+                    await asyncio.sleep(0.45)
+                    if await self.engine._looks_logged_in_now():
+                        await self._confirm_logged_in()
+                        return self.snapshot()
+                    err_txt = ''
+                    try:
+                        err_txt = await self.engine.page.evaluate(r"""() => {
+                            const errEl = document.querySelector('.page-password .input-field.error .input-field-label, .page-password .input-field-input.error, .page-password .error, #auth-pages .input-field.error .input-field-label');
+                            if (!errEl || !errEl.checkVisibility || !errEl.checkVisibility()) return '';
+                            return String(errEl.textContent || '').trim();
+                        }""")
+                    except Exception:
+                        err_txt = ''
+                    if err_txt:
+                        self.password_error = '两步验证密码不正确，请核对后重试'
+                        self.phase = self.password_error
+                        try:
+                            await pwd_el.fill('')
+                        except Exception:
+                            pass
+                        return self.snapshot()
+
+                if await self.engine._looks_logged_in_now():
+                    await self._confirm_logged_in()
+                else:
+                    self.password_error = '两步验证密码未通过或响应超时，请核对后重试'
+                    self.phase = self.password_error
+                return self.snapshot()
+            finally:
+                self.password_submitting = False
+
+    def cancel(self):
+        self._cancel_requested = True
+        if self._task and not self._task.done():
+            self._task.cancel()
+
+    async def wait_closed(self, timeout=15):
+        try:
+            await asyncio.wait_for(self._done_event.wait(), timeout=timeout)
+        except asyncio.TimeoutError:
+            pass
 
 
 if __name__ == "__main__":

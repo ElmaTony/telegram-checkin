@@ -1,4 +1,4 @@
-import {api,download,notify,copy,esc,icon,button,pages,flatten,keyOf,methods,option,range,words,normalizeValue,actionsOf,lines,formatTime,isRunnableTodo} from './core.js';
+import {api,download,notify,copy,esc,icon,button,pages,flatten,keyOf,methods,option,range,words,normalizeValue,actionsOf,lines,formatTime,isRunnableTodo,getSavedToken,clearSavedToken,syncLockButton} from './core.js';
 import {accountsView,groupEditor,historyView,statsView,logsView} from './views.js';
 import {automationView,parseTimeParts,renderTimezoneList,tzOffset,timePopoverHtml,timezonePopoverHtml,findCheckinScheduleConflict} from './automation.js';
 import {messagerView,createMessagerDraft,evaluateMessagerRisk,parseMessagerMessages,cleanMessagerMessages,mergeMessagerRuntime,extractMessagerRuns,findMessagerRunForAccount,isMessagerSlotActive,hasAvailableLocalCorpus,messagerPrecheckHtml,messagerTopicsFieldHtml,messagerRuntimeCardHtml,messagerReservationsBarHtml,messagerPresetsHtml,messagerTargetProbeHtml,messagerWindowsListHtml,messagerWindowsSummaryText,nextWindowSuggestion,resolveCheckinSchedule,suggestMessagerName,generateMessagerCorpus,isLegacySeedCorpus,splitCoherentText,inspectWindowStatusForNow,isMessagerDraftDirty,normalizeSchemeReservation,normalizeWeekdays,formatWeekdaysLabel,estimateMessagerCompletion,formatDuration,WEEKDAY_OPTIONS,MESSAGER_DEFAULT_DELETE_AFTER,MESSAGER_MAX_WINDOWS,MESSAGER_MAX_TOTAL,MESSAGER_MAX_POOL,MESSAGER_MAX_MSG_LEN} from './messager.js';
@@ -13,13 +13,16 @@ const state={page:'overview',status:null,selected:null,query:'',accountFilter:''
  automationExtra:null,autoUpdate:null,messagerMaxConcurrency:3,automationHasExtApi:false,automationExtDirty:false,automationExtBaseline:null,updateStatus:null,checkingUpdate:false,applyingUpdate:false,exportingCloud:false,cloudExportIncludeMessager:false,
  messager:null,messagerDraft:null,messagerTopics:null,messagerTopicsLoading:false,messagerTopicsError:'',messagerTopicReq:null,messagerPrevActive:false,messagerPrevSig:'',messagerProbe:null,
  pendingMessagerPresetId:null,pendingStartPresetId:null,
- openPicker:null,tzQuery:'',tzShowAll:false,lastStartedJobId:null};
+ openPicker:null,tzQuery:'',tzShowAll:false,lastStartedJobId:null,qrLogin:null,cloudDiagnose:null,cloudDiagnosing:false,importingCloud:false,reconnectingUntil:0};
 const reqSeq={status:0,history:0,stats:0,logs:0,nav:0,messager:0};
 let composing=false;
 let messagerFetching=false;
 let isPointerDown=false;
 let pendingOverviewRender=false;
 let pendingBannerUpdate=false;
+let qrPollTimer=null;
+let qrPollInFlight=false;
+let bootAppVersion='';
 
 function normalizeHmTime(v){
  const raw=String(v||'').trim();
@@ -230,7 +233,7 @@ function banner(){
  const el=document.querySelector('#job-banner'),job=state.status?.job,key=bannerKeyOf(state.status);
  if(state.status?.busy){
   state.dismissedJobKey=null;
-  const modes={checkin:'正在签到',probe:'正在只读体检',recheck:'仅补查反馈',scan:'读取会话列表',login:'等待扫码登录'};
+  const modes={checkin:'正在签到',probe:'正在只读体检',recheck:'仅补查反馈',scan:'读取会话列表',login:'等待扫码登录',qr_login:'等待网页扫码登录'};
   patchBannerHtml(el,'job-banner is-running',`<div class="job-head"><span>${esc(modes[job?.mode]||'任务运行中')} · ${esc(job?.status==='queued'?'准备执行':job?.status==='cancelling'?'正在停止并释放浏览器':state.status.activity||'请稍候')} · ${job?.show_browser===false?'后台浏览器':'显示浏览器过程'}</span><div class="actions">${activeConversation()?button('follow-active','查看当前会话',{iconName:'search',kind:'small'}):''}${button('cancel','取消任务',{iconName:'stop',kind:'small',disabled:job?.status==='cancelling'})}</div></div><div class="job-accounts">${Object.entries(state.status.progress||{}).map(([name,item])=>`<span>${esc(name)} · ${esc(item.stage)} ${esc(item.name||'')}${esc(sendElapsed(item))}</span>`).join('')}</div>`);
  }else if(state.status?.cfg_error||job?.status==='failed'){
   if(state.dismissedJobKey===key){pendingBannerUpdate=false;el.hidden=true;return;}
@@ -303,9 +306,22 @@ async function refreshStatus(){
   const data=await api('/api/status');
   if(seq!==reqSeq.status)return;
   state.statusReceivedAt=Date.now();
+  const prevVersion=bootAppVersion;
+  if(data.version&&!bootAppVersion)bootAppVersion=data.version;
+  if(state.reconnectingUntil>0&&data.version){
+   state.reconnectingUntil=0;
+   if(prevVersion&&data.version!==prevVersion){
+    if(!(state.dirty||state.automationDirty||isMessagerDirty())){
+     location.reload();
+     return;
+    }
+    notify(`服务已重启并启用新版本 v${data.version}，当前页面有未保存草稿，请保存后手动刷新页面`);
+   }
+  }
   const changed=overviewStructuralSig(data)!==overviewStructuralSig(state.status);
   const previous=state.status?.job;
   state.status=data;
+  syncLockButton();
   if(data.update_status)state.updateStatus=data.update_status;
   const verTag=data.version?' · v'+data.version:'';
   document.querySelector('#connection').textContent='服务已连接'+verTag;
@@ -336,7 +352,18 @@ async function refreshStatus(){
     syncOverviewMessager();
    }
   }
- }catch(error){if(seq===reqSeq.status){document.querySelector('#connection').textContent='连接中断：'+error.message;document.querySelector('.connection-dot').classList.add('offline');}}
+ }catch(error){
+  if(seq===reqSeq.status){
+   if(state.reconnectingUntil>Date.now()){
+    document.querySelector('#connection').textContent='服务正在重启以启用新版本…';
+    document.querySelector('.connection-dot').classList.add('offline');
+   }else{
+    state.reconnectingUntil=0;
+    document.querySelector('#connection').textContent='连接中断：'+error.message;
+    document.querySelector('.connection-dot').classList.add('offline');
+   }
+  }
+ }
 }
 
 async function loadConfig(force=false){
@@ -829,10 +856,135 @@ async function navigate(page){
  if(page==='logs')await loadLogs();
 }
 
-window.addEventListener('hashchange',()=>{const raw=location.hash.slice(1);const page=raw?(pages[raw]?raw:'overview'):'overview';if(page!==state.page)navigate(page).catch(error=>notify(error.message,true));});
+function consumeHashToken(){
+ const rawHash=location.hash.slice(1);
+ const tokMatch=/(?:^|[?&])token=([^&]+)/.exec(rawHash);
+ if(!tokMatch)return false;
+ const hashTok=decodeURIComponent(tokMatch[1]).trim();
+ if(hashTok){sessionStorage.setItem('gui_token',hashTok);localStorage.setItem('gui_token',hashTok);}
+ const cleanPage=rawHash.split(/[?&]/)[0];
+ const nextHash=pages[cleanPage]?'#'+cleanPage:'#overview';
+ try{history.replaceState(null,'',location.pathname+location.search+nextHash);}catch{location.hash=nextHash;}
+ syncLockButton();
+ return Boolean(hashTok);
+}
+
+window.addEventListener('hashchange',()=>{
+ if(consumeHashToken()){
+  Promise.allSettled([loadConfig(true),refreshStatus()]).then(()=>render());
+  return;
+ }
+ const raw=location.hash.slice(1);const page=raw?(pages[raw]?raw:'overview'):'overview';if(page!==state.page)navigate(page).catch(error=>notify(error.message,true));
+});
 
 function showModal(html,label='操作窗口'){modal.setAttribute('aria-label',label);modal.innerHTML=html;if(!modal.open)modal.showModal();}
 function closeModal(){modal.close();state.editor=null;state.pendingPlan=null;state.pendingDelete=null;state.pendingStartPresetId=null;}
+function stopQrPoll(){if(qrPollTimer){clearTimeout(qrPollTimer);qrPollTimer=null;}}
+function qrLoginModalHtml(qr){
+ const acc=esc(qr?.account||'');
+ const visible=state.status?.browser?.visible_available!==false;
+ const heading=`<div class="dialog-heading"><h2>远程扫码登录 · ${acc}</h2>${button('close-qr-modal','关闭',{kind:'dialog-close',iconName:'close'})}</div>`;
+ if(!qr)return `${heading}<p class="muted">正在初始化登录会话…</p>`;
+ if(qr.status==='awaiting_password'){
+  const errHtml=qr.password_error?`<div id="qr-pwd-error" class="dialog-error" role="alert">${esc(qr.password_error)}</div>`:'<div id="qr-pwd-error" class="dialog-error" role="alert" hidden></div>';
+  const hintHtml=qr.password_hint?`<p id="qr-pwd-hint" class="small-note">密码提示：${esc(qr.password_hint)}</p>`:'<p id="qr-pwd-hint" class="small-note" hidden></p>';
+  return `${heading}<form id="qr-password-form" class="qr-login-box">
+   <p class="qr-steps" id="qr-phase">${esc(qr.phase||'扫码已确认，请输入 Telegram 两步验证密码')}</p>
+   ${errHtml}${hintHtml}
+   <label class="field"><span>两步验证密码（Cloud Password）</span><input id="qr-2fa-password" name="password" type="password" autocomplete="current-password" placeholder="输入 Telegram 两步验证密码" required ${qr.password_submitting?'disabled':''}></label>
+   <div class="qr-meta"><span id="qr-remaining">剩余有效时间 ${Number(qr.remaining_seconds||0)} 秒</span></div>
+   <div class="dialog-actions">${button('close-qr-modal','取消登录')}<button type="submit" class="primary" ${qr.password_submitting?'disabled':''}>${qr.password_submitting?'正在验证…':'验证并登录'}</button></div>
+  </form>`;
+ }
+ if(qr.status==='completed'){
+  return `${heading}<div class="qr-login-box"><p class="qr-steps"><strong>✅ 登录成功</strong>：已保存账号「${acc}」的离线会话，后续可直接后台自动执行签到或发言。</p><div class="dialog-actions"><span></span>${button('close-qr-modal','完成',{primary:true})}</div></div>`;
+ }
+ if(qr.status==='failed'||qr.status==='cancelled'){
+  return `${heading}<div class="qr-login-box"><div class="dialog-error" role="alert">${esc(qr.error||qr.phase||'登录未完成，请重试')}</div><div class="dialog-actions">${button('close-qr-modal','关闭')}${button('retry-qr-login','重新获取二维码',{primary:true,extra:`data-account="${acc}"`})}</div></div>`;
+ }
+ const qrBody=qr.qr_image
+  ?`<img class="qr-img" src="${esc(qr.qr_image)}" alt="Telegram 登录二维码">`
+  :`<div class="qr-placeholder">${esc(qr.status==='starting'?'正在启动无头浏览器并拉取二维码…':'正在刷新二维码，请稍候…')}</div>`;
+ const winBtn=visible?button('switch-window-login','改用桌面浏览器窗口扫码',{kind:'ghost small',extra:`data-account="${acc}"`}):'<span></span>';
+ return `${heading}<div class="qr-login-box">
+  <div class="qr-frame">${qrBody}</div>
+  <p class="qr-steps" id="qr-phase">${esc(qr.phase||'请使用手机 Telegram 扫描二维码（Settings → Devices → Link Desktop Device）')}</p>
+  <div class="qr-meta"><span>不需要服务器图形桌面</span><span id="qr-remaining">剩余有效时间 ${Number(qr.remaining_seconds||0)} 秒</span></div>
+  <div class="dialog-actions">${winBtn}${button('close-qr-modal','取消登录')}</div>
+ </div>`;
+}
+function renderQrModal(prev=null){
+ const qr=state.qrLogin;
+ if(!qr)return;
+ if(modal.open&&qr.status==='awaiting_password'&&prev?.status==='awaiting_password'&&modal.querySelector('#qr-password-form')){
+  const ph=modal.querySelector('#qr-phase');if(ph)ph.textContent=qr.phase||'';
+  const rem=modal.querySelector('#qr-remaining');if(rem)rem.textContent=`剩余有效时间 ${Number(qr.remaining_seconds||0)} 秒`;
+  const errEl=modal.querySelector('#qr-pwd-error');
+  if(errEl){errEl.textContent=qr.password_error||'';errEl.hidden=!qr.password_error;}
+  return;
+ }
+ if(modal.open&&prev&&prev.status===qr.status&&prev.qr_seq===qr.qr_seq&&modal.querySelector('.qr-frame')){
+  const ph=modal.querySelector('#qr-phase');if(ph)ph.textContent=qr.phase||'';
+  const rem=modal.querySelector('#qr-remaining');if(rem)rem.textContent=`剩余有效时间 ${Number(qr.remaining_seconds||0)} 秒`;
+  return;
+ }
+ showModal(qrLoginModalHtml(qr),'远程扫码登录');
+ if(qr.status==='awaiting_password'&&prev?.status!=='awaiting_password')modal.querySelector('#qr-2fa-password')?.focus();
+}
+async function pollQrLogin(){
+ if(!state.qrLogin||!modal.open||qrPollInFlight)return;
+ qrPollInFlight=true;
+ try{
+  const res=await api('/api/web_login/state');
+  if(!state.qrLogin||!modal.open)return;
+  const prev=state.qrLogin;
+  state.qrLogin=res;
+  renderQrModal(prev);
+  if(res.status==='completed'){
+   stopQrPoll();
+   await refreshStatus();
+   if(state.page==='accounts')render();
+   notify(`账号「${res.account||prev.account}」扫码登录成功`);
+   return;
+  }
+  if(['failed','cancelled','idle'].includes(res.status)){
+   stopQrPoll();
+   await refreshStatus();
+   return;
+  }
+ }catch(err){
+  if(state.qrLogin)notify('获取扫码状态未完成：'+err.message,true);
+ }finally{
+  qrPollInFlight=false;
+  if(state.qrLogin&&modal.open&&['starting','waiting_qr','awaiting_password'].includes(state.qrLogin.status)){
+   stopQrPoll();
+   qrPollTimer=setTimeout(pollQrLogin,1200);
+  }
+ }
+}
+async function startQrLogin(accountName){
+ stopQrPoll();
+ state.qrLogin={account:accountName,status:'starting',phase:'正在启动无头浏览器并连接 Telegram Web…',qr_image:'',qr_seq:0,password_hint:'',password_submitting:false,password_error:'',error:'',remaining_seconds:300};
+ const res=await api('/api/web_login',{account:accountName,mode:'qr'});
+ if(res.login_mode==='window'){
+  state.qrLogin=null;
+  await refreshStatus();
+  notify('浏览器已启动，请用手机扫码，登录完成后自动关闭');
+  return;
+ }
+ renderQrModal();
+ pollQrLogin();
+}
+async function closeQrLoginModal(){
+ const wasActive=Boolean(state.qrLogin&&['starting','waiting_qr','awaiting_password'].includes(state.qrLogin.status));
+ stopQrPoll();
+ state.qrLogin=null;
+ closeModal();
+ if(wasActive){
+  await api('/api/cancel',{}).catch(()=>{});
+  await refreshStatus().catch(()=>{});
+ }
+}
 function selectedRow(key=state.selected){return flatten(state.status).find(row=>keyOf(row)===key);}
 function openEditor(index,options={}){
  const account=state.draft.accounts[state.accountIndex];
@@ -1596,18 +1748,49 @@ async function onAction(el){
   }
   return;
  }
+ if(el.dataset.action==='logout-token'){
+  clearSavedToken();syncLockButton();
+  const errEl=document.querySelector('#token-error');if(errEl){errEl.hidden=true;errEl.textContent='';}
+  const inp=document.querySelector('#token-input');if(inp)inp.value='';
+  const dlg=document.querySelector('#token-dialog');if(dlg&&!dlg.open)dlg.showModal();
+  notify('已清除本地访问令牌，请重新验证');
+  return;
+ }
  if(el.dataset.action==='apply-update'){
   state.applyingUpdate=true;render();
   try{
    const res=await api('/api/update/apply',{});
    state.updateStatus={...(state.updateStatus||{}),...res};
    if(state.automation)state.automation.update_status=state.updateStatus;
-   await refreshStatus();
-   notify(res.updated?(res.running_under_systemd?`已更新至 v${res.applied_version}，服务即将自动平滑重启`:`已更新至 v${res.applied_version}，重启控制台后生效`):'当前已是最新版本');
+   if(res.updated&&res.restart_required&&res.running_under_systemd){
+    state.reconnectingUntil=Date.now()+35000;
+    schedulePoll(1200);
+   }
+   await refreshStatus().catch(()=>{});
+   notify(res.updated?(res.running_under_systemd?`已更新至 v${res.applied_version}，服务即将自动平滑重启并重连`:`已更新至 v${res.applied_version}，重启控制台后生效`):'当前已是最新版本');
   }finally{
    state.applyingUpdate=false;
    if(state.page==='automation')render();
   }
+  return;
+ }
+ if(el.dataset.action==='cloud-diagnose'){
+  state.cloudDiagnosing=true;render();
+  try{
+   const res=await api('/api/cloud/diagnose',{});
+   state.cloudDiagnose=res;
+   notify(res.ok?'环境与 Telegram 网络自检全部通过':'环境自检发现异常项，请查看诊断详情',!res.ok);
+  }finally{
+   state.cloudDiagnosing=false;
+   if(state.page==='automation')render();
+  }
+  return;
+ }
+ if(el.dataset.action==='import-cloud-bundle'){
+  if(state.dirty||state.automationDirty||isMessagerDirty()){
+   throw new Error('当前页面存在未保存草稿，请先保存或放弃修改后再导入云端迁移包');
+  }
+  document.querySelector('#cloud-bundle-file')?.click();
   return;
  }
  if(el.dataset.action==='export-cloud-bundle'){
@@ -1745,7 +1928,23 @@ async function onAction(el){
  if(action==='confirm-discard'){state.groupQuery='';await loadConfig(true);closeModal();render();notify('已重新载入保存的配置');}
  if(action==='add-account')showModal(`<form id="account-form"><h2>添加账号</h2><p class="muted">只需一个名称，不需要 API 凭据。保存后扫码登录。</p><label class="field">账号名称<input name="name" required placeholder="例如：备用账号"></label><div class="dialog-actions">${button('close-modal','取消')}<button type="submit" class="primary">添加到草稿</button></div></form>`,'添加账号');
  if(action==='manage-account'){state.accountIndex=index;state.checkedGroups.clear();state.groupQuery='';render();}
- if(action==='login'){const a=state.draft.accounts[index];if(state.dirty)throw new Error('请先保存账号配置，再扫码登录');await api('/api/web_login',{account:a.name});await refreshStatus();notify('浏览器已启动，请用手机扫码，登录完成后自动关闭');}
+ if(action==='login'){const a=state.draft.accounts[index];if(state.dirty)throw new Error('请先保存账号配置，再扫码登录');await startQrLogin(a.name);return;}
+ if(action==='close-qr-modal'){await closeQrLoginModal();return;}
+ if(action==='retry-qr-login'){const acc=el.dataset.account||state.qrLogin?.account||'';if(acc)await startQrLogin(acc);return;}
+ if(action==='switch-window-login'){
+  const acc=el.dataset.account||state.qrLogin?.account||'';
+  stopQrPoll();state.qrLogin=null;closeModal();
+  await api('/api/cancel',{}).catch(()=>{});
+  for(let i=0;i<15;i++){
+   await refreshStatus().catch(()=>{});
+   if(!state.status?.busy)break;
+   await new Promise(r=>setTimeout(r,350));
+  }
+  await api('/api/web_login',{account:acc,mode:'window'});
+  await refreshStatus();
+  notify('已切换为独立浏览器窗口扫码，登录完成后自动关闭');
+  return;
+ }
  if(action==='clear-session'){
   if(state.dirty)throw new Error('请先保存配置草稿，再清除登录会话');
   const acc=state.draft.accounts[index],targetName=state.origins.get(acc)||acc.name;
@@ -1900,7 +2099,7 @@ async function onAction(el){
  if(action==='import-config')document.querySelector('#config-file').click();
 }
 
-const inFlightActions=new Set(['save-config','save-automation','confirm-run','confirm-probe','recheck-all','confirm-delete','confirm-clear-session','confirm-delete-messager-preset','cancel','login','history-prev','history-next','save-messager-preset','messager-save-new-preset','messager-preset-cancel-reserve','duplicate-messager-preset','toggle-messager-daily','toggle-messager-checkin','run-messager-preset','run-checkin-messager','confirm-start-messager','continue-messager','pause-messager','resume-messager','stop-messager','cleanup-messager-deletes','clear-messager-deletes','messager-probe-target','check-update','apply-update','export-cloud-bundle']);
+const inFlightActions=new Set(['save-config','save-automation','confirm-run','confirm-probe','recheck-all','confirm-delete','confirm-clear-session','confirm-delete-messager-preset','cancel','login','retry-qr-login','switch-window-login','history-prev','history-next','save-messager-preset','messager-save-new-preset','messager-preset-cancel-reserve','duplicate-messager-preset','toggle-messager-daily','toggle-messager-checkin','run-messager-preset','run-checkin-messager','confirm-start-messager','continue-messager','pause-messager','resume-messager','stop-messager','cleanup-messager-deletes','clear-messager-deletes','messager-probe-target','check-update','apply-update','export-cloud-bundle','cloud-diagnose','import-cloud-bundle']);
 document.addEventListener('pointerdown',()=>{isPointerDown=true;},true);
 const endPointer=()=>{isPointerDown=false;flushDeferredUiUpdates();};
 document.addEventListener('pointerup',endPointer,true);
@@ -2268,6 +2467,31 @@ document.addEventListener('change',event=>{
    notify('配置已导入草稿（已保留未包含的定时与通知设置），保存前请核对');
   }).catch(e=>notify(e.message,true));
  }
+ if(el.id==='cloud-bundle-file'&&el.files[0]){
+  const file=el.files[0];el.value='';
+  if(!file.name.toLowerCase().endsWith('.zip')){notify('请选择导出的 .zip 云端迁移数据包',true);return;}
+  state.importingCloud=true;render();
+  (async()=>{
+   try{
+    const fd=new FormData();
+    fd.append('file',file);
+    const resp=await fetch('/api/cloud/import',{method:'POST',headers:{'X-Token':getSavedToken()},body:fd});
+    if(resp.status===401){clearSavedToken();syncLockButton();const dlg=document.querySelector('#token-dialog');if(dlg&&!dlg.open)dlg.showModal();throw new Error('请输入访问令牌');}
+    const res=await resp.json().catch(()=>({error:'导入响应异常，请查看运行日志'}));
+    if(!resp.ok||res.ok===false)throw new Error(res.error||`导入失败 (${resp.status})`);
+    await Promise.allSettled([loadConfig(true),loadAutomation(true),loadMessager(true),refreshStatus()]);
+    const adapts=Array.isArray(res.adaptations)?res.adaptations:[];
+    const adaptHtml=adapts.length?`<div class="plan-list"><p><strong>云端自动适配记录</strong></p>${adapts.map(x=>`<p>• ${esc(x)}</p>`).join('')}</div>`:'';
+    showModal(`<div class="dialog-heading"><h2>云端迁移数据包导入成功</h2>${button('close-modal','关闭',{kind:'dialog-close',iconName:'close'})}</div><p class="muted">已安全校验并恢复配置与账号会话（下次执行签到或体检时自动注入离线登录会话，免重新扫码）。</p><div class="plan-list"><p><strong>恢复文件</strong>：${Number(res.restored_files||0)} 个</p><p><strong>离线会话</strong>：${Number(res.sessions_staged||0)} 个（含已授权登录态 ${Number(res.sessions_with_auth||0)} 个）</p></div>${adaptHtml}<div class="dialog-actions">${button('close-modal','完成',{primary:true})}</div>`,'迁移包导入成功');
+    notify(`迁移包已导入（已恢复 ${Number(res.sessions_with_auth||0)} 个登录会话）`);
+   }catch(err){
+    notify('导入迁移包失败：'+err.message,true);
+   }finally{
+    state.importingCloud=false;
+    render();
+   }
+  })();
+ }
 });
 
 document.addEventListener('submit',event=>{
@@ -2278,7 +2502,57 @@ document.addEventListener('submit',event=>{
  const wasDisabled=Boolean(submitBtn?.disabled);
  if(submitBtn)submitBtn.disabled=true;
  (async()=>{
-  if(formId==='token-form'){sessionStorage.setItem('gui_token',document.querySelector('#token-input').value.trim());document.querySelector('#token-dialog').close();await Promise.allSettled([loadConfig(true),refreshStatus()]);if(state.page==='messager')await loadMessager(true);if(state.page==='automation')await loadAutomation(true);if(state.page==='history')await loadHistory();if(state.page==='stats')await loadStats();if(state.page==='logs')await loadLogs();render();}
+  if(formId==='qr-password-form'){
+   const pwd=String(form.querySelector('#qr-2fa-password')?.value||'');
+   if(!pwd)throw new Error('请输入两步验证密码');
+   const prev=state.qrLogin;
+   if(state.qrLogin){state.qrLogin.password_submitting=true;state.qrLogin.password_error='';}
+   const errEl=form.querySelector('#qr-pwd-error');if(errEl){errEl.hidden=true;errEl.textContent='';}
+   try{
+    const res=await api('/api/web_login/password',{password:pwd});
+    state.qrLogin=res;
+    renderQrModal(prev);
+    if(res.status==='completed'){
+     stopQrPoll();
+     await refreshStatus();
+     if(state.page==='accounts')render();
+     notify(`账号「${res.account||prev?.account||''}」登录成功`);
+    }else if(res.password_error){
+     const inp=modal.querySelector('#qr-2fa-password');if(inp){inp.value='';inp.focus();}
+    }
+   }catch(err){
+    if(state.qrLogin){state.qrLogin.password_submitting=false;state.qrLogin.password_error=err.message;}
+    const errEl2=modal.querySelector('#qr-pwd-error');if(errEl2){errEl2.textContent=err.message;errEl2.hidden=false;}
+   }
+   return;
+  }
+  if(formId==='token-form'){
+   const tok=document.querySelector('#token-input').value.trim();
+   const errEl=document.querySelector('#token-error');
+   if(errEl){errEl.hidden=true;errEl.textContent='';}
+   if(!tok){if(errEl){errEl.textContent='请输入访问令牌';errEl.hidden=false;}return;}
+   try{
+    await api('/api/status',undefined,{tokenOverride:tok});
+   }catch(err){
+    if(errEl){errEl.textContent='访问令牌不正确或无法连接，请核对后重试';errEl.hidden=false;}
+    const inp=document.querySelector('#token-input');if(inp){inp.select();inp.focus();}
+    return;
+   }
+   const remember=Boolean(document.querySelector('#token-remember')?.checked);
+   sessionStorage.setItem('gui_token',tok);
+   if(remember)localStorage.setItem('gui_token',tok);
+   else localStorage.removeItem('gui_token');
+   syncLockButton();
+   document.querySelector('#token-dialog').close();
+   await Promise.allSettled([loadConfig(true),refreshStatus()]);
+   if(state.page==='messager')await loadMessager(true);
+   if(state.page==='automation')await loadAutomation(true);
+   if(state.page==='history')await loadHistory();
+   if(state.page==='stats')await loadStats();
+   if(state.page==='logs')await loadLogs();
+   render();
+   return;
+  }
   if(formId==='account-form'){const name=new FormData(form).get('name').trim();const profileKey=safeAccountKey(name);if(!profileKey)throw new Error('账号名不能为空、点目录、系统保留名，或以下划线开头');if(state.draft.accounts.some(a=>a.name.toLowerCase()===name.toLowerCase()||safeAccountKey(a.name).toLowerCase()===profileKey.toLowerCase()))throw new Error('已有同名或会话文件名冲突的账号');state.draft.accounts.push({name,groups:[]});state.accountIndex=state.draft.accounts.length-1;state.groupQuery='';markDirty();closeModal();render();}
   if(formId==='group-form')await saveEditor();
   if(formId==='history-filters'){readHistoryForm();state.historyPage=1;await loadHistory();}
@@ -2350,8 +2624,8 @@ document.addEventListener('submit',event=>{
  })().catch(error=>{const box=document.querySelector('#editor-error');if(formId==='group-form'&&box){box.hidden=false;box.textContent=error.message;box.scrollIntoView({block:'nearest'});}else notify(error.message,true);}).finally(()=>{delete form.dataset.submitting;if(submitBtn&&submitBtn.isConnected)submitBtn.disabled=wasDisabled;});
 });
 
-modal.addEventListener('cancel',event=>{if(state.editor){event.preventDefault();notify('请使用保存到草稿或取消按钮关闭，避免丢失规则修改');}});
-modal.addEventListener('close',()=>{state.editor=null;state.pendingPlan=null;state.pendingDelete=null;state.pendingStartPresetId=null;});
+modal.addEventListener('cancel',event=>{if(state.editor){event.preventDefault();notify('请使用保存到草稿或取消按钮关闭，避免丢失规则修改');return;}if(state.qrLogin&&['starting','waiting_qr','awaiting_password'].includes(state.qrLogin.status)){event.preventDefault();closeQrLoginModal().catch(()=>{});}});
+modal.addEventListener('close',()=>{const activeQr=state.qrLogin&&['starting','waiting_qr','awaiting_password'].includes(state.qrLogin.status);stopQrPoll();state.qrLogin=null;state.editor=null;state.pendingPlan=null;state.pendingDelete=null;state.pendingStartPresetId=null;if(activeQr){api('/api/cancel',{}).catch(()=>{});}});
 modal.addEventListener('toggle',event=>{if(event.target.matches('.advanced-editor')&&state.editor)state.editor.advancedOpen=event.target.open;},true);
 chooser.addEventListener('close',()=>{if(state.chooserTarget==='accounts'&&state.editor?.standaloneBatch)state.editor=null;state.chooserTarget='accounts';});
 main.addEventListener('toggle',event=>{if(event.target.matches('.global-settings'))state.globalOpen=event.target.open;},true);
@@ -2377,6 +2651,8 @@ if(themeMq?.addEventListener){
   if(saved==='system')applyTheme('system');
  });
 }
+consumeHashToken();
+syncLockButton();
 state.page=pages[location.hash.slice(1)]?location.hash.slice(1):'overview';
 await Promise.allSettled([loadConfig(),refreshStatus(),...(state.page==='messager'?[loadMessager()]:[])]);render();
 if(state.page==='history')loadHistory().catch(e=>notify(e.message,true));
@@ -2384,7 +2660,7 @@ if(state.page==='stats')loadStats().catch(e=>notify(e.message,true));
 if(state.page==='logs')loadLogs().catch(e=>notify(e.message,true));
 if(state.page==='automation')loadAutomation().then(render).catch(e=>notify(e.message,true));
 let pollTimer=null;
-function schedulePoll(delay=(state.status?.busy||state.status?.messager?.active)?1000:4000){
+function schedulePoll(delay=(state.reconnectingUntil>Date.now()||state.status?.busy||state.status?.messager?.active)?1000:4000){
  clearTimeout(pollTimer);
  if(document.hidden)return;
  pollTimer=setTimeout(poll,delay);

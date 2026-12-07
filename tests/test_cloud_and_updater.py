@@ -4,6 +4,7 @@ import hashlib
 import io
 import json
 import os
+import subprocess
 import sys
 import tarfile
 import tempfile
@@ -424,6 +425,370 @@ class AutoRecheckTests(unittest.TestCase):
             self.assertTrue(calls[0]['recheck'])
             self.assertEqual(calls[0]['chats_by_account'], {'A': ['-101']})
             self.assertEqual(next_retry, {})
+
+
+class CloudExperienceEnhancementsTests(unittest.TestCase):
+    def test_worker_concurrency_limit_caps_parallel_browsers_during_round(self):
+        from core import runner
+
+        cfg = {
+            'messager_max_concurrency': 2,
+            'accounts': [
+                {'name': f'Acc{i}', 'groups': [{'chat': f'-10{i}', 'title': f'G{i}', 'message': '签到'}]}
+                for i in range(1, 6)
+            ],
+        }
+        active = {'now': 0, 'peak': 0}
+
+        class FakeEngine:
+            def __init__(self, acc, c):
+                self.name = acc['name']
+                self.last_draft_warning = None
+
+            async def launch(self):
+                active['now'] += 1
+                active['peak'] = max(active['peak'], active['now'])
+                await asyncio.sleep(0.05)
+
+            async def ensure_login(self):
+                return True
+
+            async def open_chat(self, *a, **kw):
+                return None
+
+            async def assert_destination(self):
+                return '-100'
+
+            async def close(self):
+                active['now'] = max(0, active['now'] - 1)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tpath = Path(tmp)
+
+            async def fake_send(*a, **kw):
+                await asyncio.sleep(0.12)
+                return ('G', [{'ok': True, 'confirm': 'success', 'sent': True, 'replies': ['签到成功'], 'trusted_replies': ['签到成功'], 'evidence': []}], None, 'reply_only')
+
+            with (
+                patch.object(runner, 'BASE_DIR', tpath),
+                patch.object(runner, 'load_state', return_value={}),
+                patch.object(runner, 'prune_state'),
+                patch.object(runner, 'save_capture'),
+                patch.object(runner, '_store'),
+                patch('web_engine.WebEngine', FakeEngine),
+                patch.object(runner, '_send_group_actions', side_effect=fake_send),
+            ):
+                retries = asyncio.run(runner.run_web_round(cfg, {}))
+        self.assertEqual(retries, {})
+        self.assertEqual(active['peak'], 2)
+
+    def test_reimport_overwrites_stale_session_and_adapts_windows_image_and_chrome(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            src = root / 'win'
+            dst = root / 'linux'
+            src.mkdir()
+            dst.mkdir()
+            ext_img = root / 'desktop_pic.png'
+            ext_img.write_bytes(b'\x89PNG\r\n\x1a\nfake')
+            (src / 'images').mkdir()
+            (src / 'images' / 'daily.jpg').write_bytes(b'jpgdata')
+
+            cfg_data = {
+                'web_browser_channel': 'chrome',
+                'accounts': [
+                    {
+                        'name': 'Beta',
+                        'groups': [
+                            {'chat': '-201', 'method': 'image_text', 'message': '打卡', 'image': 'images\\daily.jpg'},
+                            {'chat': '-202', 'method': 'image_only', 'image': str(ext_img)},
+                        ],
+                    }
+                ],
+            }
+            (src / 'config.yaml').write_text(yaml.safe_dump(cfg_data, allow_unicode=True), encoding='utf-8')
+            (src / 'data' / 'web_profiles' / 'Beta').mkdir(parents=True)
+            (src / 'data' / 'web_profiles' / 'Beta.loggedin').write_text('ok', encoding='utf-8')
+
+            bundle = root / 'bundle.zip'
+
+            async def fake_extract(pdir, *, lock_base_dir=None, channel=None):
+                return {'user_auth': '{"id":2002,"dcID":5}', 'dc': '5'}
+
+            with patch.object(migration, 'extract_profile_local_storage', side_effect=fake_extract):
+                exp = migration.export_cloud_bundle(bundle, base_dir=src)
+            self.assertTrue(exp['ok'])
+
+            # Simulate an old profile on Linux with stale IndexedDB/storage & existing topics
+            old_pdir = dst / 'data' / 'web_profiles' / 'Beta'
+            (old_pdir / 'Default' / 'IndexedDB').mkdir(parents=True)
+            (old_pdir / 'Default' / 'IndexedDB' / 'stale.dat').write_text('stale', encoding='utf-8')
+            (old_pdir / 'checkin-topics.json').write_text('{"-201":{"签到":"1"}}', encoding='utf-8')
+
+            with (
+                patch.object(sys, 'platform', 'linux'),
+                patch.object(migration.shutil, 'which', return_value=None),
+            ):
+                imp = migration.import_cloud_bundle(bundle, base_dir=dst, cloud_adapt=True)
+
+            self.assertTrue(imp['ok'])
+            self.assertFalse((old_pdir / 'Default').exists())
+            self.assertTrue((old_pdir / 'checkin-topics.json').is_file())
+            imp_cfg = yaml.safe_load((dst / 'config.yaml').read_text(encoding='utf-8'))
+            self.assertNotIn('web_browser_channel', imp_cfg)
+            imgs = [g['image'] for g in imp_cfg['accounts'][0]['groups']]
+            self.assertEqual(imgs[0], 'images/daily.jpg')
+            self.assertTrue(imgs[1].startswith('images/') and (dst / imgs[1]).is_file())
+
+            # Session restore clears stale localStorage and writes fresh auth
+            recorded = {}
+
+            class FakeBrowser:
+                async def route(self, *a):
+                    pass
+
+                async def unroute(self, *a):
+                    pass
+
+            class FakePage:
+                async def goto(self, *a, **kw):
+                    pass
+
+                async def evaluate(self, script, arg=None):
+                    recorded['script'] = script
+                    recorded['arg'] = arg
+                    return True
+
+            with patch.object(web_engine, 'PROFILES_DIR', dst / 'data' / 'web_profiles'):
+                eng = web_engine.WebEngine(imp_cfg['accounts'][0], imp_cfg)
+                eng.browser = FakeBrowser()
+                eng.page = FakePage()
+                asyncio.run(eng._restore_migrated_session())
+            self.assertIn('window.localStorage.clear()', recorded['script'])
+            self.assertEqual(recorded['arg']['user_auth'], '{"id":2002,"dcID":5}')
+
+    def test_updater_rejects_unwritable_install_dir_and_deploy_script_fixes_ownership(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            app_dir = root / 'app'
+            base_dir = root / 'home'
+            app_dir.mkdir()
+            base_dir.mkdir()
+            (app_dir / 'VERSION').write_text('1.6.1\n', encoding='utf-8')
+            rel_json = {
+                'tag_name': 'v1.6.2',
+                'draft': False,
+                'prerelease': False,
+                'assets': [
+                    {'name': 'telegram-checkin-v1.6.2-linux-x64.tar.gz', 'browser_download_url': 'https://example.invalid/pkg.tar.gz'},
+                    {'name': 'telegram-checkin-v1.6.2-linux-x64.tar.gz.sha256', 'browser_download_url': 'https://example.invalid/pkg.tar.gz.sha256'},
+                ],
+            }
+            with patch.object(updater, '_is_dir_writable', return_value=False):
+                snap = updater.read_update_status(base_dir=base_dir, app_dir=app_dir)
+                self.assertFalse(snap['app_writable'])
+                with self.assertRaisesRegex(PermissionError, '无写权限'):
+                    updater.apply_update(
+                        {},
+                        base_dir=base_dir,
+                        app_dir=app_dir,
+                        frozen_mode=True,
+                        target='linux-x64',
+                        fetch_json=lambda *a: rel_json,
+                    )
+        script_txt = (Path(__file__).resolve().parents[1] / 'deploy' / 'install-cloud.sh').read_text(encoding='utf-8')
+        self.assertIn('GUI_HOST="127.0.0.1"', script_txt)
+        self.assertIn('GUI_PORT="8577"', script_txt)
+        self.assertIn('chown -R "${SERVICE_USER}:${SERVICE_USER}" "$INSTALL_DIR"', script_txt)
+
+    def test_headless_qr_login_session_transitions_qr_to_2fa_and_success(self):
+        class FakeInput:
+            async def click(self, **kw):
+                pass
+
+            async def fill(self, value):
+                self.val = value
+
+        class FakeLocator:
+            def __init__(self, visible=False, box=None, png=b'qr-png', text=''):
+                self._visible = visible
+                self._box = box or {'width': 180, 'height': 180}
+                self._png = png
+                self._text = text
+
+            async def count(self):
+                return 1 if self._visible else 0
+
+            def nth(self, idx):
+                return self
+
+            async def is_visible(self):
+                return self._visible
+
+            async def bounding_box(self):
+                return self._box
+
+            async def screenshot(self, **kw):
+                return self._png
+
+            async def click(self, **kw):
+                pass
+
+            async def fill(self, val):
+                pass
+
+        class FakePage:
+            def __init__(self, state_ref):
+                self.state_ref = state_ref
+                self.keyboard = self
+
+            async def press(self, key):
+                pass
+
+            def locator(self, sel):
+                st = self.state_ref['step']
+                if 'password' in sel:
+                    return FakeLocator(visible=(st == 'password'))
+                if 'qr' in sel or 'auth-image' in sel:
+                    return FakeLocator(visible=(st == 'qr'), png=b'png-bytes-v1')
+                return FakeLocator(visible=False)
+
+            async def evaluate(self, script, arg=None):
+                if 'input-field-label' in script:
+                    return 'My 2FA Hint'
+                if 'input-field.error' in script:
+                    return 'PASSWORD_HASH_INVALID' if self.state_ref.get('bad_pwd') else ''
+                return ''
+
+            async def wait_for_function(self, *a, **kw):
+                pass
+
+        class FakeEngine:
+            def __init__(self, acc, cfg):
+                self.name = acc['name']
+                self.profile = Path(tempfile.gettempdir()) / 'nonexistent_qr_prof'
+                self.page = None
+                self.state_ref = {'step': 'qr', 'logged': False, 'bad_pwd': False}
+                self.closed = False
+
+            def marker(self):
+                return self.profile.with_suffix('.loggedin')
+
+            async def launch(self):
+                self.page = FakePage(self.state_ref)
+
+            async def is_logged_in(self):
+                return False
+
+            async def _looks_logged_in_now(self):
+                return self.state_ref['logged']
+
+            async def close(self):
+                self.closed = True
+
+        async def scenario():
+            sess = web_engine.HeadlessQrLoginSession({'name': 'CloudQR'}, {}, timeout_seconds=30, engine_cls=FakeEngine)
+            runner_task = asyncio.create_task(sess.run())
+            for _ in range(40):
+                if sess.status == 'waiting_qr' and sess.qr_image:
+                    break
+                await asyncio.sleep(0.05)
+            self.assertEqual(sess.status, 'waiting_qr')
+            self.assertTrue(sess.qr_image.startswith('data:image/png;base64,'))
+
+            # Advance to 2FA password step
+            sess.engine.state_ref['step'] = 'password'
+            for _ in range(40):
+                if sess.status == 'awaiting_password':
+                    break
+                await asyncio.sleep(0.08)
+            self.assertEqual(sess.status, 'awaiting_password')
+            self.assertEqual(sess.password_hint, 'My 2FA Hint')
+
+            # Submit wrong password first
+            sess.engine.state_ref['bad_pwd'] = True
+            res_bad = await sess.submit_password('wrong')
+            self.assertIn('不正确', res_bad['password_error'])
+            self.assertEqual(sess.status, 'awaiting_password')
+
+            # Submit correct password
+            sess.engine.state_ref['bad_pwd'] = False
+            sess.engine.state_ref['logged'] = True
+            res_ok = await sess.submit_password('correct-pass')
+            self.assertEqual(res_ok['status'], 'completed')
+            await asyncio.wait_for(runner_task, timeout=5)
+            self.assertTrue(sess.engine.closed)
+
+        asyncio.run(scenario())
+
+    def test_gui_cloud_import_diagnose_qr_routes_and_cli_status(self):
+        import gui
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            src = root / 'src'
+            dst = root / 'dst'
+            src.mkdir()
+            dst.mkdir()
+            (src / 'config.yaml').write_text(yaml.safe_dump({'accounts': [{'name': 'CloudUser', 'groups': []}]}, allow_unicode=True), encoding='utf-8')
+            (src / 'data' / 'web_profiles' / 'CloudUser').mkdir(parents=True)
+            (src / 'data' / 'web_profiles' / 'CloudUser.loggedin').write_text('ok', encoding='utf-8')
+            bundle = root / 'cloud.zip'
+
+            async def fake_extract(pdir, *, lock_base_dir=None, channel=None):
+                return {'user_auth': '{"id":3003}', 'dc': '1'}
+
+            with patch.object(migration, 'extract_profile_local_storage', side_effect=fake_extract):
+                migration.export_cloud_bundle(bundle, base_dir=src, include_messager=False)
+
+            client = gui.app.test_client()
+            with (
+                patch.object(gui, 'BASE_DIR', dst),
+                patch.object(gui, 'CONFIG_PATH', dst / 'config.yaml'),
+                patch.object(gui, 'visible_browser_available', return_value=False),
+                patch.object(gui, '_RUNTIME_LISTEN', {'host': '127.0.0.1', 'token': ''}),
+                patch.dict(gui.BOT, {'busy': False, 'scanning': False, 'qr_session': None, 'login_process': None, 'job': None}),
+                patch.object(gui.MESSAGER, 'recover_stale_state'),
+                patch('core.config.CONFIG_PATH', dst / 'config.yaml'),
+            ):
+                resp = client.post(
+                    '/api/cloud/import',
+                    data={'file': (io.BytesIO(bundle.read_bytes()), 'cloud.zip')},
+                    content_type='multipart/form-data',
+                )
+                self.assertEqual(resp.status_code, 200, resp.get_data(as_text=True))
+                payload = resp.get_json()
+                self.assertTrue(payload['ok'])
+                self.assertEqual(payload['sessions_with_auth'], 1)
+                self.assertTrue((dst / 'config.yaml').is_file())
+
+                with patch('core.diagnostics.diagnose', return_value={'ok': True, 'checks': [{'name': 'web_resources', 'ok': True, 'detail': 'ok'}], 'network_checked': True}):
+                    dresp = client.post('/api/cloud/diagnose', json={})
+                    self.assertEqual(dresp.status_code, 200)
+                    self.assertTrue(dresp.get_json()['network_checked'])
+
+                # Verify invalid mode is rejected cleanly
+                bad_login = client.post('/api/web_login', json={'account': 'CloudUser', 'mode': 'bad'})
+                self.assertEqual(bad_login.status_code, 400)
+                idle_qr = client.get('/api/web_login/state')
+                self.assertEqual(idle_qr.status_code, 200)
+                self.assertEqual(idle_qr.get_json()['status'], 'idle')
+
+        # Verify CLI --status returns structured JSON snapshot offline
+        with tempfile.TemporaryDirectory() as home_tmp:
+            Path(home_tmp, 'config.yaml').write_text('accounts:\n- name: StatusDemo\n  groups: []\n', encoding='utf-8')
+            proc = subprocess.run(
+                [sys.executable, str(Path(__file__).resolve().parents[1] / 'app.py'), '--home', home_tmp, '--status'],
+                capture_output=True,
+                text=True,
+                encoding='utf-8',
+                timeout=30,
+            )
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            st = json.loads(proc.stdout)
+            self.assertTrue(st['ok'])
+            self.assertEqual(st['accounts_total'], 1)
+            self.assertIn('today_counts', st)
 
 
 if __name__ == '__main__':

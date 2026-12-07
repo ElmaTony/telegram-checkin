@@ -125,6 +125,25 @@ def _parse_iso(ts_text):
         return None
 
 
+def _is_dir_writable(path):
+    try:
+        p = Path(path).resolve()
+        if not p.is_dir():
+            return False
+        if not os.access(p, os.W_OK | os.X_OK):
+            return False
+        probe = p / f".upd_perm_{os.getpid()}_{uuid.uuid4().hex[:6]}"
+        try:
+            with open(probe, "wb") as fh:
+                fh.write(b"")
+            probe.unlink(missing_ok=True)
+            return True
+        except OSError:
+            return False
+    except OSError:
+        return False
+
+
 def _is_protected_rel(rel_posix):
     norm = rel_posix.replace("\\", "/").lstrip("/")
     if not norm:
@@ -153,7 +172,8 @@ def _resolve_repo(cfg=None, repo=None):
 
 
 def read_update_status(base_dir=None, app_dir=None):
-    cur_ver = current_version(app_dir=app_dir)
+    adir = Path(app_dir).resolve() if app_dir else app_root_dir()
+    cur_ver = current_version(app_dir=adir)
     path = update_status_path(base_dir)
     data = {}
     if path.is_file():
@@ -194,6 +214,8 @@ def read_update_status(base_dir=None, app_dir=None):
         "applied_pid": applied_pid,
         "restart_required": restart_req,
         "running_under_systemd": bool(os.environ.get("INVOCATION_ID", "").strip()),
+        "app_writable": _is_dir_writable(adir),
+        "app_dir": str(adir),
     }
 
 
@@ -588,6 +610,14 @@ def apply_update(
         asset_name = str(info.get("asset_name") or f"telegram-checkin-v{latest_ver}{default_ext}")
         if not asset_url or not sha_url:
             raise RuntimeError(f"新版本 v{latest_ver} 缺少安装包或 .sha256 校验文件，已拒绝升级")
+        if not _is_dir_writable(adir):
+            msg = (
+                f"程序目录 {adir} 当前运行用户无写权限，无法原地更新；"
+                f"请在服务器执行 sudo chown -R <服务用户> {adir} 授权，或使用管理员权限运行 --update"
+            )
+            err_status = {**read_update_status(base_dir=bdir, app_dir=adir), "last_error": msg}
+            _save_update_status(err_status, base_dir=bdir)
+            raise PermissionError(msg)
 
         req_before = _sha256_file(adir / "requirements.lock.txt") if (not frozen and (adir / "requirements.lock.txt").is_file()) else ""
         tmp_work = Path(tempfile.mkdtemp(prefix="tg_update_"))

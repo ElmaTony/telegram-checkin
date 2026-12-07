@@ -273,7 +273,14 @@ export function automationView(state){
   :updAvail
    ?`检测到新版 v${upd.latest_version}（${upd.asset_name||upd.mode||'校验包'}），升级不会覆盖配置、账号与自定义语料`
    :`运行模式：${upd.mode==='portable'?'独立可运行程序':'源码部署'}${upd.target?` (${upd.target})`:''} · 上次检查：${checkedText}`;
- return `<div class="page-heading"><div><h1>定时与微信通知</h1><p class="subtitle">设置按天执行的签到计划，整轮结束后合并推送结果；同时管理云端自动更新与迁移数据包。</p></div><div class="actions"><span class="save-state">${state.automationDirty?'有未保存修改':'设置已保存'}</span>${button('reload-automation',state.automationDirty?'放弃修改并载入':'重新载入')}${button('save-automation','保存设置',{primary:true,disabled:busy})}</div></div>
+ const writableWarn=upd.app_writable===false?`<div class="dialog-error" role="alert">当前运行用户对程序目录（${esc(upd.app_dir||'')}）无写权限，原地自动更新将无法写入；请在服务器执行 <code>sudo chown -R &lt;服务用户&gt; ${esc(upd.app_dir||'')}</code> 授权。</div>`:'';
+ const diag=state.cloudDiagnose;
+ const diagHtml=diag?`<div class="cloud-diagnose-box" role="status">
+  <div class="eyebrow">环境与网络自检 · ${diag.ok?'全部通过':'存在异常项'}</div>
+  <div class="cloud-diag-list">${(diag.checks||[]).map(c=>`<div class="cloud-diag-item"><span class="status-badge ${c.ok?'success':'failed'}">${c.ok?'✓ 通过':'! 异常'}</span><strong>${esc({web_resources:'网页资源',data_writable:'数据目录',timezone:'时区数据',chromium_installed:'Chromium 内核',browser_launch:'无头浏览器',playwright_driver:'浏览器驱动',telegram_network:'Telegram 连通性'}[c.name]||c.name)}</strong><span class="muted">${esc(c.detail||'')}</span></div>`).join('')}</div>
+  ${diag.resources?`<div class="cloud-diag-resources"><span>磁盘余量：${diag.resources.disk_free_gb!=null?esc(diag.resources.disk_free_gb)+' GB':'未知'}</span><span>可用内存：${diag.resources.memory_available_mb!=null?`${esc(diag.resources.memory_available_mb)} / ${esc(diag.resources.memory_total_mb)} MB`:'未探测'}</span><span>运行方式：${diag.resources.service_manager==='systemd'?'systemd 服务托管':'前台进程'}</span><span>程序目录可写：${diag.resources.app_writable?'是':'否'}</span></div>`:''}
+ </div>`:'';
+ return `<div class="page-heading"><div><h1>定时与微信通知</h1><p class="subtitle">设置按天执行的签到计划，整轮结束后合并推送结果；同时管理云端自动更新、自检与迁移数据包。</p></div><div class="actions"><span class="save-state">${state.automationDirty?'有未保存修改':'设置已保存'}</span>${button('reload-automation',state.automationDirty?'放弃修改并载入':'重新载入')}${button('save-automation','保存设置',{primary:true,disabled:busy})}</div></div>
  <div class="automation-grid"><section class="panel ${s.enabled?'':'is-disabled-module'}"><div class="panel-heading"><div><div class="eyebrow">每日计划</div><h2>每天自动签到</h2></div><label class="check-label switch-toggle"><input type="checkbox" data-schedule="enabled" ${s.enabled?'checked':''}><span>启用</span></label></div>
  <div class="fields">${timePickerField(s.time,state.openPicker==='time')}${timezonePickerField(s.timezone,state.openPicker==='timezone',state.tzQuery,state.tzShowAll)}
  <fieldset class="account-scope"><legend>定时执行账号</legend><div class="actions"><label class="check-label"><input type="radio" name="schedule-scope" data-schedule-scope="all" ${state.automationScope==='all'?'checked':''}>全部账号</label><label class="check-label"><input type="radio" name="schedule-scope" data-schedule-scope="selected" ${state.automationScope==='selected'?'checked':''}>指定账号</label></div>${state.automationScope==='selected'?`<div class="schedule-accounts">${accountsList.length?accountsList.map(a=>`<label class="check-label"><input type="checkbox" data-schedule-account="${esc(a.name)}" ${s.accounts.includes(a.name)?'checked':''}>${esc(a.name)}</label>`).join(''):'<p class="small-note">还没有配置账号，请先在「账号与规则」中添加。</p>'}</div>`:''}<p class="small-note">${state.automationScope==='all'?'全部已配置账号，新增账号也会加入计划。':'仅执行勾选账号；至少选择一个。'}</p></fieldset>
@@ -288,6 +295,7 @@ export function automationView(state){
  <p class="footnote"><a href="https://sct.ftqq.com/" target="_blank" rel="noreferrer">打开 Server酱</a> 配置微信通道。推送失败不会影响签到结果，不会自动重试占用额度。</p></section></div>
  <section class="panel cloud-ops-panel" aria-label="版本更新与云端迁移">
   <div class="panel-heading"><div><div class="eyebrow">CLOUD & UPDATES</div><h2>版本更新、并发调度与云端迁移</h2></div><div class="actions">${updBadge}</div></div>
+  ${writableWarn}
   <div class="cloud-ops-grid">
    <div class="fields">
     <div class="automation-extra-checks">
@@ -295,20 +303,23 @@ export function automationView(state){
      <label class="check-label"><input type="checkbox" data-auto-update="apply_automatically" ${au.apply_automatically?'checked':''}>空闲时自动校验并应用升级（systemd 下自动重启）</label>
     </div>
     ${field('检查周期（小时，1–168）',`<input id="auto-update-interval" type="number" min="1" max="168" data-auto-update="check_interval_hours" value="${esc(au.check_interval_hours)}" aria-label="自动更新检查周期">`)}
-    ${field('多账号并行发言上限（1–10）',`<input id="messager-max-concurrency" type="number" min="1" max="10" data-max-concurrency="1" value="${esc(maxConc)}" aria-label="多账号并行发言上限">`,'同时并发运行的 Chromium 浏览器会话数量上限')}
+    ${field('多账号并行浏览器上限（1–10）',`<input id="messager-max-concurrency" type="number" min="1" max="10" data-max-concurrency="1" value="${esc(maxConc)}" aria-label="多账号并行浏览器上限">`,'同时并发运行的 Chromium 会话上限（1–2G 低内存云主机建议设为 1–2）')}
    </div>
    <div class="runtime-card cloud-ops-status">
-    <div class="eyebrow">版本与迁移包</div>
+    <div class="eyebrow">版本、自检与迁移包</div>
     <p class="cloud-update-summary">${esc(updSummary)}</p>
     <div class="actions section-gap">
      ${button('check-update',state.checkingUpdate?'正在检查…':'检查新版本',{kind:'small',iconName:'refresh',disabled:Boolean(busy||state.checkingUpdate||state.applyingUpdate)})}
      ${button('apply-update',state.applyingUpdate?'正在下载校验…':(updAvail?`立即更新到 v${upd.latest_version}`:'下载并应用更新'),{kind:'small',primary:updAvail,iconName:'play',disabled:Boolean(busy||state.checkingUpdate||state.applyingUpdate||!updAvail)})}
-     ${button('export-cloud-bundle',state.exportingCloud?'正在导出…':'导出云端迁移数据包',{kind:'small ghost',iconName:'history',disabled:Boolean(busy||state.exportingCloud)})}
+     ${button('cloud-diagnose',state.cloudDiagnosing?'正在自检…':'环境与网络自检',{kind:'small',iconName:'shield',disabled:Boolean(busy||state.cloudDiagnosing)})}
+     ${button('export-cloud-bundle',state.exportingCloud?'正在导出…':'导出云端迁移数据包',{kind:'small ghost',iconName:'download',disabled:Boolean(busy||state.exportingCloud)})}
+     ${button('import-cloud-bundle',state.importingCloud?'正在导入…':'导入云端迁移数据包',{kind:'small ghost',iconName:'plus',disabled:Boolean(busy||state.importingCloud)})}
     </div>
     <div class="automation-extra-checks" style="margin-top:8px">
      <label class="check-label"><input id="cloud-export-include-messager" type="checkbox" data-cloud-include-messager="1" ${state.cloudExportIncludeMessager?'checked':''}>导出迁移包附带发言预设与语料</label>
     </div>
-    <p class="small-note">自动更新会强制校验官方 <code>.sha256</code> 与清单哈希，并严格保留配置与账号登录。迁移数据包默认仅含账号会话与配置（不附带语料），请在云服务器通过 <code>--import-data</code> 或一键部署脚本 <code>--bundle</code> 安全导入。</p>
+    ${diagHtml}
+    <p class="small-note">自动更新会强制校验官方 <code>.sha256</code> 与清单哈希，并严格保留配置与账号登录。迁移数据包默认仅含账号会话与配置（不附带语料），可直接在本页导入或通过服务器命令 <code>--import-data</code> 恢复。</p>
    </div>
   </div>
  </section>`;

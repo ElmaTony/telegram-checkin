@@ -19,6 +19,7 @@ def main():
     mode.add_argument('--install-browser', action='store_true', help='下载 Chromium 浏览器')
     mode.add_argument('--install-browser-deps', action='store_true', help='安装 Linux 浏览器系统依赖（需要管理员权限）')
     mode.add_argument('--doctor', action='store_true', help='检查本机运行环境，不连接 Telegram')
+    mode.add_argument('--status', action='store_true', help='快速查看本地配置、今日签到、定时计划与发言任务状态（不启动浏览器）')
     mode.add_argument('--selftest', action='store_true', help='执行纯逻辑自检')
     mode.add_argument('--notify-test', action='store_true', help='测试 Server酱微信推送')
     mode.add_argument('--check-update', action='store_true', help='检查是否有可用新版本')
@@ -27,18 +28,21 @@ def main():
     mode.add_argument('--import-data', metavar='PATH', help='验证并导入跨平台云端迁移数据包')
     mode.add_argument('--version', action='store_true', help='显示版本')
     parser.add_argument('--browser', action='store_true', help='诊断时实际启动无界面浏览器')
+    parser.add_argument('--network', action='store_true', help='诊断时检测 Telegram Web 网络与代理连通性')
     parser.add_argument('--account', help='只执行指定账号，与 --run、--recheck 或 --probe 配合使用')
     parser.add_argument('--no-messager', action='store_true', help='导出云端迁移包时不包含群聊发言预设与自定义语料')
     args = parser.parse_args()
     if args.browser and not args.doctor:
         parser.error('--browser 需要同时使用 --doctor')
+    if args.network and not args.doctor:
+        parser.error('--network 需要同时使用 --doctor')
     if args.account and not (args.run or args.recheck or args.probe):
         parser.error('--account 需要同时使用 --run、--recheck 或 --probe')
     if args.no_messager and not args.export_data:
         parser.error('--no-messager 需要同时使用 --export-data')
     if args.home:
         os.environ['CHECKIN_HOME'] = args.home
-    from core.paths import RESOURCE_DIR, configure_browser_path
+    from core.paths import BASE_DIR, RESOURCE_DIR, configure_browser_path
     configure_browser_path()
     if args.version:
         print((RESOURCE_DIR/'VERSION').read_text(encoding='utf-8').strip())
@@ -47,13 +51,79 @@ def main():
         sys.argv = ['playwright', 'install-deps' if args.install_browser_deps else 'install', 'chromium']
         return playwright_main() or 0
     elif args.doctor:
+        from core.config import read_config
         from core.diagnostics import diagnose
         try:
-            result = asyncio.run(diagnose(browser=args.browser))
+            cfg = read_config()
+        except (Exception, SystemExit):
+            cfg = {}
+        try:
+            result = asyncio.run(diagnose(browser=args.browser, network=args.network, cfg=cfg))
         except KeyboardInterrupt:
             return 130
         print(json.dumps(result, ensure_ascii=False, indent=2))
         return 0 if result['ok'] else 1
+    elif args.status:
+        from core.config import CONFIG_PATH, read_config, safe_name
+        from core.state import load_state
+        from core.timeutil import now as local_now
+        from core import messager, notifications, scheduler, updater
+        try:
+            ver = (RESOURCE_DIR / 'VERSION').read_text(encoding='utf-8').strip()
+        except OSError:
+            ver = ''
+        cfg = {}
+        cfg_error = ''
+        if CONFIG_PATH.is_file():
+            try:
+                cfg = read_config()
+            except (Exception, SystemExit) as err:
+                cfg_error = str(err)
+        st = load_state()
+        today = f'{local_now(cfg):%Y-%m-%d}'
+        accounts = cfg.get('accounts') or []
+        profiles_dir = BASE_DIR / 'data' / 'web_profiles'
+        logged_in_count = 0
+        counts = {'success': 0, 'unconfirmed': 0, 'failed': 0, 'pending': 0}
+        total_groups = 0
+        for acc in accounts:
+            if not isinstance(acc, dict) or not isinstance(acc.get('name'), str):
+                continue
+            try:
+                sname = safe_name(acc['name'])
+            except ValueError:
+                sname = ''
+            if sname and (profiles_dir / f'{sname}.loggedin').is_file():
+                logged_in_count += 1
+            for grp in acc.get('groups') or []:
+                total_groups += 1
+                chat = str(grp.get('chat') or '')
+                latest = (st.get('_last') or {}).get(acc['name'], {}).get(chat, {})
+                if not isinstance(latest, dict) or latest.get('date') != today:
+                    latest = {}
+                done = (st.get(acc['name']) or {}).get(chat) == today
+                confirm = latest.get('confirm') or ('success' if done else 'pending')
+                if confirm not in counts:
+                    confirm = 'pending'
+                counts[confirm] += 1
+        msg_svc = messager.MessagerService(lambda: cfg, lambda: False, recover_on_init=False)
+        print(json.dumps({
+            'ok': not cfg_error,
+            'version': ver,
+            'data_home': str(BASE_DIR),
+            'config_exists': CONFIG_PATH.is_file(),
+            'config_error': cfg_error,
+            'today': today,
+            'accounts_total': len(accounts),
+            'accounts_logged_in': logged_in_count,
+            'groups_total': total_groups,
+            'today_counts': counts,
+            'schedule': scheduler.describe(cfg),
+            'messager': msg_svc.summary(cfg),
+            'notification': notifications.last_status(),
+            'update': updater.read_update_status(),
+        }, ensure_ascii=False, indent=2))
+        return 0 if not cfg_error else 1
     elif args.login:
         from web_engine import cmd_login
         try:

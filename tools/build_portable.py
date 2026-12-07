@@ -21,7 +21,10 @@ def copy_deployment_files(folder, root=ROOT):
     destination.mkdir(exist_ok=True)
     for name in DEPLOY_FILES:
         dst = destination/name
-        shutil.copy2(root/'deploy'/name, dst)
+        src_bytes = (root/'deploy'/name).read_bytes()
+        if name.endswith(('.sh', '.service')):
+            src_bytes = src_bytes.replace(b'\r\n', b'\n')
+        dst.write_bytes(src_bytes)
         if name.endswith('.sh') and hasattr(dst, 'chmod'):
             try:
                 dst.chmod(dst.stat().st_mode | 0o755)

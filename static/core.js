@@ -72,16 +72,28 @@ export function statusInfo(row){
 }
 export const badge = row => {const s=statusInfo(row);return `<span class="status-badge ${s.code}${s.legacy?' legacy':''}"><span aria-hidden="true">${s.symbol}</span>${s.label}</span>`;};
 export function notify(message,error=false){const el=document.createElement('div');el.className='toast'+(error?' error':'');el.textContent=message;const host=document.querySelector('#notifications');while(host.children.length>=2)host.firstElementChild.remove();host.append(el);if(typeof host.showPopover==='function'){try{host.hidePopover();host.showPopover();}catch{}}setTimeout(()=>{el.remove();if(!host.children.length&&typeof host.hidePopover==='function'){try{host.hidePopover();}catch{}}},error?8000:4000);}
+export function getSavedToken(){return sessionStorage.getItem('gui_token')||localStorage.getItem('gui_token')||'';}
+export function clearSavedToken(){try{sessionStorage.removeItem('gui_token');localStorage.removeItem('gui_token');}catch{}}
+export function syncLockButton(){const btn=document.querySelector('#logout-token-btn');if(btn)btn.hidden=!getSavedToken();}
 export async function api(path,body,options={}){
- const response=await fetch(path,{...options,method:body===undefined?'GET':'POST',headers:{'X-Token':sessionStorage.getItem('gui_token')||localStorage.getItem('gui_token')||'',...(body===undefined?{}:{'Content-Type':'application/json'}),...options.headers},...(body===undefined?{}:{body:JSON.stringify(body)})});
- if(response.status===401){const dialog=document.querySelector('#token-dialog');if(!dialog.open)dialog.showModal();throw new Error('请输入访问令牌');}
+ const tok=options.tokenOverride!==undefined?options.tokenOverride:getSavedToken();
+ const fetchOpts={...options};delete fetchOpts.tokenOverride;
+ const response=await fetch(path,{...fetchOpts,method:body===undefined?'GET':'POST',headers:{'X-Token':tok,...(body===undefined?{}:{'Content-Type':'application/json'}),...options.headers},...(body===undefined?{}:{body:JSON.stringify(body)})});
+ if(response.status===401){
+  if(options.tokenOverride===undefined){
+   clearSavedToken();syncLockButton();
+   const errBox=document.querySelector('#token-error');if(errBox){errBox.hidden=true;errBox.textContent='';}
+   const dialog=document.querySelector('#token-dialog');if(dialog&&!dialog.open)dialog.showModal();
+  }
+  throw new Error('请输入有效访问令牌');
+ }
  const result=await response.json().catch(()=>({error:'服务响应异常，请查看运行日志'}));
  if(!response.ok||result.ok===false)throw new Error(result.error||`请求失败 (${response.status})`);
  return result;
 }
 export async function download(path,filename){
- const response=await fetch(path,{headers:{'X-Token':sessionStorage.getItem('gui_token')||localStorage.getItem('gui_token')||''}});
- if(response.status===401){const dialog=document.querySelector('#token-dialog');if(dialog&&!dialog.open)dialog.showModal();throw new Error('请输入访问令牌');}
+ const response=await fetch(path,{headers:{'X-Token':getSavedToken()}});
+ if(response.status===401){clearSavedToken();syncLockButton();const dialog=document.querySelector('#token-dialog');if(dialog&&!dialog.open)dialog.showModal();throw new Error('请输入访问令牌');}
  if(!response.ok){const info=await response.json().catch(()=>null);throw new Error(info?.error||`下载失败 (${response.status})`);}
  const url=URL.createObjectURL(await response.blob());const link=document.createElement('a');link.href=url;link.download=filename;link.click();setTimeout(()=>URL.revokeObjectURL(url),1000);
 }

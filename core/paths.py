@@ -67,3 +67,16 @@ def configure_browser_path():
         if _has_chromium(candidate):
             os.environ['PLAYWRIGHT_BROWSERS_PATH'] = str(candidate)
             return
+
+
+def resolve_image_path(raw_path, base_dir=None):
+    """Resolve image path across platforms; normalize Windows backslashes in relative paths."""
+    raw = str(raw_path or '').strip()
+    if not raw:
+        return Path(base_dir or BASE_DIR)
+    is_win_abs = bool(len(raw) >= 3 and raw[0].isalpha() and raw[1] == ':' and raw[2] in ('\\', '/'))
+    is_unc = raw.startswith('\\\\')
+    if not is_win_abs and not is_unc and not raw.startswith('/'):
+        raw = raw.replace('\\', '/')
+    p = Path(raw)
+    return p if p.is_absolute() else (Path(base_dir or BASE_DIR) / p)
