@@ -2504,7 +2504,7 @@ class EngineDOMTests(_SharedChromiumTestCase):
         self.assertFalse(any('无法发送消息' in r for r in self.engine.last_replied))
 
         # 2) Ephemeral incoming bubble removed from DOM preserves text & btns via MutationObserver
-        await self.page.evaluate(f'''() => {{
+        await self.page.evaluate(f'''async () => {{
           const inner = document.querySelector('.bubbles-inner');
           const fastB = document.createElement('div');
           fastB.className = 'bubble is-in';
@@ -2514,9 +2514,10 @@ class EngineDOMTests(_SharedChromiumTestCase):
           fastB.setAttribute('data-timestamp', '{now + 1}');
           fastB.innerHTML = '<div class="message">闪现打卡成功</div><div class="reply-markup"><button class="reply-markup-button">领取</button></div>';
           inner.append(fastB);
-          setTimeout(() => fastB.remove(), 15);
+          await new Promise(r => setTimeout(r, 0));
+          fastB.remove();
+          await new Promise(r => setTimeout(r, 0));
         }}''')
-        await asyncio.sleep(0.05)
         collected = await self.page.evaluate(self.engine._IN_COLLECT_JS, {'peer': '-100123456', 'reset': False})
         fast_rec = next((it for it in collected['items'] if it['mid'] == '4295459621'), None)
         self.assertIsNotNone(fast_rec)
