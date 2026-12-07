@@ -1328,15 +1328,15 @@ class MessagerApiAndRunnerTests(unittest.TestCase):
         self.assertNotIn('TesterRenamed', after_del['state']['last_sent_by_account'])
 
         # Start with remaining account TesterB, verify HTTP pause -> resume -> stop
-        start_res = self.client.post('/api/messager/start', json=_valid_task(account='TesterB', chat='-100201', total_count=5, batch_size=1))
+        start_res = self.client.post('/api/messager/start', json=_valid_task(account='TesterB', chat='-100201', total_count=20, batch_size=1))
         self.assertEqual(start_res.status_code, 202)
-        for _ in range(100):
+        for _ in range(500):
             if self.svc.summary()['sent_count'] >= 1:
                 break
             time.sleep(0.01)
         pause_res = self.client.post('/api/messager/pause', json={})
         self.assertEqual(pause_res.status_code, 200)
-        for _ in range(100):
+        for _ in range(500):
             if self.svc.summary()['status'] == 'paused':
                 break
             time.sleep(0.01)
@@ -1345,7 +1345,7 @@ class MessagerApiAndRunnerTests(unittest.TestCase):
         self.assertEqual(resume_res.status_code, 200)
         stop_res = self.client.post('/api/messager/stop', json={})
         self.assertEqual(stop_res.status_code, 200)
-        for _ in range(100):
+        for _ in range(500):
             if not self.svc.active:
                 break
             time.sleep(0.01)

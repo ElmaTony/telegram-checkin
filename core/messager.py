@@ -4640,6 +4640,10 @@ class MessagerService:
 
         async with self._browser_slot(run_cfg, account=acc_name) as gate:
             with self._lock:
+                if ctx['stop_requested']:
+                    raise asyncio.CancelledError()
+                if ctx['pause_requested']:
+                    return {'sent': 0, 'paused_early': True}
                 ctx['sending_now'] = True
                 slot = (self._state.get('runs') or {}).get(acc_name)
                 if isinstance(slot, dict):
@@ -5168,6 +5172,8 @@ class MessagerService:
                         break
                     if pause_now:
                         await self._wait_if_paused(account)
+                        if batch_res.get('paused_early'):
+                            continue
                     if batch_res.get('cooldown'):
                         cd_sec, cd_phase, _ = batch_res['cooldown']
                         if window_end_ts is not None:
