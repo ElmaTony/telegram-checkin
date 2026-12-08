@@ -20,6 +20,7 @@ RestartSec=3
 TimeoutStopSec=90
 KillSignal=SIGINT
 UMask=0077
+OOMScoreAdjust=-200
 
 [Install]
 WantedBy=multi-user.target

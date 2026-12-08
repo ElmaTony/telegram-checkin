@@ -1,12 +1,17 @@
 @echo off
+chcp 65001 >nul
 cd /d "%~dp0"
 set PYTHONUTF8=1
-if exist ".audit-browsers" set "PLAYWRIGHT_BROWSERS_PATH=%CD%\.audit-browsers"
+if exist "data\browsers" (
+  set "PLAYWRIGHT_BROWSERS_PATH=%CD%\data\browsers"
+) else if exist ".audit-browsers" (
+  set "PLAYWRIGHT_BROWSERS_PATH=%CD%\.audit-browsers"
+)
 if exist ".venv\Scripts\python.exe" (
-  ".venv\Scripts\python.exe" app.py
+  ".venv\Scripts\python.exe" app.py %*
 ) else if exist ".audit-venv\Scripts\python.exe" (
-  ".audit-venv\Scripts\python.exe" app.py
+  ".audit-venv\Scripts\python.exe" app.py %*
 ) else (
-  python app.py
+  python app.py %*
 )
 pause

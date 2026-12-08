@@ -1,7 +1,7 @@
-import {api,download,notify,copy,esc,icon,button,pages,flatten,keyOf,methods,option,range,words,normalizeValue,actionsOf,lines,formatTime,isRunnableTodo,getSavedToken,clearSavedToken,syncLockButton} from './core.js';
+import {api,download,notify,copy,esc,icon,button,pages,flatten,keyOf,option,range,words,normalizeValue,actionsOf,lines,formatTime,isRunnableTodo,getSavedToken,clearSavedToken,syncLockButton} from './core.js';
 import {accountsView,groupEditor,historyView,statsView,logsView} from './views.js';
 import {automationView,updateLiveCardHtml,parseTimeParts,renderTimezoneList,tzOffset,timePopoverHtml,timezonePopoverHtml,findCheckinScheduleConflict} from './automation.js';
-import {messagerView,createMessagerDraft,evaluateMessagerRisk,parseMessagerMessages,cleanMessagerMessages,mergeMessagerRuntime,extractMessagerRuns,findMessagerRunForAccount,isMessagerSlotActive,hasAvailableLocalCorpus,messagerPrecheckHtml,messagerTopicsFieldHtml,messagerRuntimeCardHtml,messagerReservationsBarHtml,messagerPresetsHtml,messagerTargetProbeHtml,messagerWindowsListHtml,messagerWindowsSummaryText,nextWindowSuggestion,resolveCheckinSchedule,suggestMessagerName,generateMessagerCorpus,isLegacySeedCorpus,splitCoherentText,inspectWindowStatusForNow,isMessagerDraftDirty,normalizeSchemeReservation,normalizeWeekdays,formatWeekdaysLabel,estimateMessagerCompletion,formatDuration,WEEKDAY_OPTIONS,MESSAGER_DEFAULT_DELETE_AFTER,MESSAGER_MAX_WINDOWS,MESSAGER_MAX_TOTAL,MESSAGER_MAX_POOL,MESSAGER_MAX_MSG_LEN} from './messager.js';
+import {messagerView,createMessagerDraft,evaluateMessagerRisk,parseMessagerMessages,cleanMessagerMessages,extractMessagerRuns,findMessagerRunForAccount,isMessagerSlotActive,hasAvailableLocalCorpus,messagerPrecheckHtml,messagerTopicsFieldHtml,messagerRuntimeCardHtml,messagerReservationsBarHtml,messagerPresetsHtml,messagerTargetProbeHtml,messagerWindowsListHtml,messagerWindowsSummaryText,nextWindowSuggestion,resolveCheckinSchedule,suggestMessagerName,generateMessagerCorpus,splitCoherentText,inspectWindowStatusForNow,isMessagerDraftDirty,normalizeSchemeReservation,normalizeWeekdays,formatWeekdaysLabel,estimateMessagerCompletion,formatDuration,WEEKDAY_OPTIONS,MESSAGER_DEFAULT_DELETE_AFTER,MESSAGER_MAX_WINDOWS,MESSAGER_MAX_TOTAL,MESSAGER_MAX_POOL,MESSAGER_MAX_MSG_LEN} from './messager.js';
 import {workbench,syncLinkedMessagerDom} from './workbench.js';
 
 const main=document.querySelector('#main'),modal=document.querySelector('#modal'),chooser=document.querySelector('#chooser');
@@ -11,9 +11,9 @@ const state={page:'overview',status:null,selected:null,checkedOverview:new Set()
  chooser:{dialogs:[],folders:[],checked:new Set(),query:'',folder:'',loading:false,error:''},chooserTarget:'accounts',pendingPlan:null,pendingDelete:null,dismissedJobKey:null,
  automation:null,automationDraft:null,automationKey:'',automationClearKey:false,prevNotifyEnabled:false,automationScope:'all',automationDirty:false,testingNotification:false,
  automationExtra:null,lowResourceMode:true,autoUpdate:null,messagerMaxConcurrency:3,automationAdvOpen:false,automationHasExtApi:false,automationExtDirty:false,automationExtBaseline:null,updateStatus:null,updateLiveSig:'',checkingUpdate:false,applyingUpdate:false,exportingCloud:false,cloudExportIncludeMessager:false,cloudExportIncludeHistory:true,
- messager:null,messagerDraft:null,messagerTopics:null,messagerTopicsLoading:false,messagerTopicsError:'',messagerTopicReq:null,messagerPrevActive:false,messagerPrevSig:'',messagerProbe:null,
+ messager:null,messagerDraft:null,messagerTopics:null,messagerTopicsLoading:false,messagerTopicsError:'',messagerTopicReq:null,messagerPrevActive:false,messagerPrevSig:'',messagerProbe:null,messagerProbeReq:0,
  pendingMessagerPresetId:null,pendingStartPresetId:null,
- openPicker:null,tzQuery:'',tzShowAll:false,lastStartedJobId:null,qrLogin:null,cloudDiagnose:null,cloudDiagnosing:false,importingCloud:false,reconnectingUntil:0};
+ openPicker:null,tzQuery:'',tzShowAll:false,lastStartedJobId:null,qrLogin:null,cloudDiagnose:null,cloudDiagnosing:false,importingCloud:false,bootId:'',reconnectingUntil:0,reconnectingDeadline:0,reconnectingStartErr:''};
 const reqSeq={status:0,history:0,stats:0,logs:0,nav:0,messager:0};
 let composing=false;
 let messagerFetching=false;
@@ -31,6 +31,13 @@ function normalizeHmTime(v){
  const h=Number(m[1]),min=Number(m[2]);
  if(h<0||h>23||min<0||min>59)return raw;
  return `${String(h).padStart(2,'0')}:${String(min).padStart(2,'0')}`;
+}
+function filterVisibleCheckedGroups(){
+ const groups=state.draft?.accounts?.[state.accountIndex]?.groups||[];
+ const q=(state.groupQuery||'').trim().toLocaleLowerCase();
+ if(!q)return;
+ const visible=new Set(groups.map((g,i)=>({g,i})).filter(({g})=>[g.title,g.chat,g.topic,g.share_group].filter(Boolean).join(' ').toLocaleLowerCase().includes(q)).map(({i})=>i));
+ for(const idx of [...state.checkedGroups]){if(!visible.has(idx))state.checkedGroups.delete(idx);}
 }
 
 async function copyToClipboard(text){
@@ -275,6 +282,15 @@ function banner(){
   if(state.dismissedJobKey===mKey){pendingBannerUpdate=false;el.hidden=true;return;}
   const msgPrefix=m.status==='halted_risk'?'群聊发言已触发风控熔断停止：':m.status==='interrupted'?'群聊发言任务因服务重启已中断：':'群聊发言执行异常停止：';
   patchBannerHtml(el,'job-banner is-error',`<div class="job-head"><span>${msgPrefix}${esc(m.risk_error||m.stop_reason||m.phase||'请查看详情')}</span><div class="actions">${state.page!=='messager'?button('go-messager','查看详情',{kind:'small'}):''}${button('dismiss-messager-banner','',{kind:'small ghost icon-only',iconName:'close',extra:'aria-label="关闭提示" title="关闭提示"'})}</div></div>`);
+ }else if(state.applyingUpdate||state.status?.update_status?.progress?.in_progress||state.reconnectingUntil>Date.now()){
+  const upd=state.updateStatus||state.status?.update_status||{};
+  const prog=upd.progress||{};
+  const reconnecting=state.reconnectingUntil>Date.now();
+  const pct=reconnecting?100:Math.round(Math.max(5,Math.min(100,Number(prog.percent||(state.applyingUpdate?15:0)))));
+  const msg=reconnecting?'正在重启并启用新版本，控制台将自动重连…':`${prog.phase_text||'正在下载并安装新版本…'}${prog.via?` · 通道：${prog.via}`:''}`;
+  const cancelAct=(!reconnecting&&prog.cancellable)?button('cancel-update',prog.cancelling?'正在取消…':'取消下载',{kind:'small ghost',iconName:'close',disabled:Boolean(prog.cancelling)}):'';
+  const jumpAct=state.page!=='automation'?button('go-automation','查看升级详情',{kind:'small',iconName:'settings'}):'';
+  patchBannerHtml(el,'job-banner is-running',`<div class="job-head"><span>${esc(msg)}（${pct}%）</span><div class="actions">${jumpAct}${cancelAct}</div></div>`);
  }else{
   pendingBannerUpdate=false;
   el.hidden=true;
@@ -309,11 +325,13 @@ async function refreshStatus(){
   const data=await api('/api/status');
   if(seq!==reqSeq.status)return;
   state.statusReceivedAt=Date.now();
-  const prevVersion=bootAppVersion;
+  const prevVersion=bootAppVersion,prevBootId=state.bootId;
   if(data.version&&!bootAppVersion)bootAppVersion=data.version;
+  if(data.boot_id)state.bootId=data.boot_id;
   if(state.reconnectingUntil>0&&data.version){
-   if(prevVersion&&data.version!==prevVersion){
-    state.reconnectingUntil=0;
+   const restarted=Boolean((prevBootId&&data.boot_id&&data.boot_id!==prevBootId)||(prevVersion&&data.version!==prevVersion));
+   if(restarted){
+    state.reconnectingUntil=0;state.reconnectingDeadline=0;state.reconnectingStartErr='';
     state.applyingUpdate=false;
     if(!(state.dirty||state.automationDirty||isMessagerDirty())){
      try{sessionStorage.setItem('checkin_upgraded_ver',String(data.version));}catch{}
@@ -321,8 +339,18 @@ async function refreshStatus(){
      return;
     }
     notify(`服务已重启并启用新版本 v${data.version}，当前页面有未保存草稿，请保存后手动刷新页面`);
-   }else if(!data.update_status?.progress?.in_progress&&!data.update_status?.restart_required){
-    state.reconnectingUntil=0;
+   }else{
+    const curUpdErr=String(data.update_status?.last_error||data.update_status?.progress?.error||'');
+    const hasNewErr=Boolean(curUpdErr&&curUpdErr!==state.reconnectingStartErr);
+    if(hasNewErr){
+     state.reconnectingUntil=0;state.reconnectingDeadline=0;state.applyingUpdate=false;
+     notify(`自动更新或重启未成功：${curUpdErr}`,true);
+    }else if(state.reconnectingDeadline>0&&Date.now()>state.reconnectingDeadline){
+     state.reconnectingUntil=0;state.reconnectingDeadline=0;state.applyingUpdate=false;
+     notify('等待新版本重启超时，请检查 logs/updater-swap.log 或服务运行状态',true);
+    }else if(!data.update_status?.progress?.in_progress&&!data.update_status?.restart_required&&!data.update_status?.deferred_swap){
+     state.reconnectingUntil=0;state.reconnectingDeadline=0;
+    }
    }
   }
   const changed=overviewStructuralSig(data)!==overviewStructuralSig(state.status);
@@ -333,22 +361,25 @@ async function refreshStatus(){
    const prevProg=state.updateStatus?.progress;
    state.updateStatus=data.update_status;
    const prog=data.update_status.progress||{};
-   if(prog.in_progress&&['installing','restarting'].includes(prog.phase)){
-    state.reconnectingUntil=Math.max(state.reconnectingUntil,Date.now()+40000);
+   if(prog.in_progress&&['installing','restarting','deferred_swap'].includes(prog.phase)){
+    if(!state.reconnectingDeadline)state.reconnectingDeadline=Date.now()+90000;
+    state.reconnectingUntil=Math.min(state.reconnectingDeadline,Math.max(state.reconnectingUntil,Date.now()+40000));
    }
    if(state.applyingUpdate&&!prog.in_progress){
-    if(prog.phase==='failed'){
+    if(prog.phase==='failed'||prog.phase==='cancelled'){
      state.applyingUpdate=false;
-     notify(prog.phase_text||prog.error||'自动更新未完成',true);
+     notify(prog.phase_text||prog.error||(prog.phase==='cancelled'?'已取消自动更新':'自动更新未完成'),prog.phase==='failed');
     }else if(prog.phase==='completed'){
      state.applyingUpdate=false;
-     if(data.update_status.restart_required){
-      state.reconnectingUntil=Math.max(state.reconnectingUntil,Date.now()+40000);
+     if(data.update_status.restart_required||data.update_status.deferred_swap){
+      if(!state.reconnectingDeadline)state.reconnectingDeadline=Date.now()+90000;
+      state.reconnectingUntil=Math.min(state.reconnectingDeadline,Math.max(state.reconnectingUntil,Date.now()+40000));
      }
     }
-   }else if(prog.phase==='restarting'&&(state.applyingUpdate||prevProg?.phase!=='restarting')){
+   }else if(['restarting','deferred_swap'].includes(prog.phase)&&(state.applyingUpdate||!['restarting','deferred_swap'].includes(prevProg?.phase||''))){
     state.applyingUpdate=false;
-    state.reconnectingUntil=Math.max(state.reconnectingUntil,Date.now()+40000);
+    if(!state.reconnectingDeadline)state.reconnectingDeadline=Date.now()+90000;
+    state.reconnectingUntil=Math.min(state.reconnectingDeadline,Math.max(state.reconnectingUntil,Date.now()+40000));
    }
   }
   const verTag=data.version?' · v'+data.version:'';
@@ -384,14 +415,17 @@ async function refreshStatus(){
   if(seq===reqSeq.status){
    if(state.applyingUpdate||state.updateStatus?.progress?.in_progress){
     state.applyingUpdate=false;
-    state.reconnectingUntil=Math.max(state.reconnectingUntil,Date.now()+40000);
+    if(!state.reconnectingDeadline)state.reconnectingDeadline=Date.now()+90000;
+    state.reconnectingUntil=Math.min(state.reconnectingDeadline,Math.max(state.reconnectingUntil,Date.now()+40000));
    }
-   if(state.reconnectingUntil>Date.now()){
+   const deadlineOk=!state.reconnectingDeadline||Date.now()<=state.reconnectingDeadline;
+   if(state.reconnectingUntil>Date.now()&&deadlineOk){
     document.querySelector('#connection').textContent='服务正在重启以启用新版本…';
     document.querySelector('.connection-dot').classList.add('offline');
     if(state.page==='automation')syncAutomationRuntime();
    }else{
-    state.reconnectingUntil=0;
+    if(state.reconnectingUntil>0&&!deadlineOk)notify('等待新版本重启超时，请检查 logs/updater-swap.log 或服务运行状态',true);
+    state.reconnectingUntil=0;state.reconnectingDeadline=0;
     document.querySelector('#connection').textContent='连接中断：'+error.message;
     document.querySelector('.connection-dot').classList.add('offline');
    }
@@ -548,14 +582,21 @@ function renderMessagerRuntimeCard(){
  card.hidden=!has;
  if(!has){card.innerHTML='';return;}
  const openAccs=new Set([...card.querySelectorAll('.messager-runtime-slot')].filter(s=>s.querySelector('.messager-logs')?.open).map(s=>s.dataset.runAccount||''));
+ const logScrollByAcc=new Map([...card.querySelectorAll('.messager-runtime-slot')].map(s=>[s.dataset.runAccount||'',s.querySelector('.messager-log-list')?.scrollTop||0]));
+ const singleLogScroll=card.querySelector('.messager-log-list')?.scrollTop||0;
  const singleOpen=Boolean(!card.querySelector('.messager-runtime-slot')&&card.querySelector('.messager-logs')?.open);
  const zone=state.status?.automation?.settings?.timezone||'Asia/Hong_Kong';
  const nowMs=state.status?.server_time?state.status.server_time*1000+Math.max(0,Date.now()-(state.statusReceivedAt||Date.now())):Date.now();
  card.innerHTML=messagerRuntimeCardHtml(runs,zone,nowMs/1000);
- if(runs.length===1&&singleOpen){
-  const d=card.querySelector('.messager-logs');if(d)d.open=true;
- }else if(openAccs.size){
-  card.querySelectorAll('.messager-runtime-slot').forEach(s=>{if(openAccs.has(s.dataset.runAccount||'')){const d=s.querySelector('.messager-logs');if(d)d.open=true;}});
+ if(runs.length===1){
+  const d=card.querySelector('.messager-logs');if(d&&singleOpen)d.open=true;
+  const lst=card.querySelector('.messager-log-list');if(lst&&singleLogScroll)lst.scrollTop=singleLogScroll;
+ }else{
+  card.querySelectorAll('.messager-runtime-slot').forEach(s=>{
+   const acc=s.dataset.runAccount||'';
+   if(openAccs.has(acc)){const d=s.querySelector('.messager-logs');if(d)d.open=true;}
+   const lst=s.querySelector('.messager-log-list');const st=logScrollByAcc.get(acc)||0;if(lst&&st)lst.scrollTop=st;
+  });
  }
 }
 function syncMessagerPrecheck(){
@@ -686,7 +727,9 @@ function syncAutomationRuntime(){
  if(liveBox){
   const upd=state.updateStatus||state.status?.update_status||state.automation?.update_status||{};
   const sig=JSON.stringify([upd,state.checkingUpdate,state.applyingUpdate,state.reconnectingUntil>Date.now(),Boolean(state.status?.busy)]);
-  if(sig!==state.updateLiveSig&&!liveBox.contains(document.activeElement)&&!hasSelectionIn(liveBox)){
+  const ae=document.activeElement;
+  const editingLive=Boolean(ae&&liveBox.contains(ae)&&ae.matches('input,select,textarea,[contenteditable]'));
+  if(sig!==state.updateLiveSig&&!editingLive&&!hasSelectionIn(liveBox)){
    const wasNotesOpen=Boolean(liveBox.querySelector('.release-notes-preview')?.open);
    state.updateLiveSig=sig;
    const savedZone=runtime?.settings?.timezone||state.automationDraft?.schedule?.timezone||'Asia/Hong_Kong';
@@ -786,7 +829,17 @@ async function saveAutomation(){
  }
  await api('/api/automation',payload);
  await loadAutomation(true);
- if(state.dirty){state.draft.schedule=copy(state.automationDraft.schedule);state.draft.notifications=copy(state.automationDraft.notifications);state.revision=state.automation.revision;}
+ if(state.dirty){
+  state.draft.schedule=copy(state.automationDraft.schedule);
+  state.draft.notifications=copy(state.automationDraft.notifications);
+  if(state.automationHasExtApi||state.automationExtDirty){
+   state.draft.low_resource_mode=Boolean(state.lowResourceMode);
+   state.draft.auto_update=copy(state.autoUpdate||{});
+   state.draft.messager_max_concurrency=Math.max(1,Math.min(10,Math.round(Number(state.messagerMaxConcurrency||3))));
+   if(state.automationExtra&&typeof state.automationExtra==='object')state.draft.schedule={...state.draft.schedule,...copy(state.automationExtra)};
+  }
+  state.revision=state.automation.revision;
+ }
  else await loadConfig(true);
  await refreshStatus();render();notify('定时与通知设置已保存');
 }
@@ -909,17 +962,27 @@ function syncTimePickerDom(value,pickerKind=state.openPicker||'time'){
 }
 async function navigate(page){
  if(!pages[page])page='overview';
+ const prevPage=state.page,prevHash=location.hash;
  const seq=++reqSeq.nav;
  state.openPicker=null;
  state.page=page;location.hash=page;
- if(page==='accounts')await loadConfig();
- if(page==='messager'){await loadConfig();await loadMessager();}
- if(page==='automation')await loadAutomation();
- if(seq!==reqSeq.nav)return;
- render();
- if(page==='history')await loadHistory();
- if(page==='stats')await loadStats();
- if(page==='logs')await loadLogs();
+ try{
+  if(page==='accounts')await loadConfig();
+  if(page==='messager'){await loadConfig();await loadMessager();}
+  if(page==='automation')await loadAutomation();
+  if(seq!==reqSeq.nav)return;
+  render();
+  if(page==='history')await loadHistory();
+  if(page==='stats')await loadStats();
+  if(page==='logs')await loadLogs();
+ }catch(err){
+  if(seq===reqSeq.nav&&state.page===page){
+   state.page=prevPage;
+   if(prevHash)location.hash=prevHash;
+   render();
+  }
+  throw err;
+ }
 }
 
 function consumeHashToken(){
@@ -1031,15 +1094,20 @@ async function pollQrLogin(){
 async function startQrLogin(accountName){
  stopQrPoll();
  state.qrLogin={account:accountName,status:'starting',phase:'正在启动无头浏览器并连接 Telegram Web…',qr_image:'',qr_seq:0,password_hint:'',password_submitting:false,password_error:'',error:'',remaining_seconds:300};
- const res=await api('/api/web_login',{account:accountName,mode:'qr'});
- if(res.login_mode==='window'){
+ try{
+  const res=await api('/api/web_login',{account:accountName,mode:'qr'});
+  if(res.login_mode==='window'){
+   state.qrLogin=null;
+   await refreshStatus();
+   notify('浏览器已启动，请用手机扫码，登录完成后自动关闭');
+   return;
+  }
+  renderQrModal();
+  pollQrLogin();
+ }catch(err){
   state.qrLogin=null;
-  await refreshStatus();
-  notify('浏览器已启动，请用手机扫码，登录完成后自动关闭');
-  return;
+  throw err;
  }
- renderQrModal();
- pollQrLogin();
 }
 async function closeQrLoginModal(){
  const wasActive=Boolean(state.qrLogin&&['starting','waiting_qr','awaiting_password'].includes(state.qrLogin.status));
@@ -1230,7 +1298,7 @@ function plan({row=null,rows=null,account=null}={}){
  const linkedTodos=(!row&&!isMultiSelect)?(state.status?.messager?.tasks_summary||[]).filter(t=>t.join_checkin&&!t.reservation?.enabled&&!(t.has_reservation&&t.next_reservation&&!t.next_reservation.active_now)&&(account===null||t.account===account)&&(Number(t.total_count||0)-Number(t.today_sent||0))>0)
   :(isMultiSelect&&targets.length>1?(state.status?.messager?.tasks_summary||[]).filter(t=>t.join_checkin&&!t.reservation?.enabled&&!(t.has_reservation&&t.next_reservation&&!t.next_reservation.active_now)&&involvedAccs.has(t.account)&&(Number(t.total_count||0)-Number(t.today_sent||0))>0):[]);
  const linkedCheckHtml=linkedTodos.length?`<label class="check-label"><input type="checkbox" id="run-linked-messager" ${isMultiSelect?'':'checked'}>签到完成后接续执行即时关联发言任务（${linkedTodos.length} 个预设；带预约时间的方案将按预约时间执行）</label>`:'';
- const batchNotifyHtml=(isMultiSelect&&state.status?.automation?.notifications?.enabled)?`<label class="check-label"><input type="checkbox" id="run-batch-notify">本轮批量补签完成后推送微信汇总通知</label>`:'';
+ const batchNotifyHtml=(isMultiSelect&&(state.status?.automation?.notifications_enabled??state.cfg?.notifications?.enabled))?`<label class="check-label"><input type="checkbox" id="run-batch-notify">本轮批量补签完成后推送微信汇总通知</label>`:'';
  const recheckableInTargets=isMultiSelect?targets.filter(r=>r.confirm==='unconfirmed'&&r.can_recheck):[];
  const recheckShortcutBtn=recheckableInTargets.length?button('recheck-from-plan',`仅只读补查待核对项（${recheckableInTargets.length}）`,{iconName:'search'}):'';
  const titleText=isMultiSelect?`确认批量补签（已选 ${targets.length} 个会话）`:(row?.confirm?'核对后再次发送':row?'确认单群签到':account!==null?'确认单账号签到':'确认本轮签到');
@@ -1436,15 +1504,18 @@ async function onAction(el){
  if(el.dataset.action==='messager-probe-target'){
   const draft=state.messagerDraft;
   if(!draft?.account||!String(draft.chat||'').trim())throw new Error('请先选择账号并填写目标群聊 ID 或 @用户名');
+  const probeReq=++state.messagerProbeReq;
   state.messagerProbe={loading:true,result:null,error:''};
   renderMessagerProbeOnly();syncMessagerPrecheck();
   try{
-   const result=await api('/api/messager/probe',{account:draft.account,chat:String(draft.chat).trim().replace(/^#/,''),title:draft.title||'',folder:draft.folder||'',is_forum:Boolean(draft.is_forum),topic:draft.topic||'',topic_id:draft.topic_id||''});
+   const result=await api('/api/messager/probe',{account:draft.account,chat:String(draft.chat).trim().replace(/^#/,''),title:draft.title||'',folder:draft.folder||'',is_forum:Boolean(draft.is_forum),topic:draft.topic||'',topic_id:draft.topic_id||''},{allowSoftFail:true});
+   if(probeReq!==state.messagerProbeReq)return;
    state.messagerProbe={loading:false,result,error:''};
   }catch(err){
+   if(probeReq!==state.messagerProbeReq)return;
    state.messagerProbe={loading:false,result:null,error:err.message};
   }finally{
-   renderMessagerProbeOnly();syncMessagerPrecheck();
+   if(probeReq===state.messagerProbeReq){renderMessagerProbeOnly();syncMessagerPrecheck();}
   }
   return;
  }
@@ -1835,14 +1906,25 @@ async function onAction(el){
  if(el.dataset.action==='check-update'){
   state.checkingUpdate=true;render();
   try{
-   const res=await api('/api/update/check',{});
+   const res=await api('/api/update/check',{},{allowSoftFail:true});
    state.updateStatus=res;
    if(state.automation)state.automation.update_status=res;
-   notify(res.update_available?`发现新版本 v${res.latest_version}`:(res.last_error||`当前已是最新版本 v${res.current_version||''}`),Boolean(res.last_error&&!res.ok));
+   notify(res.update_available?`发现新版本 v${res.latest_version}`:(res.last_error||`当前已是最新版本 v${res.current_version||''}`),Boolean(res.last_error||res.ok===false));
   }finally{
    state.checkingUpdate=false;
    if(state.page==='automation')render();
   }
+  return;
+ }
+ if(el.dataset.action==='cancel-update'){
+  const res=await api('/api/update/cancel',{},{allowSoftFail:true});
+  if(res.progress){
+   state.updateStatus={...(state.updateStatus||{}),progress:res.progress};
+   state.updateLiveSig='';
+  }
+  await refreshStatus().catch(()=>{});
+  if(state.page==='automation')syncAutomationRuntime();else banner();
+  notify(res.message||res.error||'已请求取消更新下载',res.ok===false&&res.reason!=='no_active_update');
   return;
  }
  if(el.dataset.action==='logout-token'){
@@ -1868,12 +1950,14 @@ async function onAction(el){
    state.applyingUpdate=false;
    state.updateStatus={...(state.updateStatus||{}),...res};
    if(state.automation)state.automation.update_status=state.updateStatus;
-   if(res.updated&&res.restart_required){
-    state.reconnectingUntil=Date.now()+40000;
+   if(res.updated&&(res.restart_required||res.deferred_swap)){
+    state.reconnectingDeadline=Date.now()+90000;
+    state.reconnectingUntil=Math.min(state.reconnectingDeadline,Date.now()+40000);
+    state.reconnectingStartErr=String(state.updateStatus?.last_error||'');
     schedulePoll(900);
    }
    await refreshStatus().catch(()=>{});
-   notify(res.updated?`已更新至 v${res.applied_version}，服务即将平滑重启并自动重连`:'当前已是最新版本');
+   notify(res.updated?(res.deferred_swap?`已准备就绪并启动无锁替换器更新至 v${res.applied_version}，正在重启服务`:`已更新至 v${res.applied_version}，服务即将平滑重启并自动重连`):'当前已是最新版本');
    if(state.page==='automation')render();
   }catch(err){
    state.applyingUpdate=false;state.updateLiveSig='';
@@ -1884,17 +1968,19 @@ async function onAction(el){
  }
  if(el.dataset.action==='restart-service'){
   const res=await api('/api/update/restart',{});
-  state.reconnectingUntil=Date.now()+40000;
+  state.reconnectingDeadline=Date.now()+90000;
+  state.reconnectingUntil=Math.min(state.reconnectingDeadline,Date.now()+40000);
+  state.reconnectingStartErr=String(state.updateStatus?.last_error||'');
   state.updateLiveSig='';
   schedulePoll(800);
   if(state.page==='automation')syncAutomationRuntime();
-  notify(`正在平滑重启服务以启用 v${res.target_version||''}，稍后将自动重连并刷新界面`);
+  notify(res.deferred_swap?`已交由外部无锁替换器启用 v${res.target_version||''}，正在重启重连`:`正在平滑重启服务以启用 v${res.target_version||''}，稍后将自动重连并刷新界面`);
   return;
  }
  if(el.dataset.action==='cloud-diagnose'){
   state.cloudDiagnosing=true;render();
   try{
-   const res=await api('/api/cloud/diagnose',{});
+   const res=await api('/api/cloud/diagnose',{},{allowSoftFail:true});
    state.cloudDiagnose=res;
    notify(res.ok?'环境与 Telegram 网络自检全部通过':'环境自检发现异常项，请查看诊断详情',!res.ok);
   }finally{
@@ -2045,7 +2131,7 @@ async function onAction(el){
  if(action==='run')plan();
  if(action==='run-account-filter')plan({account:state.accountFilter});
  if(action==='run-account')plan({account:el.dataset.account||''});
- if(action==='retry'||action==='run-chat'){const row=selectedRow(el.dataset.key);if(!row)throw new Error('此会话尚未保存或已移除，请保存配置并刷新后再执行');plan({row});}
+ if(action==='run-chat'){const row=selectedRow(el.dataset.key);if(!row)throw new Error('此会话尚未保存或已移除，请保存配置并刷新后再执行');plan({row});}
  if(action==='select-unfinished-chats'){
   const allRows=flatten(state.status);
   const visibleKeys=new Set([...main.querySelectorAll('[data-overview-check]')].map(x=>x.dataset.overviewCheck));
@@ -2074,6 +2160,7 @@ async function onAction(el){
   if(!picked.length)throw new Error('没有可只读补查的待核对项');
   closeModal();
   const cba=buildChatsByAccount(picked);
+  state.checkedOverview.clear();
   await startJob('recheck',{chats_by_account:cba});
  }
  if(action==='confirm-run'){
@@ -2276,7 +2363,7 @@ async function onAction(el){
  if(action==='import-config')document.querySelector('#config-file').click();
 }
 
-const inFlightActions=new Set(['save-config','save-automation','reload-automation','confirm-run','confirm-probe','recheck-all','recheck-selected-chats','recheck-from-plan','confirm-delete','confirm-clear-session','confirm-delete-messager-preset','cancel','login','retry-qr-login','switch-window-login','history-prev','history-next','save-messager-preset','messager-save-new-preset','messager-preset-cancel-reserve','duplicate-messager-preset','toggle-messager-daily','toggle-messager-checkin','run-messager-preset','run-checkin-messager','confirm-start-messager','continue-messager','pause-messager','resume-messager','stop-messager','cleanup-messager-deletes','clear-messager-deletes','messager-probe-target','check-update','apply-update','restart-service','export-cloud-bundle','cloud-diagnose','import-cloud-bundle']);
+const inFlightActions=new Set(['save-config','save-automation','reload-automation','confirm-run','confirm-probe','recheck-all','recheck-selected-chats','recheck-from-plan','confirm-delete','confirm-clear-session','confirm-delete-messager-preset','cancel','login','retry-qr-login','switch-window-login','history-prev','history-next','save-messager-preset','messager-save-new-preset','messager-preset-cancel-reserve','duplicate-messager-preset','toggle-messager-daily','toggle-messager-checkin','run-messager-preset','run-checkin-messager','confirm-start-messager','continue-messager','pause-messager','resume-messager','stop-messager','cleanup-messager-deletes','clear-messager-deletes','messager-probe-target','check-update','cancel-update','apply-update','restart-service','export-cloud-bundle','cloud-diagnose','import-cloud-bundle']);
 document.addEventListener('pointerdown',()=>{isPointerDown=true;},true);
 const endPointer=()=>{isPointerDown=false;flushDeferredUiUpdates();};
 document.addEventListener('pointerup',endPointer,true);
@@ -2300,6 +2387,7 @@ document.addEventListener('click',event=>{
  }
  if(el.dataset.action){
   const lockBtn=inFlightActions.has(el.dataset.action);
+  const wasDisabled=el.disabled;
   if(lockBtn)el.disabled=true;
   onAction(el).catch(error=>{
    if(chooser.open){
@@ -2312,7 +2400,7 @@ document.addEventListener('click',event=>{
    else notify(error.message,true);
   }).finally(()=>{
    if(lockBtn&&el.isConnected){
-    el.disabled=false;
+    el.disabled=wasDisabled;
     syncExecutionButtons();syncAccountsRuntime();
     if(state.page==='messager')syncMessagerPrecheck();
     if(state.page==='automation')syncAutomationRuntime();
@@ -2390,7 +2478,7 @@ document.addEventListener('compositionend',event=>{
  composing=false;
  const el=event.target;
  if(el?.dataset?.control==='search'){state.query=el.value;render();}
- if(el?.dataset?.control==='group-search'){state.groupQuery=el.value;render();}
+ if(el?.dataset?.control==='group-search'){state.groupQuery=el.value;filterVisibleCheckedGroups();render();}
  if(el?.dataset?.control==='tz-search'){state.tzQuery=el.value;const list=main.querySelector('.tz-list');if(list)list.innerHTML=renderTimezoneList(state.automationDraft.schedule.timezone,state.tzQuery,state.tzShowAll);}
  if(el?.dataset?.control==='chooser-search'){state.chooser.query=el.value;const pos=el.selectionStart;drawChooser();const next=document.querySelector('#chooser-search');next?.focus();if(typeof pos==='number')next?.setSelectionRange(pos,pos);}
 });
@@ -2437,11 +2525,14 @@ document.addEventListener('input',event=>{
   if(k==='enabled'){
    const sel=main.querySelector('#auto-update-interval');
    if(sel)sel.disabled=!el.checked;
+   const autoApply=main.querySelector('input[data-auto-update="apply_automatically"]');
+   if(autoApply)autoApply.disabled=!el.checked;
   }
   markAutomationDirty();
  }
  if(el.dataset.maxConcurrency){
-  state.messagerMaxConcurrency=el.value===''?3:Number(el.value);
+  const rawConc=el.value===''?3:Number(el.value);
+  state.messagerMaxConcurrency=Number.isFinite(rawConc)?Math.max(1,Math.min(10,Math.round(rawConc))):3;
   markAutomationDirty();
  }
  if(el.dataset.cloudIncludeMessager){
@@ -2461,7 +2552,7 @@ document.addEventListener('input',event=>{
   markAutomationDirty();
  }
  if(el.dataset.control==='search'){state.query=el.value;if(!composing)render();}
- if(el.dataset.control==='group-search'){state.groupQuery=el.value;if(!composing)render();}
+ if(el.dataset.control==='group-search'){state.groupQuery=el.value;if(!composing){filterVisibleCheckedGroups();render();}}
  if(el.dataset.control==='chooser-search'){state.chooser.query=el.value;if(!composing){const pos=el.selectionStart;drawChooser();const next=document.querySelector('#chooser-search');next?.focus();if(typeof pos==='number')next?.setSelectionRange(pos,pos);}}
  if(el.dataset.accountName!==undefined){state.draft.accounts[Number(el.dataset.accountName)].name=el.value;markDirty();}
  if(el.dataset.delay){const [type,side]=el.dataset.delay.split(':'),key=type+'_delay_seconds';const values=range(state.draft[key],type==='account'?[0,0]:[1,3]);values[Number(side)]=el.value.trim()===''?null:Number(el.value);state.draft[key]=values;markDirty();}
@@ -2631,11 +2722,19 @@ document.addEventListener('change',event=>{
  if(el.dataset.control==='chooser-folder'){state.chooser.folder=el.value;openChooser().catch(e=>notify(e.message,true));}
  if(el.dataset.chooseCheck!==undefined){el.checked?state.chooser.checked.add(el.dataset.chooseCheck):state.chooser.checked.delete(el.dataset.chooseCheck);drawChooser();}
  if(el.dataset.overviewCheck!==undefined){el.checked?state.checkedOverview.add(el.dataset.overviewCheck):state.checkedOverview.delete(el.dataset.overviewCheck);render();}
- if(el.dataset.control==='select-all-overview'){const visible=[...main.querySelectorAll('[data-overview-check]')].map(x=>x.dataset.overviewCheck);visible.forEach(k=>el.checked?state.checkedOverview.add(k):state.checkedOverview.delete(k));render();}
+ if(el.dataset.control==='select-all-overview'||el.dataset.control==='select-all-overview-mobile'){const visible=[...main.querySelectorAll('[data-overview-check]')].map(x=>x.dataset.overviewCheck);visible.forEach(k=>el.checked?state.checkedOverview.add(k):state.checkedOverview.delete(k));render();}
  if(el.dataset.groupCheck!==undefined){el.checked?state.checkedGroups.add(Number(el.dataset.groupCheck)):state.checkedGroups.delete(Number(el.dataset.groupCheck));render();}
  if(el.dataset.control==='select-all-groups'){const visible=[...main.querySelectorAll('[data-group-check]')].map(x=>Number(x.dataset.groupCheck));visible.forEach(i=>el.checked?state.checkedGroups.add(i):state.checkedGroups.delete(i));render();}
- if(el.dataset.systemPrimary!==undefined){state.draft.accounts[state.accountIndex].groups.filter(g=>g.share_group===el.dataset.systemPrimary).forEach(g=>{if(String(g.chat)===el.value)g.primary=true;else delete g.primary;});markDirty();}
- if(el.dataset.actionMethod!==undefined){state.editor.actions[Number(el.dataset.actionMethod)].method=el.value;drawEditor();}
+ if(el.dataset.systemPrimary!==undefined){state.draft.accounts[state.accountIndex].groups.filter(g=>g.share_group===el.dataset.systemPrimary).forEach(g=>{if(el.value&&String(g.chat)===el.value)g.primary=true;else delete g.primary;});markDirty();}
+ if(el.dataset.actionMethod!==undefined){
+  const act=state.editor.actions[Number(el.dataset.actionMethod)];
+  act.method=el.value;
+  if(act.method==='button_only'&&act.click_button!==undefined){
+   if(Array.isArray(act.click_button))act.click_button=String(act.click_button.find(x=>String(x||'').trim())||'').trim();
+   else if(typeof act.click_button==='string'&&act.click_button.includes('\n'))act.click_button=String(act.click_button.split('\n').find(x=>x.trim())||'').trim();
+  }
+  drawEditor();
+ }
  if(el.id==='config-file'&&el.files[0]){
   const file=el.files[0];el.value='';
   file.text().then(async text=>{
@@ -2748,10 +2847,9 @@ document.addEventListener('submit',event=>{
   if(formId==='history-filters'){readHistoryForm();state.historyPage=1;await loadHistory();}
   if(formId==='log-filters'){readLogForm();await loadLogs();}
   if(formId==='messager-reserve-form'){
-   const padTime=v=>{const m=/^(\d{1,2}):(\d{1,2})$/.exec(String(v||'').trim());if(!m)return String(v||'').trim();const h=Number(m[1]),mn=Number(m[2]);return (h>=0&&h<=23&&mn>=0&&mn<=59)?`${String(h).padStart(2,'0')}:${String(mn).padStart(2,'0')}`:String(v||'').trim();};
    const fd=new FormData(form);
-   const startTime=padTime(fd.get('start_time'));
-   const endTime=padTime(fd.get('end_time'));
+   const startTime=normalizeHmTime(fd.get('start_time'));
+   const endTime=normalizeHmTime(fd.get('end_time'));
    const errBox=form.querySelector('#reserve-error');
    const showErr=msg=>{if(errBox){errBox.hidden=false;errBox.textContent=msg;}else throw new Error(msg);};
    if(!/^(?:[01]\d|2[0-3]):[0-5]\d$/.test(startTime)||!/^(?:[01]\d|2[0-3]):[0-5]\d$/.test(endTime)){return showErr('开始时间与结束时间须为 HH:MM 格式（00:00–23:59）');}
@@ -2817,7 +2915,7 @@ document.addEventListener('submit',event=>{
 modal.addEventListener('cancel',event=>{if(state.editor){event.preventDefault();notify('请使用保存到草稿或取消按钮关闭，避免丢失规则修改');return;}if(state.qrLogin&&['starting','waiting_qr','awaiting_password'].includes(state.qrLogin.status)){event.preventDefault();closeQrLoginModal().catch(()=>{});}});
 modal.addEventListener('close',()=>{const activeQr=state.qrLogin&&['starting','waiting_qr','awaiting_password'].includes(state.qrLogin.status);stopQrPoll();state.qrLogin=null;state.editor=null;state.pendingPlan=null;state.pendingDelete=null;state.pendingStartPresetId=null;if(activeQr){api('/api/cancel',{}).catch(()=>{});}});
 modal.addEventListener('toggle',event=>{if(event.target.matches('.advanced-editor')&&state.editor)state.editor.advancedOpen=event.target.open;},true);
-chooser.addEventListener('close',()=>{if(state.chooserTarget==='accounts'&&state.editor?.standaloneBatch)state.editor=null;state.chooserTarget='accounts';});
+chooser.addEventListener('close',()=>{const wasScanning=Boolean(state.chooser?.loading||(state.status?.busy&&state.status?.job?.mode==='scan'));state.chooser.loading=false;if(state.chooserTarget==='accounts'&&state.editor?.standaloneBatch)state.editor=null;state.chooserTarget='accounts';if(wasScanning)api('/api/cancel',{}).catch(()=>{});});
 main.addEventListener('toggle',event=>{if(event.target.matches('.global-settings'))state.globalOpen=event.target.open;},true);
 window.addEventListener('beforeunload',event=>{if(state.dirty||state.automationDirty||isMessagerDirty()){event.preventDefault();event.returnValue='';}});
 function effectiveTheme(theme){

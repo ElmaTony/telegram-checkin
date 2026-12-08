@@ -19,6 +19,8 @@ def main():
         env['CHECKIN_TEST_URL']=f'http://127.0.0.1:{port}'
         # Run the production Flask application in this process. On Windows the
         # venv Python redirector may leave a child server alive after termination.
+        os.environ.pop('SERVERCHAN_SENDKEY', None)
+        os.environ.pop('CHECKIN_GUI_TOKEN', None)
         os.environ.update(env)
         sys.path.insert(0,str(ROOT))
         import threading

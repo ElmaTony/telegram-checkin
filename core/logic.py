@@ -40,12 +40,6 @@ def pick(value):
     return value
 
 
-def resolve_path(p):
-    """图片等资源路径：绝对路径原样，相对路径基于项目目录。"""
-    path = Path(str(p))
-    return path if path.is_absolute() else (BASE_DIR / path)
-
-
 def delay_range(value, default):
     """把配置里的间隔（数字或 [最小, 最大]）归一成 (lo, hi)。"""
     if isinstance(value, (int, float)):

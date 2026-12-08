@@ -1,7 +1,6 @@
 """Offline cross-platform session extraction, cloud migration bundle and cloud-ready package builder."""
 import asyncio
 import copy
-import ctypes
 import hashlib
 import json
 import logging
@@ -20,6 +19,7 @@ import yaml
 
 from . import BASE_DIR
 from .config import normalize_config, safe_name
+from .diagnostics import _memory_snapshot_mb
 from .locks import FileLock
 from .paths import RESOURCE_DIR, account_lock_path, configure_browser_path, resolve_image_path, visible_browser_available
 from .storage import atomic_write
@@ -346,16 +346,6 @@ def detect_installed_browsers(base_dir=None):
         'system_edge': sys_edge,
         'system_chrome': sys_chrome,
     }
-
-
-def find_chromium_executable(base_dir=None, *, allow_headless_shell=False, prefer_headless_shell=False):
-    """Lookup an installed Chromium or headless-shell executable across local caches."""
-    info = detect_installed_browsers(base_dir=base_dir)
-    if prefer_headless_shell and allow_headless_shell:
-        return info['headless_shell'] or info['full_chromium']
-    if allow_headless_shell:
-        return info['full_chromium'] or info['headless_shell']
-    return info['full_chromium']
 
 
 def resolve_chromium_launch_options(pw, *, headless=True, channel=None, base_dir=None):
@@ -801,36 +791,8 @@ def _port_listening(host, port):
 
 
 def _detect_host_memory_mb():
-    if sys.platform == 'linux':
-        try:
-            for line in Path('/proc/meminfo').read_text(encoding='utf-8').splitlines():
-                if line.startswith('MemTotal:'):
-                    parts = line.split(':', 1)[1].strip().split()
-                    if parts and parts[0].isdigit():
-                        return int(parts[0]) // 1024
-        except OSError:
-            return None
-    elif sys.platform == 'win32':
-        try:
-            class _MEMORYSTATUSEX(ctypes.Structure):
-                _fields_ = [
-                    ('dwLength', ctypes.c_ulong),
-                    ('dwMemoryLoad', ctypes.c_ulong),
-                    ('ullTotalPhys', ctypes.c_ulonglong),
-                    ('ullAvailPhys', ctypes.c_ulonglong),
-                    ('ullTotalPageFile', ctypes.c_ulonglong),
-                    ('ullAvailPageFile', ctypes.c_ulonglong),
-                    ('ullTotalVirtual', ctypes.c_ulonglong),
-                    ('ullAvailVirtual', ctypes.c_ulonglong),
-                    ('ullAvailExtendedVirtual', ctypes.c_ulonglong),
-                ]
-            stat = _MEMORYSTATUSEX()
-            stat.dwLength = ctypes.sizeof(_MEMORYSTATUSEX)
-            if ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(stat)):
-                return int(stat.ullTotalPhys // (1024 * 1024))
-        except Exception:
-            return None
-    return None
+    total_mb, _ = _memory_snapshot_mb()
+    return total_mb
 
 
 def adapt_config_for_host(cfg_path, *, target_platform=None, headless_env=None, memory_total_mb=None):
@@ -935,10 +897,6 @@ def adapt_config_for_host(cfg_path, *, target_platform=None, headless_env=None, 
         normalize_config(raw)
         atomic_write(cfg_file, yaml.safe_dump(raw, allow_unicode=True, sort_keys=False))
     return adaptations
-
-
-def _adapt_imported_config_for_cloud(cfg_path):
-    return adapt_config_for_host(cfg_path)
 
 
 def import_cloud_bundle(bundle_path, *, base_dir=None, cloud_adapt=True):

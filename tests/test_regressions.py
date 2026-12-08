@@ -7,11 +7,8 @@ import json
 import tempfile
 import time
 import unittest
-from datetime import datetime
 from pathlib import Path
 from unittest.mock import AsyncMock, patch
-
-import yaml
 
 import gui
 import core.config as config

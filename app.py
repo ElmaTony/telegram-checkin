@@ -200,8 +200,11 @@ def main():
             'current_version': result.get('current_version', ''),
             'applied_version': result.get('applied_version', ''),
             'restart_required': bool(result.get('restart_required')),
+            'deferred_swap': bool(result.get('deferred_swap')),
             'warning': result.get('warning', ''),
         }, ensure_ascii=False, indent=2))
+        if result.get('deferred_swap') and result.get('swap_plan_path'):
+            updater.spawn_deferred_swap_helper(result['swap_plan_path'], relaunch=False)
         return 0
     elif args.export_data or args.import_data or args.inspect_bundle or args.adapt_cloud or args.pack_cloud_ready:
         from core.config import CONFIG_PATH
@@ -263,8 +266,6 @@ def main():
         return 0
     elif args.run or args.schedule or args.recheck or args.probe:
         from checkin import main as checkin_main, probe_main, recheck_main, scheduled_main
-        flag = '--schedule' if args.schedule else '--recheck' if args.recheck else '--probe' if args.probe else None
-        sys.argv = ['checkin', *([flag] if flag else []), *(['--account', args.account] if args.account else [])]
         coro = (
             scheduled_main() if args.schedule
             else recheck_main(args.account) if args.recheck

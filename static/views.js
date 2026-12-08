@@ -6,7 +6,7 @@ const area=(value,attrs='')=>`<textarea rows="3" ${attrs}>${esc(lines(value))}</
 
 export function inspector(row,busy){
  const isAllBtnOnly=Boolean((row.methods?.length?row.methods.every(m=>m==='button_only'):row.method==='button_only')||(row.actions?.length&&row.actions.every(a=>a.button_only||a.method==='button_only')));
- const s=statusInfo(row),sent=isAllBtnOnly?(row.clicked?'已点击按钮':row.sent===false?'未点击':row.confirm?'点击状态待核对':row.system_blocked?'同系统待核对 · 暂缓发送':'尚未执行'):row.sent===true?(sendUncertain(row)?'可能已发出，需核对':'已发出'):row.sent===false?'0 次 · 未发送':row.confirm?(row.source==='legacy'?'旧记录 · 发送状态未留存':'发送状态待核对'):row.system_blocked?'同系统待核对 · 暂缓发送':'尚未发送';
+ const sent=isAllBtnOnly?(row.clicked?'已点击按钮':row.sent===false?'未点击':row.confirm?'点击状态待核对':row.system_blocked?'同系统待核对 · 暂缓发送':'尚未执行'):row.sent===true?(sendUncertain(row)?'可能已发出，需核对':'已发出'):row.sent===false?'0 次 · 未发送':row.confirm?(row.source==='legacy'?'旧记录 · 发送状态未留存':'发送状态待核对'):row.system_blocked?'同系统待核对 · 暂缓发送':'尚未发送';
  const error=row.error||(row.confirm==='failed'?'旧版记录未保存准确错误原因。请先在 Telegram 核对，避免重复发送。':'');
  const hint=row.feedback_hint?`<div class="evidence-block draft-warning feedback-hint" role="note"><div class="eyebrow">${row.feedback_hint.code==='rule_mismatch'?'判定词需要核对':row.feedback_hint.code==='buttons_pending'?'按钮尚未完成':'发送证据待核对'}</div><p>${esc(row.feedback_hint.message)}</p>${row.feedback_hint.code==='rule_mismatch'?button('edit-selected','检查判定词',{kind:'small',disabled:busy,extra:`data-key="${esc(keyOf(row))}"`}):''}</div>`:'';
  const canRecheckBtn=row.confirm==='unconfirmed'||(row.confirm==='failed'&&!row.error&&row.can_recheck);
@@ -32,7 +32,7 @@ export function accountsView(state){
    </div>
   </article>`;
  });
- html+=`<div class="account-list">${cards.join('')||'<div class="empty-state"><h3>添加第一个账号</h3><p>只需起一个名称，支持远程网页扫码登录；或直接导入从本机导出的云端迁移数据包。</p><div class="empty-actions">'+button('add-account','添加账号',{primary:true,iconName:'plus'})+button('import-cloud-bundle','导入云端迁移包',{iconName:'download'})+'</div></div>'}</div>`;
+ html+=`<div class="account-list">${cards.join('')||'<div class="empty-state"><h3>添加第一个账号</h3><p>只需起一个名称，支持远程网页扫码登录；或直接导入从本机导出的云端迁移数据包。</p><div class="empty-actions">'+button('add-account','添加账号',{primary:true,iconName:'plus'})+button('import-cloud-bundle',state.importingCloud?'正在导入…':'导入云端迁移包',{iconName:'download',disabled:Boolean(state.importingCloud)})+'</div></div>'}</div>`;
  if(account){
   const groups=account.groups||[],systems=[...new Set(groups.map(g=>g.share_group).filter(Boolean))];
   const liveSelected=state.status?.accounts?.find(x=>x.name===state.origins.get(account));

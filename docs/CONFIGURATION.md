@@ -149,7 +149,7 @@ Telegram 输入框有原草稿时，固定先暂存并清空草稿，执行该�
 - `schedule`：`enabled`、`time`、`timezone`、`headless`、`catch_up`、`accounts`（空数组代表全部），以及全链路高可用扩展项：`auto_retry_failed`（默认 `true`，定时签到后严格仅对确凿 0 发送 `sent=false` 且非冻结/禁言/未登录/配置错误的瞬时超时会话冷却补试一轮，严禁重发已发项）、`auto_retry_delay_seconds`（`10–300`，默认 `30` 秒）、`auto_recheck`（默认 `true`，定时签到后对今日未确认且满足只读补查条件的会话延迟一次自动只读补查）、`auto_recheck_delay_seconds`（`10–300`，默认 `45` 秒）和 `auto_resume_messager`（默认 `true`，服务重启或平滑升级后自动从断点续发时段内中断的群聊发言任务）。定时签到触发时，正在运行的群聊发言在单条消息落盘后自动避让释放浏览器与账号锁，签到结束后自动恢复。
 - `notifications`：`enabled`、`only_on_issues`、`messager_alerts`（默认 `true`，群聊发言触发风控熔断或异常停止时经 Server酱推送微信）；SendKey 单独保存或由环境变量提供。
 - `messager_max_concurrency`：多账号并行运行的 Chromium 浏览器会话上限（`1–10`，默认 `3`），同时约束多账号并发发言、并发签到与并发体检（低内存云主机建议设为 `1–2`）；同账号任务自动排队且互不争抢 `round.lock`。
-- `auto_update`：内置安全自动更新配置对象，含 `enabled`（是否定时检查 GitHub Releases，默认 `false`）、`check_interval_hours`（检查周期 `1–168` 小时，默认 `24`）、`apply_automatically`（空闲时是否自动校验 `.sha256` 与清单并原地升级、自动平滑自重启生效，支持 `systemd` 与跨平台独立进程，默认 `false`）。
+- `auto_update`：内置安全自动更新配置对象，含 `enabled`（是否定时检查 GitHub Releases，默认 `false`）、`check_interval_hours`（检查周期 `1–168` 小时，默认 `24`）、`apply_automatically`（空闲时是否自动校验 `.sha256` 与清单并升级重启，默认 `false`）以及可选 `proxy`（单独指定更新代理 URL，如 `socks5h://127.0.0.1:1080` 或 `direct`；留空时按 `web_proxy` → 系统/环境变量代理 → 常见本地代理端口优先级自动探测，仅在直连兜底前尝试可用代理）。Windows 独立运行包或运行目录存在文件占用时，更新器会自动以差量暂存并拉起退出后独立无锁替换器执行替换与失败回滚。
 - `data/update-status.json`：自动更新检查与应用历史状态文件，不含私密配置。
 - 云端环境变量：`CHECKIN_GUI_HOST`、`CHECKIN_GUI_PORT`、`CHECKIN_GUI_TOKEN` 可覆盖配置；非本机监听必须设置令牌。
 

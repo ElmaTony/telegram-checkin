@@ -1,5 +1,14 @@
 # 更新记录
 
+## 1.6.6 — 2026-12-08
+
+- **彻底解决云端自动更新文件占用失败与下载极慢两大痛点**（`core/proxy.py`、`core/updater.py`、`gui.py`、`app.py`、`checkin.py`、`static/automation.js`、`static/app.js`、`tools/build_portable.py`）：
+  - **Windows 退出后无锁外部替换器与增量差量更新**：Windows 独立运行包或运行中文件被进程句柄锁定时，先将 SHA-256 有变化的差异文件与 `swap-plan.json` 暂存至 `data/upgrade_staging/`，在主进程排空 HTTP 连接并释放全部锁后拉起脱离程序目录的 UTF-8-BOM PowerShell 5.1 外部替换器，等待旧进程彻底退出再执行 25 次退避重试与 `[NullString]::Value` 原子替换（含 `.upgrade_trash` 同盘挪走兜底与失败完整回滚），写无 BOM 状态 JSON 并清理 `_MEIPASS*`/`_PYI_*` 环境变量拉起新进程；Linux/macOS `.tar.gz` 构建启用 `dereference=True` 消除符号链接覆盖冲突。
+  - **代理优先智能加速下载与实时可控进度**：新增统一代理模块 `core/proxy.py`，按 `auto_update.proxy` → `web_proxy` → 系统/环境变量代理 → 常见本地代理端口（`7890, 7897, 10809, 10808, 7891, 2081, 2080, 1080`）优先级并发探测（内置纯标准库 RFC 1928 SOCKS5 / RFC 1929 认证及 TLS 校验），失败再回退直连（仅代理故障码 `407/502/503/504` 与传输异常回退，不掩盖目标真实错误）；新增 `256 KB` 分块平滑速率/ETA/通道展示及 `/api/update/cancel` 下载中止。
+- **全量代码审查、死代码清理与全栈稳定性加固**（`core/messager.py`、`web_engine.py`、`core/config.py`、`core/diagnostics.py`、`static/*.js`、`static/app.css`、`deploy/`、`tools/`）：
+  - **群聊发言与浏览器内核精度提升**：修复 `MessagerService` DST 时差计算、`min_count` 布尔类型拦截、多批压缩均匀缩放、损毁状态文件备份、`scheduler_tick` 系统阻塞遗漏与多账号待删隔离及草稿恢复告警全路径捕获；增强 `WebEngine` 编辑态（`.btn-send.edit`）草稿保护、`_parse_wait_seconds` 时钟剥离、`send_text` 回退 Enter 二次防重发、`_disarm_popup_capture` 超时保护与 `HeadlessQrLoginSession` 操作序列化锁。
+  - **前端控制台、部署脚本与工具链加固**：基于 `boot_id` + 90 秒上限重构升级重连检测、保留日志滚动条与下载中实时刷新、`allowSoftFail` 软失败隔离、`app.css` 变量与响应式层叠收敛及移动端全选可达；加固 `install-cloud.sh` 回滚/清理、`privacy_check.py` 全追踪文件检查、`publish_release.py` 分页查重及 `fetch_builds.py` 流式下载。
+
 ## 1.6.5 — 2026-12-08
 
 - **彻底修复云端自动检查/安装更新与 Windows 多实例共存导致的「账号或任务正在被其他进程使用」严重锁冲突**（`core/locks.py`、`core/updater.py`、`gui.py`、`app.py`）：

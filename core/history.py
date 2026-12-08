@@ -1,7 +1,6 @@
 """打卡记录（CSV 落盘）与文本报告。"""
 import csv
 import logging
-from datetime import datetime
 
 from . import BASE_DIR
 from .logic import status_of

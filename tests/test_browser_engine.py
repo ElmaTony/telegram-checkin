@@ -2624,5 +2624,29 @@ class EngineDOMTests(_SharedChromiumTestCase):
         self.assertIn('#-100555?message=125', await self.page.evaluate('window.observedHashes'))
         self.assertEqual(await self.page.evaluate('window.cloudDeleted'), [sg_mid])
 
+    async def test_v166_parse_wait_seconds_and_preserve_draft_edit_mode(self):
+        # Stripped clock time preserves MM:SS wait while avoiding arbitrary dates, "在 HH:MM" wall clocks, or empty captures
+        self.assertEqual(WebEngine._parse_wait_seconds('01:30'), 90)
+        self.assertEqual(WebEngine._parse_wait_seconds('剩余 01:30 后重试'), 90)
+        self.assertEqual(WebEngine._parse_wait_seconds('发送时间 12:34:56，请等待 45 秒'), 45)
+        self.assertIsNone(WebEngine._parse_wait_seconds('请在 14:20 后重试'))
+        self.assertIsNone(WebEngine._parse_wait_seconds('今天 2026-12-08 消息正常'))
+
+        await self.page.set_content('''
+          <div class="chat active">
+            <div class="topbar"><div class="chat-info"><span class="peer-title" data-peer-id="-100101">Demo</span></div></div>
+            <div class="chat-input">
+              <div contenteditable="true" class="input-message-input" data-peer-id="-100101">正在编辑旧消息</div>
+              <button type="button" class="btn-send edit" style="width:32px;height:32px;display:inline-block">Save</button>
+            </div>
+          </div>
+        ''')
+        self.engine._expected_peer = '-100101'
+        self.engine._expected_topic = None
+        self.engine._expected_topic_id = None
+        with self.assertRaisesRegex(RuntimeError, '编辑历史消息'):
+            async with self.engine.preserve_draft():
+                pass
+
 
 if __name__=='__main__': unittest.main()

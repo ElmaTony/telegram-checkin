@@ -62,6 +62,13 @@ while [[ $# -gt 0 ]]; do
   esac
 done
 
+INSTALL_DIR="${INSTALL_DIR%/}"
+DATA_DIR="${DATA_DIR%/}"
+if [[ -z "$INSTALL_DIR" || "$INSTALL_DIR" == "/" || -z "$DATA_DIR" || "$DATA_DIR" == "/" ]]; then
+  echo "INSTALL_DIR 与 DATA_DIR 不能为空或根目录" >&2
+  exit 1
+fi
+
 if [[ $EUID -ne 0 ]]; then
   echo "请使用 root 或 sudo 运行此部署脚本" >&2
   exit 1
@@ -95,9 +102,12 @@ if [[ "$SWAP_MB" =~ ^[0-9]+$ ]] && [[ "$SWAP_MB" -ge 256 ]] && [[ "$SWAP_TOTAL_M
     (fallocate -l "${SWAP_MB}M" /swapfile 2>/dev/null || dd if=/dev/zero of=/swapfile bs=1M count="$SWAP_MB" status=none)
     chmod 600 /swapfile
     mkswap /swapfile >/dev/null
-    swapon /swapfile || true
-    if ! grep -q '^/swapfile ' /etc/fstab 2>/dev/null; then
-      echo '/swapfile none swap sw 0 0' >> /etc/fstab
+    if swapon /swapfile; then
+      if ! grep -q '^/swapfile ' /etc/fstab 2>/dev/null; then
+        echo '/swapfile none swap sw 0 0' >> /etc/fstab
+      fi
+    else
+      echo "==> [警告] swapon /swapfile 失败，已跳过写入 /etc/fstab" >&2
     fi
   fi
 elif [[ "$MEM_TOTAL_MB" -gt 0 && "$MEM_TOTAL_MB" -le 2200 && "$SWAP_TOTAL_MB" -lt 256 ]]; then
@@ -137,7 +147,14 @@ PKG_URL="$(printf '%s\n' "$PARSED_INFO" | sed -n '3p')"
 SHA_URL="$(printf '%s\n' "$PARSED_INFO" | sed -n '4p')"
 
 TMP_DIR="$(mktemp -d /tmp/tg-checkin-install.XXXXXX)"
-trap 'rm -rf "$TMP_DIR"' EXIT
+TMP_BUNDLE=""
+cleanup_install() {
+  if [[ -n "${TMP_BUNDLE:-}" && -f "$TMP_BUNDLE" ]]; then
+    rm -f "$TMP_BUNDLE"
+  fi
+  rm -rf "$TMP_DIR"
+}
+trap cleanup_install EXIT
 
 echo "==> 正在下载 ${PKG_NAME}..."
 curl -fL --retry 3 -o "${TMP_DIR}/${PKG_NAME}" "$PKG_URL"
@@ -173,17 +190,28 @@ echo "==> 正在安装程序文件到 ${INSTALL_DIR}..."
 rm -rf "${INSTALL_DIR}.new"
 mv "$INNER_DIR" "${INSTALL_DIR}.new"
 chmod +x "${INSTALL_DIR}.new/telegram-checkin"
+HAS_BAK=0
 if [[ -d "$INSTALL_DIR" ]]; then
   rm -rf "${INSTALL_DIR}.bak"
   mv "$INSTALL_DIR" "${INSTALL_DIR}.bak"
+  HAS_BAK=1
 fi
-mv "${INSTALL_DIR}.new" "$INSTALL_DIR"
+if ! mv "${INSTALL_DIR}.new" "$INSTALL_DIR"; then
+  echo "==> [错误] 切换新版本目录失败，正在回滚原目录..." >&2
+  if [[ $HAS_BAK -eq 1 && -d "${INSTALL_DIR}.bak" ]]; then
+    mv "${INSTALL_DIR}.bak" "$INSTALL_DIR" || true
+  fi
+  rm -rf "${INSTALL_DIR}.new" || true
+  exit 1
+fi
 rm -rf "${INSTALL_DIR}.bak"
 chown -R "${SERVICE_USER}:${SERVICE_USER}" "$INSTALL_DIR"
 chmod 755 "$INSTALL_DIR" "${INSTALL_DIR}/telegram-checkin"
 
 echo "==> 正在安装 Chromium 系统依赖..."
-"${INSTALL_DIR}/telegram-checkin" --install-browser-deps
+if ! "${INSTALL_DIR}/telegram-checkin" --install-browser-deps; then
+  echo "==> [警告] 自动安装浏览器系统依赖未完成（非 Debian/Ubuntu 发行版请手动安装 Chromium 依赖）" >&2
+fi
 
 if [[ "$FULL_BROWSER" -eq 1 ]]; then
   echo "==> 正在为服务账号安装完整单内核 Chromium 浏览器 (--no-shell)..."
@@ -201,6 +229,7 @@ if [[ -n "$BUNDLE_PATH" ]]; then
   chmod 600 "$TMP_BUNDLE"
   runuser -u "$SERVICE_USER" -- "${INSTALL_DIR}/telegram-checkin" --home "$DATA_DIR" --import-data "$TMP_BUNDLE"
   rm -f "$TMP_BUNDLE"
+  TMP_BUNDLE=""
 else
   runuser -u "$SERVICE_USER" -- "${INSTALL_DIR}/telegram-checkin" --home "$DATA_DIR" --adapt-cloud >/dev/null 2>&1 || true
 fi
@@ -232,6 +261,10 @@ EOF
   CREATED_ENV=1
 else
   CREATED_ENV=0
+  ENV_HOST="$(grep '^CHECKIN_GUI_HOST=' "$ENV_FILE" 2>/dev/null | tail -n 1 | cut -d= -f2- | tr -d "\"' \r" || true)"
+  ENV_PORT="$(grep '^CHECKIN_GUI_PORT=' "$ENV_FILE" 2>/dev/null | tail -n 1 | cut -d= -f2- | tr -d "\"' \r" || true)"
+  if [[ -n "$ENV_HOST" ]]; then GUI_HOST="$ENV_HOST"; fi
+  if [[ "$ENV_PORT" =~ ^[0-9]+$ ]]; then GUI_PORT="$ENV_PORT"; fi
 fi
 
 echo "==> 正在执行环境、无头浏览器与 Telegram 网络连通性自检 (--doctor --browser --network)..."

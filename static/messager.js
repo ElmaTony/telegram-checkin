@@ -470,7 +470,6 @@ function nextStartMsForReservation(res,nowMs,zone){
  const [sh,sm]=r.start_time.split(':').map(Number);
  const [eh,em]=r.end_time.split(':').map(Number);
  const cur=zoneDateParts(nowMs,zone);
- const curSec=cur.hour*3600+cur.minute*60+cur.second;
  const sSec=sh*3600+sm*60,eSec=eh*3600+em*60;
  const cross=sSec>eSec;
  const allowed=r.schedule_mode==='weekly'?new Set(r.weekdays):new Set([1,2,3,4,5,6,7]);

@@ -2,10 +2,11 @@
 import argparse
 import json
 import os
+import re
 import shutil
+import stat
 import sys
 import time
-import re
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -30,10 +31,17 @@ def candidates(root=ROOT, current=None):
                 items.append((Path(folder)/cache, '开发工具缓存'))
                 directories.remove(cache)
     for path in (root/'logs').glob('*'):
-        if path.is_file() and (path.name.startswith('capture-') and path.suffix == '.json' or path.name in ('checkin.log.1', 'checkin.log.2', 'checkin.log.3')) and current-path.stat().st_mtime > 30*86400:
+        if path.is_symlink() or not path.is_file():
+            continue
+        is_old_log = (
+            (path.name.startswith('capture-') and path.suffix == '.json')
+            or path.name.startswith(('checkin.log.', 'gui.log.'))
+            or path.name == 'gui.log'
+        )
+        if is_old_log and current - path.stat().st_mtime > 30 * 86400:
             items.append((path, '超过 30 天的诊断日志'))
     for path in (root/'audit').iterdir() if (root/'audit').exists() else []:
-        if not path.is_dir():
+        if path.is_symlink() or not path.is_dir():
             continue
         age = current - path.stat().st_mtime
         if path.name.startswith(('live-review-', 'real-run-')):
@@ -46,15 +54,17 @@ def candidates(root=ROOT, current=None):
                 items.append((path, '超过 14 天或已废弃的空测试临时目录'))
     # Preserve the running audit entry and reusable visual review helpers.
     for path in (root/'audit').glob('*.py'):
+        if path.is_symlink() or not path.is_file():
+            continue
         if path.name not in {'live_review_gui.py','review_gui_live.py','refined-ui-capture.py'}:
             items.append((path, '已完成审计的一次性辅助脚本；保留审计结果'))
-    if (root/'build'/'.telegram-checkin-build').is_file():
+    if (root/'build'/'.telegram-checkin-build').is_file() and not (root/'build').is_symlink():
         items.append((root/'build', '已识别的独立程序构建中间文件'))
     # Current artifacts are temporary: publishing removes them after remote verification.
     version=(root/'VERSION').read_text(encoding='utf-8').strip() if (root/'VERSION').is_file() else None
     for path in (root/'dist').glob('telegram-checkin-v*'):
         match=re.fullmatch(r'telegram-checkin-v(\d+\.\d+\.\d+)(?:-(?:windows|linux|macos)-(?:x64|arm64))?\.(?:zip|tar\.gz)(?:\.sha256)?',path.name)
-        if path.is_file() and match and version and match[1]!=version:
+        if not path.is_symlink() and path.is_file() and match and version and match[1]!=version:
             items.append((path, '仅保留当前版本的源码和多平台发行包'))
     return items
 
@@ -69,13 +79,25 @@ def checked_target(root, path):
     return target
 
 
+def _handle_remove_readonly(func, path, exc):
+    os.chmod(path, stat.S_IWRITE)
+    func(path)
+
+
 def apply(items, root=ROOT):
     for path, _ in items:
         target = checked_target(root, path)
         if target.is_dir():
-            shutil.rmtree(target)
+            if sys.version_info >= (3, 12):
+                shutil.rmtree(target, onexc=_handle_remove_readonly)
+            else:
+                shutil.rmtree(target, onerror=_handle_remove_readonly)
         elif target.exists():
-            target.unlink()
+            try:
+                target.unlink()
+            except PermissionError:
+                os.chmod(target, stat.S_IWRITE)
+                target.unlink()
 
 
 def main():
@@ -83,6 +105,7 @@ def main():
     parser.add_argument('--apply', action='store_true')
     args = parser.parse_args()
     lock = FileLock(ROOT/'data'/'locks'/'round.lock')
+    upd_lock = FileLock(ROOT/'data'/'locks'/'updater.lock')
     try:
         lock.acquire()
     except RuntimeError:
@@ -90,11 +113,19 @@ def main():
         if args.apply:
             raise RuntimeError('当前有签到或清理任务正在运行，请等待结束后再执行清理')
     try:
+        upd_lock.acquire()
+    except RuntimeError:
+        upd_lock = None
+        if args.apply:
+            raise RuntimeError('当前正在执行自动更新，请等待更新完成后再执行清理')
+    try:
         items = candidates()
         print(json.dumps({'apply': args.apply, 'items': [{'path':str(p.relative_to(ROOT)), 'reason':reason} for p,reason in items]}, ensure_ascii=False, indent=2))
         if args.apply:
             apply(items)
     finally:
+        if upd_lock is not None:
+            upd_lock.release()
         if lock is not None:
             lock.release()
 

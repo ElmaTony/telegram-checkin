@@ -105,6 +105,29 @@ async def main():
                 qr_state['status'] = 'completed'
                 status['accounts'][0]['status'] = '上次已登录'
                 return await route.fulfill(json={'ok': True, 'active': False, 'account': '示例账号', 'status': 'completed', 'phase': '登录成功', 'qr_image': '', 'qr_seq': 1, 'password_hint': '', 'password_submitting': False, 'password_error': '', 'error': '', 'remaining_seconds': 0})
+            if path == '/api/update/check':
+                posts.append({'path': path, 'data': data})
+                return await route.fulfill(json={
+                    'ok': True,
+                    'update_available': True,
+                    'current_version': '1.6.2',
+                    'latest_version': '9.9.9',
+                    'asset_name': 'telegram-checkin-v9.9.9-linux-x64.tar.gz',
+                    'asset_url': 'https://example.invalid/pkg.tar.gz',
+                    'sha256_url': 'https://example.invalid/pkg.tar.gz.sha256',
+                    'release_url': 'javascript:alert(1)',
+                    'notes': '测试更新摘要',
+                    'app_writable': True,
+                    'progress': {},
+                })
+            if path == '/api/update/cancel':
+                posts.append({'path': path, 'data': data})
+                status['update_status'] = {
+                    'current_version': '1.6.2', 'latest_version': '9.9.9', 'update_available': True,
+                    'restart_required': True, 'applied_version': '9.9.9', 'last_error': '上一次网络中断提示',
+                    'progress': {'in_progress': False, 'phase': 'cancelled'},
+                }
+                return await route.fulfill(json={'ok': True, 'cancelled': True, 'progress': {'in_progress': False, 'phase': 'cancelled'}})
             return await route.fulfill(json={'ok': True})
 
         if path == '/api/web_login/state':
@@ -119,7 +142,10 @@ async def main():
         if path == '/api/config':
             return await route.fulfill(json={**cfg, '_revision': 'fixture'})
         if path == '/api/automation':
-            return await route.fulfill(json=automation_data)
+            payload_au = dict(automation_data)
+            if 'update_status' in status:
+                payload_au['update_status'] = status['update_status']
+            return await route.fulfill(json=payload_au)
         if path == '/api/status':
             return await route.fulfill(json=status)
         return await route.fulfill(json={'ok': True})
@@ -180,6 +206,30 @@ async def main():
         await page.get_by_role('heading', name='云端迁移数据包导入成功').wait_for()
         await page.locator('#modal').get_by_role('button', name='完成', exact=True).click()
         bundle_bytes_path.unlink(missing_ok=True)
+
+        # 3b) Update card live status: unsafe release_url blocked, download speed/ETA/proxy via & cancel button, non-masking error + restart button
+        await page.get_by_role('button', name='检查新版本', exact=True).click()
+        await page.locator('.release-notes-preview').wait_for()
+        assert await page.locator('#update-live-box a.btn-link').count() == 0
+        status['update_status'] = {
+            'current_version': '1.6.2', 'latest_version': '9.9.9', 'update_available': True,
+            'asset_name': 'telegram-checkin-v9.9.9-linux-x64.tar.gz',
+            'asset_url': 'https://example.invalid/pkg.tar.gz',
+            'sha256_url': 'https://example.invalid/pkg.tar.gz.sha256',
+            'app_writable': True,
+            'progress': {
+                'in_progress': True, 'phase': 'downloading', 'phase_text': '正在经代理下载 v9.9.9…',
+                'percent': 42, 'downloaded_bytes': 4200000, 'total_bytes': 10000000,
+                'speed_bps': 1250000, 'eta_seconds': 5, 'via': '代理 SOCKS5 127.0.0.1:7890', 'cancellable': True,
+            },
+        }
+        await page.locator('#nav-overview').click()
+        await page.locator('#nav-automation').click()
+        await page.locator('#update-live-box .update-progress-meta').filter(has_text='代理 SOCKS5 127.0.0.1:7890').wait_for()
+        await page.locator('#update-live-box').get_by_role('button', name='取消下载', exact=True).click()
+        await page.locator('#update-live-box .update-error-box').filter(has_text='上一次网络中断提示').wait_for()
+        assert await page.locator('#update-live-box').get_by_role('button', name='立即重启启用 v9.9.9', exact=True).is_visible()
+        del status['update_status']
 
         # 4) Token authentication remember + topbar lock button
         auth_state['required_token'] = 'secret-token-123'

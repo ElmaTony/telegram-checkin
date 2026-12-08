@@ -32,14 +32,14 @@ import argparse
 import asyncio
 import json
 import logging
+import os
 import sys
 import uuid
 
 from core.config import load_config, read_config, validate_config
 from core.log import setup_logging
 from core.logic import (click_steps, collect_recheck_targets, collect_unsent_retry_targets,
-                        group_actions, infer_method, judge_replies, merge_action_results,
-                        recheck_eligible, unsent_retry_eligible)
+                        group_actions, infer_method, judge_replies, merge_action_results)
 from core.paths import visible_browser_available
 from core.runner import clean_title, run_probe_round, run_web_round
 from core.state import load_state
@@ -429,7 +429,6 @@ async def scheduled_main():
     setup_logging()
     checkin_busy = False
     msg_svc = messager.MessagerService(read_config, lambda: checkin_busy)
-    msg_svc.recover_stale_state()
 
     def _sched_visible_ok():
         try:
@@ -539,14 +538,16 @@ async def scheduled_main():
         return True
 
     restart_exit = False
+    restart_res = {}
     sched_task = None
     msg_task = None
     upd_svc = None
 
     def _request_restart(res):
-        nonlocal restart_exit
+        nonlocal restart_exit, restart_res
         restart_exit = True
-        log.info('[自动更新] 已完成版本 v%s 升级，准备退出当前定时服务以启用新版本', res.get('applied_version', ''))
+        restart_res = dict(res or {})
+        log.info('[自动更新] 已完成版本 v%s 升级，准备退出当前定时服务以启用新版本', restart_res.get('applied_version', ''))
         if upd_svc is not None:
             upd_svc.stop()
         if sched_task is not None and not sched_task.done():
@@ -574,8 +575,13 @@ async def scheduled_main():
         await msg_svc.shutdown()
     if restart_exit and not os.environ.get('INVOCATION_ID', '').strip():
         try:
-            new_pid = updater.spawn_replacement_process()
-            log.info('[自动更新] 已拉起新版本定时守护进程（PID=%s）', new_pid)
+            swap_plan = restart_res.get('swap_plan_path')
+            if swap_plan:
+                new_pid = updater.spawn_deferred_swap_helper(swap_plan, relaunch=True)
+                log.info('[自动更新] 已启动退出后替换器并准备拉起新版本定时守护进程（辅助 PID=%s）', new_pid)
+            else:
+                new_pid = updater.spawn_replacement_process()
+                log.info('[自动更新] 已拉起新版本定时守护进程（PID=%s）', new_pid)
         except Exception:
             log.exception('[自动更新] 拉起新版本定时守护进程失败，请手动重启 --schedule')
     return 0

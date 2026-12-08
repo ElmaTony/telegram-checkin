@@ -6,6 +6,7 @@ import re
 import subprocess
 import sys
 from pathlib import Path
+from urllib.parse import urlsplit
 import yaml
 
 ROOT=Path(__file__).resolve().parents[1]
@@ -43,13 +44,24 @@ def private_values(root=ROOT):
     values=set()
     if (root/'config.yaml').is_file():
         cfg=yaml.safe_load((root/'config.yaml').read_text(encoding='utf-8')) or {}
+        proxy_raw=cfg.get('web_proxy')
+        if isinstance(proxy_raw, str) and proxy_raw.strip():
+            proxy_str=proxy_raw.strip()
+            parsed=urlsplit(proxy_str if '://' in proxy_str else f'http://{proxy_str}')
+            host=(parsed.hostname or '').strip().lower()
+            if (host and host not in ('127.0.0.1','localhost','::1')) or parsed.username or parsed.password:
+                values.add(proxy_str)
         for account in cfg.get('accounts',[]):
             values.add(str(account.get('name','')))
             for group in account.get('groups',[]):
-                values.update(str(group.get(key,'')) for key in ('chat','title'))
+                values.update(str(group.get(key,'')) for key in ('chat','title','topic','folder','share_group'))
     if (root/'data/secrets.json').is_file():
-        secrets=json.loads((root/'data/secrets.json').read_text(encoding='utf-8'))
-        values.update(value for value in secrets.values() if isinstance(value,str) and len(value)>12)
+        try:
+            secrets=json.loads((root/'data/secrets.json').read_text(encoding='utf-8'))
+            if isinstance(secrets, dict):
+                values.update(value for value in secrets.values() if isinstance(value,str) and len(value)>12)
+        except (OSError, ValueError):
+            pass
     values.update(_iter_local_corpus_values(root/'data/local-corpus.json'))
     for rel in ('data/messager.json','data/messager-state.json'):
         path=root/rel
@@ -85,15 +97,24 @@ def check(root=ROOT, history=False, additional_private_values=()):
     values=[*private_values(root),*additional_private_values];files=source_files(root)
     issues=[]
     manifest=json.loads((root/'docs/assets/manifest.json').read_text(encoding='utf-8')) if (root/'docs/assets/manifest.json').exists() else {}
+    scanned_names=set()
     for path in files:
         name=path.relative_to(root).as_posix();data=path.read_bytes()
+        scanned_names.add(name)
         if path.suffix=='.png':
             if manifest.get(path.name,{}).get('sha256')!=hashlib.sha256(data).hexdigest():issues.append(name+': image is not in the reviewed manifest')
         elif findings(data,name,values):issues.append(name+': private identifier or key detected')
     tracked=subprocess.check_output(['git','ls-files','-z'],cwd=root).decode().split('\0')
     for name in tracked:
-        if name and (name.startswith(('audit/','data/','history/','logs/','images/')) or name in ('config.yaml','config.yaml.bak','state.json','state.json.bak')):
+        if not name:continue
+        if name.startswith(('audit/','data/','history/','logs/','images/')) or name in ('config.yaml','config.yaml.bak','state.json','state.json.bak'):
             issues.append(name+': runtime file tracked by Git')
+            continue
+        if name in scanned_names:continue
+        p=root/name
+        if not p.is_file() or p.is_symlink() or p.suffix.lower() in ('.png','.jpg','.jpeg','.gif','.ico','.webp'):continue
+        data=p.read_bytes()
+        if findings(data,name,values):issues.append(name+': tracked file contains private identifier or key')
     objects=0
     if history:
         rows=subprocess.check_output(['git','rev-list','--objects','HEAD','--branches','--tags'],cwd=root,text=True).splitlines()

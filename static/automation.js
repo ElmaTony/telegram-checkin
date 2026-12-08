@@ -248,31 +248,43 @@ export function updateLiveCardHtml(state,savedZone){
  const prog=upd.progress||{};
  const isReconnecting=state.reconnectingUntil>Date.now();
  const inProg=Boolean(state.applyingUpdate||prog.in_progress||isReconnecting);
- const curVer=upd.current_version||state.status?.version||'';
  const updAvail=Boolean(upd.update_available&&upd.latest_version);
+ const canInstall=Boolean(updAvail&&upd.asset_url&&upd.sha256_url&&upd.app_writable!==false);
  const checkedText=upd.checked_at?formatTime(upd.checked_at,savedZone)||upd.checked_at:'尚未检查';
  const modeText=`${upd.mode==='portable'?'独立运行包':'源码部署'}${upd.target?` · ${upd.target}`:''}`;
- const pct=isReconnecting?100:Math.max(5,Math.min(100,Number(prog.percent||(state.applyingUpdate?15:0))));
+ const pct=isReconnecting?100:Math.round(Math.max(5,Math.min(100,Number(prog.percent||(state.applyingUpdate?15:0)))));
+ const isDeferred=isReconnecting&&(prog.phase==='deferred_swap'||upd.deferred_swap);
  const phaseMsg=isReconnecting
-  ?`新版本服务正在平滑重启，正在自动重连控制台…`
+  ?(isDeferred?'正在由外部无锁替换器更新程序并重启服务，请稍候…':'新版本服务正在平滑重启，正在自动重连控制台…')
   :(prog.phase_text||(state.applyingUpdate?'正在准备下载并校验更新包…':''));
- const updSummary=upd.last_error
-  ?`最近提示：${upd.last_error}`
-  :upd.restart_required
-   ?`新版本 v${upd.applied_version||upd.latest_version} 已安装就绪，点击下方「立即重启启用」即可生效`
-   :updAvail
-    ?`发现新版本 v${upd.latest_version}${upd.asset_name?`（${upd.asset_name}）`:''}，升级将自动保留全部账号会话与配置`
-    :`${modeText} · 上次检查：${checkedText}`;
+ const fmtBytes=n=>{const v=Number(n||0);if(!Number.isFinite(v)||v<=0)return '';if(v<1024)return `${Math.round(v)} B`;if(v<1048576)return `${(v/1024).toFixed(1)} KB`;return `${(v/1048576).toFixed(1)} MB`;};
+ const fmtEta=s=>{const sec=Math.max(0,Math.round(Number(s||0)));if(sec<=0)return '';return sec<60?`约剩 ${sec} 秒`:`约剩 ${Math.floor(sec/60)} 分 ${sec%60} 秒`;};
+ const dlStr=fmtBytes(prog.downloaded_bytes),totStr=fmtBytes(prog.total_bytes),spdStr=fmtBytes(prog.speed_bps);
+ const progMeta=[
+  prog.via?`通道：${prog.via}`:'',
+  totStr?`${dlStr||'0 B'} / ${totStr}`:(dlStr?`已下载 ${dlStr}`:''),
+  spdStr?`${spdStr}/s`:'',
+  fmtEta(prog.eta_seconds)
+ ].filter(Boolean).join(' · ');
+ const errHtml=upd.last_error?`<div class="dialog-error update-error-box">${esc(upd.last_error)}</div>`:'';
+ const updSummary=upd.restart_required
+  ?`新版本 v${upd.applied_version||upd.latest_version} 已安装就绪，点击下方「立即重启启用」即可生效`
+  :updAvail
+   ?`发现新版本 v${upd.latest_version}${upd.asset_name?`（${upd.asset_name}）`:''}${upd.app_writable===false?'（当前目录无写权限，无法直接覆写）':(!upd.asset_url||!upd.sha256_url)?'（当前平台安装包或校验信息暂未就绪）':'，升级将自动保留全部账号会话与配置'}`
+   :`${modeText} · 上次检查：${checkedText}`;
  const progressHtml=inProg?`<div class="update-progress-box" role="status" aria-live="polite">
   <div class="update-progress-head"><span>${esc(phaseMsg)}</span><strong class="mono">${pct}%</strong></div>
   <div class="update-progress-track"><span style="width:${pct}%"></span></div>
+  ${progMeta?`<div class="update-progress-meta small-note">${esc(progMeta)}</div>`:''}
  </div>`:'';
  const cleanNotes=String(upd.notes||'').trim();
  const notesHtml=(cleanNotes&&(updAvail||upd.restart_required))?`<details class="release-notes-preview"><summary>查看 v${esc(upd.latest_version||upd.applied_version)} 更新内容摘要</summary><div class="release-notes-body">${esc(cleanNotes)}</div></details>`:'';
  const primaryActionBtn=upd.restart_required
-  ?button('restart-service',isReconnecting?'正在重启重连…':`立即重启启用 v${upd.applied_version||upd.latest_version}`,{kind:'small',primary:true,iconName:'refresh',disabled:Boolean(busy||inProg)})
-  :button('apply-update',inProg?'正在升级…':(updAvail?`一键安装并重启（v${upd.latest_version}）`:'已是最新版本'),{kind:'small',primary:updAvail,iconName:'play',disabled:Boolean(busy||state.checkingUpdate||inProg||!updAvail)});
- return `<p class="cloud-update-summary">${esc(updSummary)}</p>${progressHtml}${notesHtml}<div class="actions section-gap">${button('check-update',state.checkingUpdate?'正在检查…':'检查新版本',{kind:'small',iconName:'refresh',disabled:Boolean(busy||state.checkingUpdate||inProg)})}${primaryActionBtn}${upd.release_url&&(updAvail||upd.restart_required)?`<a class="btn-link small ghost" href="${esc(upd.release_url)}" target="_blank" rel="noreferrer">发行页 ↗</a>`:''}</div>`;
+  ?button('restart-service',isReconnecting?'正在重启重连…':`立即重启启用 v${esc(upd.applied_version||upd.latest_version)}`,{kind:'small',primary:true,iconName:'refresh',disabled:Boolean(busy||inProg)})
+  :button('apply-update',inProg?'正在升级…':(updAvail?`一键安装并重启（v${esc(upd.latest_version)}）`:'已是最新版本'),{kind:'small',primary:canInstall,iconName:'play',disabled:Boolean(busy||state.checkingUpdate||inProg||!canInstall)});
+ const cancelBtn=(inProg&&prog.cancellable&&!isReconnecting)?button('cancel-update',prog.cancelling?'正在取消…':'取消下载',{kind:'small ghost',iconName:'close',disabled:Boolean(prog.cancelling)}):'';
+ const releaseLink=(upd.release_url&&/^https?:\/\//i.test(String(upd.release_url).trim())&&(updAvail||upd.restart_required))?`<a class="btn-link small ghost" href="${esc(upd.release_url)}" target="_blank" rel="noreferrer">发行页 ↗</a>`:'';
+ return `<p class="cloud-update-summary">${esc(updSummary)}</p>${errHtml}${progressHtml}${notesHtml}<div class="actions section-gap">${button('check-update',state.checkingUpdate?'正在检查…':'检查新版本',{kind:'small',iconName:'refresh',disabled:Boolean(busy||state.checkingUpdate||inProg)})}${primaryActionBtn}${cancelBtn}${releaseLink}</div>`;
 }
 
 export function automationView(state){
@@ -395,7 +407,7 @@ export function automationView(state){
     <div class="automation-update-policy">
      <label class="check-label"><input type="checkbox" data-auto-update="enabled" ${au.enabled?'checked':''}>自动检查新版本</label>
      <select id="auto-update-interval" class="auto-update-select" data-auto-update="check_interval_hours" aria-label="自动更新检查周期" ${au.enabled?'':'disabled'}>${intervalChoices.map(([v,lbl])=>option(String(v),lbl,String(curHours))).join('')}</select>
-     <label class="check-label"><input type="checkbox" data-auto-update="apply_automatically" ${au.apply_automatically?'checked':''}>空闲时自动安装并平滑重启</label>
+     <label class="check-label"><input type="checkbox" data-auto-update="apply_automatically" ${au.apply_automatically?'checked':''} ${au.enabled?'':'disabled'}>空闲时自动安装并平滑重启</label>
     </div>
    </div>
    <div class="runtime-card cloud-ops-status">

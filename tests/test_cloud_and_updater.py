@@ -17,7 +17,7 @@ import yaml
 
 import checkin
 import web_engine
-from core import config, migration, updater
+from core import migration, updater
 
 
 def _sha256_bytes(data):
@@ -1266,6 +1266,504 @@ class CloudExperienceEnhancementsTests(unittest.TestCase):
                 self.assertTrue(saved_yaml['low_resource_mode'])
                 self.assertEqual(saved_yaml['messager_max_concurrency'], 1)
                 self.assertTrue(saved_yaml['schedule']['auto_retry_failed'])
+
+
+class ProxyAndDeferredSwapTests(unittest.TestCase):
+    def test_proxy_resolution_normalization_and_http_fallback(self):
+        from core import proxy
+        import http.server
+        import socketserver
+        import threading
+
+        direct = proxy.resolve_update_proxy_candidates({'auto_update': {'proxy': 'direct'}})
+        self.assertEqual(direct, [(None, '直连')])
+
+        win_socks4 = proxy._normalize_candidate_urls('socks4://127.0.0.1:1080', prefer_socks5=True)
+        self.assertTrue(any(u.startswith('socks5://') for u in win_socks4))
+        self.assertIn('socks5://127.0.0.1:1080', win_socks4)
+        loop_https = proxy._normalize_candidate_urls('https://127.0.0.1:7890', prefer_socks5=True)
+        self.assertEqual(loop_https[0], 'http://127.0.0.1:7890')
+
+        with patch.object(proxy, '_proxy_is_reachable', return_value=True), \
+             patch.object(proxy, 'get_system_proxy_urls', return_value=['http://127.0.0.1:7897']), \
+             patch.object(proxy, '_probe_common_ports', return_value=['http://127.0.0.1:7890']):
+            cands = proxy.resolve_update_proxy_candidates({
+                'web_proxy': 'http://127.0.0.1:8888',
+                'auto_update': {'proxy': 'socks5h://127.0.0.1:1080'},
+            })
+        self.assertEqual(cands[0][0], 'socks5h://127.0.0.1:1080')
+        self.assertEqual(cands[-1], (None, '直连'))
+
+        # Proxy HTTP 502 falls back to direct; target HTTP 404 is not masked.
+        class TargetHandler(http.server.BaseHTTPRequestHandler):
+            def do_GET(self):
+                if self.path == '/missing':
+                    self.send_response(404)
+                    self.end_headers()
+                    return
+                self.send_response(200)
+                self.end_headers()
+                self.wfile.write(b'ok-direct')
+
+            def log_message(self, *args):
+                return
+
+        class BadProxyHandler(http.server.BaseHTTPRequestHandler):
+            def do_GET(self):
+                self.send_response(502)
+                self.end_headers()
+
+            def log_message(self, *args):
+                return
+
+        with socketserver.ThreadingTCPServer(('127.0.0.1', 0), TargetHandler) as target_srv, \
+             socketserver.ThreadingTCPServer(('127.0.0.1', 0), BadProxyHandler) as bad_proxy:
+            t1 = threading.Thread(target=target_srv.serve_forever, daemon=True)
+            t2 = threading.Thread(target=bad_proxy.serve_forever, daemon=True)
+            t1.start()
+            t2.start()
+            try:
+                t_port = target_srv.server_address[1]
+                p_port = bad_proxy.server_address[1]
+                cands = [(f'http://127.0.0.1:{p_port}', '代理 HTTP 127.0.0.1'), (None, '直连')]
+                resp, via, purl = proxy.open_url_with_proxy(f'http://127.0.0.1:{t_port}/ok', candidates=cands, timeout=5)
+                with resp:
+                    self.assertEqual(resp.read(), b'ok-direct')
+                self.assertEqual(via, '直连')
+                self.assertIsNone(purl)
+
+                import urllib.error
+                with self.assertRaises(urllib.error.HTTPError) as ctx:
+                    proxy.open_url_with_proxy(
+                        f'http://127.0.0.1:{t_port}/missing',
+                        candidates=[(None, '直连')],
+                        timeout=5,
+                    )
+                self.assertEqual(ctx.exception.code, 404)
+                ctx.exception.close()
+            finally:
+                target_srv.shutdown()
+                bad_proxy.shutdown()
+
+    def test_socks5_rfc1928_noauth_and_rfc1929_userpass_real_tunnel(self):
+        from core import proxy
+        import http.server
+        import select
+        import socket
+        import socketserver
+        import struct
+        import threading
+
+        class TargetHandler(http.server.BaseHTTPRequestHandler):
+            def do_GET(self):
+                self.send_response(200)
+                self.end_headers()
+                self.wfile.write(b'socks5-tunnel-ok')
+
+            def log_message(self, *args):
+                return
+
+        def start_socks5_server(expected_auth=None):
+            srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+            srv.bind(('127.0.0.1', 0))
+            srv.listen(8)
+            stop_flag = threading.Event()
+
+            def _relay(a, b):
+                try:
+                    while not stop_flag.is_set():
+                        r, _, _ = select.select([a, b], [], [], 0.2)
+                        for s in r:
+                            data = s.recv(4096)
+                            if not data:
+                                return
+                            (b if s is a else a).sendall(data)
+                except OSError:
+                    pass
+
+            def _handle(conn):
+                remote = None
+                try:
+                    hdr = conn.recv(2)
+                    if len(hdr) < 2 or hdr[0] != 5:
+                        return
+                    methods = conn.recv(hdr[1])
+                    if expected_auth is not None:
+                        if 2 not in methods:
+                            conn.sendall(b'\x05\xff')
+                            return
+                        conn.sendall(b'\x05\x02')
+                        ver = conn.recv(1)
+                        ulen = conn.recv(1)[0]
+                        uname = conn.recv(ulen).decode('utf-8')
+                        plen = conn.recv(1)[0]
+                        passwd = conn.recv(plen).decode('utf-8')
+                        if ver != b'\x01' or (uname, passwd) != expected_auth:
+                            conn.sendall(b'\x01\x01')
+                            return
+                        conn.sendall(b'\x01\x00')
+                    else:
+                        conn.sendall(b'\x05\x00')
+                    req = conn.recv(4)
+                    if len(req) < 4 or req[1] != 1:
+                        return
+                    atyp = req[3]
+                    if atyp == 1:
+                        host = socket.inet_ntoa(conn.recv(4))
+                    elif atyp == 3:
+                        dlen = conn.recv(1)[0]
+                        host = conn.recv(dlen).decode('ascii')
+                    elif atyp == 4:
+                        host = socket.inet_ntop(socket.AF_INET6, conn.recv(16))
+                    else:
+                        return
+                    port = struct.unpack('!H', conn.recv(2))[0]
+                    remote = socket.create_connection((host, port), timeout=5)
+                    conn.sendall(b'\x05\x00\x00\x01\x00\x00\x00\x00\x00\x00')
+                    _relay(conn, remote)
+                except Exception:
+                    pass
+                finally:
+                    for s in (remote, conn):
+                        if s is not None:
+                            try:
+                                s.close()
+                            except OSError:
+                                pass
+
+            def _accept():
+                srv.settimeout(0.2)
+                while not stop_flag.is_set():
+                    try:
+                        c, _ = srv.accept()
+                        t = threading.Thread(target=_handle, args=(c,), daemon=True)
+                        workers.append(t)
+                        t.start()
+                    except socket.timeout:
+                        continue
+                    except OSError:
+                        break
+
+            workers = []
+            accept_thread = threading.Thread(target=_accept, daemon=True)
+            accept_thread.start()
+            return srv, stop_flag, accept_thread, workers
+
+        with socketserver.ThreadingTCPServer(('127.0.0.1', 0), TargetHandler) as target_srv:
+            target_thread = threading.Thread(target=target_srv.serve_forever, daemon=True)
+            target_thread.start()
+            s_noauth, f_noauth, at1, w1 = start_socks5_server(expected_auth=None)
+            s_auth, f_auth, at2, w2 = start_socks5_server(expected_auth=('alice', 's3cr3t'))
+            try:
+                t_port = target_srv.server_address[1]
+                p_noauth = s_noauth.getsockname()[1]
+                p_auth = s_auth.getsockname()[1]
+
+                resp, via, purl = proxy.open_url_with_proxy(
+                    f'http://127.0.0.1:{t_port}/hello',
+                    candidates=[(f'socks5h://127.0.0.1:{p_noauth}', f'代理 SOCKS5H 127.0.0.1:{p_noauth}')],
+                    timeout=5,
+                )
+                with resp:
+                    self.assertEqual(resp.read(), b'socks5-tunnel-ok')
+                self.assertIn('SOCKS5', via)
+                self.assertIn(str(p_noauth), purl)
+
+                resp2, _, _ = proxy.open_url_with_proxy(
+                    f'http://127.0.0.1:{t_port}/hello',
+                    candidates=[(f'socks5://alice:s3cr3t@127.0.0.1:{p_auth}', f'代理 SOCKS5 127.0.0.1:{p_auth}')],
+                    timeout=5,
+                )
+                with resp2:
+                    self.assertEqual(resp2.read(), b'socks5-tunnel-ok')
+
+                with self.assertRaises(OSError):
+                    proxy.open_url_with_proxy(
+                        f'http://127.0.0.1:{t_port}/hello',
+                        candidates=[(f'socks5://alice:wrong@127.0.0.1:{p_auth}', 'bad')],
+                        timeout=3,
+                    )
+            finally:
+                f_noauth.set()
+                f_auth.set()
+                s_noauth.close()
+                s_auth.close()
+                for th in (at1, at2, *w1, *w2):
+                    th.join(timeout=1.5)
+                target_srv.shutdown()
+                target_thread.join(timeout=1.5)
+
+    def test_updater_cancel_download_and_delta_skip(self):
+        import http.server
+        import socketserver
+        import threading
+        import time
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            app_dir = root / 'app'
+            staging = root / 'staging'
+            app_dir.mkdir()
+            staging.mkdir()
+            unchanged = app_dir / 'same.txt'
+            unchanged.write_bytes(b'same-payload')
+            staged_same = staging / 'same.txt'
+            staged_same.write_bytes(b'same-payload')
+            staged_diff = staging / 'diff.txt'
+            staged_diff.write_bytes(b'new-payload')
+            manifest = staging / 'MANIFEST.json'
+            manifest.write_text(json.dumps({
+                'version': '2.0.0',
+                'sha256': {
+                    'same.txt': _sha256_bytes(b'same-payload'),
+                    'diff.txt': _sha256_bytes(b'new-payload'),
+                },
+            }), encoding='utf-8')
+            verified = {'same.txt': staged_same, 'diff.txt': staged_diff, 'MANIFEST.json': manifest}
+            delta = updater._compute_delta_files(verified, 'MANIFEST.json', app_dir)
+            self.assertEqual([rel for rel, _ in delta], ['diff.txt', 'MANIFEST.json'])
+
+            download_started = threading.Event()
+
+            class SlowHandler(http.server.BaseHTTPRequestHandler):
+                def do_GET(self):
+                    self.send_response(200)
+                    self.send_header('Content-Length', str(1024 * 1024))
+                    self.end_headers()
+                    download_started.set()
+                    for _ in range(32):
+                        try:
+                            self.wfile.write(b'x' * 32768)
+                            self.wfile.flush()
+                            time.sleep(0.08)
+                        except OSError:
+                            break
+
+                def log_message(self, *args):
+                    return
+
+            with socketserver.ThreadingTCPServer(('127.0.0.1', 0), SlowHandler) as srv:
+                threading.Thread(target=srv.serve_forever, daemon=True).start()
+                try:
+                    port = srv.server_address[1]
+                    dl_dest = root / 'pkg.zip'
+                    cancel_evt = threading.Event()
+                    err_box = []
+
+                    def _worker():
+                        try:
+                            updater._default_download(
+                                f'http://127.0.0.1:{port}/pkg.zip',
+                                dl_dest,
+                                {'auto_update': {'proxy': 'direct'}},
+                                cancel_event=cancel_evt,
+                            )
+                        except updater.UpdateCancelledError as exc:
+                            err_box.append(exc)
+
+                    t = threading.Thread(target=_worker, daemon=True)
+                    t.start()
+                    self.assertTrue(download_started.wait(timeout=3))
+                    updater._set_progress('downloading', 'downloading...', in_progress=True, cancellable=True)
+                    cancel_res = updater.cancel_async_update()
+                    self.assertTrue(cancel_res['cancelled'])
+                    cancel_evt.set()
+                    t.join(timeout=5)
+                    self.assertTrue(err_box, 'Expected UpdateCancelledError')
+                    self.assertFalse(dl_dest.with_name(dl_dest.name + '.part').exists())
+                finally:
+                    srv.shutdown()
+                    updater._CANCEL_EVENT.clear()
+                    updater._set_progress('idle', '', in_progress=False, cancellable=False)
+
+    @unittest.skipUnless(os.name == 'nt', 'Windows PowerShell deferred swap verification only')
+    def test_windows_powershell_swap_locked_file_success_and_rollback(self):
+        import time
+
+        # 1) Locked file released by child process -> PowerShell completes replacement, preserves data/, writes no-BOM JSON & relaunches
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            bdir = root / 'base'
+            adir = bdir
+            (bdir / 'data' / 'sessions').mkdir(parents=True)
+            (bdir / 'logs').mkdir(parents=True)
+            (bdir / 'data' / 'config.yaml').write_text('accounts: []\n', encoding='utf-8')
+            (bdir / 'data' / 'sessions' / 'Fixture.session.json').write_text('{"keep":true}', encoding='utf-8')
+
+            locked_target = adir / 'app_bin.exe'
+            locked_target.write_bytes(b'OLD-BINARY-V1')
+            obsolete_file = adir / 'obsolete.txt'
+            obsolete_file.write_text('old-obsolete', encoding='utf-8')
+            (adir / 'NATIVE-MANIFEST.json').write_text(json.dumps({
+                'version': '1.6.5',
+                'target': 'windows-x64',
+                'sha256': {'app_bin.exe': _sha256_bytes(b'OLD-BINARY-V1'), 'obsolete.txt': _sha256_bytes(b'old-obsolete')},
+            }), encoding='utf-8')
+
+            stage_src = root / 'stage_src'
+            stage_src.mkdir()
+            new_bin = stage_src / 'app_bin.exe'
+            new_bin.write_bytes(b'NEW-BINARY-V2')
+            new_manifest = stage_src / 'NATIVE-MANIFEST.json'
+            new_manifest.write_text(json.dumps({
+                'version': '1.6.6',
+                'target': 'windows-x64',
+                'sha256': {'app_bin.exe': _sha256_bytes(b'NEW-BINARY-V2')},
+            }), encoding='utf-8')
+
+            relaunch_marker = root / 'restarted.txt'
+            plan_path = updater._stage_deferred_swap(
+                {'app_bin.exe': new_bin, 'NATIVE-MANIFEST.json': new_manifest},
+                'NATIVE-MANIFEST.json',
+                bdir=bdir,
+                adir=adir,
+                cur_ver='1.6.5',
+                latest_ver='1.6.6',
+                info={'mode': 'portable', 'target': 'windows-x64'},
+                frozen=True,
+            )
+            plan = json.loads(plan_path.read_text(encoding='utf-8'))
+            # Spawn a child that keeps an exclusive write handle open on app_bin.exe for 0.7s, then exits
+            holder = subprocess.Popen(
+                [sys.executable, '-c', 'import sys, time; f=open(sys.argv[1], "r+b"); time.sleep(0.7); f.close()', str(locked_target)],
+            )
+            plan['parent_pid'] = holder.pid
+            plan['relaunch_cmd'] = [
+                sys.executable, '-c',
+                'import pathlib, sys; pathlib.Path(sys.argv[1]).write_text("restarted", encoding="utf-8")',
+                str(relaunch_marker),
+            ]
+            plan_path.write_text(json.dumps(plan, ensure_ascii=False, indent=2), encoding='utf-8')
+
+            ps1_path = plan_path.parent / 'run-swap.ps1'
+            ps1_path.write_text(updater._build_windows_swap_ps1(plan_path, relaunch=True), encoding='utf-8-sig')
+            ps_res = subprocess.run(
+                ['powershell.exe', '-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File', str(ps1_path)],
+                capture_output=True, text=True, timeout=30,
+            )
+            holder.wait(timeout=5)
+            self.assertEqual(ps_res.returncode, 0, ps_res.stderr + ps_res.stdout)
+            self.assertEqual(locked_target.read_bytes(), b'NEW-BINARY-V2')
+            self.assertFalse(obsolete_file.exists())
+            self.assertEqual((bdir / 'data' / 'config.yaml').read_text(encoding='utf-8'), 'accounts: []\n')
+            self.assertEqual((bdir / 'data' / 'sessions' / 'Fixture.session.json').read_text(encoding='utf-8'), '{"keep":true}')
+            raw_status = Path(plan['status_path']).read_bytes()
+            self.assertFalse(raw_status.startswith(b'\xef\xbb\xbf'))
+            st_obj = json.loads(raw_status.decode('utf-8'))
+            self.assertEqual(st_obj['current_version'], '1.6.6')
+            self.assertFalse(st_obj['restart_required'])
+            self.assertFalse(st_obj['deferred_swap'])
+            for _ in range(40):
+                if relaunch_marker.exists():
+                    break
+                time.sleep(0.1)
+            self.assertTrue(relaunch_marker.exists(), 'Expected relaunch command to run after swap')
+
+        # 2) Persistent lock on 2nd file triggers full rollback of 1st file and records failure cleanly without BOM
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            bdir = root / 'base_rb'
+            adir = bdir
+            (bdir / 'data').mkdir(parents=True)
+            (bdir / 'logs').mkdir(parents=True)
+            f_ok = adir / 'a_first.txt'
+            f_lock = adir / 'b_locked.dll'
+            f_ok.write_text('old-first', encoding='utf-8')
+            f_lock.write_bytes(b'old-locked')
+
+            stage_src = root / 'stage_rb'
+            stage_src.mkdir()
+            s_ok = stage_src / 'a_first.txt'
+            s_lock = stage_src / 'b_locked.dll'
+            s_manifest = stage_src / 'NATIVE-MANIFEST.json'
+            s_ok.write_text('new-first', encoding='utf-8')
+            s_lock.write_bytes(b'new-locked')
+            s_manifest.write_text(json.dumps({
+                'version': '1.6.6',
+                'target': 'windows-x64',
+                'sha256': {'a_first.txt': _sha256_bytes(b'new-first'), 'b_locked.dll': _sha256_bytes(b'new-locked')},
+            }), encoding='utf-8')
+
+            plan_path = updater._stage_deferred_swap(
+                {'a_first.txt': s_ok, 'b_locked.dll': s_lock, 'NATIVE-MANIFEST.json': s_manifest},
+                'NATIVE-MANIFEST.json',
+                bdir=bdir,
+                adir=adir,
+                cur_ver='1.6.5',
+                latest_ver='1.6.6',
+                info={'mode': 'portable', 'target': 'windows-x64'},
+                frozen=True,
+            )
+            plan = json.loads(plan_path.read_text(encoding='utf-8'))
+            plan['parent_pid'] = 99999999  # non-existent parent so Wait-Process skips right to file swap
+            plan['max_attempts'] = 4
+            plan_path.write_text(json.dumps(plan, ensure_ascii=False, indent=2), encoding='utf-8')
+
+            ps1_path = plan_path.parent / 'run-swap-rb.ps1'
+            ps1_path.write_text(updater._build_windows_swap_ps1(plan_path, relaunch=False), encoding='utf-8-sig')
+            ready_file = root / 'lock_ready.txt'
+            blocker = subprocess.Popen(
+                [sys.executable, '-c',
+                 'import pathlib, sys, time; f=open(sys.argv[1], "r+b"); pathlib.Path(sys.argv[2]).write_text("1"); time.sleep(30)',
+                 str(f_lock), str(ready_file)],
+            )
+            try:
+                for _ in range(50):
+                    if ready_file.exists():
+                        break
+                    time.sleep(0.05)
+                ps_rb = subprocess.run(
+                    ['powershell.exe', '-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File', str(ps1_path)],
+                    capture_output=True, text=True, timeout=35,
+                )
+                self.assertNotEqual(ps_rb.returncode, 0)
+            finally:
+                blocker.kill()
+                blocker.wait(timeout=5)
+            # Rolled back cleanly!
+            self.assertEqual(f_ok.read_text(encoding='utf-8'), 'old-first')
+            self.assertEqual(f_lock.read_bytes(), b'old-locked')
+            raw_fail = Path(plan['status_path']).read_bytes()
+            self.assertFalse(raw_fail.startswith(b'\xef\xbb\xbf'))
+            fail_obj = json.loads(raw_fail.decode('utf-8'))
+            self.assertTrue(fail_obj['update_available'])
+            self.assertTrue(fail_obj.get('last_error'))
+
+    def test_gui_update_status_boot_id_cancel_and_restart_routes(self):
+        import gui
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cfg_path = root / 'config.yaml'
+            cfg_path.write_text(yaml.safe_dump({'accounts': [{'name': 'A', 'groups': [{'chat': '-1', 'message': '签到'}]}], 'notifications': {'enabled': True}}, allow_unicode=True), encoding='utf-8')
+            client = gui.app.test_client()
+            with (
+                patch.object(gui, 'BASE_DIR', root),
+                patch.object(gui, 'CONFIG_PATH', cfg_path),
+                patch('core.config.CONFIG_PATH', cfg_path),
+                patch.dict(gui.BOT, {'busy': False, 'scanning': True, 'job': {}}),
+                patch.object(gui, 'load_state', return_value={}),
+                patch.object(gui, '_UPDATE_RESTART_CALLBACK', lambda p: None),
+            ):
+                updater._save_update_status({'applied_version': '1.6.6', 'deferred_swap': True, 'restart_required': True}, base_dir=root)
+                st = client.get('/api/status').get_json()
+                self.assertEqual(st['boot_id'], updater.BOOT_ID)
+                self.assertTrue(st['scanning'])
+                self.assertTrue(st['automation']['notifications_enabled'])
+
+                cancel_resp = client.post('/api/update/cancel', json={})
+                self.assertEqual(cancel_resp.status_code, 200)
+                self.assertIn('progress', cancel_resp.get_json())
+
+                busy_restart = client.post('/api/update/restart', json={})
+                self.assertEqual(busy_restart.status_code, 409)
+
+                gui.BOT['scanning'] = False
+                restart_resp = client.post('/api/update/restart', json={})
+                self.assertEqual(restart_resp.status_code, 202)
+                rdata = restart_resp.get_json()
+                self.assertTrue(rdata['restarting'])
+                self.assertTrue(rdata['deferred_swap'])
 
 
 if __name__ == '__main__':

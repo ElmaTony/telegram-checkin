@@ -6,7 +6,6 @@
 import json
 import logging
 import threading
-from datetime import datetime
 
 from . import BASE_DIR
 from .storage import atomic_write

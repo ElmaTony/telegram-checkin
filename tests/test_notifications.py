@@ -1,7 +1,6 @@
 """Readable, truthful classified reports; all delivery calls are intercepted."""
 import asyncio
 import copy
-import json
 import unittest
 from datetime import datetime
 from unittest.mock import patch

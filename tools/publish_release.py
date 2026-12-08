@@ -140,7 +140,13 @@ def main():
             with urllib.request.urlopen(req, timeout=90) as response:
                 return json.load(response)
         except urllib.error.HTTPError as error:
-            raise RuntimeError(f'GitHub API HTTP {error.code}，发布未完成') from None
+            detail=''
+            try:
+                detail=error.read().decode('utf-8','replace').strip()
+            except Exception:
+                detail=''
+            suffix=f': {detail[:400]}' if detail else ''
+            raise RuntimeError(f'GitHub API HTTP {error.code}，发布未完成{suffix}') from None
 
     base=f'https://api.github.com/repos/{repository}'
     if args.cleanup_published:
@@ -166,8 +172,16 @@ def main():
     release_body='\n'.join(notes.splitlines()[1:]).strip()
     if not release_body:
         raise RuntimeError('发行说明正文不能为空')
-    releases=api('GET',base+'/releases?per_page=100')
-    existing=next((item for item in releases if item['tag_name']==tag),None)
+    existing=None
+    page=1
+    while True:
+        releases=api('GET',f'{base}/releases?per_page=100&page={page}')
+        if not isinstance(releases,list) or not releases:
+            break
+        existing=next((item for item in releases if item['tag_name']==tag),None)
+        if existing or len(releases)<100:
+            break
+        page+=1
     if existing and not existing['draft']:
         raise RuntimeError('该版本已经发布，禁止覆盖；请增加 VERSION 并更新发布说明')
     commit=git('rev-parse','HEAD');branch=git('branch','--show-current')

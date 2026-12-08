@@ -11,7 +11,7 @@
   <p>No <code>api_id</code> or <code>api_hash</code> required · Built for desktop and 24/7 unattended low-spec Windows &amp; Linux cloud servers</p>
 
   <p>
-    <a href="#installation--quick-start"><strong>Download v1.6.5</strong></a> ·
+    <a href="#installation--quick-start"><strong>Download v1.6.6</strong></a> ·
     <a href="#core-capabilities">Capabilities</a> ·
     <a href="#unattended-cloud-pipeline">Cloud Pipeline</a> ·
     <a href="#screenshots">Screenshots</a> ·
@@ -46,7 +46,7 @@
 | **Lossless Cloud Draft Protection** | Automatically backs up and cuts existing composer drafts before acting, then restores them to the exact account, chat, and forum topic upon success, failure, or cancellation; preserves a local backup with an explicit warning if safe restoration cannot be verified. |
 | **6-Stage Unattended Cloud Pipeline** | Timezone-independent daily scheduler orchestrating **cooperative Messager lock-yield → main check-in round → safe cooldown retry strictly for 0-sent transient timeouts → delayed read-only recheck → WeChat (ServerChan) summary push → automatic Messager resume & linked dispatch**, backed by self-healing scheduler lock takeover. |
 | **Parallel Anti-Flood Group Messager** | True per-account parallel messaging with decoupled whole-scheme reservations (`once` / `daily` / `weekly` weekdays), timed sub-window minimum count guarantees (`min_count`), punctual check-in linking, paragraph splitting & cross-run deduplication (zero built-in sentences in public source), official rate-limit circuit breakers, and multi-lock verified delayed auto-deletion. |
-| **Low-Spec Cloud Optimization & Safe Auto-Update** | Built-in **Low-Resource Browser Mode** for 1–2 GB Windows/Linux cloud VMs (disables software GPU, auto-playing chat video/sticker decoding, and Windows RDP occlusion throttling while capping renderer processes and disk caches) plus zero-I/O mtime-cached status polling; `.sha256` & manifest-verified auto-updater with keep-alive draining and lock-free cross-platform self-restart. |
+| **Low-Spec Cloud Optimization & Safe Auto-Update** | Built-in **Low-Resource Browser Mode** for 1–2 GB Windows/Linux cloud VMs (disables software GPU, auto-playing chat video/sticker decoding, and Windows RDP occlusion throttling while capping renderer processes and disk caches) plus zero-I/O mtime-cached status polling; proxy-first update acceleration (HTTP/HTTPS/SOCKS5) with live speed/ETA & cancellation, `.sha256` & manifest-verified delta updates, and a detached lock-free Windows swapper with automatic rollback. |
 
 ---
 
@@ -197,7 +197,7 @@ Access the remote console securely over an SSH tunnel: `ssh -L 8577:127.0.0.1:85
 | `--inspect-bundle <path>` | Verify migration bundle integrity read-only and print an account/session summary |
 | `--adapt-cloud` | Idempotently adapt dead loopback proxies, unavailable browser channels, low-resource mode, and concurrency caps |
 | `--pack-cloud-ready <path>` | Build a clean, lock-free standalone Cloud-Ready deployment zip (add `--with-browser` for offline kernel embedding) |
-| `--check-update` / `--update` | Check GitHub Releases and apply an atomic `.sha256` & manifest-verified in-place update |
+| `--check-update` / `--update` | Check GitHub Releases, download proxy-first with `.sha256` & manifest verification, and apply delta or lock-free updates |
 | `--notify-test` | Send a ServerChan WeChat preview notification using saved state without triggering check-ins |
 | `--home <dir>` | Override the persistent data directory (equivalent to `CHECKIN_HOME`) |
 

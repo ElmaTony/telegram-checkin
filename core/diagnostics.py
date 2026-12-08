@@ -3,6 +3,7 @@ import ctypes
 import os
 import platform
 import shutil
+import subprocess
 import sys
 import tempfile
 import time
@@ -12,6 +13,7 @@ import urllib.request
 from pathlib import Path
 
 from .paths import BASE_DIR, RESOURCE_DIR, configure_browser_path, visible_browser_available
+from .proxy import build_opener_for_proxy, format_proxy_url, resolve_proxy
 
 
 def _memory_snapshot_mb():
@@ -47,6 +49,13 @@ def _memory_snapshot_mb():
             stat.dwLength = ctypes.sizeof(_MEMORYSTATUSEX)
             if ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(stat)):
                 return int(stat.ullTotalPhys // (1024 * 1024)), int(stat.ullAvailPhys // (1024 * 1024))
+        except Exception:
+            return None, None
+    if sys.platform == 'darwin':
+        try:
+            out = subprocess.check_output(['sysctl', '-n', 'hw.memsize'], text=True, timeout=2).strip()
+            if out.isdigit():
+                return int(out) // (1024 * 1024), None
         except Exception:
             return None, None
     return None, None
@@ -134,21 +143,14 @@ def _cloud_readiness_snapshot(cfg, resources):
 def _check_telegram_http(proxy_dict=None, timeout=8):
     url = 'https://web.telegram.org/k/'
     req = urllib.request.Request(url, headers={'User-Agent': 'Mozilla/5.0 telegram-checkin-doctor'}, method='GET')
-    if proxy_dict and proxy_dict.get('server'):
-        srv = str(proxy_dict['server'])
-        parsed = urllib.parse.urlsplit(srv)
-        if parsed.scheme not in ('http', 'https'):
+    proxy_url = format_proxy_url(proxy_dict) if (proxy_dict and proxy_dict.get('server')) else None
+    if proxy_url:
+        scheme = urllib.parse.urlsplit(proxy_url).scheme.lower()
+        if scheme not in ('http', 'https', 'socks5', 'socks5h', 'socks'):
             return None, 'socks_proxy_requires_browser'
-        if proxy_dict.get('username') or proxy_dict.get('password'):
-            user = urllib.parse.quote(str(proxy_dict.get('username') or ''), safe='')
-            pwd = urllib.parse.quote(str(proxy_dict.get('password') or ''), safe='')
-            netloc = f"{user}:{pwd}@{parsed.hostname}"
-            if parsed.port:
-                netloc += f":{parsed.port}"
-            srv = urllib.parse.urlunsplit((parsed.scheme, netloc, parsed.path, parsed.query, parsed.fragment))
-        opener = urllib.request.build_opener(urllib.request.ProxyHandler({'http': srv, 'https': srv}))
+        opener = build_opener_for_proxy(proxy_url)
     else:
-        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+        opener = build_opener_for_proxy(None)
     t0 = time.monotonic()
     try:
         with opener.open(req, timeout=timeout) as resp:
@@ -190,7 +192,6 @@ async def diagnose(browser=False, network=False, cfg=None):
     proxy_dict = None
     if network:
         try:
-            from web_engine import resolve_proxy
             proxy_dict = resolve_proxy(cfg if isinstance(cfg, dict) else {})
         except Exception:
             proxy_dict = None

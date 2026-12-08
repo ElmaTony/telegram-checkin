@@ -16,30 +16,27 @@ import hashlib
 import json
 import logging
 import re
-import socket
 import sys
 import time
-import urllib.parse
-import urllib.request
 import uuid
-
-_ALLOWED_IMAGE_EXTS = {'.png', '.jpg', '.jpeg', '.webp', '.gif', '.bmp', '.avif'}
-
-
-def _is_int_peer(value):
-    return bool(re.fullmatch(r'-?[0-9]+', str(value or '').strip()))
 from contextlib import asynccontextmanager
 from datetime import datetime
-from pathlib import Path
 from zoneinfo import ZoneInfo
 
 from playwright.async_api import TimeoutError as PlaywrightTimeoutError, async_playwright
 from core.config import clean_title, safe_name
 from core.logic import _EXPLICIT_RESULT, button_message_ref
 from core.locks import FileLock
+from core.proxy import COMMON_PROXY_PORTS, _build_proxy_dict, resolve_proxy
 from core.storage import atomic_write
 from core.paths import BASE_DIR, account_lock_path, configure_browser_path, resolve_image_path, visible_browser_available
 from core.timeutil import timezone_name
+
+_ALLOWED_IMAGE_EXTS = {'.png', '.jpg', '.jpeg', '.webp', '.gif', '.bmp', '.avif'}
+
+
+def _is_int_peer(value):
+    return bool(re.fullmatch(r'-?[0-9]+', str(value or '').strip()))
 
 log = logging.getLogger("checkin.web")
 
@@ -54,67 +51,11 @@ SEL_COMPOSER = [
     "div[contenteditable='true'][data-peer-id]",
 ]
 SEL_SEND = [".btn-send", "button.send"]
-SEL_FILE_INPUT = ["input[type='file']", ".input-file"]
 SEL_BTN_ROW = [".reply-markup-button", ".btn-reply-markup", ".reply-markup .btn-item"]
 SEL_CHAT_LIST = [".sidebar", ".chatlist-container", ".dialog-list"]
 SEL_AUTH = [".auth", ".login-page", "#auth"]
 SEL_SEARCH = ["input.input-search-input", ".sidebar-search-input",
               "input[placeholder*='搜索']", "input[placeholder*='Search']"]
-
-COMMON_PROXY_PORTS = [
-    ("http", 7890),    # Clash 混合端口
-    ("http", 7897),    # Clash Verge 默认
-    ("http", 10809),   # v2rayN HTTP
-    ("socks5", 10808),  # v2rayN SOCKS
-    ("socks5", 1080),   # 通用 SOCKS
-]
-
-
-def _build_proxy_dict(raw):
-    value = str(raw or "").strip()
-    if not value:
-        return None
-    if value.startswith("//"):
-        value = "http:" + value
-    if "://" not in value:
-        value = "http://" + value
-    parsed = urllib.parse.urlsplit(value)
-    if parsed.username is not None:
-        host = parsed.hostname or ""
-        if ":" in host and not host.startswith("["):
-            host = f"[{host}]"
-        netloc = f"{host}:{parsed.port}" if parsed.port else host
-        server = urllib.parse.urlunsplit((parsed.scheme, netloc, parsed.path, parsed.query, ""))
-        result = {"server": server, "username": urllib.parse.unquote(parsed.username)}
-        if parsed.password is not None:
-            result["password"] = urllib.parse.unquote(parsed.password)
-        return result
-    return {"server": value}
-
-
-def resolve_proxy(cfg):
-    """网页引擎的代理：配置项 web_proxy 优先，其次系统代理，再探测常见本地端口。"""
-    explicit = str(cfg.get("web_proxy") or "").strip()
-    if explicit.lower() in ("direct", "none"):
-        return None
-    if explicit:
-        return _build_proxy_dict(explicit)
-    proxies = urllib.request.getproxies()
-    sys_proxy = proxies.get("https") or proxies.get("http") or proxies.get("socks")
-    if sys_proxy:
-        if not proxies.get("https") and not proxies.get("http") and "://" not in sys_proxy:
-            sys_proxy = "socks5://" + sys_proxy
-        return _build_proxy_dict(sys_proxy)
-    for scheme, port in COMMON_PROXY_PORTS:
-        host = "127.0.0.1"
-        if cfg.get("web_proxy_host"):
-            host = str(cfg.get("web_proxy_host"))
-        try:
-            with socket.create_connection((host, port), timeout=0.4):
-                return {"server": f"{scheme}://{host}:{port}"}
-        except OSError:
-            continue
-    return None
 
 
 class TopicSelectionError(RuntimeError):
@@ -156,6 +97,7 @@ class WebEngine:
         self._topic_ids = {}
         self.last_topic_selection = None
         self.last_draft_warning = None
+        self._cutting_draft = False
         self._automation_text = None
         self._dispatch_attempted = False
         self._capture_by_chat = {}
@@ -246,7 +188,16 @@ class WebEngine:
                     self.browser = await self.pw.chromium.launch_persistent_context(str(self.profile), **fallback_options)
                 else:
                     raise
-            self.page = self.browser.pages[0] if self.browser.pages else await self.browser.new_page()
+            pages = list(getattr(self.browser, "pages", ()) or ())
+            if pages:
+                self.page = pages[0]
+                for extra_page in pages[1:]:
+                    try:
+                        await extra_page.close()
+                    except Exception:
+                        pass
+            else:
+                self.page = await self.browser.new_page()
             await self._restore_migrated_session()
             log.info('[%s] 浏览器已启动：%s', self.name, '后台运行' if self.headless else '显示签到过程')
             if not self.headless:
@@ -402,6 +353,7 @@ class WebEngine:
                 log.warning('[%s] Telegram 连接暂时中断，重试打开网页（%d/2）', self.name, attempt + 1)
                 await asyncio.sleep(.5 * (attempt + 1))
         deadline = time.monotonic() + 12
+        auth_hits = 0
         while time.monotonic() < deadline:
             if await self._looks_logged_in_now():
                 if hasattr(self.page, 'wait_for_function'):
@@ -418,6 +370,12 @@ class WebEngine:
                     except OSError:
                         pass
                 return True
+            if hasattr(self.page, 'locator') and await self._visible(SEL_AUTH):
+                auth_hits += 1
+                if auth_hits >= 2:
+                    break
+            else:
+                auth_hits = 0
             await asyncio.sleep(.25)
         self.marker().unlink(missing_ok=True)
         return False
@@ -473,11 +431,6 @@ class WebEngine:
         return True
 
     # ---------- 签到动作 ----------
-
-    def chat_url(self, chat_ref):
-        # K 版 peer id 原样用作 URL hash（实测 href 形如 #-3830659441 / #@user）
-        ref = str(chat_ref).strip().lstrip("#")
-        return BASE_URL + "#" + ref
 
     _CHAT_VIEW_JS = r"""(options = {}) => {
             options ||= {};
@@ -1125,15 +1078,16 @@ class WebEngine:
         if m := re.search(r'retry\s+after\s+(\d+)', raw, re.IGNORECASE):
             val = int(m.group(1))
             return val if val > 0 else None
-        # 先剥离 "at 14:20" / "until 14:20" / "在 14:20" 等墙上绝对时刻，避免误识别为倒计时秒数。
+        # 先剥离 "at 14:20" / "until 14:20" / "在 14:20" 等墙上绝对时刻或带日期的时间戳，避免误识别为倒计时秒数。
         cleaned = re.sub(
-            r'(?:(?<![a-z])(?:at|until|till|before|after)\s+|在\s*)\d{1,2}:\d{2}(?::\d{2})?(?:\s*[ap]\.?m\.?)?',
+            r'(?:20\d{2}[-/年]\d{1,2}[-/月]\d{1,2}(?:日)?[\sT]+|(?:(?<![a-z])(?:at|until|till|before|after|since|by)\s+|在\s*))\d{1,2}:\d{2}(?::\d{2})?(?:\s*[ap]\.?m\.?)?',
             ' ',
             raw,
             flags=re.IGNORECASE,
         )
-        # 解析复合相对时长（如 1h 2m 30s、2m 30s、1小时20分10秒、30秒后、5分钟、1h）。
+        # 解析复合相对时长（要求至少含一个有效时间单位，防止匹配空串或无单位数值）。
         dur_pat = re.compile(
+            r'(?=\d+\s*(?:hours?|hrs?|hr|h|小时|时|minutes?|mins?|min|m|分钟|分|seconds?|secs?|sec|s|秒)(?![a-z]))'
             r'(?:(\d+)\s*(?:hours?|hrs?|hr|h|小时|时)(?![a-z]))?\s*'
             r'(?:(\d+)\s*(?:minutes?|mins?|min|m|分钟|分)(?![a-z]))?\s*'
             r'(?:(\d+)\s*(?:seconds?|secs?|sec|s|秒)(?![a-z]))?',
@@ -1149,11 +1103,15 @@ class WebEngine:
                 if total > 0:
                     return total
         if m := re.search(r'(?<!\d)(\d{1,2}):(\d{2}):(\d{2})(?!\d)', cleaned):
-            total = int(m.group(1)) * 3600 + int(m.group(2)) * 60 + int(m.group(3))
-            return total if total > 0 else None
+            hh, mm, ss = int(m.group(1)), int(m.group(2)), int(m.group(3))
+            if mm < 60 and ss < 60:
+                total = hh * 3600 + mm * 60 + ss
+                return total if total > 0 else None
         if m := re.search(r'(?<!\d)(\d{1,2}):(\d{2})(?!\d)', cleaned):
-            total = int(m.group(1)) * 60 + int(m.group(2))
-            return total if total > 0 else None
+            mm, ss = int(m.group(1)), int(m.group(2))
+            if ss < 60 and not re.search(r'\b(?:am|pm)\b|点|时', cleaned, re.IGNORECASE):
+                total = mm * 60 + ss
+                return total if total > 0 else None
         return None
 
     async def detect_send_restriction(self, *, since_ts=None, check_popups=False):
@@ -1512,9 +1470,12 @@ class WebEngine:
     async def preserve_draft(self):
         """Suspend this peer/topic's draft, then restore it without sending it."""
         self.last_draft_warning = None
+        self._cutting_draft = False
         self._automation_text = None
         self._dispatch_attempted = False
         await self.assert_destination(require_composer=True)
+        if hasattr(self.page, 'locator') and await self.page.locator('.chat-input .btn-send.edit:visible, .chat-input button.edit:visible').count():
+            raise RuntimeError('当前输入框正处于编辑历史消息状态，已停止发送并保留原编辑内容')
         composer = await self._first(SEL_COMPOSER)
         text, html = await composer.inner_text(), await composer.inner_html()
         has_atoms = await composer.locator('img,custom-emoji-element,[data-type="mention"]').count()
@@ -1526,18 +1487,22 @@ class WebEngine:
                     await self._clear_unsent_automation_text(composer)
             return
         record = {'peer':str(self._expected_peer),'topic':self._expected_topic,
-                  'topic_id':self._expected_topic_id,'text':text,'html':html,'has_atoms':bool(has_atoms),'created':time.time()}
+                  'topic_id':self._expected_topic_id,'text':text,'html':html,'has_atoms':bool(has_atoms),'created':time.time(),'cut_completed':False}
         backup = self.profile / 'checkin-drafts' / (uuid.uuid4().hex + '.json')
         atomic_write(backup, json.dumps(record, ensure_ascii=False, indent=2))
         try:
+            self._cutting_draft = True
             await self._focus_composer(composer)
             await composer.press('ControlOrMeta+a')
             await composer.press('Backspace')
             remain_atoms = await composer.locator('img,custom-emoji-element,[data-type="mention"]').count()
             if (await composer.inner_text()).strip() or remain_atoms:
                 raise RuntimeError('未能暂存输入框草稿，已停止发送')
+            record['cut_completed'] = True
+            self._cutting_draft = False
             yield
         finally:
+            self._cutting_draft = False
             task=asyncio.create_task(self._restore_draft(record, backup))
             try:
                 await asyncio.shield(task)
@@ -1553,37 +1518,45 @@ class WebEngine:
             composer=await self._first(SEL_COMPOSER,timeout=2000)
             current=await composer.inner_text()
             current_atoms = await composer.locator('img,custom-emoji-element,[data-type="mention"]').count()
+            orig_cmp = _normalize_draft_cmp(record['text'])
+            cur_cmp = _normalize_draft_cmp(current)
             if current.strip() or current_atoms:
-                if await composer.inner_html()==record['html']:
+                if (await composer.inner_html() == record['html']) or (cur_cmp == orig_cmp and not record.get('has_atoms') and not current_atoms):
                     backup.unlink(missing_ok=True)
                     return
-                auto = str(self._automation_text or '').strip()
-                cur = current.strip()
-                cur_norm, auto_norm = _normalize_msg_text(cur), _normalize_msg_text(auto)
-                is_auto_residue = bool(auto_norm and cur_norm and not current_atoms and (cur_norm == auto_norm or auto_norm.startswith(cur_norm)))
-                if not is_auto_residue:
-                    raise RuntimeError('输入框出现了新的草稿，已保留现有内容')
-                await self._focus_composer(composer);await composer.press('ControlOrMeta+a');await composer.press('Backspace')
+                if not record.get('cut_completed'):
+                    # Cut failed halfway before sending started; clear fragment and restore complete backup.
+                    await self._focus_composer(composer)
+                    await composer.press('ControlOrMeta+a')
+                    await composer.press('Backspace')
+                else:
+                    auto = str(self._automation_text or '').strip()
+                    cur = current.strip()
+                    cur_norm, auto_norm = _normalize_msg_text(cur), _normalize_msg_text(auto)
+                    is_auto_residue = bool(auto_norm and cur_norm and not current_atoms and (cur_norm == auto_norm or auto_norm.startswith(cur_norm)))
+                    if not is_auto_residue:
+                        raise RuntimeError('输入框出现了新的草稿，已保留现有内容')
+                    await self._focus_composer(composer);await composer.press('ControlOrMeta+a');await composer.press('Backspace')
             await self._focus_composer(composer)
             # Let Telegram's editor parse the same HTML/plain-text clipboard payload.
             await composer.evaluate("""(el,record)=>{
                 const data=new DataTransfer();data.setData('text/html',record.html);data.setData('text/plain',record.text);
                 el.dispatchEvent(new ClipboardEvent('paste',{bubbles:true,cancelable:true,clipboardData:data}));
             }""",record)
-            await asyncio.sleep(.1)
+            await asyncio.sleep(.3)
             fallback=False
             if not (await composer.inner_text()).strip() and record['text'].strip():
                 await self.page.keyboard.insert_text(record['text'])
                 fallback=True
-            restored_text = (await composer.inner_text()).strip()
+            restored_text = await composer.inner_text()
             restored_atoms = await composer.locator('img,custom-emoji-element,[data-type="mention"]').count()
-            if restored_text != record['text'].strip():
+            if _normalize_draft_cmp(restored_text) != orig_cmp:
                 raise RuntimeError('编辑器恢复后的内容与原草稿不一致')
             if record.get('has_atoms') and not restored_atoms:
                 raise RuntimeError('原草稿包含表情或富文本元素，未能确认完整恢复')
             if fallback and any(tag in record['html'].lower() for tag in ('<strong','<em>','<a ','<code','custom-emoji','data-type="mention"')):
                 raise RuntimeError('草稿文字已恢复，富文本格式需要核对')
-            await asyncio.sleep(.25)  # Editor input events allow Telegram to sync its draft.
+            await asyncio.sleep(.7)  # Allow Telegram Web enough time to sync restored draft to cloud.
             backup.unlink(missing_ok=True)
             log.info('[%s] 已恢复原会话草稿',self.name)
         except Exception as error:
@@ -1591,13 +1564,13 @@ class WebEngine:
             log.error('[%s] %s',self.name,self.last_draft_warning)
 
     async def _last_out_mid(self):
-        """当前会话里我最后一条发出消息的 data-mid（没有则为 None）。"""
+        """当前会话里我最后一条有效发出消息的 data-mid（限定 .chat.active 且排除 .is-error）。"""
         try:
             return await self.page.evaluate(
-                "() => { const bs = [...document.querySelectorAll("
-                "'.bubbles .bubble.is-out')].filter(b=>b.checkVisibility());"
-                " return bs.length ? bs[bs.length - 1].getAttribute('data-mid')"
-                " : null; }")
+                "() => { const chats = [...document.querySelectorAll('.chat.active')].filter(c => c.checkVisibility());"
+                " const root = chats[chats.length - 1] || document;"
+                " const bs = [...root.querySelectorAll('.bubbles .bubble.is-out:not(.is-error)')].filter(b=>b.checkVisibility());"
+                " return bs.length ? bs[bs.length - 1].getAttribute('data-mid') : null; }")
         except Exception:
             return None
 
@@ -1838,11 +1811,7 @@ class WebEngine:
         if self.before_send:
             await self.before_send()
 
-        if hasattr(self.page, 'evaluate'):
-            try:
-                await self.page.evaluate(self._ARM_POPUP_CAPTURE_JS)
-            except Exception:
-                pass
+        await self._arm_popup_capture()
 
         def _mark_dispatched():
             self._dispatch_attempted = True
@@ -1851,23 +1820,28 @@ class WebEngine:
         clicked_btn = await self._click_send_button(on_dispatch=_mark_dispatched)
         if clicked_btn:
             self._start_send_clock(capture_since)
-            for _ in range(10):
+            for _ in range(25):
                 await asyncio.sleep(.1)
                 if not await self._composer_text():
                     await self._track_sent_mid(pre_mid)
                     return
 
-        need_keyboard = not clicked_btn or not await self._has_new_outgoing_since(pre_mid, capture_since)
+        has_new_out = await self._has_new_outgoing_since(pre_mid, capture_since)
+        if clicked_btn and has_new_out:
+            await self._track_sent_mid(pre_mid)
+            return
+        need_keyboard = not clicked_btn or not has_new_out
         if need_keyboard:
             try:
                 cur_text = (await self._composer_text()).strip()
             except Exception:
                 cur_text = ''
-            if clicked_btn and not cur_text:
+            if (clicked_btn and not cur_text) or (not cur_text and await self._has_new_outgoing_since(pre_mid, capture_since)):
                 await self._track_sent_mid(pre_mid)
                 return
             await self._raise_if_unsent_restricted(pre_mid, capture_since, composer)
             capture_since = time.time()
+            enter_pressed = False
             try:
                 if cur_text and cur_text != str(text).strip() and hasattr(composer, 'press'):
                     await self._focus_composer(composer)
@@ -1880,14 +1854,21 @@ class WebEngine:
                 elif hasattr(composer, 'focus'):
                     await self._dismiss_transient_overlays()
                     await composer.focus()
+                # Final safety guard right before dispatching Enter: ensure not already sent.
+                if (clicked_btn and not (await self._composer_text()).strip()) or await self._has_new_outgoing_since(pre_mid, capture_since):
+                    await self._track_sent_mid(pre_mid)
+                    return
                 _mark_dispatched()
+                enter_pressed = True
                 await self.page.keyboard.press("Enter")
             except Exception as original:
-                error = RuntimeError('发送按键结果待核对，请先核对消息，不要直接重发')
-                error.sent = error.uncertain = True
-                raise error from original
+                if enter_pressed or clicked_btn:
+                    error = RuntimeError('发送按键结果待核对，请先核对消息，不要直接重发')
+                    error.sent = error.uncertain = True
+                    raise error from original
+                raise
             self._start_send_clock(capture_since)
-            for _ in range(8):
+            for _ in range(20):
                 await asyncio.sleep(.1)
                 if not await self._composer_text():
                     await self._track_sent_mid(pre_mid)
@@ -1899,7 +1880,7 @@ class WebEngine:
                         clicked_btn = True
                         self._start_send_clock(capture_since)
 
-        for _ in range(27):
+        for _ in range(20):
             await asyncio.sleep(.1)
             if not await self._composer_text():
                 await self._track_sent_mid(pre_mid)
@@ -1980,7 +1961,11 @@ class WebEngine:
         try:
             return await self._send_image(image_path,caption)
         except Exception as error:
-            if self._media_dispatch_attempted:
+            if (
+                self._media_dispatch_attempted
+                and not isinstance(error, (AccountFrozenError, ChatRestrictedError))
+                and getattr(error, 'sent', None) is not False
+            ):
                 error.sent = error.uncertain = True
             raise
         finally:
@@ -2045,11 +2030,7 @@ class WebEngine:
                 await el.dispose()
 
         await self.assert_destination(require_composer=True)
-        if hasattr(self.page, 'evaluate'):
-            try:
-                await self.page.evaluate(self._ARM_POPUP_CAPTURE_JS)
-            except Exception:
-                pass
+        await self._arm_popup_capture()
         # 4) 点预览层的发送按钮（Enter 在预览层不保证触发）
         btn = await self._media_control(preview,['.simple-message-input-confirm','.btn-send'],'发送按钮')
         try:
@@ -2097,17 +2078,32 @@ class WebEngine:
         window.__checkinPopupCapture = cap;
     }"""
 
-    async def _disarm_popup_capture(self):
+    async def _arm_popup_capture(self):
         if not self.page or not hasattr(self.page, 'evaluate'):
             return
         try:
-            await self.page.evaluate(
-                "() => { if (window.__checkinPopupCapture?.observer) { "
-                "window.__checkinPopupCapture.observer.disconnect(); "
-                "window.__checkinPopupCapture.observer = null; } }"
+            await self.page.evaluate(self._ARM_POPUP_CAPTURE_JS)
+            self._popup_capture_armed = True
+        except Exception:
+            pass
+
+    async def _disarm_popup_capture(self):
+        if not getattr(self, '_popup_capture_armed', False) or not self.page or not hasattr(self.page, 'evaluate'):
+            self._popup_capture_armed = False
+            return
+        try:
+            await asyncio.wait_for(
+                self.page.evaluate(
+                    "() => { if (window.__checkinPopupCapture?.observer) { "
+                    "window.__checkinPopupCapture.observer.disconnect(); "
+                    "window.__checkinPopupCapture.observer = null; } }"
+                ),
+                timeout=0.2,
             )
         except Exception:
             pass
+        finally:
+            self._popup_capture_armed = False
 
     _CLICK_BUTTON_JS = r"""({peer, allowed, privateChat, own, cutoff, seen, textPart, selectors}) => {
         const normalize = v => String(v || '').replace(/[\u200b-\u200f\uFEFF\uFE0E\uFE0F\uE000-\uF8FF]/g, '').replace(/\s+/g, ' ').trim();
@@ -2206,7 +2202,7 @@ class WebEngine:
                             if meta.get("ts") and 0 <= time.time() - float(meta["ts"]) < 0.4:
                                 await asyncio.sleep(min(0.18, max(0, deadline - time.monotonic())))
                             await self.assert_destination()
-                            await self.page.evaluate(self._ARM_POPUP_CAPTURE_JS)
+                            await self._arm_popup_capture()
                             clicked_now = False
                             try:
                                 await button.click(timeout=max(100, int((deadline - time.monotonic()) * 1000)))
@@ -2368,8 +2364,11 @@ class WebEngine:
             except Exception:
                 pass
             raise RuntimeError(reason) from error
+        button = None
         try:
             button = handle.as_element()
+            if button is None:
+                raise RuntimeError(f"签到按钮「{label}」在操作瞬间已消失")
             await self.assert_destination()
             if await self.page.locator('.popup-confirmation:visible').count():
                 raise RuntimeError("当前已有 Telegram 弹窗，请先处理后再运行签到")
@@ -2387,7 +2386,7 @@ class WebEngine:
                 pass
             if self.before_send:
                 await self.before_send()
-            await self.page.evaluate(self._ARM_POPUP_CAPTURE_JS)
+            await self._arm_popup_capture()
             capture_since = time.time()
             try:
                 await button.click(timeout=2000)
@@ -2398,6 +2397,11 @@ class WebEngine:
             self._start_send_clock(capture_since)
             return origin
         finally:
+            if button is not None:
+                try:
+                    await button.dispose()
+                except Exception:
+                    pass
             await handle.dispose()
 
     async def read_button_popup(self, seconds, *, poll_timeout=None):
@@ -2446,6 +2450,8 @@ class WebEngine:
             el_handle = await handle.get_property('el')
             try:
                 popup = el_handle.as_element()
+                if popup is None:
+                    return info['text']
                 await self.assert_destination()
                 text = await popup.evaluate(r"""el => {
                     const d = el.querySelector('.popup-description, .popup-body, .popup-text');
@@ -2949,8 +2955,7 @@ class WebEngine:
                 await asyncio.sleep(step_wait)
         finally:
             self._jumped_button_slice = False
-            if check_popup:
-                await self._disarm_popup_capture()
+            await self._disarm_popup_capture()
         self.last_replied, self.last_evidence = replied, evidence
         self.last_allowed_mids = sorted(allowed)
         return found
@@ -3675,6 +3680,11 @@ def _normalize_msg_text(value):
     return ' '.join(re.sub(r'[\u200b-\u200f\uFEFF\uFE0E\uFE0F\uE000-\uF8FF]', '', str(value or '')).split()).strip()
 
 
+def _normalize_draft_cmp(value):
+    s = str(value or '').replace('\u00a0', ' ').replace('\r\n', '\n').replace('\r', '\n')
+    return '\n'.join(re.sub(r'[ \t]+', ' ', ln).strip() for ln in s.split('\n')).strip()
+
+
 def random_delay(lo, hi):
     import random
     return random.randint(lo, hi)
@@ -3970,7 +3980,16 @@ class HeadlessQrLoginSession:
             log.warning('[%s] 无头网页扫码异常：%s', self.account_name, err)
         finally:
             try:
-                await self.engine.close()
+                await asyncio.wait_for(self._action_lock.acquire(), timeout=3.0)
+                try:
+                    await self.engine.close()
+                finally:
+                    self._action_lock.release()
+            except asyncio.TimeoutError:
+                try:
+                    await self.engine.close()
+                except Exception:
+                    pass
             except Exception:
                 pass
             self._done_event.set()
@@ -4011,12 +4030,14 @@ class HeadlessQrLoginSession:
                 await pwd_el.fill('')
                 await pwd_el.fill(pwd)
                 await self.engine.page.keyboard.press('Enter')
-                submit_btn = await self._visible_first(('.page-password button.btn-primary', '.page-password button[type="submit"]'))
-                if submit_btn is not None:
-                    try:
-                        await submit_btn.click(timeout=1000)
-                    except Exception:
-                        pass
+                await asyncio.sleep(0.4)
+                if not await self.engine._looks_logged_in_now():
+                    submit_btn = await self._visible_first(('.page-password button.btn-primary', '.page-password button[type="submit"]'))
+                    if submit_btn is not None:
+                        try:
+                            await submit_btn.click(timeout=1000)
+                        except Exception:
+                            pass
 
                 wait_until = time.monotonic() + 10.0
                 while time.monotonic() < wait_until and not self._cancel_requested:

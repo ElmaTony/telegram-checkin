@@ -1358,6 +1358,42 @@ class AuditFixRegression20261204Tests(unittest.TestCase):
             ]}],
         }))
 
+    def test_v166_tools_hardening_and_frontend_contracts(self):
+        import urllib.request
+        import yaml
+        from tools import fetch_builds, privacy_check
+
+        # ArtifactRedirect tolerates super().redirect_request(...) returning None
+        redir = fetch_builds.ArtifactRedirect()
+        req = urllib.request.Request('https://api.github.com/repos/a/b/actions/artifacts/1/zip', headers={'Authorization': 'Bearer tok'})
+        with patch.object(urllib.request.HTTPRedirectHandler, 'redirect_request', return_value=None):
+            self.assertIsNone(redir.redirect_request(req, None, 302, 'Found', {}, 'https://objects.githubusercontent.com/x'))
+
+        # privacy_check tolerates corrupt secrets.json, ignores loopback proxy, extracts topic/folder/share_group
+        with tempfile.TemporaryDirectory() as tmp:
+            troot = Path(tmp)
+            (troot / 'data').mkdir()
+            (troot / 'data' / 'secrets.json').write_text('{bad json', encoding='utf-8')
+            (troot / 'config.yaml').write_text(yaml.safe_dump({
+                'web_proxy': 'http://127.0.0.1:7890',
+                'accounts': [{'name': 'FixtureAcc', 'groups': [{'chat': '-101', 'title': 'DemoGrp', 'topic': 'SecretTopicXYZ', 'folder': 'SecretFolderXYZ', 'share_group': 'SecretShareXYZ'}]}],
+            }, allow_unicode=True), encoding='utf-8')
+            vals = privacy_check.private_values(troot)
+            self.assertNotIn(b'http://127.0.0.1:7890', vals)
+            self.assertIn(b'SecretTopicXYZ', vals)
+            self.assertIn(b'SecretFolderXYZ', vals)
+            self.assertIn(b'SecretShareXYZ', vals)
+
+        app_js = (ROOT / 'static' / 'app.js').read_text(encoding='utf-8')
+        self.assertNotIn("action==='retry'", app_js)
+        self.assertNotIn('const padTime=', app_js)
+        self.assertIn("data.boot_id", app_js)
+        self.assertIn("allowSoftFail", (ROOT / 'static' / 'core.js').read_text(encoding='utf-8'))
+        app_css = (ROOT / 'static' / 'app.css').read_text(encoding='utf-8')
+        self.assertNotIn('var(--border)', app_css)
+        self.assertNotIn('var(--ink)', app_css)
+        self.assertIn('--mono:', app_css)
+
 
 if __name__ == '__main__':
     unittest.main()

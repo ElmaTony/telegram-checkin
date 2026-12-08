@@ -2328,6 +2328,44 @@ class MessagerApiAndRunnerTests(unittest.TestCase):
 
         asyncio.run(_run())
 
+    def test_v166_min_count_bool_corrupt_runtime_state_and_cleanup(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cfg = copy.deepcopy(CFG_BASE)
+            task_bool = {
+                'id': 't-bool', 'name': 'BoolMin', 'account': 'TesterA', 'chat': '-100101',
+                'total_count': 2, 'batch_size': 1, 'windows_enabled': True,
+                'windows': [{'start_time': '09:00', 'end_time': '09:30', 'count': 2, 'min_count': True}],
+                'messages': ['甲', '乙'],
+            }
+            with self.assertRaisesRegex(ValueError, '整数'):
+                messager.validate_messager_task(task_bool, cfg, base_dir=root)
+
+            runtime_file = root / 'data' / 'messager-state.json'
+            runtime_file.parent.mkdir(parents=True, exist_ok=True)
+            runtime_file.write_text('{corrupt json', encoding='utf-8')
+            recovered = messager.load_runtime_state(base_dir=root, recover=True)
+            self.assertIsInstance(recovered, dict)
+            corrupt_backups = list(runtime_file.parent.glob('messager-state.corrupt-*.bak'))
+            self.assertTrue(corrupt_backups)
+
+            svc = messager.MessagerService(lambda: cfg, lambda: False, base_dir=root, recover_on_init=False)
+            svc.save_tasks([{
+                'id': 'keep-1', 'name': '保留任务', 'account': 'TesterA', 'chat': '-100101',
+                'total_count': 2, 'batch_size': 1, 'messages': ['一条测试', '二条测试'],
+            }], cfg)
+            with svc._lock:
+                svc._state['recent_sent_texts'] = {'keep-1': ['x'], 'removed-9': ['y']}
+                svc._state['task_cursors'] = {'keep-1': 1, 'removed-9': 2}
+                svc._save_state()
+            svc.save_tasks([{
+                'id': 'keep-1', 'name': '保留任务', 'account': 'TesterA', 'chat': '-100101',
+                'total_count': 2, 'batch_size': 1, 'messages': ['一条测试', '二条测试'],
+            }], cfg)
+            with svc._lock:
+                self.assertNotIn('removed-9', svc._state['recent_sent_texts'])
+                self.assertNotIn('removed-9', svc._state['task_cursors'])
+
 
 if __name__ == '__main__':
     unittest.main()

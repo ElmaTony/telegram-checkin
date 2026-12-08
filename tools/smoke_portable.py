@@ -4,12 +4,15 @@ import json
 import os
 import socket
 import subprocess
+import sys
 import tempfile
 import time
 import urllib.request
 from pathlib import Path
 
 ROOT=Path(__file__).resolve().parents[1]
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
 
 
 def main(binary):
@@ -17,6 +20,14 @@ def main(binary):
     for name in ('telegram-checkin.service','telegram-checkin-portable.service','telegram-checkin.env.example','install-cloud.sh'):
         assert (binary.parent/'deploy'/name).is_file(), 'Missing deployment template: '+name
     expected=(ROOT/'VERSION').read_text(encoding='utf-8').strip()
+    from core import updater
+    tgt = updater.current_target()
+    ext = '.zip' if tgt.startswith('windows') else '.tar.gz'
+    pkg_archive = ROOT / 'dist' / f'telegram-checkin-v{expected}-{tgt}{ext}'
+    if pkg_archive.is_file():
+        with tempfile.TemporaryDirectory(prefix='portable-extract-check-') as ext_tmp:
+            updater._safe_extract_archive(pkg_archive, ext_tmp)
+            updater._locate_staging_root(ext_tmp, expected, frozen_mode=True, target=tgt)
     with tempfile.TemporaryDirectory(prefix='portable-smoke-') as directory:
         env={k:v for k,v in os.environ.items() if k not in ('CHECKIN_HOME','SERVERCHAN_SENDKEY','CHECKIN_GUI_TOKEN')}
         env.update(CHECKIN_HOME=directory,CHECKIN_NO_BROWSER='1',PYTHONUTF8='1')
@@ -31,12 +42,15 @@ def main(binary):
         with socket.socket() as sock:
             sock.bind(('127.0.0.1',0));port=sock.getsockname()[1]
         env.update(CHECKIN_GUI_HOST='127.0.0.1',CHECKIN_GUI_PORT=str(port))
-        with (Path(directory)/'gui.log').open('w',encoding='utf-8') as stream:
+        log_path = Path(directory)/'gui.log'
+        with log_path.open('w',encoding='utf-8') as stream:
             process=subprocess.Popen([str(binary)],env=env,stdout=stream,stderr=stream)
             try:
                 deadline=time.monotonic()+30;base=f'http://127.0.0.1:{port}'
                 while time.monotonic()<deadline:
-                    if process.poll() is not None:raise RuntimeError('Compiled GUI exited')
+                    if process.poll() is not None:
+                        tail = log_path.read_text(encoding='utf-8', errors='replace')[-2000:] if log_path.is_file() else ''
+                        raise RuntimeError(f'Compiled GUI exited ({process.returncode}): {tail}')
                     try:
                         with urllib.request.urlopen(base+'/api/status',timeout=1) as response:
                             status=json.load(response)

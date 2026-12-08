@@ -13,7 +13,6 @@ import re
 import secrets
 import shutil
 import subprocess
-import sys
 import tempfile
 import threading
 import time
@@ -32,13 +31,13 @@ from werkzeug.exceptions import HTTPException
 
 from core import BASE_DIR
 from core.paths import RESOURCE_DIR, account_lock_path, login_command, visible_browser_available
-from core.config import CONFIG_PATH, clean_title, load_config, normalize_config, read_config, safe_name, save_config, validate_config
+from core.config import CONFIG_PATH, load_config, normalize_config, safe_name, save_config, validate_config
 from core.history import HISTORY_DIR
 from core.locks import FileLock, disable_windows_quick_edit
 from core.log import LOG_PATH, setup_logging
 from core.logic import (group_actions, infer_method, judge_replies, feedback_hint, recheck_eligible, _kw_hit,
                         _result_keyword_hit, DEFAULT_SUCCESS_KW, DEFAULT_FAIL_KW)
-from core.runner import ACTIVITY, PROBE, _blocked_systems, run_probe_round, run_web_round, ui_snapshot
+from core.runner import ACTIVITY, _UI_LOCK, _blocked_systems, run_probe_round, run_web_round, ui_snapshot
 from core import state as _state_mod
 from core.state import load_state, save_state
 from core.storage import atomic_write
@@ -94,6 +93,25 @@ def read_cfg():
         return value
     except (OSError, ValueError, yaml.YAMLError) as error:
         raise ValueError(f'无法读取配置：{error}') from error
+
+
+_ORIGINAL_READ_CFG = read_cfg
+
+
+def _cached_gui_token():
+    if read_cfg is not _ORIGINAL_READ_CFG:
+        return str(read_cfg().get('gui_token') or '').strip()
+    if not CONFIG_PATH.exists():
+        return ''
+    try:
+        st = CONFIG_PATH.stat()
+        sig = (str(CONFIG_PATH), st.st_mtime_ns, st.st_size)
+        with _CACHE_LOCK:
+            if _CFG_CACHE['sig'] == sig and isinstance(_CFG_CACHE['data'], dict):
+                return str(_CFG_CACHE['data'].get('gui_token') or '').strip()
+    except OSError:
+        return ''
+    return str(read_cfg().get('gui_token') or '').strip()
 
 
 def _fast_load_state():
@@ -171,7 +189,8 @@ def _reserve(mode, scanning=False, show_browser=True, scan_account=''):
            'show_browser': show_browser}
     if scan_account:
         job['scan_account'] = str(scan_account)
-    ACTIVITY.update(act='', accounts={})
+    with _UI_LOCK:
+        ACTIVITY.update(act='', accounts={})
     BOT.update(busy=True, scanning=scanning, job=job, cancel_requested=False)
     return job['id']
 
@@ -372,10 +391,7 @@ def http_error(error):
 
 
 def _app_version():
-    try:
-        return (RESOURCE_DIR / 'VERSION').read_text(encoding='utf-8').strip()
-    except OSError:
-        return ''
+    return updater.BOOT_VERSION
 
 
 @app.get('/')
@@ -466,17 +482,21 @@ def api_status():
     with _lock:
         _refresh_login()
         busy = BOT['busy']
+        scanning = bool(BOT['scanning'])
         job_snapshot = copy.deepcopy(BOT['job'])
         cfg_error = BOT['cfg_error']
     progress_snapshot, probe_snapshot, activity_act = ui_snapshot()
-    return jsonify(accounts=accounts, today=today, busy=busy, activity=activity_act,
-                   version=_app_version(),
+    can_restart = bool(_UPDATE_RESTART_CALLBACK)
+    return jsonify(accounts=accounts, today=today, busy=busy, scanning=scanning, activity=activity_act,
+                   version=_app_version(), boot_id=updater.BOOT_ID,
                    browser={'visible_available': visible_browser_available()}, server_time=local_now(cfg).timestamp(),
                    progress=progress_snapshot, job=job_snapshot, cfg_error=cfg_error, probe=probe_snapshot,
                    automation={**scheduler.describe(cfg), 'active': bool(SCHEDULER and SCHEDULER.active),
-                               'service_error': SCHEDULER.error if SCHEDULER else ''}, notification=notifications.last_status(),
+                               'service_error': SCHEDULER.error if SCHEDULER else '',
+                               'notifications_enabled': bool((cfg.get('notifications') or {}).get('enabled'))},
+                   notification=notifications.last_status(),
                    auto_update=copy.deepcopy(cfg.get('auto_update') if isinstance(cfg.get('auto_update'), dict) else {}),
-                   update_status=updater.read_update_status(),
+                   update_status=updater.read_update_status(base_dir=BASE_DIR, can_self_restart=can_restart),
                    messager=MESSAGER.summary(cfg))
 
 
@@ -512,7 +532,8 @@ def api_automation_get():
                 'once_enabled': res.get('schedule_mode') == 'once',
                 'weekly_enabled': res.get('schedule_mode') == 'weekly',
             })
-    active_slots = payload.get('runs') if isinstance(payload.get('runs'), list) and payload.get('runs') else [payload.get('state') or {}]
+    state_runs_map = (payload.get('state') or {}).get('runs')
+    active_slots = list(state_runs_map.values()) if isinstance(state_runs_map, dict) and state_runs_map else [payload.get('state') or {}]
     for rt_state in active_slots:
         if not isinstance(rt_state, dict):
             continue
@@ -546,7 +567,7 @@ def api_automation_get():
                    },
                    low_resource_mode=migration.is_low_resource_mode(cfg),
                    auto_update=copy.deepcopy(cfg.get('auto_update') if isinstance(cfg.get('auto_update'), dict) else {}),
-                   update_status=updater.read_update_status(),
+                   update_status=updater.read_update_status(base_dir=BASE_DIR, can_self_restart=bool(_UPDATE_RESTART_CALLBACK)),
                    messager_max_concurrency=int(cfg.get('messager_max_concurrency') or 3))
 
 
@@ -758,14 +779,15 @@ def api_config_save():
                     old_profile, new_profile = safe_name(old), safe_name(new)
                     dst = PROFILES_DIR / new_profile
                     dst_marker = PROFILES_DIR / (new_profile + '.loggedin')
-                    if (dst.exists() or dst_marker.exists()) and new_profile.casefold() not in moving_sources and old_profile.casefold() != new_profile.casefold():
+                    dst_session = PROFILES_DIR / (new_profile + '.session.json')
+                    if (dst.exists() or dst_marker.exists() or dst_session.exists()) and new_profile.casefold() not in moving_sources and old_profile.casefold() != new_profile.casefold():
                         raise RuntimeError('新账号名对应的登录会话已存在，请更换名称')
                     pairs.append((old_profile, new_profile))
                 staging_root = PROFILES_DIR.parent / 'session-rename'
                 staging_dir = staging_root / uuid.uuid4().hex
                 staging_dir.mkdir(parents=True, exist_ok=True)
                 for idx, (old_profile, new_profile) in enumerate(pairs):
-                    for suffix in ('', '.loggedin'):
+                    for suffix in ('', '.loggedin', '.session.json'):
                         source = PROFILES_DIR / (old_profile + suffix)
                         target = PROFILES_DIR / (new_profile + suffix)
                         if source.exists() and old_profile != new_profile:
@@ -863,7 +885,6 @@ def _queue(mode):
     run_messager = data.get('run_messager')
     if run_messager is not None and not isinstance(run_messager, bool):
         raise ValueError('run_messager 必须是布尔值')
-    is_single_chat = bool((chats is not None and len(set(chats)) == 1) or (req_cba is not None and total_cba_chats == 1))
     should_run_messager = (mode == 'checkin' and not is_partial_subset) if run_messager is None else (bool(run_messager) and mode == 'checkin')
     with _lock:
         cfg = read_cfg()
@@ -1146,11 +1167,6 @@ def api_dialogs():
     return jsonify(_scan(request.args.get('account'), request.args.get('folder', ''), request.args.get('refresh') == '1'))
 
 
-@app.get('/api/folders')
-def api_folders():
-    return jsonify(_scan(request.args.get('account'), folders_only=True))
-
-
 @app.get('/api/topics')
 def api_topics():
     return jsonify(_scan(request.args.get('account'), folder=request.args.get('folder', ''),
@@ -1161,20 +1177,23 @@ def api_topics():
 def _session_paths(name):
     from web_engine import PROFILES_DIR
     root = PROFILES_DIR.resolve()
-    profile = (root / safe_name(name)).resolve()
-    marker = (root / (safe_name(name) + '.loggedin')).resolve()
-    if profile.parent != root or marker.parent != root or profile == root:
+    sname = safe_name(name)
+    profile = (root / sname).resolve()
+    marker = (root / (sname + '.loggedin')).resolve()
+    session_file = (root / (sname + '.session.json')).resolve()
+    if profile.parent != root or marker.parent != root or session_file.parent != root or profile == root:
         raise ValueError('会话路径越界，已拒绝删除')
-    return profile, marker
+    return profile, marker, session_file
 
 
 def _delete_session(name):
     from web_engine import PROFILES_DIR
-    profile, marker = _session_paths(name)
+    profile, marker, session_file = _session_paths(name)
     with FileLock(account_lock_path(PROFILES_DIR.parent.parent, safe_name(name))):
         if profile.exists():
             shutil.rmtree(profile)
         marker.unlink(missing_ok=True)
+        session_file.unlink(missing_ok=True)
 
 
 @app.post('/api/delete_session')
@@ -1212,7 +1231,7 @@ def api_delete_account():
         if MESSAGER.uses_account(name):
             raise RuntimeError(f'账号「{name}」正在执行群聊发言任务，请先停止发言任务后再删除账号')
         from web_engine import PROFILES_DIR
-        profile, marker = _session_paths(name)
+        profile, marker, session_file = _session_paths(name)
         # Stage the explicit deletion on the same volume. A failed config write can roll it back.
         trash_root = (PROFILES_DIR.parent / 'session-trash').resolve()
         trash = trash_root / uuid.uuid4().hex
@@ -1249,7 +1268,7 @@ def api_delete_account():
                 error = validate_config(cfg)
                 if error:
                     raise ValueError(error)
-                for source in (profile, marker):
+                for source in (profile, marker, session_file):
                     if source.exists():
                         target = trash / source.name
                         source.rename(target)
@@ -1671,7 +1690,7 @@ _UPDATE_RESTART_CALLBACK = None
 def api_update_check():
     body()
     cfg = read_cfg()
-    res = updater.check_for_updates(cfg)
+    res = updater.check_for_updates(cfg, base_dir=BASE_DIR)
     return jsonify(**res)
 
 
@@ -1689,16 +1708,29 @@ def api_update_apply():
         def _after_async(res):
             cb = _UPDATE_RESTART_CALLBACK
             if res.get('updated') and res.get('restart_required') and auto_restart and callable(cb):
-                updater._set_progress('restarting', f"v{res.get('applied_version', '')} 安装完成，正在平滑重启服务…", in_progress=True, percent=100)
+                ver = res.get('applied_version', '')
+                msg_txt = (
+                    f'正在退出服务并由独立更新器无锁替换 v{ver}，随后自动重启…'
+                    if res.get('deferred_swap')
+                    else f'v{ver} 安装完成，正在平滑重启服务…'
+                )
+                updater._set_progress('restarting', msg_txt, in_progress=True, percent=100, cancellable=False)
                 threading.Timer(1.2, lambda: cb(res)).start()
 
-        started = updater.start_async_update(cfg, on_complete=_after_async)
+        started = updater.start_async_update(cfg, base_dir=BASE_DIR, on_complete=_after_async)
         return jsonify(**started), 202
-    res = updater.apply_update(cfg)
+    res = updater.apply_update(cfg, base_dir=BASE_DIR)
     cb = _UPDATE_RESTART_CALLBACK
     if res.get('updated') and res.get('restart_required') and auto_restart and callable(cb):
-        if os.environ.get('INVOCATION_ID', '').strip() or data.get('auto_restart') is True:
+        if os.environ.get('INVOCATION_ID', '').strip() or data.get('auto_restart') is True or res.get('deferred_swap'):
             threading.Timer(1.5, lambda: cb(res)).start()
+    return jsonify(**res)
+
+
+@app.post('/api/update/cancel')
+def api_update_cancel():
+    body()
+    res = updater.cancel_async_update()
     return jsonify(**res)
 
 
@@ -1712,11 +1744,13 @@ def api_update_restart():
     cb = _UPDATE_RESTART_CALLBACK
     if not callable(cb):
         raise RuntimeError('当前嵌入运行环境不支持远程自重启，请在服务器终端手动重启进程')
-    snap = updater.read_update_status()
+    snap = updater.read_update_status(base_dir=BASE_DIR)
     target_ver = snap.get('applied_version') or snap.get('current_version') or _app_version()
-    updater._set_progress('restarting', f'正在平滑重启控制台服务（v{target_ver}）…', in_progress=True, percent=100, target_version=target_ver)
-    threading.Timer(0.8, lambda: cb({'applied_version': target_ver})).start()
-    return jsonify(ok=True, restarting=True, target_version=target_ver), 202
+    deferred = bool(snap.get('deferred_swap'))
+    updater._set_progress('restarting', f'正在平滑重启控制台服务（v{target_ver}）…', in_progress=True, percent=100, cancellable=False, target_version=target_ver)
+    payload = {'applied_version': target_ver, 'swap_plan_path': snap.get('swap_plan_path', '')}
+    threading.Timer(0.8, lambda: cb(payload)).start()
+    return jsonify(ok=True, restarting=True, deferred_swap=deferred, target_version=target_ver), 202
 
 
 @app.get('/api/cloud/export')
@@ -1881,7 +1915,7 @@ def _current_token():
     if env_token:
         return env_token
     try:
-        cfg_token = str(read_cfg().get('gui_token') or '').strip()
+        cfg_token = _cached_gui_token()
         if cfg_token:
             _RUNTIME_LISTEN['token'] = cfg_token
         return cfg_token
@@ -1939,6 +1973,9 @@ def _optimal_server_threads():
     return 6
 
 
+_ORIG_URLOPEN = urllib.request.urlopen
+
+
 def _probe_existing_gui(host, port, token):
     probe_host = '127.0.0.1' if host in ('0.0.0.0', '::', '::0', '') else host
     if ':' in probe_host and not probe_host.startswith('['):
@@ -1946,7 +1983,12 @@ def _probe_existing_gui(host, port, token):
     headers = {'X-Token': token, 'Connection': 'close'} if token else {'Connection': 'close'}
     req = urllib.request.Request(f'http://{probe_host}:{port}/api/status', headers=headers)
     try:
-        with urllib.request.urlopen(req, timeout=2.0) as resp:
+        cm = (
+            urllib.request.urlopen(req, timeout=2.0)
+            if urllib.request.urlopen is not _ORIG_URLOPEN
+            else urllib.request.build_opener(urllib.request.ProxyHandler({})).open(req, timeout=2.0)
+        )
+        with cm as resp:
             payload = json.loads(resp.read().decode('utf-8'))
         if isinstance(payload, dict) and 'accounts' in payload and 'messager' in payload:
             return {'is_gui': True, 'version': str(payload.get('version') or ''), 'auth_required': False}
@@ -2040,7 +2082,7 @@ def run():
     BOT['stopping'] = False
     MESSAGER.recover_stale_state()
     SCHEDULER = scheduler.DailyScheduler(read_cfg, _submit_scheduled)
-    restart_plan = {'triggered': False, 'spawn_needed': False, 'version': ''}
+    restart_plan = {'triggered': False, 'spawn_needed': False, 'version': '', 'swap_plan_path': ''}
 
     def _trigger_service_restart(res):
         if restart_plan['triggered']:
@@ -2048,9 +2090,13 @@ def run():
         restart_plan['triggered'] = True
         ver_str = str(res.get('applied_version') or '')
         restart_plan['version'] = ver_str
+        restart_plan['swap_plan_path'] = str(res.get('swap_plan_path') or '')
         under_systemd = bool(os.environ.get('INVOCATION_ID', '').strip())
         if under_systemd:
             log.info('[自动更新] 新版本 v%s 已就绪，正在释放锁并优雅退出以便 systemd 重启服务', ver_str)
+        elif restart_plan['swap_plan_path']:
+            restart_plan['spawn_needed'] = True
+            log.info('[自动更新] 新版本 v%s 替换计划已就绪，正在释放锁并交由独立更新器完成无锁替换后重启', ver_str)
         else:
             restart_plan['spawn_needed'] = True
             log.info('[自动更新] 新版本 v%s 已就绪，正在排空连接并释放全部锁后拉起接替服务进程', ver_str)
@@ -2150,10 +2196,17 @@ def run():
             except Exception:
                 pass
             gui_lock.release()
-        if restart_plan['spawn_needed']:
+        if restart_plan['spawn_needed'] or restart_plan['swap_plan_path']:
             try:
-                new_pid = updater.spawn_replacement_process()
-                log.info('[自动更新] 已在全部锁释放后拉起新版本服务进程（v%s，PID=%s）', restart_plan['version'], new_pid)
+                if restart_plan['swap_plan_path']:
+                    new_pid = updater.spawn_deferred_swap_helper(
+                        restart_plan['swap_plan_path'],
+                        relaunch=bool(restart_plan['spawn_needed']),
+                    )
+                    log.info('[自动更新] 已在全部锁释放后拉起外部替换器（v%s，辅助 PID=%s）', restart_plan['version'], new_pid)
+                else:
+                    new_pid = updater.spawn_replacement_process()
+                    log.info('[自动更新] 已在全部锁释放后拉起新版本服务进程（v%s，PID=%s）', restart_plan['version'], new_pid)
             except Exception:
                 log.exception('[自动更新] 拉起接替进程失败，请手动重启控制台以启用 v%s', restart_plan['version'])
 

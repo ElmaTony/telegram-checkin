@@ -95,6 +95,8 @@ def validate_config(cfg):
             hrs = upd['check_interval_hours']
             if isinstance(hrs, bool) or not isinstance(hrs, int) or not 1 <= hrs <= 168:
                 return 'auto_update.check_interval_hours 必须是 1–168 的整数'
+        if 'proxy' in upd and not isinstance(upd['proxy'], str):
+            return 'auto_update.proxy 必须是字符串'
     if 'messager_max_concurrency' in cfg:
         conc = cfg['messager_max_concurrency']
         if isinstance(conc, bool) or not isinstance(conc, int) or not 1 <= conc <= 10:
@@ -256,21 +258,6 @@ def load_config():
         sys.exit(f"无法读取配置：{error}")
     except ValueError as error:
         sys.exit(str(error))
-
-
-def sync_group_keywords(cfg):
-    """Fill unset copies only; never overwrite explicit per-account rules."""
-    by_chat = {}
-    for account in cfg.get("accounts", []):
-        for group in account.get("groups", []):
-            by_chat.setdefault((str(group.get("chat")), group.get("topic", "")), []).append(group)
-    for groups in by_chat.values():
-        for key in ("success_keywords", "fail_keywords"):
-            source = next((g[key] for g in groups if g.get(key)), None)
-            if source:
-                for group in groups:
-                    if key not in group:
-                        group[key] = list(source)
 
 
 def save_config(cfg):

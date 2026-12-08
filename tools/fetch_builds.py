@@ -1,11 +1,12 @@
 """Fetch all five successful native CI packages for this exact source commit."""
 from concurrent.futures import ThreadPoolExecutor, as_completed
 import hashlib
-import io
 import json
+import os
 import re
 import subprocess
 import sys
+import tempfile
 import urllib.request
 import urllib.parse
 from pathlib import Path
@@ -22,6 +23,8 @@ from tools.build_portable import TARGETS, artifact_paths, validate_artifact
 class ArtifactRedirect(urllib.request.HTTPRedirectHandler):
     def redirect_request(self, req, fp, code, msg, headers, newurl):
         redirected=super().redirect_request(req,fp,code,msg,headers,newurl)
+        if redirected is None:
+            return None
         if urllib.parse.urlsplit(req.full_url).hostname != urllib.parse.urlsplit(newurl).hostname:
             redirected.remove_header('Authorization')
         return redirected
@@ -29,21 +32,35 @@ class ArtifactRedirect(urllib.request.HTTPRedirectHandler):
 
 def _download_target(target, item, headers, version, head):
     opener=urllib.request.build_opener(ArtifactRedirect)
-    buf=io.BytesIO()
-    with opener.open(urllib.request.Request(item['archive_download_url'],headers=headers),timeout=120) as r:
-        total=int(r.headers.get('Content-Length') or 0)
-        got=reported=0
-        while chunk:=r.read(256*1024):
-            buf.write(chunk)
-            got+=len(chunk)
-            if got-reported>=16*1024*1024:
-                print(f'Downloading {target}: {got}/{total or "?"}',flush=True)
-                reported=got
-    paths=artifact_paths(ROOT/'dist',version,target)
-    buf.seek(0)
-    with ZipFile(buf) as z:
-        if set(z.namelist())!={p.name for p in paths}:raise ValueError('Unexpected build artifact files')
-        for path in paths:path.write_bytes(z.read(path.name))
+    dist_dir=ROOT/'dist'
+    dist_dir.mkdir(exist_ok=True)
+    fd,tmp_raw=tempfile.mkstemp(prefix=f'.fetch-{target}-',suffix='.zip',dir=dist_dir)
+    os.close(fd)
+    tmp_zip=Path(tmp_raw)
+    paths=artifact_paths(dist_dir,version,target)
+    try:
+        with opener.open(urllib.request.Request(item['archive_download_url'],headers=headers),timeout=120) as r:
+            total=int(r.headers.get('Content-Length') or 0)
+            got=reported=0
+            with tmp_zip.open('wb') as out:
+                while chunk:=r.read(256*1024):
+                    out.write(chunk)
+                    got+=len(chunk)
+                    if got-reported>=16*1024*1024:
+                        print(f'Downloading {target}: {got}/{total or "?"}',flush=True)
+                        reported=got
+        with ZipFile(tmp_zip) as z:
+            if set(z.namelist())!={p.name for p in paths}:raise ValueError('Unexpected build artifact files')
+            for path in paths:
+                part=path.with_name(path.name+'.part')
+                with z.open(path.name) as src, part.open('wb') as dst:
+                    while blk:=src.read(256*1024):
+                        dst.write(blk)
+                os.replace(part, path)
+    finally:
+        tmp_zip.unlink(missing_ok=True)
+        for path in paths:
+            path.with_name(path.name+'.part').unlink(missing_ok=True)
     if paths[1].read_text(encoding='ascii').split()[0]!=hashlib.sha256(paths[0].read_bytes()).hexdigest():raise ValueError('Build checksum mismatch')
     validate_artifact(paths[0],version,target,head)
     print(f'Verified {paths[0].name}',flush=True)
