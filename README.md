@@ -7,16 +7,16 @@
     <strong>简体中文</strong> · <a href="README_EN.md">English</a>
   </p>
 
-  <p><strong>面向个人多账号的 Telegram Web 自动化签到工作台</strong></p>
-  <p>无需申请 API ID / API Hash，支持桌面端与 Windows / Linux 云端常驻，内置全链路无人值守自动化、只读证据补查、草稿无损恢复与微信汇总推送。</p>
+  <p><strong>面向个人多账号的 Telegram Web 全链路自动化工作台</strong></p>
+  <p>无需申请 <code>api_id</code> / <code>api_hash</code> · 支持桌面端与低配 Windows / Linux 云服务器 7×24 小时无人值守常驻</p>
 
   <p>
-    <a href="#下载安装"><strong>下载 v1.6.5</strong></a> ·
-    <a href="#核心特性">核心特性</a> ·
+    <a href="#安装与启动"><strong>下载 v1.6.5</strong></a> ·
+    <a href="#核心能力">核心能力</a> ·
+    <a href="#云端全链路流程">云端全链路</a> ·
     <a href="#界面预览">界面预览</a> ·
-    <a href="#快速上手">快速上手</a> ·
-    <a href="#结果与安全机制">安全机制</a> ·
-    <a href="docs/CLOUD.md">云端部署</a> ·
+    <a href="#云服务器部署与免重扫迁移">云端部署</a> ·
+    <a href="#命令行参考">命令行参考</a> ·
     <a href="CHANGELOG.md">更新记录</a>
   </p>
 
@@ -31,73 +31,91 @@
 
   <img src="docs/assets/workbench.png" width="880" alt="Telegram Checkin 签到工作台界面">
 
-  <p><sub>图示为匿名示例数据 · 支持 Telegram Sky 浅色 / 夜色双主题</sub></p>
+  <p><sub>图示均为匿名示例数据 · 内置 Telegram Sky 日间与夜间双主题</sub></p>
 </div>
 
 ---
 
-## 核心特性
+## 核心能力
 
-| 能力 | 说明 |
+| 模块 | 核心设计 |
 | --- | --- |
-| **多账号与全类型会话** | 支持普通群组、只读频道、私聊机器人与**论坛话题（Forum Topics）**；添加会话时自动识别论坛话题并支持虚拟长列表滚动定位；工作台支持**跨账号多选群聊批量补签与批量只读补查**。 |
-| **六种方式与多步串联** | 支持文字、口令、仅按钮、口令＋按钮、图片＋文字、仅图片及多步动作组合，支持随机文案、`{n}` / `X` 数字通配判定词，以及**共用系统主群优先与结果代签**。 |
-| **证据驱动与防盲目重发** | 联合监测机器人回复、模态弹窗、非模态 Toast 与原按钮消息编辑（非破坏式 `MutationObserver` 保留静默群秒删与闪现气泡证据，并优先匹配明确结果词），严格区分「成功 / 待确认 / 失败」；当天已发或状态不明的目标优先只读补查，不盲目重发。 |
-| **云端草稿无损保护** | 进入会话前先备份并清空已有草稿，无论成功、失败或中途取消均恢复至原账号、原群与原话题；无法可靠恢复时保留本地备份并明确提示。 |
-| **防风控群聊定量发言** | 支持**多账号真正并行独立发言**（`messager_max_concurrency` 上限 `1–10`，默认 `3`，同账号预约撞车自动到点认领排队、跨账号扫描与清理互不阻塞、错峰启动浏览器，批间休息释放并发槽位并支持单账号或全部暂停／继续／停止／断点续发）；已保存预设**置顶展示并默认载入**，支持方案命名管理与「加入签到任务」工作台联动（若方案配置了 `once`/`daily`/`weekly` 整套预约或特定时间段，签到完成后亦**严格按预约时间准点发送**，绝不提前抢跑）；特定子时段支持最低条数（`min_count`）保障并全场景展示预计完成时间；支持高达 `5000` 条定量计划、`500` 条每批与 `5000` 条自定义语料池（公开版不含预置语料，支持手动编辑、「长文拆句」、`.txt` 导入及按需从本机被忽略的 `data/local-corpus.json` 动态加载短句分类，支持 `3000` 条跨轮防重）；严格对齐 Telegram 官方限流熔断并支持经 **Server酱** 推送风控告警；延时撤回兼容超级群偏移 ID 路由跳转与最新版 Web K 连字菜单，通过八重身份与正文核验防误删。 |
-| **云端全链路任务与自动更新** | 极简「定时与通知」面板内置 **6 步全链路无人值守闭环**（发言自动避让签到锁 → 主轮签到 → 确凿 0 发送瞬时超时项自动冷却补试 → 已发待核对项延迟只读补查 → 微信汇总推送 → 恢复被避让发言并触发联动/预约发言），调度锁支持平滑自愈接管且服务重启默认自动接续中断发言；内置低配 Windows / Linux 云主机**轻量省资源浏览器模式**（禁软渲染 GPU、禁群音视频贴纸自动解码、防 RDP 断开降频、限制渲染进程与磁盘缓存）与高频状态内存快照缓存；内置 SHA-256 + 清单双重校验安全自动更新（支持单实例防双绑、Keep-Alive 排空与全平台平滑自重启重连）。 |
-| **云端跨平台迁移与远程扫码** | 支持无图形桌面云服务器**直接在网页工作台远程扫码登录与两步验证（2FA）**、网页端一键上传导入迁移包与**一键云端环境／Telegram 网络连通性及账号就绪自检**；支持多账号并行提取与高度瘦身的 `--export-data`（自动按 SHA-256 去重引用图片并剥离冗余缓存，支持 `--no-messager` 排除语料、`--no-history` 排除历史记录）与 `--pack-cloud-ready` 一键生成纯净无锁的云端开箱即用包；`--import-data` 与 `--adapt-cloud` 支持在 Windows / Linux 云主机全自动清理未监听的旧回环代理、适配不可用浏览器渠道并按低配内存收敛并发上限，支持 `--only-shell` / `--no-shell` 单内核浏览器精简复用。 |
+| **免 API 凭据与全类型会话** | 基于 Playwright 驱动真实浏览器操作 Telegram Web K，扫码一次即可持久保持登录；支持普通群组、只读频道、私聊机器人及**论坛话题（Forum Topics）**自动识别与精准定位；工作台支持**跨账号多选批量补签与批量只读补查**。 |
+| **六种方式与共用系统** | 支持文字、口令、仅按钮、口令＋多级按钮、图片＋文字、仅图片及多步顺序动作串联；支持多行随机文案、`{n}` / `X` 数字通配判定词，以及**共用签到系统**（主群优先执行，一处确认成功即全组共享完成）。 |
+| **证据归属与防盲目重发** | 以消息 ID 与发送时间边界为准绳，联合捕获关联回复、模态弹窗、Toast 与原按钮消息更新（保留瞬时闪现及群管秒删指令证据），严格区分**成功 / 待确认 / 失败**；当日已发出或状态不明的目标优先只读补查，绝不盲目重发。 |
+| **云端草稿无损恢复** | 进入会话前自动备份并剪切输入框已有草稿，无论签到成功、异常失败或中途取消，均原样恢复至原账号、原群与原话题交由 Telegram 云端保存；无法可靠恢复时保留本地备份并醒目告警。 |
+| **云端 6 步全链路闭环** | 内置独立 IANA 时区每日调度，自动完成**发言锁避让 → 主轮签到 → 0 发送瞬时故障冷却补试 → 待核对项延迟只读补查 → Server酱微信汇总推送 → 自动恢复发言与触发联动任务**，并具备调度锁平滑自愈接管能力。 |
+| **多账号并发防风控发言** | 支持多账号真正并行独立发言、整套方案定时预约（单次 / 每日 / 每周周几）与子时段最低条数（`min_count`）约束、签到任务准点联动、自定义语料长文拆句与跨轮去重（公开源码零预置句子）、官方限流熔断微信告警，以及多重身份与正文核验的延时自动撤回。 |
+| **低配云主机省资源与热更新** | 专为 1–2G 低配 Windows / Linux 云服务器提供**轻量省资源浏览器模式**（禁软光栅 GPU、禁群音视频贴纸自动解码、防 Windows RDP 断开降频、限制渲染进程与磁盘缓存）与零重复磁盘解析轮询；内置 `.sha256` + 清单双重校验自动更新，支持连接排空与跨平台无锁冲突平滑自重启。 |
+
+---
+
+## 云端全链路流程
+
+启用每日自动调度后，服务在云端按以下 6 个阶段全自动闭环运转，兼顾容错率与零误重发红线：
+
+```mermaid
+flowchart LR
+    A["1. 准点触发与发言避让"] --> B["2. 多账号受控并发签到"]
+    B --> C["3. 未发瞬时故障冷却补试"]
+    C --> D["4. 待核对项延迟只读补查"]
+    D --> E["5. 微信结果汇总推送"]
+    E --> F["6. 恢复发言与准点联动"]
+```
+
+- **严格防重发边界**：自动补试（`auto_retry_failed`）仅针对确凿 `0` 发送、`0` 点击且非冻结、非禁言、非未登录、非配置错误的瞬时网络或加载超时项；凡已发出或状态不明的会话一律只走只读补查（`auto_recheck`）。
+- **低配主机一键调优**：在「定时与通知」页点击**「一键套用低配云端推荐配置」**，即可一键配齐后台无头、轻量省资源内核、单并发防内存溢出与全链路容错策略。
 
 ---
 
 ## 界面预览
 
-### 定时计划与微信通知
-<img src="docs/assets/automation.png" width="880" alt="定时计划与微信通知">
+### 定时与云端全链路配置
+<img src="docs/assets/automation.png" width="880" alt="定时与云端全链路配置界面">
 
 <details>
 <summary>展开查看：论坛话题选择弹窗</summary>
 
 <br>
 
-<img src="docs/assets/topic-picker.png" width="880" alt="论坛话题选择">
+<img src="docs/assets/topic-picker.png" width="880" alt="论坛话题选择弹窗">
 
 </details>
 
 ---
 
-## 下载安装
+## 安装与启动
 
 ### 方式一：独立发行包（推荐，免安装 Python）
 
-前往 **[Latest Release](https://github.com/ElmaTony/telegram-checkin/releases/latest)** 下载对应系统的独立包，解压后保留完整目录结构（建议核对同名 `.sha256` 校验文件）：
+前往 **[Latest Release](https://github.com/ElmaTony/telegram-checkin/releases/latest)** 下载对应平台压缩包并完整解压（建议核对同名 `.sha256` 校验文件）：
 
-| 操作系统与架构 | 下载文件 |
+| 平台与架构 | 发行包文件名 |
 | --- | --- |
 | Windows x64 | `telegram-checkin-v*-windows-x64.zip` |
-| macOS Apple 芯片 | `telegram-checkin-v*-macos-arm64.tar.gz` |
-| macOS Intel | `telegram-checkin-v*-macos-x64.tar.gz` |
 | Linux x64 | `telegram-checkin-v*-linux-x64.tar.gz` |
 | Linux ARM64 | `telegram-checkin-v*-linux-arm64.tar.gz` |
+| macOS Apple Silicon | `telegram-checkin-v*-macos-arm64.tar.gz` |
+| macOS Intel | `telegram-checkin-v*-macos-x64.tar.gz` |
 
-进入解压目录，首次安装 Chromium 浏览器后再启动工作台：
+首次运行先安装浏览器内核，再启动控制台：
 
 ```powershell
-# Windows (PowerShell)
-.\telegram-checkin.exe --install-browser
+# Windows (PowerShell) —— 单内核精简安装（免下载重复 headless_shell）
+.\telegram-checkin.exe --install-browser --no-shell
 .\telegram-checkin.exe
 ```
 
 ```bash
-# macOS / Linux
+# macOS / Linux（无图形桌面的 Linux 云服务器可追加 --only-shell 立省约 200 MB）
 ./telegram-checkin --install-browser
 ./telegram-checkin
 ```
 
-启动后在浏览器打开 **[http://127.0.0.1:8577](http://127.0.0.1:8577)**。
+启动后浏览器访问 **[http://127.0.0.1:8577](http://127.0.0.1:8577)**。
 
 > [!NOTE]
-> 运行设备需可访问 Telegram Web。Linux 如缺少浏览器系统依赖，请先执行 `sudo ./telegram-checkin --install-browser-deps`；macOS 独立包暂未经过 Apple 签名与公证，首次运行需在系统设置中允许打开。
+> 运行主机需能访问 Telegram Web。Linux 若缺少浏览器系统依赖库，请先执行 `sudo ./telegram-checkin --install-browser-deps`；macOS 独立包暂未经过 Apple 公证签名，首次运行请在系统隐私与安全性设置中放行。
 
 ### 方式二：从源码运行（Python 3.11+）
 
@@ -110,7 +128,7 @@ cd telegram-checkin
 # Windows (PowerShell)
 python -m venv .venv
 .\.venv\Scripts\python.exe -m pip install -r requirements.lock.txt
-.\.venv\Scripts\python.exe -m playwright install chromium
+.\.venv\Scripts\python.exe app.py --install-browser --no-shell
 .\.venv\Scripts\python.exe app.py
 ```
 
@@ -118,85 +136,87 @@ python -m venv .venv
 # macOS / Linux
 python3 -m venv .venv
 .venv/bin/python -m pip install -r requirements.lock.txt
-.venv/bin/python -m playwright install chromium
+.venv/bin/python app.py --install-browser
 .venv/bin/python app.py
 ```
 
-Linux 源码部署安装浏览器系统库可使用 `playwright install --with-deps chromium`。Windows 源码用户日常可直接双击 `start_gui.bat` 启动控制台。
+### 四步快速上手
 
-### 常用命令行参数
-
-| 参数 | 用途 |
-| --- | --- |
-| *(无参数)* / `--gui` | 启动本地 Web 工作台与内置定时服务（默认 `http://127.0.0.1:8577`） |
-| `--run` | 立即执行一次全量签到（可配合 `--account 名称` 仅运行单个账号） |
-| `--recheck` | 只读补查今日未确认的会话（不重发；可配合 `--account 名称`） |
-| `--probe` | 只读体检已配置账号登录与目标会话（不发送；可配合 `--account 名称`） |
-| `--schedule` | 以纯后台命令行模式常驻运行每日定时计划（不启动 GUI） |
-| `--login 账号名` | 打开可视浏览器为指定账号扫码登录 Telegram Web（无桌面服务器可在网页控制台使用远程扫码） |
-| `--install-browser` | 下载 Chromium 浏览器（无桌面云端可加 `--only-shell` 立省约 200 MB；桌面单内核可加 `--no-shell`） |
-| `--doctor --browser` | 检查资源完整性、数据目录权限、时区数据库与 Chromium 启动状态（追加 `--network` 可测试 Telegram Web 连通性） |
-| `--status` | 秒级只读巡检本地版本、账号登录态、待注入离线会话、今日签到统计、定时计划与发言任务状态 |
-| `--notify-test` | 使用已保存结果测试 Server酱 微信推送（不触发签到） |
-| `--export-data 路径` | 并行离线导出精简云端迁移包（`.zip`，支持 `--no-messager` 排除语料、`--no-history` 排除历史记录） |
-| `--import-data 路径` | 校验 SHA-256 清单后导入迁移包，全平台自动清理未监听死回环代理、不可用浏览器渠道并适配低内存并发 |
-| `--inspect-bundle 路径` | 只读校验云端迁移包完整性并输出账号、登录会话与文件摘要 |
-| `--adapt-cloud` | 幂等检测并自动适配当前云主机代理、无头模式、浏览器渠道与内存并发上限 |
-| `--pack-cloud-ready 路径` | 一键打包纯净无锁的 Windows/独立版云端开箱即用包（默认轻量免缓存，可选 `--with-browser` 内嵌单内核） |
-| `--check-update` / `--update` | 检查 GitHub Release 新版并执行校验后原子原地更新（保留用户配置与账号数据） |
-| `--home 路径` | 指定自定义数据目录（等同于设置环境变量 `CHECKIN_HOME`） |
+1. **添加账号并登录**：在「账号与规则」新增账号并保存；支持桌面窗口扫码、**无头云服务器网页端直接远程扫码 + 两步验证（2FA）**，或直接导入本机迁移包免扫码登录。
+2. **选取会话与动作**：从 Telegram 会话列表勾选目标群组、频道或机器人（论坛群自动列出话题供选择），按需设置签到方式、多步动作与专属判定词。
+3. **执行与证据核验**：在「签到工作台」一键执行全部待办、单账号或**多选指定群聊批量补签／只读补查**，在右侧详情栏实时查看关联回复与消息 ID 证据。
+4. **开启全链路自动化**：在「定时与通知」开启每日计划（低配云服务器可点**一键套用低配云端推荐配置**），填入 Server酱 `SendKey` 并发送测试通知确认送达。
 
 ---
 
-## 快速上手
+## 云服务器部署与免重扫迁移
 
-1. **添加并登录账号**：进入「账号与规则」，新增账号并保存配置，点击登录并在弹出的浏览器窗口扫码登录 Telegram Web。
-2. **添加会话与签到规则**：在对应账号下从 Telegram 会话列表选取群组、频道或机器人，设置签到方式、内容与成功／失败关键词；论坛群自动识别并选择目标话题。
-3. **执行与核对**：回到「签到工作台」，支持全量、单账号、单会话或**勾选多个群聊跨账号批量补签／批量补查**；勾选「显示签到过程」可实时观察浏览器操作。
-4. **配置定时与通知**：进入「定时与通知」，设定每日执行时间、运行时区与账号范围，填入 Server酱 `SendKey` 并先发送测试通知验证送达。
+支持将桌面端已登录的多个账号会话离线打包迁移至 **Windows 云服务器** 或 **Linux 云服务器**，免去重新扫码并保留当日防重发账本（私有分类语料 `data/local-corpus.json` 永不随任何迁移包外传）：
 
-> 定时计划默认关闭；开启后程序（Web 工作台或 `--schedule` 服务）需保持运行。
+### 1. 在本机离线导出精简迁移包
 
----
+```powershell
+# 导出仅含账号离线登录态与签到规则的超轻量迁移包（排除发言语料与历史 CSV，仅数十 KB）
+.\telegram-checkin.exe --export-data cloud-bundle.zip --no-messager --no-history
 
-## 结果与安全机制
-
-| 状态 | 含义与建议处理 |
-| --- | --- |
-| **成功** | 已捕获可归属于本账号的明确成功反馈，且满足配置的全部步骤或共用系统代签条件。 |
-| **待确认** | 已有发送记录，但反馈证据尚不足以确认结果；建议先点击**只读补查**，避免盲目重发。 |
-| **失败** | 打开会话、话题定位、发送或按钮交互阶段出现异常；先展开详情与发送记录排查原因。 |
-
-- **草稿无损恢复**：进入会话后先备份并清空原草稿，签到结束、失败或中途取消均会恢复原草稿；若无法可靠恢复，保留本地备份并提示核对。
-- **防盲目重发与防风控熔断**：同日已发送或发送状态不明的会话不会在定时任务中自动重发，单群手动执行／重签自动跳过微信推送；群聊慢速模式自动等待冷却后继续，检测到账号冻结、全员禁言或 Telegram 官方限流（`FROZEN` / `PEER_FLOOD` / 连续或长时 `FLOOD_WAIT`），以及群聊发言句间间隔低于 `3` 秒／独立定时时间段与每日签到间隔不足 `30` 分钟时立即拦截或熔断停止。
-
-### 数据目录与升级
-
-源码运行默认将数据保存在项目目录，独立发行包默认使用以下持久数据目录（均支持 `--home` 或 `CHECKIN_HOME` 覆盖）：
-
-| 操作系统 | 独立包默认数据目录 |
-| --- | --- |
-| Windows | `%LOCALAPPDATA%\TelegramCheckin` |
-| macOS | `~/Library/Application Support/TelegramCheckin` |
-| Linux | `~/.local/share/telegram-checkin`（遵循 `XDG_DATA_HOME`） |
-
-> [!IMPORTANT]
-> 数据目录包含 `config.yaml`、`data/` 登录凭据、`data/secrets.json`（SendKey）、状态文件与签到历史，属于个人敏感数据，请勿公开上传。升级前请先退出程序并备份数据目录。
-
----
-
-## 云端部署与免扫码迁移
-
-支持在 Ubuntu 22.04 / 24.04（x64 / ARM64）及 Windows 云服务器上运行：无图形桌面主机可直接在网页控制台完成远程二维码扫码与 2FA 两步验证登录、一键上传导入云端迁移包或执行环境与网络自检；Linux 可通过 `deploy/install-cloud.sh` 一键部署并用 systemd 常驻（默认回环监听 `127.0.0.1:8577` 且程序目录归属服务用户支持在线升级），Windows 带图形界面云服务器可直接解压官方独立包并导入 `--no-messager` 导出的无语料迁移包（免重新扫码且绝不外传本地私有语料）：
-
-```bash
-sudo bash deploy/install-cloud.sh --bundle /path/to/cloud-migration-bundle.zip
+# 或一键生成 Windows 云服务器开箱即用包（含独立程序、离线会话、自适配启动与开机自启脚本）
+.\telegram-checkin.exe --pack-cloud-ready TelegramCheckin-Cloud-Ready.zip --app-dir .\ --no-messager
 ```
 
-完整安装、迁移校验、SSH 隧道访问与自动更新重启配置见 **[云端部署指南](docs/CLOUD.md)**。
+### 2. Windows 云服务器上线（1–2G 低配友好）
+
+- **开箱即用包**：解压至英文目录（如 `C:\TelegramCheckin`）后双击 `Start-GUI.bat`——自动清理未监听的旧本机回环代理、按物理内存收敛并发上限、开启轻量省资源内核、关闭 CMD `QuickEdit` 误触点击挂起并启用单实例锁保护；右键以管理员运行 `Install-AutoStart-Task.bat` 即可注册开机自动启动。
+- **独立发行包**：解压官方 `windows-x64.zip` 后，可在网页端直接点击「导入云端迁移数据包」上传 `.zip`，或执行 `.\telegram-checkin.exe --import-data cloud-bundle.zip`。
+
+### 3. Linux 云服务器一键部署（Ubuntu 22.04 / 24.04）
+
+```bash
+curl -fsSL https://github.com/ElmaTony/telegram-checkin/raw/main/deploy/install-cloud.sh -o install-cloud.sh
+# 自动安装轻量无头内核 (--only-shell)、导入适配迁移包、全检环境并注册 systemd 守护服务（1-2G 主机推荐加 --swap 2048）
+sudo bash install-cloud.sh --swap 2048 --bundle /tmp/cloud-bundle.zip
+```
+
+日常可通过 SSH 本地端口转发安全访问远程工作台：`ssh -L 8577:127.0.0.1:8577 user@server`（对外监听非回环地址时强制要求配置 `CHECKIN_GUI_TOKEN`）。完整运维细节请参阅 **[云端部署指南](docs/CLOUD.md)**。
 
 ---
 
-## 相关文档
+## 命令行参考
 
-**[配置参考](docs/CONFIGURATION.md)** · **[云端部署指南](docs/CLOUD.md)** · **[更新记录](CHANGELOG.md)** · **[MIT License](LICENSE)**
+| 参数 | 功能说明 |
+| --- | --- |
+| *(无参数)* / `--gui` | 启动 Web 工作台与内置全链路定时调度服务（默认监听 `127.0.0.1:8577`） |
+| `--schedule` | 纯命令行无界面常驻运行全链路定时服务（与 `--gui` 二选一，勿同时运行） |
+| `--run` | 立即执行一轮签到后退出（可配合 `--account <账号名>` 指定单账号） |
+| `--recheck` | 只读补查今日待确认会话，绝不重新发送消息（可配合 `--account <账号名>`） |
+| `--probe` | 只读体检账号登录有效性、目标会话与话题可达性（不发送任何消息） |
+| `--status` | 秒级离线输出版本、登录态、待注入会话、今日统计、定时与发言状态的 JSON 快照 |
+| `--doctor --browser --network` | 全面诊断网页资源、数据目录权限、时区、无头浏览器启动与 Telegram Web 连通延迟 |
+| `--install-browser` | 安装 Chromium 内核（无桌面云端推荐 `--only-shell`；桌面单内核推荐 `--no-shell`） |
+| `--export-data <路径>` | 并行离线导出 SHA-256 去重瘦身迁移包（支持 `--no-messager`、`--no-history`） |
+| `--import-data <路径>` | 校验清单哈希后导入迁移包，自动适配云端代理、浏览器渠道、无头与低内存并发 |
+| `--inspect-bundle <路径>` | 只读校验迁移包完整性并查看账号与已授权会话摘要 |
+| `--adapt-cloud` | 幂等检测并自动适配当前主机的失效回环代理、浏览器渠道、轻量模式与并发上限 |
+| `--pack-cloud-ready <路径>` | 生成纯净无锁的独立版云端开箱即用包（可选 `--with-browser` 内嵌单内核离线启动） |
+| `--check-update` / `--update` | 检查 GitHub Release 正式版，并在强校验 `.sha256` 与文件清单后原子原地升级 |
+| `--notify-test` | 基于当前已保存结果发送一次 Server酱微信推送样式预览（不触发签到） |
+| `--home <目录>` | 覆盖默认持久化数据目录（等效于环境变量 `CHECKIN_HOME`） |
+
+---
+
+## 安全边界与数据目录
+
+- **三态结果与防重发铁律**：**成功**代表已取得明确归属本账号的成功证据（或同共用系统代签完成）；**待确认**代表已发出但暂未捕获可归属回执，应优先点击「只读补查」而非盲目重发；**失败**代表导航、权限或交互异常，系统严格区分「未发送失败」与「发送后失败」。
+- **官方风控保护与熔断**：群聊发言强制句间间隔 `≥ 3` 秒、独立定时时段与每日签到间隔 `≥ 30` 分钟；遇群慢速模式自动冷却等待，遇账号冻结、禁言或 Telegram 官方限流（`FROZEN` / `PEER_FLOOD` / 长时或连续 `FLOOD_WAIT`）立即安全熔断并推送告警。
+- **持久化数据隔离**：源码模式默认将数据存放在项目根目录；独立发行包默认存放在系统用户数据目录（支持 `--home` 或 `CHECKIN_HOME` 自定义），自动更新与程序目录升级绝不覆盖用户数据：
+  - **Windows**：`%LOCALAPPDATA%\TelegramCheckin`
+  - **Linux**：`~/.local/share/telegram-checkin`（遵循 `XDG_DATA_HOME`）
+  - **macOS**：`~/Library/Application Support/TelegramCheckin`
+
+> [!IMPORTANT]
+> 数据目录及导出的云端迁移包内含 `config.yaml`、Telegram 浏览器登录会话、`data/secrets.json`（SendKey）与签到状态记录，属于高度敏感的个人凭据，请妥善保管并切勿上传至任何公开仓库；同一账号切勿在多台设备上同时开启自动调度。
+
+---
+
+## 深入文档
+
+**[配置与判定参考](docs/CONFIGURATION.md)** · **[云服务器部署指南](docs/CLOUD.md)** · **[版本更新记录](CHANGELOG.md)** · **[MIT License](LICENSE)**
