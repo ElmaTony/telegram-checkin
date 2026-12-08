@@ -61,7 +61,9 @@ def main():
         parser.error('--app-dir / --with-browser 需要同时使用 --pack-cloud-ready')
     if args.home:
         os.environ['CHECKIN_HOME'] = args.home
+    from core.locks import disable_windows_quick_edit
     from core.paths import BASE_DIR, RESOURCE_DIR, configure_browser_path
+    disable_windows_quick_edit()
     configure_browser_path()
     if args.version:
         print((RESOURCE_DIR/'VERSION').read_text(encoding='utf-8').strip())

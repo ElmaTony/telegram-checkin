@@ -1754,7 +1754,9 @@ class MessagerService:
         recover_on_init=True,
     ):
         self._read_cfg = read_cfg
-        self._is_checkin_busy = is_checkin_busy
+        self._raw_is_checkin_busy = is_checkin_busy
+        self._checkin_yield_depth = 0
+        self._is_checkin_busy = lambda: bool(self._checkin_yield_depth > 0 or self._raw_is_checkin_busy())
         self._base_dir = base_dir
         self._engine_factory = engine_factory or _default_engine_factory
         self._sleep = sleep_fn
@@ -3885,17 +3887,19 @@ class MessagerService:
         return False
 
     async def run_scheduler(self, loop=None, *, poll_interval=5.0, visible_ok_fn=None):
-        """Monitor enabled daily messager windows once per day across restarts."""
-        lock = FileLock(_root_dir(self._base_dir) / 'data' / 'locks' / 'messager-scheduler.lock')
+        """Monitor enabled daily messager windows once per day across restarts with automatic lock takeover."""
+        lock = FileLock(
+            _root_dir(self._base_dir) / 'data' / 'locks' / 'messager-scheduler.lock',
+            busy_message='其他进程正在管理群聊定时发言',
+        )
         try:
-            lock.acquire()
-        except RuntimeError:
-            self.scheduler_error = '其他进程正在管理群聊定时发言'
-            log.info(self.scheduler_error)
-            return
-        self.scheduler_active = True
-        self.scheduler_error = ''
-        try:
+            while not lock.try_acquire():
+                if self.scheduler_error != '其他进程正在管理群聊定时发言（等待自动接管）':
+                    self.scheduler_error = '其他进程正在管理群聊定时发言（等待自动接管）'
+                    log.info(self.scheduler_error)
+                await asyncio.sleep(float(poll_interval))
+            self.scheduler_active = True
+            self.scheduler_error = ''
             eff_loop = loop or asyncio.get_running_loop()
             while True:
                 try:
@@ -4142,16 +4146,36 @@ class MessagerService:
             await self._sleep(0.15)
         raise RuntimeError(f'账号「{acc}」发言任务正在完成当前发送与草稿恢复，超时未释放锁；请稍后重试')
 
-    async def wait_until_idle_slot(self, timeout=90.0):
-        """Wait for all in-flight account batches to finish, preserve drafts and release locks."""
-        deadline = time.monotonic() + float(timeout)
-        while time.monotonic() < deadline:
+    @asynccontextmanager
+    async def yield_for_checkin(self, timeout=90.0):
+        """Signal active messager batches to yield immediately after current dispatch, wait for idle, and restore on exit."""
+        with self._lock:
+            self._checkin_yield_depth += 1
+        try:
+            await self.wait_until_idle_slot(timeout=timeout, request_yield=False)
+            yield
+        finally:
             with self._lock:
-                sending = self._any_sending_locked()
-            if not sending:
-                return True
-            await self._sleep(0.15)
-        raise RuntimeError('群聊发言任务正在完成当前发送与草稿恢复，超时未释放锁；请稍后重试')
+                self._checkin_yield_depth = max(0, self._checkin_yield_depth - 1)
+
+    async def wait_until_idle_slot(self, timeout=90.0, *, request_yield=True):
+        """Wait for all in-flight account batches to finish, preserve drafts and release locks."""
+        if request_yield:
+            with self._lock:
+                self._checkin_yield_depth += 1
+        try:
+            deadline = time.monotonic() + float(timeout)
+            while time.monotonic() < deadline:
+                with self._lock:
+                    sending = self._any_sending_locked()
+                if not sending:
+                    return True
+                await self._sleep(0.15)
+            raise RuntimeError('群聊发言任务正在完成当前发送与草稿恢复，超时未释放锁；请稍后重试')
+        finally:
+            if request_yield:
+                with self._lock:
+                    self._checkin_yield_depth = max(0, self._checkin_yield_depth - 1)
 
     async def wait_all_done(self):
         """Wait until all active account messager runs and per-account queues finish."""

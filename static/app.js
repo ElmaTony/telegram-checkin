@@ -10,7 +10,7 @@ const state={page:'overview',status:null,selected:null,checkedOverview:new Set()
  history:null,historyFilter:{q:'',account:'',status:'',from:'',to:''},historyPage:1,stats:null,statsDays:30,logs:null,logLevel:'',logQuery:'',logAutoFollow:true,editor:null,
  chooser:{dialogs:[],folders:[],checked:new Set(),query:'',folder:'',loading:false,error:''},chooserTarget:'accounts',pendingPlan:null,pendingDelete:null,dismissedJobKey:null,
  automation:null,automationDraft:null,automationKey:'',automationClearKey:false,prevNotifyEnabled:false,automationScope:'all',automationDirty:false,testingNotification:false,
- automationExtra:null,autoUpdate:null,messagerMaxConcurrency:3,automationAdvOpen:false,automationHasExtApi:false,automationExtDirty:false,automationExtBaseline:null,updateStatus:null,updateLiveSig:'',checkingUpdate:false,applyingUpdate:false,exportingCloud:false,cloudExportIncludeMessager:false,cloudExportIncludeHistory:true,
+ automationExtra:null,lowResourceMode:true,autoUpdate:null,messagerMaxConcurrency:3,automationAdvOpen:false,automationHasExtApi:false,automationExtDirty:false,automationExtBaseline:null,updateStatus:null,updateLiveSig:'',checkingUpdate:false,applyingUpdate:false,exportingCloud:false,cloudExportIncludeMessager:false,cloudExportIncludeHistory:true,
  messager:null,messagerDraft:null,messagerTopics:null,messagerTopicsLoading:false,messagerTopicsError:'',messagerTopicReq:null,messagerPrevActive:false,messagerPrevSig:'',messagerProbe:null,
  pendingMessagerPresetId:null,pendingStartPresetId:null,
  openPicker:null,tzQuery:'',tzShowAll:false,lastStartedJobId:null,qrLogin:null,cloudDiagnose:null,cloudDiagnosing:false,importingCloud:false,reconnectingUntil:0};
@@ -333,6 +333,9 @@ async function refreshStatus(){
    const prevProg=state.updateStatus?.progress;
    state.updateStatus=data.update_status;
    const prog=data.update_status.progress||{};
+   if(prog.in_progress&&['installing','restarting'].includes(prog.phase)){
+    state.reconnectingUntil=Math.max(state.reconnectingUntil,Date.now()+40000);
+   }
    if(state.applyingUpdate&&!prog.in_progress){
     if(prog.phase==='failed'){
      state.applyingUpdate=false;
@@ -379,7 +382,7 @@ async function refreshStatus(){
   }
  }catch(error){
   if(seq===reqSeq.status){
-   if(state.applyingUpdate){
+   if(state.applyingUpdate||state.updateStatus?.progress?.in_progress){
     state.applyingUpdate=false;
     state.reconnectingUntil=Math.max(state.reconnectingUntil,Date.now()+40000);
    }
@@ -707,12 +710,15 @@ async function loadAutomation(force=false){
  const data=await api('/api/automation');state.automation=data;
  state.automationDraft={schedule:copy(data.settings),notifications:{enabled:false,only_on_issues:false,...data.notifications}};
  state.automationScope=data.settings.accounts.length?'selected':'all';
- state.automationHasExtApi=Boolean(data.schedule_extra||data.auto_update||data.update_status);
+ state.automationHasExtApi=Boolean(data.schedule_extra||data.auto_update||data.update_status||data.low_resource_mode!==undefined);
  state.automationExtra={
+  auto_retry_failed:data.schedule_extra?.auto_retry_failed!==false,
+  auto_retry_delay_seconds:Number(data.schedule_extra?.auto_retry_delay_seconds||30),
   auto_recheck:data.schedule_extra?.auto_recheck!==false,
   auto_recheck_delay_seconds:Number(data.schedule_extra?.auto_recheck_delay_seconds||45),
-  auto_resume_messager:Boolean(data.schedule_extra?.auto_resume_messager),
+  auto_resume_messager:data.schedule_extra?.auto_resume_messager!==false,
  };
+ state.lowResourceMode=data.low_resource_mode!==false;
  state.autoUpdate={
   enabled:Boolean(data.auto_update?.enabled),
   check_interval_hours:Number(data.auto_update?.check_interval_hours||24),
@@ -721,6 +727,7 @@ async function loadAutomation(force=false){
  state.messagerMaxConcurrency=Number(data.messager_max_concurrency||3);
  state.automationExtBaseline=JSON.stringify({
   extra:state.automationExtra,
+  lowRes:state.lowResourceMode,
   au:state.autoUpdate,
   conc:state.messagerMaxConcurrency,
   notiMsg:data.notifications?.messager_alerts!==false,
@@ -735,6 +742,7 @@ function syncAutomationDirty(){
  const current={schedule:state.automationDraft.schedule,notifications:state.automationDraft.notifications};
  const extNow=JSON.stringify({
   extra:state.automationExtra,
+  lowRes:Boolean(state.lowResourceMode),
   au:state.autoUpdate,
   conc:Number(state.messagerMaxConcurrency||3),
   notiMsg:state.automationDraft.messagerAlerts!==undefined?Boolean(state.automationDraft.messagerAlerts):(state.automation.notifications?.messager_alerts!==false),
@@ -744,11 +752,16 @@ function syncAutomationDirty(){
  const dirty=JSON.stringify(current)!==JSON.stringify(initial)||extDirty||Boolean(state.automationKey||state.automationClearKey);
  state.automationDirty=dirty;
  syncDraftIndicator();
- main.querySelectorAll('.save-state').forEach(el=>el.textContent=dirty?'有未保存修改':'设置已保存');
+ main.querySelectorAll('.page-heading .save-state').forEach(el=>el.textContent=dirty?'有未保存修改':'设置已保存');
+ const autoBar=main.querySelector('#automation-save-bar');
+ if(autoBar){
+  autoBar.hidden=!dirty;
+  autoBar.classList.toggle('is-dirty',dirty);
+ }
  const testBtn=main.querySelector('[data-action="test-notification"]');
  if(testBtn)testBtn.disabled=dirty||!state.automation.key?.configured||state.automationClearKey||state.testingNotification;
- const reload=main.querySelector('[data-action="reload-automation"]');
- if(reload)reload.textContent=dirty?'放弃修改并载入':'重新载入';
+ const reload=main.querySelector('.page-heading [data-action="reload-automation"]');
+ if(reload)reload.textContent=dirty?'放弃修改':'重新载入';
 }
 function markAutomationDirty(){syncAutomationDirty();}
 async function saveAutomation(){
@@ -763,6 +776,7 @@ async function saveAutomation(){
  const payload={...state.automationDraft,revision:state.automation.revision,...(state.automationKey?{sendkey:state.automationKey}:state.automationClearKey?{clear_sendkey:true}:{})};
  if(state.automationHasExtApi||state.automationExtDirty){
   payload.schedule_extra=copy(state.automationExtra||{});
+  payload.low_resource_mode=Boolean(state.lowResourceMode);
   payload.auto_update=copy(state.autoUpdate||{});
   payload.messager_max_concurrency=Math.max(1,Math.min(10,Number(state.messagerMaxConcurrency||3)));
   if(state.automationDraft.messagerAlerts!==undefined){
@@ -1928,6 +1942,23 @@ async function onAction(el){
   notify('已忽略并清空待删消息记录');
   return;
  }
+ if(el.dataset.action==='apply-cloud-lite-preset'){
+  if(!state.automationDraft)return;
+  state.automationDraft.schedule.headless=true;
+  state.automationDraft.schedule.catch_up=true;
+  state.automationExtra={
+   ...(state.automationExtra||{}),
+   auto_retry_failed:true,
+   auto_recheck:true,
+   auto_resume_messager:true,
+  };
+  state.lowResourceMode=true;
+  state.messagerMaxConcurrency=1;
+  markAutomationDirty();
+  render();
+  notify('已套用低配云主机省资源与全链路容错策略，点击「保存设置」即可生效');
+  return;
+ }
  if(el.dataset.action==='save-automation'){state.openPicker=null;return saveAutomation();}
  if(el.dataset.action==='reload-automation'){state.openPicker=null;await loadAutomation(true);render();return;}
  if(el.dataset.action==='clear-sendkey'){state.prevNotifyEnabled=Boolean(state.automationDraft.notifications.enabled);state.automationClearKey=true;state.automationKey='';state.automationDraft.notifications.enabled=false;syncAutomationDirty();render();return;}
@@ -2390,6 +2421,10 @@ document.addEventListener('input',event=>{
  }
  if(el.dataset.scheduleExtra&&state.automationExtra){
   state.automationExtra[el.dataset.scheduleExtra]=el.checked;
+  markAutomationDirty();
+ }
+ if(el.dataset.lowResource){
+  state.lowResourceMode=el.checked;
   markAutomationDirty();
  }
  if(el.dataset.notificationExtra==='messager_alerts'&&state.automationDraft){

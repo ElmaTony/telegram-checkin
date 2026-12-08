@@ -34,6 +34,67 @@ _LINUX_HEADLESS_ARGS = (
     '--no-default-browser-check',
     '--disable-gpu',
 )
+_COMMON_LITE_ARGS = (
+    '--no-first-run',
+    '--no-default-browser-check',
+    '--disable-extensions',
+    '--disable-component-update',
+    '--disable-background-networking',
+    '--disable-sync',
+    '--disable-translate',
+    '--mute-audio',
+    '--no-pings',
+    '--metrics-recording-only',
+    '--autoplay-policy=user-gesture-required',
+    '--disable-backgrounding-occluded-windows',
+    '--disable-renderer-backgrounding',
+    '--disable-background-timer-throttling',
+    '--disable-features=Translate,BackForwardCache,MediaRouter,OptimizationHints,CalculateNativeWinOcclusion',
+    '--disk-cache-size=33554432',
+    '--media-cache-size=8388608',
+)
+_HEADLESS_RENDER_ARGS = (
+    '--disable-gpu',
+    '--disable-software-rasterizer',
+    '--disable-dev-shm-usage',
+)
+
+
+def is_low_resource_mode(cfg=None, *, headless=False, memory_total_mb=None):
+    """Determine whether lightweight Chromium flags and reduced-motion optimizations should run."""
+    if isinstance(cfg, dict) and isinstance(cfg.get('low_resource_mode'), bool):
+        return cfg['low_resource_mode']
+    if headless or not visible_browser_available():
+        return True
+    mem_mb = _detect_host_memory_mb() if memory_total_mb is None else memory_total_mb
+    if isinstance(mem_mb, int) and 0 < mem_mb <= 4096:
+        return True
+    if (os.cpu_count() or 2) <= 2:
+        return True
+    return False
+
+
+def build_chromium_launch_args(cfg=None, *, headless=True, low_resource=None):
+    """Build cross-platform (especially low-spec Windows/Linux cloud) Chromium args without degrading Telegram K."""
+    use_lite = is_low_resource_mode(cfg, headless=headless) if low_resource is None else bool(low_resource)
+    args = ['--disable-blink-features=AutomationControlled']
+    seen = set(args)
+
+    def _extend(items):
+        for item in items:
+            if item not in seen:
+                seen.add(item)
+                args.append(item)
+
+    if headless:
+        _extend(_HEADLESS_RENDER_ARGS)
+    elif sys.platform == 'linux':
+        _extend(_LINUX_HEADLESS_ARGS)
+    if use_lite or headless:
+        _extend(_COMMON_LITE_ARGS)
+    if use_lite:
+        _extend(('--renderer-process-limit=2',))
+    return args
 _ROOT_EXPORT_FILES = (
     'config.yaml',
     'state.json',
@@ -372,9 +433,7 @@ async def extract_profile_local_storage(profile_dir, *, lock_base_dir=None, chan
     try:
         from playwright.async_api import async_playwright
         pw = await async_playwright().start()
-        args = ['--disable-blink-features=AutomationControlled']
-        if sys.platform == 'linux':
-            args.extend(_LINUX_HEADLESS_ARGS)
+        args = build_chromium_launch_args(headless=True, low_resource=True)
         last_err = None
         for extra in _launch_attempts(pw, channel=channel, base_dir=lock_root):
             try:
@@ -832,13 +891,21 @@ def adapt_config_for_host(cfg_path, *, target_platform=None, headless_env=None, 
             adaptations.append('已将每日定时任务切换为后台无头浏览器执行')
 
     if isinstance(mem_mb, int) and mem_mb > 0:
-        safe_cap = 1 if mem_mb <= 1600 else (2 if mem_mb <= 2600 else None)
+        safe_cap = 1 if mem_mb <= 1800 else (2 if mem_mb <= 3200 else None)
         cur_conc = raw.get('messager_max_concurrency')
         cur_val = int(cur_conc) if isinstance(cur_conc, int) and not isinstance(cur_conc, bool) else 3
         if safe_cap is not None and cur_val > safe_cap:
             raw['messager_max_concurrency'] = safe_cap
             changed = True
             adaptations.append(f'检测到主机物理内存为 {mem_mb} MB，已将最大并发浏览器上限收敛为 {safe_cap} 以防内存溢出')
+        if mem_mb <= 4096 and 'low_resource_mode' not in raw:
+            raw['low_resource_mode'] = True
+            changed = True
+            adaptations.append(f'检测到低配主机（内存 {mem_mb} MB），已自动启用浏览器轻量省资源模式')
+    elif is_headless_host and 'low_resource_mode' not in raw:
+        raw['low_resource_mode'] = True
+        changed = True
+        adaptations.append('已自动启用无头云主机浏览器轻量省资源模式')
 
     img_fixed = 0
     for acc in (raw.get('accounts') or []):

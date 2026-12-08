@@ -37,9 +37,9 @@ import uuid
 
 from core.config import load_config, read_config, validate_config
 from core.log import setup_logging
-from core.logic import (click_steps, collect_recheck_targets, group_actions,
-                        infer_method, judge_replies, merge_action_results,
-                        recheck_eligible)
+from core.logic import (click_steps, collect_recheck_targets, collect_unsent_retry_targets,
+                        group_actions, infer_method, judge_replies, merge_action_results,
+                        recheck_eligible, unsent_retry_eligible)
 from core.paths import visible_browser_available
 from core.runner import clean_title, run_probe_round, run_web_round
 from core.state import load_state
@@ -289,6 +289,69 @@ async def main(only=None):
     return 1 if retry_map else 0
 
 
+async def maybe_auto_retry_unsent(run_round_fn, cfg, retry_map, *, today, accounts=None, only=None, sleep_fn=asyncio.sleep):
+    """每日定时签到后若存在确凿未发出（sent=False）且属于瞬时超时/网络抖动的失败项，冷却后安全自动补试一轮。"""
+    schedule = cfg.get('schedule') if isinstance(cfg.get('schedule'), dict) else {}
+    if not retry_map or not bool(schedule.get('auto_retry_failed', True)):
+        return load_state(), retry_map
+    state = load_state()
+    targets = collect_unsent_retry_targets(cfg, state, today, only=only, accounts=accounts)
+    if not targets:
+        return state, retry_map
+    raw_delay = schedule.get('auto_retry_delay_seconds', 30)
+    delay = max(0, min(300, int(30 if raw_delay is None else raw_delay)))
+    total_chats = sum(len(v) for v in targets.values())
+    log.info('[瞬时故障补试] 本轮有 %d 个账号共 %d 个未发送瞬时失败会话，将在 %d 秒后安全补跑一次', len(targets), total_chats, delay)
+    if delay > 0:
+        await sleep_fn(delay)
+    state = load_state()
+    targets = collect_unsent_retry_targets(cfg, state, today, only=only, accounts=accounts)
+    if not targets:
+        return state, retry_map
+    try:
+        sub_retry = await run_round_fn(
+            cfg,
+            state,
+            only=only,
+            chats_by_account=targets,
+            accounts=accounts,
+            recheck=False,
+        )
+        fresh_state = load_state()
+        merged_retry = {}
+        last_all = fresh_state.get('_last') or {}
+        selected_set = set(accounts) if accounts else None
+        for acc in cfg.get('accounts') or []:
+            if not isinstance(acc, dict):
+                continue
+            aname = acc.get('name') or ''
+            if not aname or (only and aname != only) or (selected_set is not None and aname not in selected_set):
+                continue
+            done_acc = fresh_state.get(aname) or {}
+            acc_last = last_all.get(aname) or {}
+            unresolved = []
+            for grp in acc.get('groups') or []:
+                cid = str(grp.get('chat') or '')
+                if not cid:
+                    continue
+                prev = acc_last.get(cid) if isinstance(acc_last, dict) else None
+                is_ok = (isinstance(done_acc, dict) and done_acc.get(cid) == today and (not isinstance(prev, dict) or prev.get('date') != today or prev.get('confirm') == 'success'))
+                if not is_ok:
+                    if isinstance(prev, dict) and prev.get('date') == today and prev.get('confirm') != 'success':
+                        unresolved.append(cid)
+                    elif cid in (retry_map.get(aname) or []) or cid in ((sub_retry or {}).get(aname) or []):
+                        if not (isinstance(prev, dict) and prev.get('date') == today and prev.get('confirm') == 'success'):
+                            unresolved.append(cid)
+            if unresolved:
+                merged_retry[aname] = unresolved
+        return fresh_state, merged_retry
+    except asyncio.CancelledError:
+        raise
+    except Exception:
+        log.exception('[瞬时故障补试] 安全补跑执行异常，保留原执行记录继续后续流程')
+        return load_state(), retry_map
+
+
 async def maybe_auto_recheck(run_round_fn, cfg, retry_map, *, today, accounts=None, only=None, sleep_fn=asyncio.sleep):
     """每日定时签到后如仍存在未确认且可安全补查的会话，延迟执行一次只读补查（不重发）。"""
     schedule = cfg.get('schedule') if isinstance(cfg.get('schedule'), dict) else {}
@@ -381,7 +444,7 @@ async def scheduled_main():
     except (Exception, SystemExit):
         boot_cfg = {}
     boot_sch = boot_cfg.get('schedule') if isinstance(boot_cfg.get('schedule'), dict) else {}
-    if boot_sch.get('auto_resume_messager'):
+    if boot_sch.get('auto_resume_messager', True):
         loop = asyncio.get_running_loop()
         vis_ok = _sched_visible_ok()
         for run_item in msg_svc.summary(boot_cfg).get('runs') or []:
@@ -403,73 +466,76 @@ async def scheduled_main():
     async def submit(cfg, current):
         nonlocal checkin_busy
         job_id = uuid.uuid4().hex
-        await msg_svc.wait_until_idle_slot(timeout=90.0)
-        # Reserve the round before claiming. Another GUI/CLI round can finish first.
-        from core.locks import FileLock
-        try:
-            reserve = FileLock(scheduler.BASE_DIR / 'data' / 'locks' / 'round.lock').acquire()
-        except RuntimeError:
-            return False
-        try:
-            if not scheduler.claim(cfg, job_id, current):
+        async with msg_svc.yield_for_checkin(timeout=90.0):
+            # Reserve the round before claiming. Another GUI/CLI round can finish first.
+            from core.locks import FileLock
+            try:
+                reserve = FileLock(scheduler.BASE_DIR / 'data' / 'locks' / 'round.lock').acquire()
+            except RuntimeError:
                 return False
-        finally:
-            reserve.release()
-        cfg = dict(cfg)
-        schedule = cfg.get('schedule') if isinstance(cfg.get('schedule'), dict) else {}
-        cfg['web_headless'] = schedule.get('headless', True)
-        selected = schedule.get('accounts', [])
-        round_date = f"{local_now(cfg):%Y-%m-%d}"
-        state = None
-        status, error = 'completed', ''
-        checkin_busy = True
-        try:
-            await msg_svc.wait_until_idle_slot(timeout=90.0)
-            scheduler.complete(job_id, 'running', cfg=cfg)
-            state = load_state()
-            retry_map = await run_web_round(cfg, state, accounts=selected)
-            if retry_map:
-                state, _ = await maybe_auto_recheck(
-                    run_web_round, cfg, retry_map, today=round_date, accounts=selected
-                )
-        except asyncio.CancelledError:
-            status = 'cancelled'
-            await notifications.notify_round(cfg, state or {}, accounts=selected, cancelled=True, source='每日定时签到', today=round_date)
-            raise
-        except Exception as failure:
-            status, error = 'failed', str(failure)
-            log.exception("定时签到任务执行失败")
-            if state is not None:
-                await notifications.notify_round(cfg, state, accounts=selected, error='任务异常', source='每日定时签到', today=round_date)
-            elif (cfg.get('notifications') or {}).get('enabled'):
-                await asyncio.to_thread(
-                    notifications.send, '❌ 签到任务中断',
-                    '## 📋 签到结果\n\n> ❌ 定时签到未能读取运行状态，已停止执行；请在控制台核对状态文件与运行日志。',
-                    cfg=cfg, short='定时签到任务异常中断',
-                )
-        else:
-            await notifications.notify_round(cfg, state, accounts=selected, source='每日定时签到', today=round_date)
-        finally:
-            checkin_busy = False
-            scheduler.complete(job_id, status, error, cfg)
-            if status == 'completed':
-                try:
-                    sched_headless = bool(schedule.get('headless', True))
-                    vis_ok = (not sched_headless) and visible_browser_available()
-                    enqueue_res = msg_svc.enqueue_checkin_tasks(
-                        cfg,
-                        asyncio.get_running_loop(),
-                        accounts=selected if selected else None,
-                        visible_ok=vis_ok,
-                        show_browser=False if sched_headless else None,
-                        triggered_by_checkin=True,
+            try:
+                if not scheduler.claim(cfg, job_id, current):
+                    return False
+            finally:
+                reserve.release()
+            cfg = dict(cfg)
+            schedule = cfg.get('schedule') if isinstance(cfg.get('schedule'), dict) else {}
+            cfg['web_headless'] = schedule.get('headless', True)
+            selected = schedule.get('accounts', [])
+            round_date = f"{local_now(cfg):%Y-%m-%d}"
+            state = None
+            status, error = 'completed', ''
+            checkin_busy = True
+            try:
+                scheduler.complete(job_id, 'running', cfg=cfg)
+                state = load_state()
+                retry_map = await run_web_round(cfg, state, accounts=selected)
+                if retry_map:
+                    state, retry_map = await maybe_auto_retry_unsent(
+                        run_web_round, cfg, retry_map, today=round_date, accounts=selected
                     )
-                    if enqueue_res.get('queued'):
-                        log.info('[签到联动发言] 每日定时签到已完成，已自动入队 %d 个关联发言任务', enqueue_res['queued'])
-                    elif enqueue_res.get('deferred'):
-                        log.info('[签到联动发言] 每日定时签到已完成，%d 个带预约时间的关联发言方案将按各自预约时间准点执行', enqueue_res['deferred'])
-                except Exception:
-                    log.exception('[签到联动发言] 每日定时签到后入队关联发言任务失败')
+                if retry_map:
+                    state, _ = await maybe_auto_recheck(
+                        run_web_round, cfg, retry_map, today=round_date, accounts=selected
+                    )
+            except asyncio.CancelledError:
+                status = 'cancelled'
+                await notifications.notify_round(cfg, state or {}, accounts=selected, cancelled=True, source='每日定时签到', today=round_date)
+                raise
+            except Exception as failure:
+                status, error = 'failed', str(failure)
+                log.exception("定时签到任务执行失败")
+                if state is not None:
+                    await notifications.notify_round(cfg, state, accounts=selected, error='任务异常', source='每日定时签到', today=round_date)
+                elif (cfg.get('notifications') or {}).get('enabled'):
+                    await asyncio.to_thread(
+                        notifications.send, '❌ 签到任务中断',
+                        '## 📋 签到结果\n\n> ❌ 定时签到未能读取运行状态，已停止执行；请在控制台核对状态文件与运行日志。',
+                        cfg=cfg, short='定时签到任务异常中断',
+                    )
+            else:
+                await notifications.notify_round(cfg, state, accounts=selected, source='每日定时签到', today=round_date)
+            finally:
+                checkin_busy = False
+                scheduler.complete(job_id, status, error, cfg)
+                if status == 'completed':
+                    try:
+                        sched_headless = bool(schedule.get('headless', True))
+                        vis_ok = (not sched_headless) and visible_browser_available()
+                        enqueue_res = msg_svc.enqueue_checkin_tasks(
+                            cfg,
+                            asyncio.get_running_loop(),
+                            accounts=selected if selected else None,
+                            visible_ok=vis_ok,
+                            show_browser=False if sched_headless else None,
+                            triggered_by_checkin=True,
+                        )
+                        if enqueue_res.get('queued'):
+                            log.info('[签到联动发言] 每日定时签到已完成，已自动入队 %d 个关联发言任务', enqueue_res['queued'])
+                        elif enqueue_res.get('deferred'):
+                            log.info('[签到联动发言] 每日定时签到已完成，%d 个带预约时间的关联发言方案将按各自预约时间准点执行', enqueue_res['deferred'])
+                    except Exception:
+                        log.exception('[签到联动发言] 每日定时签到后入队关联发言任务失败')
         return True
 
     restart_exit = False

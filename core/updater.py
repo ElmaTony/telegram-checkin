@@ -159,6 +159,17 @@ def updater_lock_path(base_dir=None):
     return Path(base_dir or BASE_DIR) / "data" / "locks" / "updater.lock"
 
 
+UPDATER_BUSY_MESSAGE = "自动更新正在后台执行中，请等待当前更新完成"
+
+
+def is_updater_locked(base_dir=None):
+    probe = FileLock(updater_lock_path(base_dir), busy_message=UPDATER_BUSY_MESSAGE)
+    if probe.try_acquire():
+        probe.release()
+        return False
+    return True
+
+
 def _utc_now_iso():
     return datetime.now(timezone.utc).replace(microsecond=0).isoformat()
 
@@ -584,13 +595,32 @@ def _install_staging_files(staging_root, verified_files, manifest_name, app_dir)
 
             tmp_dest = dest_file.parent / f".upd_{uuid.uuid4().hex[:8]}_{dest_file.name}"
             shutil.copy2(src_file, tmp_dest)
-            try:
-                os.replace(tmp_dest, dest_file)
-            except PermissionError:
+            replaced = False
+            last_perm_err = None
+            for attempt in range(5 if os.name == "nt" else 1):
+                try:
+                    os.replace(tmp_dest, dest_file)
+                    replaced = True
+                    break
+                except PermissionError as perm_err:
+                    last_perm_err = perm_err
+                    if attempt < (4 if os.name == "nt" else 0):
+                        time.sleep(0.15)
+            if not replaced:
                 trash_dir.mkdir(parents=True, exist_ok=True)
                 trashed = trash_dir / f"{uuid.uuid4().hex[:6]}_{dest_file.name}"
-                os.replace(dest_file, trashed)
-                os.replace(tmp_dest, dest_file)
+                try:
+                    os.replace(dest_file, trashed)
+                    os.replace(tmp_dest, dest_file)
+                except PermissionError:
+                    if tmp_dest.is_file():
+                        try:
+                            tmp_dest.unlink()
+                        except OSError:
+                            pass
+                    if last_perm_err is not None:
+                        raise last_perm_err
+                    raise
             if os.name != "nt" and rel_posix in ("telegram-checkin", "app.py", "checkin.py", "deploy/install-cloud.sh"):
                 try:
                     os.chmod(dest_file, os.stat(dest_file).st_mode | 0o755)
@@ -631,10 +661,20 @@ def _install_staging_files(staging_root, verified_files, manifest_name, app_dir)
         shutil.rmtree(backup_dir, ignore_errors=True)
 
 
-def cleanup_upgrade_trash(app_dir=None):
+def cleanup_upgrade_trash(app_dir=None, *, base_dir=None, capture_keep_days=14):
     trash = Path(app_dir or app_root_dir()) / ".upgrade_trash"
     if trash.is_dir():
         shutil.rmtree(trash, ignore_errors=True)
+    if base_dir is not None:
+        logs_dir = Path(base_dir) / "logs"
+        if logs_dir.is_dir() and not logs_dir.is_symlink() and capture_keep_days > 0:
+            cutoff = time.time() - float(capture_keep_days) * 86400.0
+            try:
+                for item in logs_dir.glob("capture-*.json"):
+                    if item.is_file() and not item.is_symlink() and item.stat().st_mtime < cutoff:
+                        item.unlink(missing_ok=True)
+            except OSError:
+                pass
 
 
 def apply_update(
@@ -656,7 +696,7 @@ def apply_update(
     adir = Path(app_dir or app_root_dir()).resolve()
     downloader = download_fn or _default_download
 
-    with FileLock(updater_lock_path(bdir)):
+    with FileLock(updater_lock_path(bdir), busy_message=UPDATER_BUSY_MESSAGE):
         _set_progress(
             "checking",
             "正在连接 GitHub 检查并核验新版本发布信息…",
@@ -819,14 +859,31 @@ def apply_update(
         }
 
 
+def _has_visible_windows_console():
+    if os.name != "nt" or os.environ.get("CHECKIN_BACKGROUND_DAEMON", "").strip() == "1":
+        return False
+    try:
+        import ctypes
+        hwnd = ctypes.windll.kernel32.GetConsoleWindow()
+        if not hwnd:
+            return False
+        return bool(ctypes.windll.user32.IsWindowVisible(hwnd))
+    except Exception:
+        return False
+
+
 def spawn_replacement_process(*, extra_env=None):
-    """Spawn a detached replacement process using current command line for non-systemd cloud/local restarts."""
+    """Spawn a clean replacement process after locks/ports release; preserves console visibility on Windows."""
     if is_frozen_install():
         cmd = [str(Path(sys.executable).resolve()), *sys.argv[1:]]
     else:
         script = Path(sys.argv[0]).resolve() if sys.argv and sys.argv[0] else (app_root_dir() / "app.py")
         cmd = [sys.executable, str(script), *sys.argv[1:]]
-    env = dict(os.environ)
+    env = {
+        k: v
+        for k, v in os.environ.items()
+        if not k.startswith(("_MEIPASS", "_PYI_"))
+    }
     env["CHECKIN_RESTART_WAIT"] = "1"
     env["CHECKIN_NO_BROWSER"] = "1"
     if extra_env:
@@ -834,15 +891,23 @@ def spawn_replacement_process(*, extra_env=None):
     popen_kw = {
         "cwd": str(app_root_dir()),
         "env": env,
-        "stdin": subprocess.DEVNULL,
-        "stdout": subprocess.DEVNULL,
-        "stderr": subprocess.DEVNULL,
         "close_fds": True,
     }
     if os.name == "nt":
-        flags = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0) | getattr(subprocess, "DETACHED_PROCESS", 0)
-        popen_kw["creationflags"] = flags
+        if _has_visible_windows_console():
+            popen_kw["creationflags"] = getattr(subprocess, "CREATE_NEW_CONSOLE", 0x00000010) | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+        else:
+            popen_kw["stdin"] = subprocess.DEVNULL
+            popen_kw["stdout"] = subprocess.DEVNULL
+            popen_kw["stderr"] = subprocess.DEVNULL
+            popen_kw["creationflags"] = (
+                getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+                | getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
+            )
     else:
+        popen_kw["stdin"] = subprocess.DEVNULL
+        popen_kw["stdout"] = subprocess.DEVNULL
+        popen_kw["stderr"] = subprocess.DEVNULL
         popen_kw["start_new_session"] = True
     proc = subprocess.Popen(cmd, **popen_kw)
     return proc.pid
@@ -850,9 +915,18 @@ def spawn_replacement_process(*, extra_env=None):
 
 def start_async_update(cfg=None, *, base_dir=None, app_dir=None, on_complete=None):
     """Run apply_update in a background worker thread so reverse-proxied cloud Web UIs never hit 504 timeout."""
+    bdir = Path(base_dir or BASE_DIR)
     with _PROGRESS_LOCK:
-        if _PROGRESS.get("in_progress"):
-            return {"ok": True, "started": False, "already_running": True, "progress": dict(_PROGRESS)}
+        if _PROGRESS.get("in_progress") or is_updater_locked(bdir):
+            snap_prog = dict(_PROGRESS)
+            if not snap_prog.get("in_progress"):
+                snap_prog.update(
+                    in_progress=True,
+                    phase="downloading",
+                    phase_text="自动更新正在后台执行中，请稍候…",
+                    percent=max(15, int(snap_prog.get("percent") or 15)),
+                )
+            return {"ok": True, "started": False, "already_running": True, "progress": snap_prog}
         _set_progress(
             "checking",
             "正在准备下载并校验新版本…",
@@ -872,6 +946,9 @@ def start_async_update(cfg=None, *, base_dir=None, app_dir=None, on_complete=Non
                 except Exception:
                     log.exception("[自动更新] 执行升级后回调异常")
         except Exception as exc:
+            if UPDATER_BUSY_MESSAGE in str(exc):
+                log.info("[自动更新] 已有另一更新流程正在执行，本次异步请求自动合并等待")
+                return
             log.warning("[自动更新] 后台升级任务失败：%s", exc)
             _set_progress("failed", f"更新失败：{exc}", in_progress=False, error=str(exc))
 
@@ -887,6 +964,7 @@ class AutoUpdateScheduler:
         read_cfg_fn,
         is_busy_fn,
         *,
+        is_imminent_fn=None,
         on_restart_requested=None,
         base_dir=None,
         app_dir=None,
@@ -896,6 +974,7 @@ class AutoUpdateScheduler:
     ):
         self.read_cfg_fn = read_cfg_fn
         self.is_busy_fn = is_busy_fn
+        self.is_imminent_fn = is_imminent_fn
         self.on_restart_requested = on_restart_requested
         self.base_dir = base_dir or BASE_DIR
         self.app_dir = app_dir or app_root_dir()
@@ -903,6 +982,7 @@ class AutoUpdateScheduler:
         self.check_fn = check_fn or check_for_updates
         self.apply_fn = apply_fn or apply_update
         self._stop = asyncio.Event()
+        self._last_maint_ts = 0.0
 
     def stop(self):
         self._stop.set()
@@ -914,11 +994,41 @@ class AutoUpdateScheduler:
         except (Exception, SystemExit):
             return {}
 
-    async def tick(self, *, force_check=False):
+    def _is_schedule_imminent(self, cfg, buffer_seconds=900):
+        if callable(self.is_imminent_fn):
+            try:
+                return bool(self.is_imminent_fn(cfg))
+            except Exception:
+                return False
+        try:
+            from core import scheduler
+            desc = scheduler.describe(cfg)
+            next_iso = desc.get("next_run") if isinstance(desc, dict) else None
+            next_dt = _parse_iso(next_iso)
+            if next_dt is not None:
+                rem = (next_dt.astimezone(timezone.utc) - datetime.now(timezone.utc)).total_seconds()
+                if -60 <= rem <= buffer_seconds:
+                    return True
+        except Exception:
+            pass
+        return False
+
+    async def tick(self, *, force_check=False, allow_apply=True):
+        now_m = time.monotonic()
+        if self._last_maint_ts <= 0 or (now_m - self._last_maint_ts) >= 43200:
+            self._last_maint_ts = now_m
+            await asyncio.to_thread(cleanup_upgrade_trash, self.app_dir, base_dir=self.base_dir)
+
         cfg = self._safe_cfg()
         au = cfg.get("auto_update") if isinstance(cfg.get("auto_update"), dict) else {}
         if not au.get("enabled"):
             return {"skipped": True, "reason": "disabled"}
+
+        with _PROGRESS_LOCK:
+            if _PROGRESS.get("in_progress"):
+                return {"skipped": True, "reason": "in_progress"}
+        if is_updater_locked(self.base_dir):
+            return {"skipped": True, "reason": "updater_locked"}
 
         hours = max(1, min(168, int(au.get("check_interval_hours") or 24)))
         snap = read_update_status(base_dir=self.base_dir, app_dir=self.app_dir)
@@ -928,20 +1038,29 @@ class AutoUpdateScheduler:
             snap = await asyncio.to_thread(self.check_fn, cfg, base_dir=self.base_dir, app_dir=self.app_dir)
 
         if (
-            snap.get("update_available")
+            allow_apply
+            and snap.get("update_available")
             and not snap.get("restart_required")
             and bool(au.get("apply_automatically"))
             and snap.get("asset_url")
             and snap.get("sha256_url")
             and not self.is_busy_fn()
+            and not self._is_schedule_imminent(cfg)
+            and not is_updater_locked(self.base_dir)
         ):
-            res = await asyncio.to_thread(
-                self.apply_fn,
-                cfg,
-                base_dir=self.base_dir,
-                app_dir=self.app_dir,
-                check_data=snap,
-            )
+            try:
+                res = await asyncio.to_thread(
+                    self.apply_fn,
+                    cfg,
+                    base_dir=self.base_dir,
+                    app_dir=self.app_dir,
+                    check_data=snap,
+                )
+            except RuntimeError as lock_err:
+                if UPDATER_BUSY_MESSAGE in str(lock_err) or "正在被其他进程使用" in str(lock_err):
+                    log.info("[自动更新] 更新锁正忙，本轮后台自动安装自动顺延")
+                    return {"skipped": True, "reason": "updater_locked"}
+                raise
             if res.get("updated") and res.get("restart_required") and self.on_restart_requested:
                 cb_res = self.on_restart_requested(res)
                 if asyncio.iscoroutine(cb_res):
@@ -949,16 +1068,21 @@ class AutoUpdateScheduler:
             return res
         return {"ok": True, "updated": False, "update_available": bool(snap.get("update_available"))}
 
-    async def run(self, poll_seconds=300):
-        cleanup_upgrade_trash(self.app_dir)
+    async def run(self, poll_seconds=300, *, startup_grace_seconds=45):
+        cleanup_upgrade_trash(self.app_dir, base_dir=self.base_dir)
+        boot_ts = time.monotonic()
+        first_pass = True
         while not self._stop.is_set():
+            in_grace = startup_grace_seconds > 0 and (time.monotonic() - boot_ts) < startup_grace_seconds
             try:
-                await self.tick()
+                await self.tick(allow_apply=not in_grace)
             except asyncio.CancelledError:
                 raise
             except Exception as exc:
                 log.warning("[自动更新] 后台检查/更新异常：%s", exc)
+            wait_sec = min(poll_seconds, max(5.0, startup_grace_seconds - (time.monotonic() - boot_ts) + 1.0)) if (first_pass and in_grace) else poll_seconds
+            first_pass = False
             try:
-                await asyncio.wait_for(self._stop.wait(), timeout=poll_seconds)
+                await asyncio.wait_for(self._stop.wait(), timeout=wait_sec)
             except asyncio.TimeoutError:
                 continue

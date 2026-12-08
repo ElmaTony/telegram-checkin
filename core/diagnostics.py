@@ -77,7 +77,7 @@ def _resource_snapshot():
 
 def _cloud_readiness_snapshot(cfg, resources):
     from .config import safe_name
-    from .migration import _is_loopback_proxy, _port_listening, detect_installed_browsers
+    from .migration import _is_loopback_proxy, _port_listening, detect_installed_browsers, is_low_resource_mode
 
     cfg_dict = cfg if isinstance(cfg, dict) else {}
     accounts = [a for a in (cfg_dict.get('accounts') or []) if isinstance(a, dict) and isinstance(a.get('name'), str)]
@@ -125,6 +125,7 @@ def _cloud_readiness_snapshot(cfg, resources):
         'accounts_logged_in': logged_in,
         'staged_sessions': staged,
         'max_concurrency': max_conc,
+        'low_resource_mode': is_low_resource_mode(cfg_dict, memory_total_mb=mem_total),
         'browser_kernel_mode': kernel_mode,
         'advisories': advisories,
     }
@@ -214,7 +215,8 @@ async def diagnose(browser=False, network=False, cfg=None):
                 detail_msg = '先运行 --install-browser，Linux 还需安装浏览器系统依赖'
             add('chromium_installed', installed, detail_msg)
             if browser and installed:
-                launch_args = ['--disable-dev-shm-usage', '--no-first-run', '--no-default-browser-check', '--disable-gpu'] if sys.platform == 'linux' else []
+                from .migration import build_chromium_launch_args
+                launch_args = build_chromium_launch_args(cfg, headless=True, low_resource=True)
                 launch_opts = resolve_chromium_launch_options(p, headless=True, base_dir=BASE_DIR)
                 instance = await p.chromium.launch(headless=True, args=launch_args, **launch_opts)
                 try:

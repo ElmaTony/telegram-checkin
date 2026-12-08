@@ -285,14 +285,22 @@ export function automationView(state){
  const canClearKey=Boolean(data.key?.configured&&data.key.source!=='environment');
  const msgWindows=Array.isArray(data.messager_windows)?data.messager_windows:[];
  const conflict=s.enabled?findCheckinScheduleConflict(s.time,msgWindows,30):null;
- const conflictHtml=conflict?`<div class="dialog-error" role="alert">定时签到时间（${esc(s.time)}）与已启用的群聊发言时间段「${esc(conflict.name||conflict.start_time)}」（${esc(conflict.start_time)}–${esc(conflict.end_time)}）间隔仅 ${conflict.gap} 分钟（须至少间隔 30 分钟）。</div>`:(msgWindows.length?`<p class="small-note">已启用每日发言时段（${msgWindows.map(w=>`${esc(w.start_time)}–${esc(w.end_time)}`).join('、')}），签到时间需间隔 ≥ 30 分钟。</p>`:'');
- const keyTag=state.automationClearKey?'待清除密钥（保存后生效）':data.key?.configured?'密钥已配置'+(data.key.source==='environment'?' · 环境变量':''):'尚未配置密钥';
+ const conflictHtml=conflict?`<div class="dialog-error" role="alert">定时签到时间（${esc(s.time)}）与已启用的群聊发言时间段「${esc(conflict.name||conflict.start_time)}」（${esc(conflict.start_time)}–${esc(conflict.end_time)}）间隔仅 ${conflict.gap} 分钟（须至少间隔 30 分钟）。</div>`:(msgWindows.length?`<p class="small-note">已启用定时发言时段（${msgWindows.map(w=>`${esc(w.start_time)}–${esc(w.end_time)}`).join('、')}），签到时间须间隔 ≥ 30 分钟。</p>`:'');
+ const keyTag=state.automationClearKey?'待清除密钥':data.key?.configured?'密钥已配置'+(data.key.source==='environment'?' · 环境变量':''):'尚未配置密钥';
  const keyPlaceholder=state.automationClearKey?'将移除已保存的密钥；或直接输入新密钥覆盖':data.key?.configured?'已配置，留空保留原密钥':'粘贴 SCT 或 sctp 开头的 SendKey';
- const extraSch=state.automationExtra||{auto_recheck:data.schedule_extra?.auto_recheck!==false,auto_recheck_delay_seconds:Number(data.schedule_extra?.auto_recheck_delay_seconds||45),auto_resume_messager:Boolean(data.schedule_extra?.auto_resume_messager)};
+ const extraSch=state.automationExtra||{
+  auto_retry_failed:data.schedule_extra?.auto_retry_failed!==false,
+  auto_retry_delay_seconds:Number(data.schedule_extra?.auto_retry_delay_seconds||30),
+  auto_recheck:data.schedule_extra?.auto_recheck!==false,
+  auto_recheck_delay_seconds:Number(data.schedule_extra?.auto_recheck_delay_seconds||45),
+  auto_resume_messager:data.schedule_extra?.auto_resume_messager!==false,
+ };
+ const lowRes=state.lowResourceMode!==undefined?Boolean(state.lowResourceMode):(data.low_resource_mode!==false);
  const notiMessager=draft.messagerAlerts!==undefined?Boolean(draft.messagerAlerts):(n.messager_alerts!==false);
  const au=state.autoUpdate||{enabled:Boolean(data.auto_update?.enabled),check_interval_hours:Number(data.auto_update?.check_interval_hours||24),apply_automatically:Boolean(data.auto_update?.apply_automatically)};
  const maxConc=Number(state.messagerMaxConcurrency??data.messager_max_concurrency??3);
- const advSummary=[s.headless?'后台运行':'可视窗口',s.catch_up?'错过补跑':'',extraSch.auto_recheck?'自动补查':'',extraSch.auto_resume_messager?'重启续发':'',`并发 ${maxConc}`].filter(Boolean).join(' · ');
+ const isCloudLitePreset=Boolean(s.headless&&s.catch_up&&extraSch.auto_retry_failed&&extraSch.auto_recheck&&extraSch.auto_resume_messager&&lowRes&&maxConc===1);
+ const advSummary=[lowRes?'轻量省资源':'标准内核',extraSch.auto_retry_failed?'未发补试':'',extraSch.auto_recheck?'自动补查':'',extraSch.auto_resume_messager?'断点续发':'',`并发 ${maxConc}`].filter(Boolean).join(' · ');
  const upd=state.updateStatus||state.status?.update_status||data.update_status||{};
  const curVer=upd.current_version||state.status?.version||'';
  const updAvail=Boolean(upd.update_available&&upd.latest_version);
@@ -301,8 +309,12 @@ export function automationView(state){
   :updAvail
    ?`<span class="tag tag-checkin">发现新版本 v${esc(upd.latest_version)}</span>`
    :`<span class="tag">${curVer?`当前 v${esc(curVer)}`:'已是最新版本'}</span>`;
- const writableWarn=upd.app_writable===false?`<div class="dialog-error" role="alert">当前运行用户对程序目录（${esc(upd.app_dir||'')}）无写权限，原地自动更新将无法写入；请在服务器执行 <code>sudo chown -R &lt;服务用户&gt; ${esc(upd.app_dir||'')}</code> 授权。</div>`:'';
- const intervalChoices=[[6,'每 6 小时'],[12,'每 12 小时'],[24,'每天检查（推荐）'],[72,'每 3 天'],[168,'每周检查']];
+ const isWinTarget=String(upd.target||'').startsWith('windows')||String(upd.app_dir||'').includes('\\');
+ const permFixTip=isWinTarget
+  ?'请将程序解压至非受控目录（如 C:\\TelegramCheckin），或右键以管理员身份运行'
+  :`请在服务器执行 <code>sudo chown -R &lt;服务用户&gt; ${esc(upd.app_dir||'')}</code> 授权`;
+ const writableWarn=upd.app_writable===false?`<div class="dialog-error" role="alert">当前运行账户对程序目录（${esc(upd.app_dir||'')}）无写权限，无法原地更新；${permFixTip}。</div>`:'';
+ const intervalChoices=[[6,'每 6 小时'],[12,'每 12 小时'],[24,'每天检查'],[72,'每 3 天'],[168,'每周检查']];
  const curHours=Number(au.check_interval_hours||24);
  if(!intervalChoices.some(([v])=>v===curHours))intervalChoices.unshift([curHours,`每 ${curHours} 小时`]);
  const diag=state.cloudDiagnose;
@@ -310,33 +322,49 @@ export function automationView(state){
  const diagHtml=diag?`<div class="cloud-diagnose-box" role="status">
   <div class="eyebrow">环境与网络自检 · ${diag.ok?'全部通过':'存在异常项'}</div>
   <div class="cloud-diag-list">${(diag.checks||[]).map(c=>`<div class="cloud-diag-item"><span class="status-badge ${c.ok?'success':'failed'}">${c.ok?'✓ 通过':'! 异常'}</span><strong>${esc({web_resources:'网页资源',data_writable:'数据目录',timezone:'时区数据',chromium_installed:'Chromium 内核',browser_launch:'无头浏览器',playwright_driver:'浏览器驱动',telegram_network:'Telegram 连通性'}[c.name]||c.name)}</strong><span class="muted">${esc(c.detail||'')}</span></div>`).join('')}</div>
-  ${diag.resources?`<div class="cloud-diag-resources"><span>磁盘余量：${diag.resources.disk_free_gb!=null?esc(diag.resources.disk_free_gb)+' GB':'未知'}</span><span>可用内存：${diag.resources.memory_available_mb!=null?`${esc(diag.resources.memory_available_mb)} / ${esc(diag.resources.memory_total_mb)} MB`:'未探测'}</span><span>运行方式：${diag.resources.service_manager==='systemd'?'systemd 服务托管':'独立进程'}</span><span>程序目录可写：${diag.resources.app_writable?'是':'否'}</span>${cr?`<span>账号登录态：${Number(cr.accounts_logged_in||0)} / ${Number(cr.accounts_total||0)}${cr.staged_sessions?`（含 ${Number(cr.staged_sessions)} 个待注入离线会话）`:''}</span>`:''}</div>`:''}
+  ${diag.resources?`<div class="cloud-diag-resources"><span>磁盘余量：${diag.resources.disk_free_gb!=null?esc(diag.resources.disk_free_gb)+' GB':'未知'}</span><span>可用内存：${diag.resources.memory_available_mb!=null?`${esc(diag.resources.memory_available_mb)} / ${esc(diag.resources.memory_total_mb)} MB`:'未探测'}</span><span>运行方式：${diag.resources.service_manager==='systemd'?'systemd 服务托管':'独立进程'}</span><span>程序目录可写：${diag.resources.app_writable?'是':'否'}</span>${cr?`<span>轻量模式：${cr.low_resource_mode?'已开启':'关闭'}</span><span>账号登录态：${Number(cr.accounts_logged_in||0)} / ${Number(cr.accounts_total||0)}${cr.staged_sessions?`（含 ${Number(cr.staged_sessions)} 个待注入离线会话）`:''}</span>`:''}</div>`:''}
   ${Array.isArray(cr?.advisories)&&cr.advisories.length?`<div class="plan-list" style="margin-top:8px">${cr.advisories.map(tip=>`<p class="small-note">• ${esc(tip)}</p>`).join('')}</div>`:''}
  </div>`:'';
- return `<div class="page-heading"><div><h1>定时与微信通知</h1><p class="subtitle">管理每日自动签到计划、Server酱微信推送，以及云端一键升级与迁移数据包。</p></div><div class="actions"><span class="save-state">${state.automationDirty?'有未保存修改':'设置已保存'}</span>${button('reload-automation',state.automationDirty?'放弃修改并载入':'重新载入')}${button('save-automation','保存设置',{primary:true,disabled:busy})}</div></div>
+ const pipelineSteps=[
+  ['准点调度 / 发言避让',s.enabled?`每天 ${s.time}`:'手动触发',s.enabled],
+  ['未发瞬时补试',extraSch.auto_retry_failed?'自动冷却补跑':'关闭',s.enabled&&extraSch.auto_retry_failed],
+  ['待核对只读补查',extraSch.auto_recheck?'不重发核验':'关闭',s.enabled&&extraSch.auto_recheck],
+  ['联动发言 & 续发',extraSch.auto_resume_messager?'重启自动接续':'仅当次联动',extraSch.auto_resume_messager],
+  ['微信汇总推送',n.enabled?(n.only_on_issues?'仅异常告警':'全量汇总'):'未启用',n.enabled],
+  ['低配省资源内核',lowRes?`已开启 · 并发 ${maxConc}`:`标准 · 并发 ${maxConc}`,lowRes],
+ ];
+ return `<div class="page-heading"><div><h1>定时与微信通知</h1><p class="subtitle">统一配置云端无人值守全链路任务、微信通知、平滑升级与低配主机性能优化。</p></div><div class="actions"><span class="save-state">${state.automationDirty?'有未保存修改':'设置已保存'}</span>${button('reload-automation',state.automationDirty?'放弃修改':'重新载入')}${button('save-automation','保存设置',{primary:true,disabled:busy})}</div></div>
+ <section class="pipeline-strip" aria-label="云端自动化全链路流程概览">
+  <div class="pipeline-strip-head">
+   <div><span class="eyebrow">云端任务全链路闭环</span><span class="pipeline-sub">自动避让发言锁 → 主轮签到 → 瞬时未发补试 → 只读补查 → 推送汇总 → 接续发言</span></div>
+   ${button('apply-cloud-lite-preset',isCloudLitePreset?'已应用低配云端省资源配置':'一键套用低配云端推荐配置',{kind:'small',iconName:'shield',disabled:Boolean(busy||isCloudLitePreset)})}
+  </div>
+  <div class="pipeline-steps">${pipelineSteps.map(([title,desc,on],idx)=>`<div class="pipeline-step${on?' is-on':''}"><span class="pipeline-idx">${idx+1}</span><div><strong>${esc(title)}</strong><small>${esc(desc)}</small></div></div>`).join('')}</div>
+ </section>
  <div class="automation-grid">
   <section class="panel ${s.enabled?'':'is-disabled-module'}">
    <div class="panel-heading"><div><div class="eyebrow">每日计划</div><h2>每天自动签到</h2></div><label class="check-label switch-toggle"><input type="checkbox" data-schedule="enabled" ${s.enabled?'checked':''}><span>启用</span></label></div>
-   <div class="fields">${timePickerField(s.time,state.openPicker==='time')}${timezonePickerField(s.timezone,state.openPicker==='timezone',state.tzQuery,state.tzShowAll)}
+   <div class="fields automation-two-col">${timePickerField(s.time,state.openPicker==='time')}${timezonePickerField(s.timezone,state.openPicker==='timezone',state.tzQuery,state.tzShowAll)}
     <fieldset class="account-scope span-full"><legend>执行账号范围</legend><div class="actions"><label class="check-label"><input type="radio" name="schedule-scope" data-schedule-scope="all" ${state.automationScope==='all'?'checked':''}>全部账号</label><label class="check-label"><input type="radio" name="schedule-scope" data-schedule-scope="selected" ${state.automationScope==='selected'?'checked':''}>指定账号</label></div>${state.automationScope==='selected'?`<div class="schedule-accounts">${accountsList.length?accountsList.map(a=>`<label class="check-label"><input type="checkbox" data-schedule-account="${esc(a.name)}" ${s.accounts.includes(a.name)?'checked':''}>${esc(a.name)}</label>`).join(''):'<p class="small-note">还没有配置账号，请先在「账号与规则」中添加。</p>'}</div>`:''}</fieldset>
    </div>
    ${conflictHtml}
    <div class="runtime-card compact-runtime">
-    <div class="eyebrow">当前计划状态</div>
-    <p class="automation-next">${runtime.settings?.enabled?esc(formatTime(runtime.next_run,savedZone)||'等待执行'):'定时签到未启用'}</p>
+    <div class="compact-status-row"><span class="eyebrow">下次执行</span><strong class="automation-next">${runtime.settings?.enabled?esc(formatTime(runtime.next_run,savedZone)||'等待执行'):'定时签到未启用'}</strong></div>
     <p class="small-note automation-last">上次：${esc(labels[runtime.last_run?.status]||'尚无定时执行记录')}${runtime.last_run?.started?' · '+esc(formatTime(runtime.last_run.started,savedZone)):''}</p>
     <p class="small-note automation-service">${esc(runtime.error||runtime.service_error||(!runtime.active?'定时服务未就绪，请检查服务进程':'控制台服务正在管理计划'))}</p>
    </div>
    <details class="advanced-editor automation-advanced" ${state.automationAdvOpen?'open':''}>
-    <summary>高级调度与并发选项 <span class="tag">${esc(advSummary)}</span></summary>
+    <summary>全链路策略与低配云主机性能调优 <span class="tag">${esc(advSummary)}</span></summary>
     <div class="fields">
-     <div class="automation-extra-checks span-full">
-      <label class="check-label"><input type="checkbox" data-schedule="headless" ${s.headless?'checked':''}>定时任务使用后台浏览器（无窗口）</label>
-      <label class="check-label"><input type="checkbox" data-schedule="catch_up" ${s.catch_up?'checked':''}>当天错过时间，服务恢复后自动补跑一次</label>
-      <label class="check-label"><input type="checkbox" data-schedule-extra="auto_recheck" ${extraSch.auto_recheck?'checked':''}>未确认会话延迟自动只读补查（不重发）</label>
-      <label class="check-label"><input type="checkbox" data-schedule-extra="auto_resume_messager" ${extraSch.auto_resume_messager?'checked':''}>服务重启后自动接续时段内未完成发言</label>
+     <div class="automation-extra-checks automation-checks-grid span-full">
+      <label class="check-label"><input type="checkbox" data-low-resource="1" ${lowRes?'checked':''}>轻量省资源浏览器（禁软渲染 GPU / 禁群视频自动解码 / 防锁屏降频）</label>
+      <label class="check-label"><input type="checkbox" data-schedule-extra="auto_retry_failed" ${extraSch.auto_retry_failed?'checked':''}>未发瞬时故障自动补试（仅限 0 发送超时项，严禁重发）</label>
+      <label class="check-label"><input type="checkbox" data-schedule-extra="auto_recheck" ${extraSch.auto_recheck?'checked':''}>待核对会话延迟自动只读补查（不重发）</label>
+      <label class="check-label"><input type="checkbox" data-schedule-extra="auto_resume_messager" ${extraSch.auto_resume_messager?'checked':''}>服务重启或自动升级后自动接续中断发言</label>
+      <label class="check-label"><input type="checkbox" data-schedule="catch_up" ${s.catch_up?'checked':''}>当天错过计划时间，服务恢复后自动补跑一次</label>
+      <label class="check-label"><input type="checkbox" data-schedule="headless" ${s.headless?'checked':''}>定时任务使用后台无窗口浏览器</label>
      </div>
-     ${field('多账号并行浏览器上限（1–10）',`<input id="messager-max-concurrency" type="number" min="1" max="10" data-max-concurrency="1" value="${esc(maxConc)}" aria-label="多账号并行浏览器上限">`,'1–2G 内存云主机建议设为 1–2')}
+     ${field('多账号并行浏览器上限（1–10）',`<input id="messager-max-concurrency" type="number" min="1" max="10" data-max-concurrency="1" value="${esc(maxConc)}" aria-label="多账号并行浏览器上限">`,'1–2G 低配 Windows / Linux 云主机强烈建议设为 1')}
     </div>
    </details>
   </section>
@@ -352,39 +380,39 @@ export function automationView(state){
    <div class="actions section-gap"><span class="tag">${keyTag}</span>${canClearKey?(state.automationClearKey?button('undo-clear-sendkey','保留原密钥',{kind:'small',disabled:busy}):button('clear-sendkey','清除密钥',{kind:'small danger',disabled:busy})):''}${button('test-notification','发送测试通知',{kind:'small',disabled:state.automationDirty||!data.key?.configured||state.automationClearKey||state.testingNotification})}<a class="small-note" href="https://sct.ftqq.com/" target="_blank" rel="noreferrer" style="margin-left:auto">获取 SendKey ↗</a></div>
    ${data.key?.error?`<p class="small-note">${esc(data.key.error)}</p>`:''}
    <div class="runtime-card compact-runtime">
-    <div class="eyebrow">最近推送</div>
-    <p class="notification-summary">${esc(delivery.time?`${delivery.ok?'Server酱已接受':'推送未完成'} · ${formatTime(delivery.time,savedZone)}`:'尚未推送')}</p>
+    <div class="compact-status-row"><span class="eyebrow">最近推送</span><strong class="notification-summary">${esc(delivery.time?`${delivery.ok?'Server酱已接受':'推送未完成'} · ${formatTime(delivery.time,savedZone)}`:'尚未推送')}</strong></div>
     <p class="small-note notification-detail">${esc(delivery.error||delivery.message||'保存设置后可点击「发送测试通知」验证通道。')}</p>
    </div>
   </section>
  </div>
  <section class="panel cloud-ops-panel" aria-label="版本更新与云端迁移">
-  <div class="panel-heading"><div><div class="eyebrow">CLOUD & UPDATES</div><h2>云端更新与数据迁移</h2></div><div id="update-badge-wrap" class="actions">${updBadge}</div></div>
+  <div class="panel-heading"><div><div class="eyebrow">CLOUD & UPDATES</div><h2>版本更新与云端运维</h2></div><div id="update-badge-wrap" class="actions">${updBadge}</div></div>
   ${writableWarn}
   <div class="cloud-ops-grid">
    <div class="runtime-card cloud-ops-status">
-    <div class="eyebrow">软件版本与一键更新</div>
+    <div class="eyebrow">版本检查与无人值守更新</div>
     <div id="update-live-box">${updateLiveCardHtml(state,savedZone)}</div>
     <div class="automation-update-policy">
      <label class="check-label"><input type="checkbox" data-auto-update="enabled" ${au.enabled?'checked':''}>自动检查新版本</label>
-     <label class="check-label"><input type="checkbox" data-auto-update="apply_automatically" ${au.apply_automatically?'checked':''}>空闲时自动安装并平滑重启</label>
      <select id="auto-update-interval" class="auto-update-select" data-auto-update="check_interval_hours" aria-label="自动更新检查周期" ${au.enabled?'':'disabled'}>${intervalChoices.map(([v,lbl])=>option(String(v),lbl,String(curHours))).join('')}</select>
+     <label class="check-label"><input type="checkbox" data-auto-update="apply_automatically" ${au.apply_automatically?'checked':''}>空闲时自动安装并平滑重启</label>
     </div>
    </div>
    <div class="runtime-card cloud-ops-status">
     <div class="eyebrow">云端迁移包与环境自检</div>
-    <p class="small-note" style="margin-top:4px">支持将本地已登录账号会话与配置一键打包迁移至云服务器（免重扫二维码），或对云主机浏览器内核与 Telegram 连通性进行自检。</p>
+    <p class="small-note" style="margin-top:4px">跨主机一键导入/导出离线账号会话（免重扫二维码），或检测浏览器内核与 Telegram 网络连通性。</p>
     <div class="actions section-gap">
      ${button('import-cloud-bundle',state.importingCloud?'正在导入…':'导入云端迁移数据包',{kind:'small',iconName:'plus',disabled:Boolean(busy||state.importingCloud)})}
      ${button('export-cloud-bundle',state.exportingCloud?'正在导出…':'导出云端迁移数据包',{kind:'small',iconName:'download',disabled:Boolean(busy||state.exportingCloud)})}
      ${button('cloud-diagnose',state.cloudDiagnosing?'正在自检…':'环境与网络自检',{kind:'small ghost',iconName:'shield',disabled:Boolean(busy||state.cloudDiagnosing)})}
     </div>
     <div class="cloud-export-checks">
-     <label class="check-label"><input id="cloud-export-include-history" type="checkbox" data-cloud-include-history="1" ${state.cloudExportIncludeHistory!==false?'checked':''}>导出附带历史记录 CSV</label>
-     <label class="check-label"><input id="cloud-export-include-messager" type="checkbox" data-cloud-include-messager="1" ${state.cloudExportIncludeMessager?'checked':''}>导出附带发言预设与语料</label>
+     <label class="check-label"><input id="cloud-export-include-history" type="checkbox" data-cloud-include-history="1" ${state.cloudExportIncludeHistory!==false?'checked':''}>附带历史记录 CSV</label>
+     <label class="check-label"><input id="cloud-export-include-messager" type="checkbox" data-cloud-include-messager="1" ${state.cloudExportIncludeMessager?'checked':''}>附带发言预设与语料</label>
     </div>
     ${diagHtml}
    </div>
   </div>
- </section>`;
+ </section>
+ <div id="automation-save-bar" class="save-bar${state.automationDirty?' is-dirty':''}" ${state.automationDirty?'':'hidden'}><span class="save-state">定时、性能或自动更新策略有未保存修改，保存后生效</span><div class="actions">${button('reload-automation','放弃修改')}${button('save-automation','立即保存修改',{primary:true,disabled:busy})}</div></div>`;
 }

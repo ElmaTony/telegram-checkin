@@ -34,11 +34,12 @@ from core import BASE_DIR
 from core.paths import RESOURCE_DIR, account_lock_path, login_command, visible_browser_available
 from core.config import CONFIG_PATH, clean_title, load_config, normalize_config, read_config, safe_name, save_config, validate_config
 from core.history import HISTORY_DIR
-from core.locks import FileLock
+from core.locks import FileLock, disable_windows_quick_edit
 from core.log import LOG_PATH, setup_logging
 from core.logic import (group_actions, infer_method, judge_replies, feedback_hint, recheck_eligible, _kw_hit,
                         _result_keyword_hit, DEFAULT_SUCCESS_KW, DEFAULT_FAIL_KW)
 from core.runner import ACTIVITY, PROBE, _blocked_systems, run_probe_round, run_web_round, ui_snapshot
+from core import state as _state_mod
 from core.state import load_state, save_state
 from core.storage import atomic_write
 from core.timeutil import now as local_now
@@ -57,6 +58,11 @@ _lock = threading.RLock()
 _test_push_lock = threading.Lock()
 SCHEDULER = None
 _RUNTIME_LISTEN = {'host': None, 'token': ''}
+_RESTART_STATE = {'closing': False}
+_ORIGINAL_LOAD_STATE = load_state
+_CACHE_LOCK = threading.RLock()
+_CFG_CACHE = {'sig': None, 'data': None}
+_STATE_CACHE = {'sig': None, 'data': None}
 
 
 class _LoopNotReadyError(RuntimeError):
@@ -74,12 +80,42 @@ def read_cfg():
     if not CONFIG_PATH.exists():
         return {'accounts': []}
     try:
+        st = CONFIG_PATH.stat()
+        sig = (str(CONFIG_PATH), st.st_mtime_ns, st.st_size)
+        with _CACHE_LOCK:
+            if _CFG_CACHE['sig'] == sig and isinstance(_CFG_CACHE['data'], dict):
+                return copy.deepcopy(_CFG_CACHE['data'])
         value = yaml.safe_load(CONFIG_PATH.read_text(encoding='utf-8')) or {}
         if not isinstance(value, dict):
             raise ValueError('配置必须是对象')
+        with _CACHE_LOCK:
+            _CFG_CACHE['sig'] = sig
+            _CFG_CACHE['data'] = copy.deepcopy(value)
         return value
     except (OSError, ValueError, yaml.YAMLError) as error:
         raise ValueError(f'无法读取配置：{error}') from error
+
+
+def _fast_load_state():
+    if load_state is not _ORIGINAL_LOAD_STATE:
+        return load_state()
+    spath = _state_mod.STATE_PATH
+    try:
+        if not spath.exists():
+            return {}
+        st = spath.stat()
+        sig = (str(spath), st.st_mtime_ns, st.st_size)
+        with _CACHE_LOCK:
+            if _STATE_CACHE['sig'] == sig and isinstance(_STATE_CACHE['data'], dict):
+                return copy.deepcopy(_STATE_CACHE['data'])
+    except OSError:
+        return load_state()
+    loaded = load_state()
+    if isinstance(loaded, dict):
+        with _CACHE_LOCK:
+            _STATE_CACHE['sig'] = sig
+            _STATE_CACHE['data'] = copy.deepcopy(loaded)
+    return loaded
 
 
 MESSAGER = messager.MessagerService(read_cfg, lambda: bool(BOT['busy'] and not BOT['scanning']), recover_on_init=False)
@@ -239,10 +275,14 @@ async def bot_loop():
                     task.cancel()
             result = await task
             if mode == 'checkin' and scheduled and result and not BOT.get('cancel_requested') and not BOT.get('stopping'):
-                from checkin import maybe_auto_recheck
-                _, result = await maybe_auto_recheck(
+                from checkin import maybe_auto_recheck, maybe_auto_retry_unsent
+                _, result = await maybe_auto_retry_unsent(
                     run_web_round, cfg, result, today=round_date, accounts=scheduled_accounts
                 )
+                if result and not BOT.get('cancel_requested') and not BOT.get('stopping'):
+                    _, result = await maybe_auto_recheck(
+                        run_web_round, cfg, result, today=round_date, accounts=scheduled_accounts
+                    )
             notify_accounts = list(chats_by_account.keys()) if chats_by_account else scheduled_accounts
             if mode != 'probe':
                 with _lock:
@@ -384,11 +424,11 @@ def _slim_evidence(items):
 
 @app.get('/api/status')
 def api_status():
-    from web_engine import WebEngine
     with _lock:
         _refresh_login()
-    cfg, state = read_cfg(), load_state()
+    cfg, state = read_cfg(), _fast_load_state()
     today = f'{local_now(cfg):%Y-%m-%d}'
+    profiles_dir = BASE_DIR / 'data' / 'web_profiles'
     accounts = []
     for account in cfg.get('accounts', []):
         groups = []
@@ -417,7 +457,11 @@ def api_status():
                            'source': latest.get('source') or ('legacy' if latest or done else 'unknown'),
                            'done': done, 'confirm': latest.get('confirm') or ('success' if done else None),
                            'can_recheck': recheck_eligible(latest, today)})
-        accounts.append({'name': account['name'], 'status': '上次已登录' if WebEngine(account, cfg).marker().exists() else '待扫码',
+        try:
+            is_logged = (profiles_dir / f"{safe_name(account['name'])}.loggedin").is_file()
+        except ValueError:
+            is_logged = False
+        accounts.append({'name': account['name'], 'status': '上次已登录' if is_logged else '待扫码',
                          'done': sum(g['confirm'] == 'success' for g in groups), 'total': len(groups), 'groups': groups})
     with _lock:
         _refresh_login()
@@ -494,13 +538,25 @@ def api_automation_get():
                    active=bool(SCHEDULER and SCHEDULER.active), service_error=SCHEDULER.error if SCHEDULER else '',
                    messager_windows=messager_windows,
                    schedule_extra={
+                       'auto_retry_failed': bool(sch.get('auto_retry_failed', True)),
+                       'auto_retry_delay_seconds': int(30 if sch.get('auto_retry_delay_seconds') is None else sch.get('auto_retry_delay_seconds')),
                        'auto_recheck': bool(sch.get('auto_recheck', True)),
                        'auto_recheck_delay_seconds': int(45 if sch.get('auto_recheck_delay_seconds') is None else sch.get('auto_recheck_delay_seconds')),
-                       'auto_resume_messager': bool(sch.get('auto_resume_messager', False)),
+                       'auto_resume_messager': bool(sch.get('auto_resume_messager', True)),
                    },
+                   low_resource_mode=migration.is_low_resource_mode(cfg),
                    auto_update=copy.deepcopy(cfg.get('auto_update') if isinstance(cfg.get('auto_update'), dict) else {}),
                    update_status=updater.read_update_status(),
                    messager_max_concurrency=int(cfg.get('messager_max_concurrency') or 3))
+
+
+_SCHEDULE_EXTRA_KEYS = (
+    'auto_retry_failed',
+    'auto_retry_delay_seconds',
+    'auto_recheck',
+    'auto_recheck_delay_seconds',
+    'auto_resume_messager',
+)
 
 
 @app.post('/api/automation')
@@ -524,11 +580,11 @@ def api_automation_save():
         old_sch = cfg.get('schedule') if isinstance(cfg.get('schedule'), dict) else {}
         new_sch = copy.deepcopy(data.get('schedule', old_sch))
         if isinstance(new_sch, dict):
-            for ext_key in ('auto_recheck', 'auto_recheck_delay_seconds', 'auto_resume_messager'):
+            for ext_key in _SCHEDULE_EXTRA_KEYS:
                 if ext_key not in new_sch and ext_key in old_sch:
                     new_sch[ext_key] = old_sch[ext_key]
             if isinstance(data.get('schedule_extra'), dict):
-                for ext_key in ('auto_recheck', 'auto_recheck_delay_seconds', 'auto_resume_messager'):
+                for ext_key in _SCHEDULE_EXTRA_KEYS:
                     if ext_key in data['schedule_extra']:
                         new_sch[ext_key] = data['schedule_extra'][ext_key]
         old_noti = cfg.get('notifications') if isinstance(cfg.get('notifications'), dict) else {}
@@ -542,6 +598,8 @@ def api_automation_save():
             cfg['auto_update'] = cur_au
         if 'messager_max_concurrency' in data and data['messager_max_concurrency'] is not None:
             cfg['messager_max_concurrency'] = data['messager_max_concurrency']
+        if 'low_resource_mode' in data and data['low_resource_mode'] is not None:
+            cfg['low_resource_mode'] = data['low_resource_mode']
         error = validate_config(cfg)
         if error:
             raise ValueError(error)
@@ -1847,14 +1905,45 @@ def _security_headers(response):
     response.headers.setdefault('Referrer-Policy', 'no-referrer')
     if request.path.startswith('/api/') or request.path.startswith('/static/') or request.path == '/':
         response.headers['Cache-Control'] = 'no-store'
+    if _RESTART_STATE.get('closing'):
+        response.headers['Connection'] = 'close'
     return response
+
+
+def _close_waitress_server(server):
+    """Close listening socket AND active keep-alive channels so Waitress server.run() exits immediately."""
+    if server is None:
+        return
+    try:
+        server.close()
+    except Exception:
+        pass
+    ch_map = getattr(server, '_map', None)
+    if isinstance(ch_map, dict):
+        for ch in list(ch_map.values()):
+            if ch is server:
+                continue
+            try:
+                ch.close()
+            except Exception:
+                pass
+
+
+def _optimal_server_threads():
+    try:
+        mem_mb = migration._detect_host_memory_mb()
+    except Exception:
+        mem_mb = None
+    if (isinstance(mem_mb, int) and 0 < mem_mb <= 2800) or (os.cpu_count() or 2) <= 2:
+        return 4
+    return 6
 
 
 def _probe_existing_gui(host, port, token):
     probe_host = '127.0.0.1' if host in ('0.0.0.0', '::', '::0', '') else host
     if ':' in probe_host and not probe_host.startswith('['):
         probe_host = f'[{probe_host}]'
-    headers = {'X-Token': token} if token else {}
+    headers = {'X-Token': token, 'Connection': 'close'} if token else {'Connection': 'close'}
     req = urllib.request.Request(f'http://{probe_host}:{port}/api/status', headers=headers)
     try:
         with urllib.request.urlopen(req, timeout=2.0) as resp:
@@ -1874,75 +1963,99 @@ def _probe_existing_gui(host, port, token):
     return {'is_gui': False, 'version': '', 'auth_required': False}
 
 
+def _report_instance_conflict(host, port, token, url, cause_err=None):
+    cur_ver = _app_version()
+    existing = _probe_existing_gui(host, port, token)
+    if existing.get('auth_required'):
+        log.error(
+            '端口 %s 已被启用访问令牌的 Telegram Checkin 控制台占用，请核对令牌或先关闭旧进程后再启动。',
+            port,
+        )
+    elif existing['is_gui'] and cur_ver and existing['version'] == cur_ver:
+        log.info('本地控制台 v%s 已在 %s 运行', cur_ver, url)
+        if os.environ.get('CHECKIN_NO_BROWSER') != '1':
+            webbrowser.open(url)
+        return True
+    elif existing['is_gui']:
+        old_desc = f"v{existing['version']}" if existing['version'] else '早期旧版本'
+        log.error(
+            '端口 %s 已被 %s 控制台占用（当前代码为 v%s）。为避免浏览器连入旧版本界面，未打开网页；请先关闭旧进程后再启动。',
+            port, old_desc, cur_ver or '未知',
+        )
+    elif cause_err is not None:
+        log.error('端口 %s 已被其他进程占用，无法启动控制台：%s', port, cause_err)
+    else:
+        log.error('当前数据目录已有另一 Telegram Checkin 控制台实例正在运行，请勿重复启动。')
+    raise SystemExit(1) from None
+
+
 def run():
     global SCHEDULER, _UPDATE_RESTART_CALLBACK
+    disable_windows_quick_edit()
     setup_logging()
-    updater.cleanup_upgrade_trash()
+    updater.cleanup_upgrade_trash(base_dir=BASE_DIR)
     logging.getLogger('werkzeug').setLevel(logging.ERROR)
     host, port, token = _gui_listen()
     if host not in ('127.0.0.1', 'localhost', '::1') and not token:
         raise ValueError('监听非本机地址前必须设置 CHECKIN_GUI_TOKEN 或 gui_token')
     _RUNTIME_LISTEN.update(host=host, token=token)
+    _RESTART_STATE['closing'] = False
     url = f'http://{host}:{port}'
     from waitress import create_server
     restart_wait = os.environ.pop('CHECKIN_RESTART_WAIT', '').strip() == '1'
+    gui_lock = FileLock(BASE_DIR / 'data' / 'locks' / 'gui.lock', busy_message='控制台服务已在运行')
+    bind_deadline = time.monotonic() + (20.0 if restart_wait else 0.0)
+    while not gui_lock.try_acquire():
+        if restart_wait and time.monotonic() < bind_deadline:
+            time.sleep(0.3)
+            continue
+        if _report_instance_conflict(host, port, token, url):
+            return
+
     server = None
-    bind_deadline = time.monotonic() + (15.0 if restart_wait else 0.0)
-    while True:
-        try:
-            server = create_server(app, host=host, port=port, threads=8)
-            break
-        except OSError as bind_err:
-            if restart_wait and time.monotonic() < bind_deadline:
-                time.sleep(0.35)
-                continue
-            cur_ver = _app_version()
-            existing = _probe_existing_gui(host, port, token)
-            if existing.get('auth_required'):
-                log.error(
-                    '端口 %s 已被启用访问令牌的 Telegram Checkin 控制台占用，请核对令牌或先关闭旧进程后再启动。',
-                    port,
-                )
-            elif existing['is_gui'] and cur_ver and existing['version'] == cur_ver:
-                log.info('本地控制台 v%s 已在 %s 运行', cur_ver, url)
-                if os.environ.get('CHECKIN_NO_BROWSER') != '1':
-                    webbrowser.open(url)
-                return
-            elif existing['is_gui']:
-                old_desc = f"v{existing['version']}" if existing['version'] else '早期旧版本'
-                log.error(
-                    '端口 %s 已被 %s 控制台占用（当前代码为 v%s）。为避免浏览器连入旧版本界面，未打开网页；请先关闭旧进程后再启动。',
-                    port, old_desc, cur_ver or '未知',
-                )
-            else:
-                log.error('端口 %s 已被其他进程占用，无法启动控制台：%s', port, bind_err)
-            raise SystemExit(1) from None
+    threads_count = _optimal_server_threads()
+    try:
+        while True:
+            if not restart_wait:
+                existing = _probe_existing_gui(host, port, token)
+                if existing.get('is_gui') or existing.get('auth_required'):
+                    gui_lock.release()
+                    if _report_instance_conflict(host, port, token, url):
+                        return
+            try:
+                server = create_server(app, host=host, port=port, threads=threads_count)
+                break
+            except OSError as bind_err:
+                if restart_wait and time.monotonic() < bind_deadline:
+                    time.sleep(0.35)
+                    continue
+                gui_lock.release()
+                if _report_instance_conflict(host, port, token, url, cause_err=bind_err):
+                    return
+    except BaseException:
+        gui_lock.release()
+        raise
+
     BOT['loop'] = asyncio.new_event_loop()
     BOT['stopping'] = False
     MESSAGER.recover_stale_state()
     SCHEDULER = scheduler.DailyScheduler(read_cfg, _submit_scheduled)
-    restart_triggered = {'done': False}
+    restart_plan = {'triggered': False, 'spawn_needed': False, 'version': ''}
 
     def _trigger_service_restart(res):
-        if restart_triggered['done']:
+        if restart_plan['triggered']:
             return
-        restart_triggered['done'] = True
-        ver_str = res.get('applied_version', '')
+        restart_plan['triggered'] = True
+        ver_str = str(res.get('applied_version') or '')
+        restart_plan['version'] = ver_str
         under_systemd = bool(os.environ.get('INVOCATION_ID', '').strip())
         if under_systemd:
-            log.info('[自动更新] 新版本 v%s 已就绪，正在优雅退出以便 systemd 重启服务', ver_str)
+            log.info('[自动更新] 新版本 v%s 已就绪，正在释放锁并优雅退出以便 systemd 重启服务', ver_str)
         else:
-            try:
-                new_pid = updater.spawn_replacement_process()
-                log.info('[自动更新] 新版本 v%s 已就绪，已拉起接替服务进程（PID=%s），当前旧进程正在释放端口退出', ver_str, new_pid)
-            except Exception:
-                log.exception('[自动更新] 拉起接替进程失败，请手动重启控制台以启用 v%s', ver_str)
-                restart_triggered['done'] = False
-                return
-        try:
-            server.close()
-        except Exception:
-            pass
+            restart_plan['spawn_needed'] = True
+            log.info('[自动更新] 新版本 v%s 已就绪，正在排空连接并释放全部锁后拉起接替服务进程', ver_str)
+        _RESTART_STATE['closing'] = True
+        _close_waitress_server(server)
 
     _UPDATE_RESTART_CALLBACK = _trigger_service_restart
     auto_updater = updater.AutoUpdateScheduler(
@@ -1958,7 +2071,7 @@ def run():
         except (Exception, SystemExit):
             boot_cfg = {}
         boot_sch = boot_cfg.get('schedule') if isinstance(boot_cfg.get('schedule'), dict) else {}
-        if boot_sch.get('auto_resume_messager'):
+        if boot_sch.get('auto_resume_messager', True):
             vis_ok = visible_browser_available()
             for run_item in MESSAGER.summary(boot_cfg).get('runs') or []:
                 if run_item.get('status') == 'interrupted' and run_item.get('can_continue'):
@@ -1996,6 +2109,8 @@ def run():
     try:
         server.run()
     finally:
+        _RESTART_STATE['closing'] = True
+        _close_waitress_server(server)
         with _lock:
             proc = BOT.get('login_process')
             if proc is not None and proc.poll() is None:
@@ -2026,9 +2141,21 @@ def run():
             await MESSAGER.shutdown()
             await asyncio.gather(*workers, return_exceptions=True)
         try:
-            asyncio.run_coroutine_threadsafe(shutdown(), BOT['loop']).result(timeout=60)
+            asyncio.run_coroutine_threadsafe(shutdown(), BOT['loop']).result(timeout=45)
+        except Exception:
+            log.warning('关闭后台事件循环超时，强制收尾释放文件锁')
         finally:
-            BOT['loop'].call_soon_threadsafe(BOT['loop'].stop)
+            try:
+                BOT['loop'].call_soon_threadsafe(BOT['loop'].stop)
+            except Exception:
+                pass
+            gui_lock.release()
+        if restart_plan['spawn_needed']:
+            try:
+                new_pid = updater.spawn_replacement_process()
+                log.info('[自动更新] 已在全部锁释放后拉起新版本服务进程（v%s，PID=%s）', restart_plan['version'], new_pid)
+            except Exception:
+                log.exception('[自动更新] 拉起接替进程失败，请手动重启控制台以启用 v%s', restart_plan['version'])
 
 
 if __name__ == '__main__':

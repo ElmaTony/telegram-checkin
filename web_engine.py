@@ -191,17 +191,26 @@ class WebEngine:
                 pass  # A disposable navigation hint; never an authority for sending.
             proxy = await asyncio.to_thread(resolve_proxy, self.cfg)
             self.pw = await async_playwright().start()
-            args = ["--disable-blink-features=AutomationControlled"]
-            if sys.platform == "linux" and self.headless:
-                args.extend([
-                    "--disable-dev-shm-usage",
-                    "--no-first-run",
-                    "--no-default-browser-check",
-                    "--disable-gpu",
-                ])
+            use_lite = False
+            try:
+                from core.migration import build_chromium_launch_args, is_low_resource_mode
+                use_lite = is_low_resource_mode(self.cfg, headless=self.headless)
+                args = build_chromium_launch_args(self.cfg, headless=self.headless, low_resource=use_lite)
+            except Exception:
+                args = ["--disable-blink-features=AutomationControlled"]
+                if self.headless:
+                    args.extend(["--disable-dev-shm-usage", "--no-first-run", "--no-default-browser-check", "--disable-gpu"])
+            viewport = {"width": 1120, "height": 720} if (self.headless and use_lite) else {"width": 1280, "height": 800}
             options = {"headless": self.headless, "proxy": proxy,
-                       "viewport": {"width": 1280, "height": 800},
+                       "viewport": viewport,
                        "args": args}
+            if use_lite:
+                try:
+                    import inspect as _insp
+                    if "reduced_motion" in _insp.signature(self.pw.chromium.launch_persistent_context).parameters:
+                        options["reduced_motion"] = "reduce"
+                except Exception:
+                    pass
             channel = self.cfg.get("web_browser_channel")
             try:
                 from core.migration import resolve_chromium_launch_options

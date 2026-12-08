@@ -28,9 +28,31 @@ if os.name == "nt":
     _UnlockFileEx.restype = wintypes.BOOL
 
 
+DEFAULT_BUSY_MESSAGE = "账号或任务正在被其他进程使用，请等待结束"
+
+
+def disable_windows_quick_edit():
+    """Disable Windows CMD QuickEdit click-freeze so stray RDP clicks never stall background schedules."""
+    if os.name != "nt" or os.environ.get("CHECKIN_KEEP_QUICKEDIT", "").strip() == "1":
+        return False
+    try:
+        std_in = _kernel32.GetStdHandle(-10)  # STD_INPUT_HANDLE
+        if not std_in or std_in == wintypes.HANDLE(-1).value:
+            return False
+        mode = wintypes.DWORD()
+        if not _kernel32.GetConsoleMode(std_in, ctypes.byref(mode)):
+            return False
+        # Clear ENABLE_QUICK_EDIT_MODE (0x0040), set ENABLE_EXTENDED_FLAGS (0x0080)
+        new_mode = (mode.value & ~0x0040) | 0x0080
+        return bool(_kernel32.SetConsoleMode(std_in, wintypes.DWORD(new_mode)))
+    except Exception:
+        return False
+
+
 class FileLock:
-    def __init__(self, path):
+    def __init__(self, path, *, busy_message=DEFAULT_BUSY_MESSAGE):
         self.path = Path(path)
+        self.busy_message = str(busy_message or DEFAULT_BUSY_MESSAGE)
         self.stream = None
 
     def acquire(self):
@@ -49,9 +71,16 @@ class FileLock:
                 fcntl.flock(stream.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
         except OSError as error:
             stream.close()
-            raise RuntimeError("账号或任务正在被其他进程使用，请等待结束") from error
+            raise RuntimeError(self.busy_message) from error
         self.stream = stream
         return self
+
+    def try_acquire(self):
+        try:
+            self.acquire()
+            return True
+        except RuntimeError:
+            return False
 
     def release(self):
         if self.stream:

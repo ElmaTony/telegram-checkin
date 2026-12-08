@@ -141,11 +141,12 @@ Telegram 输入框有原草稿时，固定先暂存并清空草稿，执行该�
 - `reply_second_pass`：是否在本轮后补查未确认项；不会重新发送。
 - `web_proxy`：留空探测系统代理和常见本地端口，也可指定 `http://127.0.0.1:7890`（支持带认证代理 URL），填 `direct` 或 `none` 显式直连。
 - `web_headless`：命令行默认是否后台运行；控制台手动签到在发送预览中独立选择“显示签到过程”，默认显示。体检与补查默认也显示浏览器，在无图形桌面服务器或控制台「远程扫码登录」模式下自动使用后台浏览器提取二维码与验证两步密码（2FA）。读取会话列表使用后台浏览器。
+- `low_resource_mode`：可选布尔值；开启后为 Chromium 注入轻量省资源参数（禁用软光栅 GPU、禁止群音视频与动态贴纸自动解码播放、禁用 Windows RDP 断开/锁屏遮挡节流、限制渲染子进程数与磁盘/媒体缓存上限，并启用 `reduced_motion='reduce'`）。未显式配置时，在后台无头运行或物理内存 `≤ 4 GB` / 双核及以下云主机自动启用。
 - `reply_mode`：全局默认反馈采集范围（`reply_only` 或 `after`），亦可在控制台全局设置中调整。
 - `web_browser_channel`：可选 `chrome` 或 `msedge`，使用已安装浏览器；默认 Playwright Chromium，亦可在控制台全局设置中直接切换。
 - `gui_host` / `gui_port`：默认 `127.0.0.1:8577`。
 - `gui_token`：可选访问令牌；前端所有 API、导入导出和下载均携带 `X-Token`，支持网页记住令牌、`#token=` 一次性导入与顶栏「锁定工作台」。
-- `schedule`：`enabled`、`time`、`timezone`、`headless`、`catch_up`、`accounts`（空数组代表全部），以及高可用扩展项 `auto_recheck`（默认 `true`，定时签到后对今日未确认且满足只读补查条件的会话延迟一次自动只读补查）、`auto_recheck_delay_seconds`（`10–300`，默认 `45` 秒）和 `auto_resume_messager`（默认 `false`，服务重启时是否自动从断点续发被中断的群聊发言任务）。
+- `schedule`：`enabled`、`time`、`timezone`、`headless`、`catch_up`、`accounts`（空数组代表全部），以及全链路高可用扩展项：`auto_retry_failed`（默认 `true`，定时签到后严格仅对确凿 0 发送 `sent=false` 且非冻结/禁言/未登录/配置错误的瞬时超时会话冷却补试一轮，严禁重发已发项）、`auto_retry_delay_seconds`（`10–300`，默认 `30` 秒）、`auto_recheck`（默认 `true`，定时签到后对今日未确认且满足只读补查条件的会话延迟一次自动只读补查）、`auto_recheck_delay_seconds`（`10–300`，默认 `45` 秒）和 `auto_resume_messager`（默认 `true`，服务重启或平滑升级后自动从断点续发时段内中断的群聊发言任务）。定时签到触发时，正在运行的群聊发言在单条消息落盘后自动避让释放浏览器与账号锁，签到结束后自动恢复。
 - `notifications`：`enabled`、`only_on_issues`、`messager_alerts`（默认 `true`，群聊发言触发风控熔断或异常停止时经 Server酱推送微信）；SendKey 单独保存或由环境变量提供。
 - `messager_max_concurrency`：多账号并行运行的 Chromium 浏览器会话上限（`1–10`，默认 `3`），同时约束多账号并发发言、并发签到与并发体检（低内存云主机建议设为 `1–2`）；同账号任务自动排队且互不争抢 `round.lock`。
 - `auto_update`：内置安全自动更新配置对象，含 `enabled`（是否定时检查 GitHub Releases，默认 `false`）、`check_interval_hours`（检查周期 `1–168` 小时，默认 `24`）、`apply_automatically`（空闲时是否自动校验 `.sha256` 与清单并原地升级、自动平滑自重启生效，支持 `systemd` 与跨平台独立进程，默认 `false`）。

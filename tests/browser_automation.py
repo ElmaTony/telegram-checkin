@@ -48,6 +48,12 @@ async def main():
   await page.route('**/api/**',intercept)
   await page.goto(BASE_URL+'/#automation')
   await page.get_by_role('heading',name='定时与微信通知',exact=True).wait_for()
+  await page.locator('.pipeline-strip').wait_for(state='visible')
+  await page.get_by_role('button',name='一键套用低配云端推荐配置',exact=True).click()
+  assert await page.locator('#automation-save-bar').is_visible()
+  assert await page.locator('#messager-max-concurrency').input_value()=='1'
+  await page.locator('.page-heading [data-action="reload-automation"]').click()
+  assert not await page.locator('#automation-save-bar').is_visible()
   assert await page.locator('#serverchan-key').input_value()==''
   await page.locator('[data-schedule="enabled"]').check()
   await page.locator('[data-action="toggle-time-picker"]').click()

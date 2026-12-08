@@ -1000,6 +1000,273 @@ class CloudExperienceEnhancementsTests(unittest.TestCase):
                 self.assertEqual(prog['phase'], 'restarting')
                 updater._set_progress('idle', '', in_progress=False, percent=0)
 
+    def test_v165_updater_lock_coordination_keepalive_drain_and_scheduler_takeover(self):
+        import http.client
+        import threading
+        import gui
+        from waitress import create_server
+        from flask import Flask
+        from core.locks import FileLock
+        from core import scheduler, messager
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            # 1) Updater lock has dedicated message and start_async_update/AutoUpdateScheduler never clash with 409 account lock message
+            updater._set_progress('idle', '', in_progress=False, percent=0, error='')
+            held = FileLock(updater.updater_lock_path(root), busy_message=updater.UPDATER_BUSY_MESSAGE).acquire()
+            try:
+                self.assertTrue(updater.is_updater_locked(root))
+                with self.assertRaises(RuntimeError) as ctx:
+                    FileLock(updater.updater_lock_path(root), busy_message=updater.UPDATER_BUSY_MESSAGE).acquire()
+                self.assertNotIn('账号或任务正在被其他进程使用', str(ctx.exception))
+                self.assertIn('自动更新', str(ctx.exception))
+
+                merged = updater.start_async_update({}, base_dir=root)
+                self.assertTrue(merged['ok'])
+                self.assertTrue(merged['already_running'])
+                self.assertFalse(merged['started'])
+
+                sched = updater.AutoUpdateScheduler(
+                    lambda: {'auto_update': {'enabled': True, 'apply_automatically': True}},
+                    lambda: False,
+                    base_dir=root,
+                )
+                tick_locked = asyncio.run(sched.tick())
+                self.assertEqual(tick_locked.get('reason'), 'updater_locked')
+            finally:
+                held.release()
+                updater._set_progress('idle', '', in_progress=False, percent=0, error='')
+
+            # Startup grace period (allow_apply=False) checks updates without prematurely applying/restarting
+            applied_calls = []
+            (root / 'app').mkdir()
+            (root / 'app' / 'VERSION').write_text('1.6.4\n', encoding='utf-8')
+            sched_grace = updater.AutoUpdateScheduler(
+                lambda: {'auto_update': {'enabled': True, 'apply_automatically': True}},
+                lambda: False,
+                base_dir=root,
+                app_dir=root / 'app',
+                check_fn=lambda *a, **kw: {
+                    'ok': True, 'current_version': '1.6.4', 'latest_version': '1.6.5',
+                    'update_available': True, 'asset_url': 'https://example.invalid/a.zip',
+                    'sha256_url': 'https://example.invalid/a.zip.sha256', 'checked_at': updater._utc_now_iso(),
+                },
+                apply_fn=lambda *a, **kw: (applied_calls.append(1) or {'ok': True, 'updated': True, 'restart_required': True}),
+            )
+            grace_res = asyncio.run(sched_grace.tick(force_check=True, allow_apply=False))
+            self.assertFalse(grace_res['updated'])
+            self.assertTrue(grace_res['update_available'])
+            self.assertEqual(applied_calls, [])
+
+            # Imminent schedule guard defers automatic update restart
+            sched_imm = updater.AutoUpdateScheduler(
+                lambda: {'auto_update': {'enabled': True, 'apply_automatically': True}},
+                lambda: False,
+                is_imminent_fn=lambda _cfg: True,
+                base_dir=root,
+                app_dir=root / 'app',
+                check_fn=lambda *a, **kw: {
+                    'ok': True, 'current_version': '1.6.4', 'latest_version': '1.6.5',
+                    'update_available': True, 'asset_url': 'https://example.invalid/a.zip',
+                    'sha256_url': 'https://example.invalid/a.zip.sha256', 'checked_at': updater._utc_now_iso(),
+                },
+                apply_fn=lambda *a, **kw: (applied_calls.append(2) or {'ok': True, 'updated': True}),
+            )
+            imm_res = asyncio.run(sched_imm.tick(force_check=True))
+            self.assertFalse(imm_res['updated'])
+            self.assertEqual(applied_calls, [])
+
+            # 2) _close_waitress_server drains active HTTP/1.1 Keep-Alive sockets so old GUI exits immediately
+            mini = Flask(__name__)
+            mini.get('/ping')(lambda: 'pong')
+            srv = create_server(mini, host='127.0.0.1', port=0, threads=2)
+            actual_port = srv.effective_port
+            srv_thread = threading.Thread(target=srv.run, daemon=True)
+            srv_thread.start()
+            conn = http.client.HTTPConnection('127.0.0.1', actual_port, timeout=3)
+            try:
+                conn.request('GET', '/ping')
+                resp = conn.getresponse()
+                self.assertEqual(resp.read(), b'pong')
+                gui._close_waitress_server(srv)
+                srv_thread.join(timeout=3.0)
+                self.assertFalse(srv_thread.is_alive(), 'Waitress server must exit promptly even with open keep-alive client')
+            finally:
+                conn.close()
+
+            # 3) spawn_replacement_process strips PyInstaller internal _MEIPASS/_PYI_ vars
+            captured_popen = {}
+
+            class DummyProc:
+                pid = 43210
+
+            def fake_popen(cmd, **kw):
+                captured_popen['cmd'] = cmd
+                captured_popen['env'] = kw.get('env', {})
+                return DummyProc()
+
+            with (
+                patch.dict(os.environ, {'_MEIPASS2': 'C:\\old_mei', '_PYI_ARCHIVE_FILE': 'old.pkg', 'KEEP_VAR': '1'}),
+                patch.object(updater.subprocess, 'Popen', side_effect=fake_popen),
+            ):
+                pid = updater.spawn_replacement_process()
+            self.assertEqual(pid, 43210)
+            self.assertNotIn('_MEIPASS2', captured_popen['env'])
+            self.assertNotIn('_PYI_ARCHIVE_FILE', captured_popen['env'])
+            self.assertEqual(captured_popen['env']['CHECKIN_RESTART_WAIT'], '1')
+            self.assertEqual(captured_popen['env']['KEEP_VAR'], '1')
+
+            # 4) DailyScheduler & MessagerService.run_scheduler automatically take over once old process releases lock
+            async def verify_takeover():
+                with patch.object(scheduler, 'BASE_DIR', root), patch.object(scheduler, 'STATE_PATH', root / 'data' / 'schedule-state.json'):
+                    old_sched_lock = FileLock(root / 'data' / 'locks' / 'scheduler.lock').acquire()
+                    ds = scheduler.DailyScheduler(lambda: {'accounts': []}, lambda *a: None)
+                    t_ds = asyncio.create_task(ds.run())
+                    await asyncio.sleep(0.08)
+                    self.assertFalse(ds.active)
+                    old_sched_lock.release()
+                    # Fast-forward sleep or wait briefly by cancelling sleep? Let's test with short poll on messager scheduler:
+                    t_ds.cancel()
+                    try:
+                        await t_ds
+                    except asyncio.CancelledError:
+                        pass
+
+                old_msg_lock = FileLock(root / 'data' / 'locks' / 'messager-scheduler.lock').acquire()
+                msvc = messager.MessagerService(lambda: {'accounts': []}, lambda: False, base_dir=root)
+                t_ms = asyncio.create_task(msvc.run_scheduler(poll_interval=0.05))
+                await asyncio.sleep(0.08)
+                self.assertFalse(msvc.scheduler_active)
+                old_msg_lock.release()
+                for _ in range(20):
+                    if msvc.scheduler_active:
+                        break
+                    await asyncio.sleep(0.03)
+                self.assertTrue(msvc.scheduler_active)
+                t_ms.cancel()
+                try:
+                    await t_ms
+                except asyncio.CancelledError:
+                    pass
+
+            asyncio.run(verify_takeover())
+
+    def test_v165_cloud_pipeline_unsent_retry_messager_yield_and_low_resource_perf(self):
+        import copy
+        import checkin
+        import gui
+        from core import logic, messager
+
+        today = '2026-12-08'
+        cfg = {
+            'schedule': {'enabled': True, 'time': '09:00', 'timezone': 'Asia/Hong_Kong', 'auto_retry_failed': True, 'auto_retry_delay_seconds': 15},
+            'accounts': [
+                {
+                    'name': 'Acc1',
+                    'groups': [
+                        {'chat': '-101', 'title': 'TransientTimeout', 'message': '签到'},
+                        {'chat': '-102', 'title': 'AlreadySentFail', 'message': '签到'},
+                        {'chat': '-103', 'title': 'RestrictedChat', 'message': '签到'},
+                        {'chat': '-104', 'title': 'SharedSysA', 'share_group': 'sys1', 'message': '签到'},
+                        {'chat': '-105', 'title': 'SharedSysB', 'share_group': 'sys1', 'message': '签到'},
+                    ],
+                }
+            ],
+        }
+        state_data = {
+            'Acc1': {'-104': today},
+            '_last': {
+                'Acc1': {
+                    # Eligible: sent=False, transient timeout
+                    '-101': {'date': today, 'confirm': 'failed', 'sent': False, 'clicked': False, 'error': 'TimeoutError: 页面加载超过 45 秒', 'actions': [{'sent': False, 'clicked': False, 'confirm': 'failed', 'error': 'TimeoutError'}]},
+                    # Forbidden (anti-resend!): sent=True
+                    '-102': {'date': today, 'confirm': 'failed', 'sent': True, 'clicked': False, 'error': 'TimeoutError', 'actions': [{'sent': True, 'confirm': 'failed'}]},
+                    # Forbidden: permanent restriction
+                    '-103': {'date': today, 'confirm': 'failed', 'sent': False, 'clicked': False, 'error': 'ChatRestrictedError: 群内禁言中', 'actions': []},
+                    # Shared system already won by -104 -> -105 must NOT retry
+                    '-104': {'date': today, 'confirm': 'success', 'sent': True},
+                    '-105': {'date': today, 'confirm': 'failed', 'sent': False, 'clicked': False, 'error': 'TimeoutError', 'actions': []},
+                }
+            },
+        }
+        targets = logic.collect_unsent_retry_targets(cfg, state_data, today)
+        self.assertEqual(targets, {'Acc1': ['-101']})
+
+        # Verify maybe_auto_retry_unsent runs only -101 and updates merged retry_map
+        retried_calls = []
+
+        async def fake_run_round(c, st, only=None, chats=None, chats_by_account=None, recheck=False, accounts=None):
+            retried_calls.append((chats_by_account, recheck))
+            state_data['Acc1']['-101'] = today
+            state_data['_last']['Acc1']['-101'] = {'date': today, 'confirm': 'success', 'sent': True}
+            return {}
+
+        async def noop_sleep(_s):
+            return None
+
+        with patch.object(checkin, 'load_state', side_effect=lambda: copy.deepcopy(state_data)):
+            _, next_retry = asyncio.run(
+                checkin.maybe_auto_retry_unsent(
+                    fake_run_round, cfg, {'Acc1': ['-101', '-102', '-103']}, today=today, sleep_fn=noop_sleep
+                )
+            )
+        self.assertEqual(retried_calls, [({'Acc1': ['-101']}, False)])
+        self.assertEqual(next_retry, {'Acc1': ['-102', '-103', '-105']})
+
+        # Verify MessagerService.yield_for_checkin signals _is_checkin_busy immediately even before BOT['busy'] flips
+        with tempfile.TemporaryDirectory() as tmp:
+            msvc = messager.MessagerService(lambda: cfg, lambda: False, base_dir=Path(tmp))
+            self.assertFalse(msvc._is_checkin_busy())
+
+            async def check_yield():
+                async with msvc.yield_for_checkin(timeout=2.0):
+                    self.assertTrue(msvc._is_checkin_busy())
+                self.assertFalse(msvc._is_checkin_busy())
+
+            asyncio.run(check_yield())
+
+        # Verify low-spec Windows cloud Chromium args & automation API persistence
+        lite_args = migration.build_chromium_launch_args({'low_resource_mode': True}, headless=True)
+        for flag in (
+            '--disable-gpu',
+            '--disable-software-rasterizer',
+            '--autoplay-policy=user-gesture-required',
+            '--disable-renderer-backgrounding',
+            '--renderer-process-limit=2',
+            '--disk-cache-size=33554432',
+        ):
+            self.assertIn(flag, lite_args)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cfg_path = root / 'config.yaml'
+            cfg_path.write_text(yaml.safe_dump({'accounts': [{'name': 'A', 'groups': [{'chat': '-1', 'message': '签到'}]}]}, allow_unicode=True), encoding='utf-8')
+            client = gui.app.test_client()
+            imsg = messager.MessagerService(gui.read_cfg, lambda: False, base_dir=root, recover_on_init=False)
+            with (
+                patch.object(gui, 'BASE_DIR', root),
+                patch.object(gui, 'CONFIG_PATH', cfg_path),
+                patch.object(gui, 'MESSAGER', imsg),
+                patch('core.config.CONFIG_PATH', cfg_path),
+                patch.dict(gui.BOT, {'busy': False, 'scanning': False}),
+            ):
+                g_before = client.get('/api/automation').get_json()
+                self.assertTrue(g_before['schedule_extra']['auto_retry_failed'])
+                self.assertTrue(g_before['schedule_extra']['auto_resume_messager'])
+                s_resp = client.post('/api/automation', json={
+                    'revision': g_before['revision'],
+                    'schedule': g_before['settings'],
+                    'notifications': g_before['notifications'],
+                    'schedule_extra': {'auto_retry_failed': True, 'auto_recheck': True, 'auto_resume_messager': True},
+                    'low_resource_mode': True,
+                    'messager_max_concurrency': 1,
+                })
+                self.assertEqual(s_resp.status_code, 200, s_resp.get_data(as_text=True))
+                saved_yaml = yaml.safe_load(cfg_path.read_text(encoding='utf-8'))
+                self.assertTrue(saved_yaml['low_resource_mode'])
+                self.assertEqual(saved_yaml['messager_max_concurrency'], 1)
+                self.assertTrue(saved_yaml['schedule']['auto_retry_failed'])
+
 
 if __name__ == '__main__':
     unittest.main()

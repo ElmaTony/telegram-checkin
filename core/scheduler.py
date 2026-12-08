@@ -118,15 +118,15 @@ class DailyScheduler:
             self.error = message
 
     async def run(self):
-        lock = FileLock(BASE_DIR / 'data' / 'locks' / 'scheduler.lock')
+        lock = FileLock(BASE_DIR / 'data' / 'locks' / 'scheduler.lock', busy_message='其他进程正在管理定时任务')
         try:
-            lock.acquire()
-        except RuntimeError:
-            self.error = '其他进程正在管理定时任务'
-            log.info(self.error)
-            return
-        self.active = True
-        try:
+            while not lock.try_acquire():
+                if self.error != '其他进程正在管理定时任务（等待自动接管）':
+                    self.error = '其他进程正在管理定时任务（等待自动接管）'
+                    log.info(self.error)
+                await asyncio.sleep(5)
+            self.active = True
+            self.error = ''
             try:
                 runtime = read_runtime()
                 if runtime.get('status') in ('queued', 'running'):

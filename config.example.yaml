@@ -17,6 +17,8 @@ reply_mode: reply_only
 # web_browser_channel: msedge
 # 命令行是否后台运行；控制台手动任务另有“显示签到过程”选项，默认勾选
 web_headless: false
+# 轻量省资源浏览器模式（推荐 1-2G 低配 Windows / Linux 云主机开启；未填时自动按环境识别）
+low_resource_mode: true
 
 # 每日定时（控制台和 python checkin.py --schedule 均可管理，勿同时运行）
 schedule:
@@ -25,9 +27,11 @@ schedule:
   timezone: Asia/Hong_Kong
   headless: true
   catch_up: true
+  auto_retry_failed: true       # 定时签到遇确凿 0 发送（sent=false）的瞬时超时故障时自动冷却补试一次
+  auto_retry_delay_seconds: 30
   auto_recheck: true            # 定时签到有未确认项时延迟一次自动只读补查（不重发）
   auto_recheck_delay_seconds: 45
-  auto_resume_messager: false   # 服务重启恢复后是否自动续发上次中断的发言任务
+  auto_resume_messager: true    # 服务重启或升级恢复后自动续发上次时段内中断的发言任务
   accounts: []  # 空数组代表全部；也可填写账号名数组
 # Server酱：在 GUI 的定时与通知中另存密钥，或设置 SERVERCHAN_SENDKEY 环境变量
 notifications:

@@ -346,6 +346,112 @@ def compile_template(tpl):
     return _compile_template(str(tpl))
 
 
+_PERMANENT_FAILURE_MARKERS = (
+    "AccountFrozenError",
+    "ChatRestrictedError",
+    "TopicSelectionError",
+    "FileNotFoundError",
+    "ValueError",
+    "冻结",
+    "禁言",
+    "发言受限",
+    "限制发言",
+    "没有发言权限",
+    "双向联系人",
+    "PEER_FLOOD",
+    "未登录",
+    "需要扫码",
+    "扫码登录",
+    "同名话题",
+    "找不到话题",
+    "选择发送话题",
+    "图片不存在",
+    "不支持的图片格式",
+    "用户取消",
+)
+
+
+def unsent_retry_eligible(result, today=None):
+    """Return True strictly when a failed chat definitively sent/clicked nothing and failed due to a transient fault."""
+    if not isinstance(result, dict):
+        return False
+    if today and result.get("date") != today:
+        return False
+    if result.get("confirm") != "failed":
+        return False
+    if result.get("sent") is not False or bool(result.get("clicked")):
+        return False
+    for act in result.get("actions") or []:
+        if not isinstance(act, dict):
+            return False
+        if act.get("sent") is not False or bool(act.get("clicked")):
+            return False
+        if act.get("sent_mids") or act.get("confirmed_by_reply") or act.get("warning"):
+            return False
+    err_parts = [str(result.get("error") or "")]
+    for act in result.get("actions") or []:
+        if isinstance(act, dict) and act.get("error"):
+            err_parts.append(str(act["error"]))
+    err_text = " ".join(p for p in err_parts if p).strip()
+    if not err_text:
+        return False
+    if any(marker.lower() in err_text.lower() for marker in _PERMANENT_FAILURE_MARKERS):
+        return False
+    return True
+
+
+def collect_unsent_retry_targets(cfg, state, today, *, only=None, accounts=None):
+    """Collect {account: [chat, ...]} for same-day transient failures that strictly never dispatched any message."""
+    last = (state or {}).get("_last") or {}
+    if not isinstance(last, dict):
+        return {}
+    selected = set(accounts) if accounts else None
+    targets = {}
+    for account in (cfg or {}).get("accounts") or []:
+        if not isinstance(account, dict):
+            continue
+        acc_name = account.get("name") or ""
+        if not acc_name:
+            continue
+        if only and acc_name != only:
+            continue
+        if selected is not None and acc_name not in selected:
+            continue
+        acc_last = last.get(acc_name) or {}
+        done_acc = (state or {}).get(acc_name) or {}
+        if not isinstance(acc_last, dict):
+            continue
+        groups = [g for g in (account.get("groups") or []) if isinstance(g, dict)]
+        settled_systems = set()
+        for grp in groups:
+            sys_name = grp.get("share_group")
+            if not sys_name:
+                continue
+            g_chat = str(grp.get("chat") or "")
+            prev_g = acc_last.get(g_chat)
+            if (isinstance(done_acc, dict) and done_acc.get(g_chat) == today) or (
+                isinstance(prev_g, dict)
+                and prev_g.get("date") == today
+                and (prev_g.get("confirm") in ("success", "unconfirmed") or prev_g.get("sent") is not False)
+            ):
+                settled_systems.add(sys_name)
+        eligible = []
+        for grp in groups:
+            chat = str(grp.get("chat") or "")
+            if not chat:
+                continue
+            if grp.get("share_group") and grp.get("share_group") in settled_systems:
+                continue
+            if isinstance(done_acc, dict) and done_acc.get(chat) == today:
+                continue
+            prev = acc_last.get(chat)
+            if unsent_retry_eligible(prev, today):
+                eligible.append(chat)
+        if eligible:
+            targets[acc_name] = eligible
+    return targets
+
+
 def collect_recheck_targets(cfg, state, today, *, only=None, accounts=None):
     """汇总当日尚未确认且符合只读补查条件的 {account: [chat, ...]} 映射。"""
     last = (state or {}).get("_last") or {}

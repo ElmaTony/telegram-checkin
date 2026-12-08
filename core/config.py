@@ -56,13 +56,14 @@ def validate_config(cfg):
     notifications = cfg.get('notifications', {})
     if not isinstance(schedule, dict) or not isinstance(notifications, dict):
         return 'schedule 和 notifications 必须是对象'
-    for key in ('enabled', 'headless', 'catch_up', 'auto_recheck', 'auto_resume_messager'):
+    for key in ('enabled', 'headless', 'catch_up', 'auto_recheck', 'auto_retry_failed', 'auto_resume_messager'):
         if key in schedule and not isinstance(schedule[key], bool):
             return f'schedule.{key} 必须是布尔值'
-    if 'auto_recheck_delay_seconds' in schedule:
-        delay_val = schedule['auto_recheck_delay_seconds']
-        if isinstance(delay_val, bool) or not isinstance(delay_val, int) or not 10 <= delay_val <= 300:
-            return 'schedule.auto_recheck_delay_seconds 必须是 10–300 的整数'
+    for delay_key in ('auto_recheck_delay_seconds', 'auto_retry_delay_seconds'):
+        if delay_key in schedule:
+            delay_val = schedule[delay_key]
+            if isinstance(delay_val, bool) or not isinstance(delay_val, int) or not 10 <= delay_val <= 300:
+                return f'schedule.{delay_key} 必须是 10–300 的整数'
     if not isinstance(schedule.get('time', '09:00'), str) or not re.fullmatch(r'(?:[01]\d|2[0-3]):[0-5]\d', schedule.get('time', '09:00')):
         return '定时签到时间必须为 HH:MM（00:00–23:59）'
     try:
@@ -111,7 +112,7 @@ def validate_config(cfg):
             return f"{key} 必须是字符串数组"
     if cfg.get("reply_mode", "reply_only") not in ("after", "reply_only"):
         return "reply_mode 无效（after / reply_only）"
-    for key in ("web_headless", "reply_second_pass"):
+    for key in ("web_headless", "reply_second_pass", "low_resource_mode"):
         if key in cfg and not isinstance(cfg[key], bool):
             return f"{key} 必须是布尔值"
     if cfg.get('web_browser_channel') not in (None, '', 'chrome', 'msedge'):

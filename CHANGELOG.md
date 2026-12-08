@@ -1,5 +1,16 @@
 # 更新记录
 
+## 1.6.5 — 2026-12-08
+
+- **彻底修复云端自动检查/安装更新与 Windows 多实例共存导致的「账号或任务正在被其他进程使用」严重锁冲突**（`core/locks.py`、`core/updater.py`、`gui.py`、`app.py`）：
+  - **根除 Windows 下多实例双绑同端口与 Keep-Alive 阻塞旧进程退出**：修复 Windows 上 `Waitress` 因 `SO_REUSEADDR` 允许多个控制台进程同时绑定 `8577` 端口、以及浏览器 HTTP/1.1 Keep-Alive 长连接导致 `server.close()` 后旧进程永不退出并死死占据文件锁的问题——新增 `gui.lock` 单实例守卫（平滑重启模式下自动等待旧实例彻底释放全部锁后再接管）、重启收尾强制 `Connection: close` 并主动排空关闭活跃客户端通道，将拉起接替进程严格后置到 `shutdown()` 与全部文件锁释放完毕之后；Windows 下自动剥离 PyInstaller 内部 `_MEIPASS` 环境变量、保留可见控制台窗口防变隐形后台幽灵进程、为文件替换增加 Windows 杀软瞬时占用退避重试，并在启动时自动关闭 CMD `QuickEdit` 快速编辑点击挂起陷阱。
+  - **解耦更新器文件锁与防抢跑缓冲**：`FileLock` 支持按锁类型定制清晰提示（`updater.lock` 不再误报账号锁文案）；`start_async_update` 与后台 `AutoUpdateScheduler` 共享锁探测并自动合并进度（不再抛 409 锁冲突气泡），新增刚打开 GUI 的 45 秒启动静默缓冲期与定时任务临近 15 分钟防打断守卫，并内置后台定期清理 `.upgrade_trash` 与超期诊断快照。
+- **打通并强化云端自动化任务运行全链路闭环**（`checkin.py`、`core/logic.py`、`core/scheduler.py`、`core/messager.py`、`gui.py`、`core/config.py`）：
+  - **「发言自动避让 → 主轮签到 → 未发瞬时故障自动补试 → 待核对只读补查 → 汇总推送 → 恢复/联动发言」六步闭环**：新增 `MessagerService.yield_for_checkin()` 实时避让信号，定时签到触发时正在运行的群聊发言在单条消息落盘并恢复草稿后立即让出浏览器与账号锁，签到结束后无缝恢复（根除 90 秒等待超时与账号锁碰撞）；新增 `schedule.auto_retry_failed`（默认开启）与 `collect_unsent_retry_targets()` / `maybe_auto_retry_unsent()`，**严格仅对确凿 0 发送、0 点击（`sent=False`）且非冻结／非禁言／非未登录／非配置错误的瞬时超时或网络抖动会话**冷却后安全补跑一次（绝不重发任何已发或状态不明项）；`DailyScheduler` 与群聊发言定时调度器升级为非阻塞锁自愈重试接管，服务重启后默认自动接续时段内未完成发言（`auto_resume_messager` 默认开启）。
+- **深度优化低配 Windows / Linux 云服务器运行性能并进一步简化自动化配置页面**（`core/migration.py`、`web_engine.py`、`core/diagnostics.py`、`gui.py`、`static/automation.js`、`static/app.js`、`static/views.js`、`static/app.css`）：
+  - **低配云主机轻量省资源内核与零重复解析待机优化**：新增 `low_resource_mode`（无头或低内存／双核及以下云主机默认自动开启）与跨平台 `build_chromium_launch_args()`，在 Windows 与 Linux 云端统一禁用高内存软光栅 GPU、禁止群聊音视频与动态贴纸自动解码播放、关闭后台扩展与组件更新、限制渲染子进程数与磁盘媒体缓存上限（`≤ 40 MB`）、注入 `reduced_motion='reduce'` 抑制复杂重绘动画，并禁用 Windows RDP 断开／锁屏后的后台窗口降频节流；控制台新增基于文件 `(mtime_ns, size)` 的配置与状态内存快照缓存、直查登录标记免实例化 `WebEngine` 及低配主机 Waitress 线程池收敛，大幅降低待机 CPU 与磁盘 I/O。
+  - **重构简化「定时与微信通知」页面**：新增直观的 6 步「云端任务全链路闭环」实时状态条与**「一键套用低配云端推荐配置」**按钮，合并精简时间／时区双列布局、紧凑运行状态栏及跨平台权限修复提示，并新增底部浮动未保存提示栏随手保存。
+
 ## 1.6.4 — 2026-12-08
 
 - **彻底修复云端发言不按预约方案时间发送与消息无法自动删除两大核心问题**（`core/messager.py`、`web_engine.py`、`gui.py`、`checkin.py`、`static/workbench.js`）：
