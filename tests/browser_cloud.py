@@ -56,12 +56,15 @@ async def main():
     qr_state = {'status': 'idle', 'polls': 0}
     posts = []
     errors = []
-    auth_state = {'required_token': ''}
+    auth_state = {'required_token': '', 'delay_next_unauth': False}
 
     async def intercept(route):
         request = route.request
         path = urlparse(request.url).path
         if auth_state['required_token'] and request.headers.get('x-token', '') != auth_state['required_token']:
+            if auth_state.get('delay_next_unauth') and not request.headers.get('x-token', '') and path == '/api/status':
+                auth_state['delay_next_unauth'] = False
+                await asyncio.sleep(0.25)
             return await route.fulfill(status=401, json={'ok': False, 'error': '需要访问令牌'})
 
         if request.method == 'POST':
@@ -244,6 +247,18 @@ async def main():
         await page.locator('#token-input').fill('secret-token-123')
         await page.locator('#token-form button[type="submit"]').click()
         await page.locator('#logout-token-btn').wait_for()
+
+        # Stale in-flight 401 carrying an empty token must not wipe a newly submitted valid token.
+        await page.locator('#logout-token-btn').click()
+        await page.locator('#token-dialog').wait_for()
+        auth_state['delay_next_unauth'] = True
+        await page.evaluate("() => import('/static/core.js').then(m => { void m.api('/api/status').catch(() => {}); return new Promise(r => setTimeout(r, 25)); })")
+        await page.locator('#token-input').fill('secret-token-123')
+        await page.locator('#token-form button[type="submit"]').click()
+        await page.locator('#logout-token-btn').wait_for()
+        await asyncio.sleep(0.35)
+        assert await page.locator('#logout-token-btn').is_visible()
+        assert not await page.locator('#token-dialog').is_visible()
 
         assert not errors, errors
         await browser.close()

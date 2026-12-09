@@ -1,4 +1,4 @@
-import {api,download,notify,copy,esc,icon,button,pages,flatten,keyOf,option,range,words,normalizeValue,actionsOf,lines,formatTime,isRunnableTodo,getSavedToken,clearSavedToken,syncLockButton} from './core.js';
+import {api,download,notify,copy,esc,icon,button,pages,flatten,keyOf,option,range,words,normalizeValue,actionsOf,lines,formatTime,isRunnableTodo,getSavedToken,clearSavedToken,syncLockButton,handleUnauthorized} from './core.js';
 import {accountsView,groupEditor,historyView,statsView,logsView} from './views.js';
 import {automationView,updateLiveCardHtml,parseTimeParts,renderTimezoneList,tzOffset,timePopoverHtml,timezonePopoverHtml,findCheckinScheduleConflict} from './automation.js';
 import {messagerView,createMessagerDraft,evaluateMessagerRisk,parseMessagerMessages,cleanMessagerMessages,extractMessagerRuns,findMessagerRunForAccount,isMessagerSlotActive,hasAvailableLocalCorpus,messagerPrecheckHtml,messagerTopicsFieldHtml,messagerRuntimeCardHtml,messagerReservationsBarHtml,messagerPresetsHtml,messagerTargetProbeHtml,messagerWindowsListHtml,messagerWindowsSummaryText,nextWindowSuggestion,resolveCheckinSchedule,suggestMessagerName,generateMessagerCorpus,splitCoherentText,inspectWindowStatusForNow,isMessagerDraftDirty,normalizeSchemeReservation,normalizeWeekdays,formatWeekdaysLabel,estimateMessagerCompletion,formatDuration,WEEKDAY_OPTIONS,MESSAGER_DEFAULT_DELETE_AFTER,MESSAGER_MAX_WINDOWS,MESSAGER_MAX_TOTAL,MESSAGER_MAX_POOL,MESSAGER_MAX_MSG_LEN} from './messager.js';
@@ -2766,8 +2766,9 @@ document.addEventListener('change',event=>{
    try{
     const fd=new FormData();
     fd.append('file',file);
-    const resp=await fetch('/api/cloud/import',{method:'POST',headers:{'X-Token':getSavedToken()},body:fd});
-    if(resp.status===401){clearSavedToken();syncLockButton();const dlg=document.querySelector('#token-dialog');if(dlg&&!dlg.open)dlg.showModal();throw new Error('请输入访问令牌');}
+    const reqTok=getSavedToken();
+    const resp=await fetch('/api/cloud/import',{method:'POST',headers:{'X-Token':reqTok},body:fd});
+    if(resp.status===401){handleUnauthorized(reqTok);throw new Error('请输入访问令牌');}
     const res=await resp.json().catch(()=>({error:'导入响应异常，请查看运行日志'}));
     if(!resp.ok||res.ok===false)throw new Error(res.error||`导入失败 (${resp.status})`);
     await Promise.allSettled([loadConfig(true),loadAutomation(true),loadMessager(true),refreshStatus()]);
@@ -2818,13 +2819,15 @@ document.addEventListener('submit',event=>{
    return;
   }
   if(formId==='token-form'){
+   const releaseSubmit=()=>{delete form.dataset.submitting;if(submitBtn&&submitBtn.isConnected)submitBtn.disabled=wasDisabled;};
    const tok=document.querySelector('#token-input').value.trim();
    const errEl=document.querySelector('#token-error');
    if(errEl){errEl.hidden=true;errEl.textContent='';}
-   if(!tok){if(errEl){errEl.textContent='请输入访问令牌';errEl.hidden=false;}return;}
+   if(!tok){releaseSubmit();if(errEl){errEl.textContent='请输入访问令牌';errEl.hidden=false;}return;}
    try{
     await api('/api/status',undefined,{tokenOverride:tok});
    }catch(err){
+    releaseSubmit();
     if(errEl){errEl.textContent='访问令牌不正确或无法连接，请核对后重试';errEl.hidden=false;}
     const inp=document.querySelector('#token-input');if(inp){inp.select();inp.focus();}
     return;
@@ -2966,6 +2969,7 @@ function schedulePoll(delay=(state.applyingUpdate||state.status?.update_status?.
 }
 async function poll(){
  if(document.hidden)return;
+ if(document.querySelector('#token-dialog')?.open&&!getSavedToken()){schedulePoll();return;}
  await refreshStatus();
  schedulePoll();
 }
