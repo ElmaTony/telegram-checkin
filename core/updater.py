@@ -353,7 +353,7 @@ def read_update_status(base_dir=None, app_dir=None, *, can_self_restart=None):
     restart_req = bool(data.get("restart_required"))
     deferred_swap = bool(data.get("deferred_swap"))
     swap_plan_path = str(data.get("swap_plan_path") or "")
-    is_real_install = app_dir is None or Path(app_dir).resolve() == app_root_dir()
+    is_real_install = app_dir is None or Path(app_dir).resolve() == Path(app_root_dir()).resolve()
     if applied_ver:
         if is_real_install:
             if BOOT_VERSION == applied_ver and not deferred_swap:
@@ -1525,7 +1525,7 @@ def apply_update(
             )
             # On Windows running a frozen installation from adir, or whenever live handles block replacement,
             # stage the verified delta to data/upgrade_staging so a detached helper replaces files after exit.
-            must_defer = os.name == "nt" and frozen and adir == app_root_dir()
+            must_defer = os.name == "nt" and frozen and adir == Path(app_root_dir()).resolve()
             if not must_defer:
                 try:
                     _install_staging_files(staging_root, verified_files, manifest_name, adir)

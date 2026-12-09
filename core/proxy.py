@@ -1,4 +1,5 @@
 """Unified proxy resolution, system proxy probing, and HTTP/SOCKS5 urllib transport."""
+import base64
 from concurrent.futures import ThreadPoolExecutor
 import http.client
 import ipaddress
@@ -424,6 +425,28 @@ def _make_socks5_opener(proxy_url):
     return urllib.request.build_opener(_SocksHTTPHandler(), _SocksHTTPSHandler(), urllib.request.HTTPRedirectHandler())
 
 
+class _ExplicitProxyHandler(urllib.request.ProxyHandler):
+    """Apply an explicit candidate proxy without silently bypassing via env no_proxy."""
+
+    def proxy_open(self, req, proxy, type):
+        orig_type = req.type
+        parsed = urllib.parse.urlsplit(proxy)
+        proxy_type = (parsed.scheme or orig_type).lower()
+        if not parsed.hostname:
+            return None
+        host_fmt = _format_host(parsed.hostname)
+        hostport = f"{host_fmt}:{parsed.port}" if parsed.port else host_fmt
+        if parsed.username is not None:
+            user = urllib.parse.unquote(parsed.username)
+            pwd = urllib.parse.unquote(parsed.password or "")
+            creds = base64.b64encode(f"{user}:{pwd}".encode("utf-8")).decode("ascii")
+            req.add_header("Proxy-authorization", "Basic " + creds)
+        req.set_proxy(hostport, proxy_type)
+        if orig_type == proxy_type or orig_type == "https":
+            return None
+        return self.parent.open(req, timeout=req.timeout)
+
+
 def build_opener_for_proxy(proxy_url):
     """Build a urllib opener for the given proxy URL (HTTP/HTTPS/SOCKS5/SOCKS5h), or direct opener when None."""
     if not proxy_url:
@@ -434,7 +457,7 @@ def build_opener_for_proxy(proxy_url):
         return _make_socks5_opener(proxy_url)
     if scheme in ("http", "https"):
         return urllib.request.build_opener(
-            urllib.request.ProxyHandler({"http": proxy_url, "https": proxy_url}),
+            _ExplicitProxyHandler({"http": proxy_url, "https": proxy_url}),
             urllib.request.HTTPRedirectHandler(),
         )
     raise ValueError(f"暂不支持的代理协议：{scheme}")

@@ -54,7 +54,7 @@ SEL_COMPOSER = [
 SEL_SEND = [".btn-send", "button.send"]
 SEL_BTN_ROW = [".reply-markup-button", ".btn-reply-markup", ".reply-markup .btn-item"]
 SEL_CHAT_LIST = [".sidebar", ".chatlist-container", ".dialog-list"]
-SEL_AUTH = [".auth", ".login-page", "#auth"]
+SEL_AUTH = [".auth", ".login-page", "#auth", "#auth-pages", "body.has-auth-pages"]
 SEL_SEARCH = ["input.input-search-input", ".sidebar-search-input",
               "input[placeholder*='搜索']", "input[placeholder*='Search']"]
 
@@ -3783,17 +3783,40 @@ async def cmd_test(name):
 class HeadlessQrLoginSession:
     """In-memory headless QR + 2FA login bridge for remote/cloud web console use."""
 
+    _QR_CANVAS_SELECTORS = (
+        '#auth-pages [class*="qrContainer"] canvas',
+        '[class*="qrContainer"] canvas',
+        '#auth-pages canvas[class*="qrCanvas"]',
+        'canvas[class*="qrCanvas"]',
+        '.page-signQR canvas',
+        '.qr-container canvas',
+        'canvas.qr-canvas',
+        '.auth-image canvas',
+        '#auth-pages [class*="pageSignQR"] canvas',
+    )
     _QR_SELECTORS = (
+        *_QR_CANVAS_SELECTORS,
+        '#auth-pages [class*="qrContainer"] svg:not(.preloader-circular)',
+        '[class*="qrContainer"] svg:not(.preloader-circular)',
         '.page-signQR .qr-container',
         '.page-signQR .auth-image',
         '.qr-container',
-        'canvas.qr-canvas',
-        '.auth-image svg',
-        '.auth-image canvas',
+        '.auth-image svg:not(.preloader-circular)',
         '.auth-image',
+        '#auth-pages [class*="qrContainer"]',
+        '[class*="qrContainer"]',
+    )
+    _QR_LOADING_SELECTORS = (
+        '#auth-pages [class*="qrContainer"]',
+        '[class*="qrContainer"]',
+        '#auth-pages [class*="pageSignQR"]',
+        '.page-signQR .qr-container',
+        '.page-signQR .auth-image',
     )
     _QR_SWITCH_SELECTORS = (
-        '.page-sign button.btn-secondary',
+        '#auth-pages button:has-text("Log in by QR Code")',
+        '#auth-pages button:has-text("QR Code")',
+        '#auth-pages button:has-text("二维码")',
         '.page-sign button:has-text("Log in by QR Code")',
         '.page-sign button:has-text("QR Code")',
         '.page-sign button:has-text("二维码")',
@@ -3826,6 +3849,8 @@ class HeadlessQrLoginSession:
         self.error = ''
         self.started_monotonic = time.monotonic()
         self._last_qr_hash = ''
+        self._loading_since = None
+        self._reload_attempts = 0
         self._cancel_requested = False
         self._task = None
         self._action_lock = asyncio.Lock()
@@ -3907,7 +3932,7 @@ class HeadlessQrLoginSession:
                         const lbl = field?.querySelector('.input-field-label, label');
                         const lblTxt = String(lbl?.textContent || '').trim();
                         const ph = String(inp.getAttribute('placeholder') || '').trim();
-                        const sub = String(document.querySelector('.page-password .subtitle, .page-password p')?.textContent || '').trim();
+                        const sub = String(document.querySelector('.page-password .subtitle, .page-password p, #auth-pages .subtitle, #auth-pages p')?.textContent || '').trim();
                         const chosen = lblTxt && !/^(password|密码)$/i.test(lblTxt) ? lblTxt : (ph && !/^(password|密码)$/i.test(ph) ? ph : '');
                         return chosen || sub.slice(0, 80);
                     }
@@ -3918,11 +3943,93 @@ class HeadlessQrLoginSession:
         except Exception:
             return ''
 
+    async def _probe_qr_element(self, cand):
+        """Check whether candidate holds a painted QR code (vs. loading preloader) and extract PNG when possible."""
+        if not hasattr(cand, 'evaluate'):
+            return {'ready': True, 'loading_only': False, 'data_url': ''}
+        try:
+            res = await cand.evaluate(r"""(el) => {
+                if (!el) return {ready: false, loading_only: false, data_url: ''};
+                const cvs = el.tagName === 'CANVAS' ? el : el.querySelector('canvas');
+                if (cvs) {
+                    if (cvs.width < 80 || cvs.height < 80) {
+                        return {ready: false, loading_only: true, data_url: ''};
+                    }
+                    try {
+                        const ctx2d = cvs.getContext('2d');
+                        if (!ctx2d) return {ready: true, loading_only: false, data_url: ''};
+                        const data = ctx2d.getImageData(0, 0, cvs.width, cvs.height).data;
+                        let dark = 0;
+                        for (let i = 0; i < data.length; i += 4) {
+                            if (data[i + 3] > 20 && (data[i] < 180 || data[i + 1] < 180 || data[i + 2] < 180)) {
+                                dark++;
+                                if (dark >= 20) break;
+                            }
+                        }
+                        if (dark < 20) {
+                            return {ready: false, loading_only: true, data_url: ''};
+                        }
+                        // Paint onto an opaque white offscreen canvas so dark mode and fading preloaders never obscure QR scans.
+                        const pad = 16;
+                        const off = document.createElement('canvas');
+                        off.width = cvs.width + pad * 2;
+                        off.height = cvs.height + pad * 2;
+                        const offCtx = off.getContext('2d');
+                        if (offCtx) {
+                            offCtx.fillStyle = '#ffffff';
+                            offCtx.fillRect(0, 0, off.width, off.height);
+                            offCtx.drawImage(cvs, pad, pad);
+                            const dataUrl = off.toDataURL('image/png');
+                            if (dataUrl && dataUrl.startsWith('data:image/png;base64,')) {
+                                return {ready: true, loading_only: false, data_url: dataUrl};
+                            }
+                        }
+                    } catch (e) {
+                        return {ready: true, loading_only: false, data_url: ''};
+                    }
+                    return {ready: true, loading_only: false, data_url: ''};
+                }
+                const svgs = el.tagName.toLowerCase() === 'svg' ? [el] : Array.from(el.querySelectorAll('svg'));
+                for (const svg of svgs) {
+                    if (svg.classList && svg.classList.contains('preloader-circular')) continue;
+                    const rect = svg.getBoundingClientRect();
+                    if (rect.width >= 80 && rect.height >= 80) {
+                        return {ready: true, loading_only: false, data_url: ''};
+                    }
+                }
+                const imgs = el.tagName === 'IMG' ? [el] : Array.from(el.querySelectorAll('img'));
+                for (const img of imgs) {
+                    if (img.complete && img.naturalWidth >= 80 && img.naturalHeight >= 80) {
+                        return {ready: true, loading_only: false, data_url: ''};
+                    }
+                }
+                const cls = typeof el.className === 'string' ? el.className : '';
+                if (
+                    el.querySelector('.preloader, .preloader-circular, [class*="preloader"]') ||
+                    el.closest('.preloader, [class*="preloader"]') ||
+                    /qrContainer|qr-container|auth-image/.test(cls)
+                ) {
+                    return {ready: false, loading_only: true, data_url: ''};
+                }
+                return {ready: true, loading_only: false, data_url: ''};
+            }""")
+            if isinstance(res, dict):
+                return {
+                    'ready': bool(res.get('ready')),
+                    'loading_only': bool(res.get('loading_only')),
+                    'data_url': str(res.get('data_url') or ''),
+                }
+        except Exception:
+            pass
+        return {'ready': True, 'loading_only': False, 'data_url': ''}
+
     async def _capture_qr_once(self):
         page = self.engine.page
         if not page:
             return False
         qr_el = None
+        inline_data_url = ''
+        saw_loading = False
         for sel in self._QR_SELECTORS:
             try:
                 loc = page.locator(sel)
@@ -3932,14 +4039,37 @@ class HeadlessQrLoginSession:
                     if await cand.is_visible():
                         box = await cand.bounding_box()
                         if box and box.get('width', 0) >= 80 and box.get('height', 0) >= 80:
-                            qr_el = cand
-                            break
+                            probe = await self._probe_qr_element(cand)
+                            if probe['ready']:
+                                qr_el = cand
+                                inline_data_url = probe['data_url']
+                                break
+                            if probe['loading_only']:
+                                saw_loading = True
                 if qr_el is not None:
                     break
             except Exception:
                 continue
 
         if qr_el is None:
+            if not saw_loading and await self._visible_first(self._QR_LOADING_SELECTORS) is not None:
+                saw_loading = True
+            if saw_loading:
+                now_m = time.monotonic()
+                if self._loading_since is None:
+                    self._loading_since = now_m
+                if not self.qr_image:
+                    self.phase = '已连接 Telegram Web，正在生成登录二维码，请稍候…'
+                if (now_m - self._loading_since) >= 40.0 and self._reload_attempts < 2 and hasattr(page, 'reload'):
+                    self._reload_attempts += 1
+                    self._loading_since = now_m
+                    self.phase = f'二维码生成超时，正在自动重试连接 Telegram Web（第 {self._reload_attempts}/2 次）…'
+                    try:
+                        await page.reload(wait_until='domcontentloaded', timeout=15000)
+                    except Exception:
+                        pass
+                return False
+
             btn = await self._visible_first(self._QR_SWITCH_SELECTORS)
             if btn is not None:
                 try:
@@ -3950,16 +4080,25 @@ class HeadlessQrLoginSession:
                 return False
             return False
 
+        self._loading_since = None
         raw_png = None
-        try:
-            raw_png = await qr_el.screenshot(type='png')
-        except Exception:
+        if inline_data_url.startswith('data:image/png;base64,'):
             try:
-                box = await qr_el.bounding_box()
-                if box and box.get('width', 0) >= 80 and box.get('height', 0) >= 80:
-                    raw_png = await page.screenshot(type='png', clip=box)
+                decoded = base64.b64decode(inline_data_url.split(',', 1)[1], validate=True)
+                if decoded.startswith(b'\x89PNG') and len(decoded) > 32:
+                    raw_png = decoded
             except Exception:
                 raw_png = None
+        if not raw_png:
+            try:
+                raw_png = await qr_el.screenshot(type='png')
+            except Exception:
+                try:
+                    box = await qr_el.bounding_box()
+                    if box and box.get('width', 0) >= 80 and box.get('height', 0) >= 80:
+                        raw_png = await page.screenshot(type='png', clip=box)
+                except Exception:
+                    raw_png = None
         if not raw_png:
             return False
         digest = hashlib.sha256(raw_png).hexdigest()
@@ -3976,6 +4115,7 @@ class HeadlessQrLoginSession:
         self.started_monotonic = time.monotonic()
         try:
             await self.engine.launch()
+            self.phase = '无头浏览器已就绪，正在打开 Telegram Web 登录页…'
             if await self.engine.is_logged_in():
                 await self._confirm_logged_in()
                 return self.snapshot()
@@ -4004,7 +4144,7 @@ class HeadlessQrLoginSession:
                         raise
                     except Exception as poll_err:
                         log.debug('[%s] 远程扫码轮询瞬态异常：%s', self.account_name, poll_err)
-                await asyncio.sleep(1.2)
+                await asyncio.sleep(0.7 if (self.status == 'starting' and not self.qr_image) else 1.2)
 
             if self._cancel_requested:
                 self.status = 'cancelled'
@@ -4079,7 +4219,12 @@ class HeadlessQrLoginSession:
                 await self.engine.page.keyboard.press('Enter')
                 await asyncio.sleep(0.4)
                 if not await self.engine._looks_logged_in_now():
-                    submit_btn = await self._visible_first(('.page-password button.btn-primary', '.page-password button[type="submit"]'))
+                    submit_btn = await self._visible_first((
+                        '.page-password button.btn-primary',
+                        '.page-password button[type="submit"]',
+                        '#auth-pages button.btn-primary',
+                        '#auth-pages button[type="submit"]',
+                    ))
                     if submit_btn is not None:
                         try:
                             await submit_btn.click(timeout=1000)
@@ -4095,7 +4240,7 @@ class HeadlessQrLoginSession:
                     err_txt = ''
                     try:
                         err_txt = await self.engine.page.evaluate(r"""() => {
-                            const errEl = document.querySelector('.page-password .input-field.error .input-field-label, .page-password .input-field-input.error, .page-password .error, #auth-pages .input-field.error .input-field-label');
+                            const errEl = document.querySelector('.page-password .input-field.error .input-field-label, .page-password .input-field-input.error, .page-password .error, #auth-pages .input-field.error .input-field-label, #auth-pages .input-field-input.error, #auth-pages [class*="error"]');
                             if (!errEl || !errEl.checkVisibility || !errEl.checkVisibility()) return '';
                             return String(errEl.textContent || '').trim();
                         }""")

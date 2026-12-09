@@ -1055,6 +1055,8 @@ function renderQrModal(prev=null){
  if(modal.open&&prev&&prev.status===qr.status&&prev.qr_seq===qr.qr_seq&&modal.querySelector('.qr-frame')){
   const ph=modal.querySelector('#qr-phase');if(ph)ph.textContent=qr.phase||'';
   const rem=modal.querySelector('#qr-remaining');if(rem)rem.textContent=`剩余有效时间 ${Number(qr.remaining_seconds||0)} 秒`;
+  const placeholder=modal.querySelector('.qr-frame .qr-placeholder');
+  if(placeholder&&!qr.qr_image&&qr.phase)placeholder.textContent=qr.phase;
   return;
  }
  showModal(qrLoginModalHtml(qr),'远程扫码登录');

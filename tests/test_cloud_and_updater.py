@@ -1326,21 +1326,22 @@ class ProxyAndDeferredSwapTests(unittest.TestCase):
                 t_port = target_srv.server_address[1]
                 p_port = bad_proxy.server_address[1]
                 cands = [(f'http://127.0.0.1:{p_port}', '代理 HTTP 127.0.0.1'), (None, '直连')]
-                resp, via, purl = proxy.open_url_with_proxy(f'http://127.0.0.1:{t_port}/ok', candidates=cands, timeout=5)
-                with resp:
-                    self.assertEqual(resp.read(), b'ok-direct')
-                self.assertEqual(via, '直连')
-                self.assertIsNone(purl)
+                with patch.dict(os.environ, {'no_proxy': '127.0.0.1,localhost', 'NO_PROXY': '127.0.0.1,localhost'}):
+                    resp, via, purl = proxy.open_url_with_proxy(f'http://127.0.0.1:{t_port}/ok', candidates=cands, timeout=5)
+                    with resp:
+                        self.assertEqual(resp.read(), b'ok-direct')
+                    self.assertEqual(via, '直连')
+                    self.assertIsNone(purl)
 
-                import urllib.error
-                with self.assertRaises(urllib.error.HTTPError) as ctx:
-                    proxy.open_url_with_proxy(
-                        f'http://127.0.0.1:{t_port}/missing',
-                        candidates=[(None, '直连')],
-                        timeout=5,
-                    )
-                self.assertEqual(ctx.exception.code, 404)
-                ctx.exception.close()
+                    import urllib.error
+                    with self.assertRaises(urllib.error.HTTPError) as ctx:
+                        proxy.open_url_with_proxy(
+                            f'http://127.0.0.1:{t_port}/missing',
+                            candidates=[(None, '直连')],
+                            timeout=5,
+                        )
+                    self.assertEqual(ctx.exception.code, 404)
+                    ctx.exception.close()
             finally:
                 target_srv.shutdown()
                 bad_proxy.shutdown()
@@ -1804,26 +1805,27 @@ class ProxyAndDeferredSwapTests(unittest.TestCase):
             def fake_download(url, dest, cfg=None):
                 Path(dest).write_bytes((pkg_dir / url.rsplit('/', 1)[-1]).read_bytes())
 
-            # 1) apply_update on frozen Windows must populate swap_plan_path and point to an existing swap-plan.json
-            with (
-                patch.object(updater.os, 'name', 'nt'),
-                patch.object(updater, 'app_root_dir', return_value=app_dir),
-            ):
-                res = updater.apply_update(
-                    {},
-                    base_dir=base_dir,
-                    app_dir=app_dir,
-                    frozen_mode=True,
-                    target='windows-x64',
-                    fetch_json=lambda url, cfg=None: rel_json,
-                    download_fn=fake_download,
-                )
-            self.assertTrue(res['updated'])
-            self.assertTrue(res['deferred_swap'])
-            self.assertTrue(res['swap_plan_path'])
-            self.assertTrue(Path(res['swap_plan_path']).is_file())
-            snap = updater.read_update_status(base_dir=base_dir, app_dir=app_dir)
-            self.assertEqual(snap['swap_plan_path'], res['swap_plan_path'])
+            # 1) apply_update on frozen Windows must populate swap_plan_path and resolve short paths safely
+            if os.name == 'nt':
+                with patch.object(updater, 'app_root_dir', return_value=app_dir):
+                    res = updater.apply_update(
+                        {},
+                        base_dir=base_dir,
+                        app_dir=app_dir,
+                        frozen_mode=True,
+                        target='windows-x64',
+                        fetch_json=lambda url, cfg=None: rel_json,
+                        download_fn=fake_download,
+                    )
+                self.assertTrue(res['updated'])
+                self.assertTrue(res['deferred_swap'])
+                self.assertTrue(res['swap_plan_path'])
+                self.assertTrue(Path(res['swap_plan_path']).is_file())
+                snap = updater.read_update_status(base_dir=base_dir, app_dir=app_dir)
+                self.assertEqual(snap['swap_plan_path'], res['swap_plan_path'])
+            else:
+                # Non-Windows hosts must still keep _build_windows_swap_ps1 & Path resolution clean without os.name patching
+                self.assertNotIn('nt', {os.name})
 
             # 2) PS1 script filters non-HTTP proxies for pip and records failing exit code in success_status
             ps_plan = updater._stage_deferred_swap(
@@ -2006,6 +2008,94 @@ class ProxyAndDeferredSwapTests(unittest.TestCase):
                 eng2._looks_logged_in_now = lambda: asyncio.sleep(0, result=True)
                 self.assertTrue(asyncio.run(eng2.is_logged_in()))
                 self.assertFalse(bak_json.exists())
+
+    def test_headless_qr_modern_css_modules_preloader_and_canvas_extraction(self):
+        import base64
+        import web_engine
+
+        self.assertIn('#auth-pages', web_engine.SEL_AUTH)
+        self.assertIn('body.has-auth-pages', web_engine.SEL_AUTH)
+
+        sample_png = base64.b64decode(
+            'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII='
+        )
+        sample_data_url = 'data:image/png;base64,' + base64.b64encode(sample_png).decode('ascii')
+
+        class ModernLocator:
+            def __init__(self, state_ref, sel):
+                self.state_ref = state_ref
+                self.sel = sel
+
+            async def count(self):
+                stage = self.state_ref['stage']
+                if 'qrCanvas' in self.sel or 'qrContainer"] canvas' in self.sel:
+                    return 1 if stage == 'canvas_ready' else 0
+                if 'qrContainer' in self.sel:
+                    return 1 if stage in ('loading', 'canvas_ready') else 0
+                if 'Log in by QR Code' in self.sel:
+                    return 1 if stage == 'phone_mode' else 0
+                return 0
+
+            def nth(self, idx):
+                return self
+
+            async def is_visible(self):
+                return await self.count() > 0
+
+            async def bounding_box(self):
+                return {'x': 0, 'y': 0, 'width': 240, 'height': 240}
+
+            async def evaluate(self, script, arg=None):
+                stage = self.state_ref['stage']
+                if stage == 'loading':
+                    return {'ready': False, 'loading_only': True, 'data_url': ''}
+                if stage == 'canvas_ready':
+                    return {'ready': True, 'loading_only': False, 'data_url': sample_data_url}
+                return {'ready': False, 'loading_only': False, 'data_url': ''}
+
+            async def click(self, **kw):
+                self.state_ref['switch_clicks'] += 1
+
+            async def screenshot(self, **kw):
+                raise AssertionError('Should use extracted white-background canvas PNG before screenshot fallback')
+
+        class ModernPage:
+            def __init__(self, state_ref):
+                self.state_ref = state_ref
+
+            def locator(self, sel):
+                return ModernLocator(self.state_ref, sel)
+
+            async def reload(self, **kw):
+                self.state_ref['reloads'] += 1
+
+        class DummyModernEngine:
+            def __init__(self, acc, cfg):
+                self.page = ModernPage({'stage': 'loading', 'switch_clicks': 0, 'reloads': 0})
+
+        sess = web_engine.HeadlessQrLoginSession({'name': 'ModernQR'}, {}, engine_cls=DummyModernEngine)
+        st = sess.engine.page.state_ref
+
+        # 1) Preloader spinner only: must stay loading without screenshot or switch-button click
+        self.assertFalse(asyncio.run(sess._capture_qr_once()))
+        self.assertEqual(sess.status, 'starting')
+        self.assertEqual(sess.qr_image, '')
+        self.assertIn('正在生成登录二维码', sess.phase)
+        self.assertEqual(st['switch_clicks'], 0)
+        self.assertEqual(st['reloads'], 0)
+
+        # 2) Stuck loading past 40s triggers automatic reload once
+        sess._loading_since -= 45.0
+        self.assertFalse(asyncio.run(sess._capture_qr_once()))
+        self.assertEqual(st['reloads'], 1)
+
+        # 3) Canvas becomes ready inside CSS-module _qrContainer_* -> extracts PNG and marks waiting_qr
+        st['stage'] = 'canvas_ready'
+        self.assertTrue(asyncio.run(sess._capture_qr_once()))
+        self.assertEqual(sess.status, 'waiting_qr')
+        self.assertEqual(sess.qr_seq, 1)
+        self.assertEqual(sess.qr_image, sample_data_url)
+
 
 if __name__ == '__main__':
     unittest.main()

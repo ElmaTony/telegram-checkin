@@ -9,6 +9,9 @@
 - **修复全链路调度、并发互锁、语料分类与通知/历史可靠性细节**（`checkin.py`、`core/messager.py`、`gui.py`、`static/corpus.js`、`core/history.py`、`core/notifications.py`）：
   - 修复 `maybe_auto_recheck()` 直接覆盖原 `retry_map` 导致同轮不可补查失败项被吞掉的问题，抽离 `_merge_unresolved_retry_map()` 完整保留未成功项；修复 `/api/cloud/export` 与 `/api/cloud/diagnose` 长时间运行未占 `_reserve` 并发锁的问题，补齐账号改名/删除/导入后的配置状态缓存主动失效及 `.session.applied.bak` 同步清理。
   - 修复 `MessagerService` `auto_resume_messager` 未拦截跨日陈旧断点及误拒混合任务即时余量段的问题、`resolve_next_scheme_reservation()` 单次预约 `claimed_date` 判重与无锚点边界落穿、只读 `summary()` 未核对空闲锁误报 `active=True`、`caller_visible_ok` 在手动触发时被 `web_headless` 覆盖以及跨进程账号锁冲突改为短让步重试；修复 `corpus.js` 扫描全分类导致单句分类误切顺序模式；为 `core/history.py` CSV 写入加线程锁与 `PermissionError` 重试；增强 `core/notifications.py` 支持配置的 HTTP/SOCKS5 `web_proxy` 并在传输失败时自动回落直连不泄密。
+- **修复无头扫码二维码一直转圈及跨平台代理与更新构建兼容性**（`web_engine.py`、`static/app.js`、`core/proxy.py`、`core/updater.py`）：
+  - 适配 Telegram Web K 新版 CSS Modules 登录页结构（`_qrContainer_*` / `_qrCanvas_*` / `#auth-pages` / `body.has-auth-pages`），在仅显示 `.preloader` 转圈期间区分加载态不截转圈图且不误点切换按钮，超过 40 秒未出码自动刷新重试，并在二维码画布就绪后通过离屏纯白静区画布直接提取高对比度 PNG；同步扩充 `SEL_AUTH` 缩短未登录判定等待并支持弹窗框内实时展示阶段提示。
+  - 修复 `core/proxy.py` `_ExplicitProxyHandler` 在系统或环境配置 `no_proxy=127.0.0.1` 时绕过显式候选代理的问题，以及 `core/updater.py` 对 Windows 8.3 短路径 `app_root_dir()` 未 `.resolve()` 导致延迟替换判定失败和跨平台 CI 单元测试兼容性问题。
 
 ## 1.6.6 — 2026-12-08
 
