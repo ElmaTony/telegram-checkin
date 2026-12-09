@@ -1,6 +1,8 @@
 """打卡记录（CSV 落盘）与文本报告。"""
 import csv
 import logging
+import threading
+import time
 
 from . import BASE_DIR
 from .logic import status_of
@@ -9,6 +11,7 @@ from .timeutil import now as local_now
 HISTORY_DIR = BASE_DIR / "history"
 
 log = logging.getLogger("checkin")
+_HISTORY_LOCK = threading.Lock()
 
 
 def result_detail(r):
@@ -27,17 +30,25 @@ def result_detail(r):
 def append_history(account, r):
     """每条结果立刻追加进 history/年-月.csv，中途崩溃也不丢。"""
     try:
-        HISTORY_DIR.mkdir(parents=True, exist_ok=True)
-        ts = local_now()
-        path = HISTORY_DIR / f"{ts:%Y-%m}.csv"
-        is_new = not path.exists() or path.stat().st_size == 0
-        detail = result_detail(r)
-        with open(path, "a", newline="", encoding="utf-8-sig") as f:
-            w = csv.writer(f)
-            if is_new:
-                w.writerow(["时间", "账号", "群聊", "状态", "详情"])
-            w.writerow([f"{ts:%Y-%m-%d %H:%M:%S}", account, r["name"],
-                        status_of(r), detail])
+        with _HISTORY_LOCK:
+            HISTORY_DIR.mkdir(parents=True, exist_ok=True)
+            ts = local_now()
+            path = HISTORY_DIR / f"{ts:%Y-%m}.csv"
+            detail = result_detail(r)
+            row = [f"{ts:%Y-%m-%d %H:%M:%S}", account, r["name"], status_of(r), detail]
+            for attempt in range(4):
+                try:
+                    is_new = not path.exists() or path.stat().st_size == 0
+                    with open(path, "a", newline="", encoding="utf-8-sig") as f:
+                        w = csv.writer(f)
+                        if is_new:
+                            w.writerow(["时间", "账号", "群聊", "状态", "详情"])
+                        w.writerow(row)
+                    break
+                except PermissionError:
+                    if attempt >= 3:
+                        raise
+                    time.sleep(0.1 * (attempt + 1))
     except Exception:
         log.exception("写入签到记录失败")
 

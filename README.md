@@ -11,7 +11,7 @@
   <p>无需申请 <code>api_id</code> / <code>api_hash</code> · 支持桌面端与低配 Windows / Linux 云服务器 7×24 小时无人值守常驻</p>
 
   <p>
-    <a href="#安装与启动"><strong>下载 v1.6.6</strong></a> ·
+    <a href="#安装与启动"><strong>下载 v1.6.7</strong></a> ·
     <a href="#核心能力">核心能力</a> ·
     <a href="#云端全链路流程">云端全链路</a> ·
     <a href="#界面预览">界面预览</a> ·
@@ -165,7 +165,7 @@ python3 -m venv .venv
 
 ### 2. Windows 云服务器上线（1–2G 低配友好）
 
-- **开箱即用包**：解压至英文目录（如 `C:\TelegramCheckin`）后双击 `Start-GUI.bat`——自动清理未监听的旧本机回环代理、按物理内存收敛并发上限、开启轻量省资源内核、关闭 CMD `QuickEdit` 误触点击挂起并启用单实例锁保护；右键以管理员运行 `Install-AutoStart-Task.bat` 即可注册开机自动启动。
+- **开箱即用包**：解压至英文目录（如 `C:\TelegramCheckin`）后双击 `Start-GUI.bat`——自动将未监听的旧本机回环代理切换为 `direct` 直连、按物理内存收敛并发上限、开启轻量省资源内核、关闭 CMD `QuickEdit` 误触点击挂起、仅在缺失时按需安装单内核 Chromium 并启用单实例锁保护；后台无桌面常驻可运行 `Run-Headless-Service.bat`；右键以管理员运行 `Install-AutoStart-Task.bat`（搭配 `Install-AutoStart-Task.ps1`）即可注册**无需人工 RDP 登录、解除 72 小时运行时长限制且失败自动重启**的系统开机自启任务（加 `/logon` 可切换为桌面登录触发）。
 - **独立发行包**：解压官方 `windows-x64.zip` 后，可在网页端直接点击「导入云端迁移数据包」上传 `.zip`，或执行 `.\telegram-checkin.exe --import-data cloud-bundle.zip`。
 
 ### 3. Linux 云服务器一键部署（Ubuntu 22.04 / 24.04）

@@ -14,4 +14,4 @@ if exist ".venv\Scripts\python.exe" (
 ) else (
   python app.py %*
 )
-pause
+if not "%CHECKIN_NO_BROWSER%"=="1" pause

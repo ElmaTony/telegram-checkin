@@ -359,7 +359,12 @@ def resolve_chromium_launch_options(pw, *, headless=True, channel=None, base_dir
         # Playwright 1.49+ defaults headless=True to chromium_headless_shell; if only full chromium is bundled,
         # pass its executable_path explicitly so we never need to bundle both kernels (~120 MB saved).
         if info['headless_shell']:
-            return {} if default_exists else {'executable_path': info['headless_shell']}
+            shell_p = Path(info['headless_shell']).resolve()
+            if default_exists:
+                def_p = Path(default_exe).resolve()
+                if len(def_p.parents) > 2 and shell_p.is_relative_to(def_p.parents[2]):
+                    return {}
+            return {'executable_path': info['headless_shell']}
         if info['full_chromium']:
             return {'executable_path': info['full_chromium']}
         if default_exists:
@@ -526,18 +531,23 @@ async def _export_single_account_session(sname, profiles_root, root, channel, se
     pdir = profiles_root / sname
     marker_file = profiles_root / f'{sname}.loggedin'
     staged_file = profiles_root / f'{sname}.session.json'
+    backup_file = profiles_root / f'{sname}.session.applied.bak'
     has_marker = marker_file.is_file()
     storage = {}
     if pdir.is_dir() and not pdir.is_symlink():
         async with sem:
             storage = await extract_profile_local_storage(pdir, lock_base_dir=root, channel=channel)
-    if not storage and staged_file.is_file() and not staged_file.is_symlink():
-        try:
-            staged_payload = json.loads(staged_file.read_text(encoding='utf-8'))
-            if isinstance(staged_payload, dict) and isinstance(staged_payload.get('local_storage'), dict):
-                storage = staged_payload['local_storage']
-        except (OSError, ValueError):
-            pass
+    if not storage:
+        for cand in (staged_file, backup_file):
+            if cand.is_file() and not cand.is_symlink():
+                try:
+                    staged_payload = json.loads(cand.read_text(encoding='utf-8'))
+                    if isinstance(staged_payload, dict) and isinstance(staged_payload.get('local_storage'), dict):
+                        storage = staged_payload['local_storage']
+                        if storage:
+                            break
+                except (OSError, ValueError):
+                    pass
     has_auth = bool(storage.get('user_auth'))
     topics_data = None
     topics_path = pdir / 'checkin-topics.json'
@@ -795,7 +805,7 @@ def _detect_host_memory_mb():
     return total_mb
 
 
-def adapt_config_for_host(cfg_path, *, target_platform=None, headless_env=None, memory_total_mb=None):
+def adapt_config_for_host(cfg_path, *, target_platform=None, headless_env=None, memory_total_mb=None, force_headless=False):
     """Idempotently adapt browser channel, dead loopback proxies, headless flags, low-RAM limits and image slashes."""
     adaptations = []
     cfg_file = Path(cfg_path)
@@ -805,7 +815,8 @@ def adapt_config_for_host(cfg_path, *, target_platform=None, headless_env=None, 
     if not isinstance(raw, dict):
         return adaptations
     plat = target_platform or sys.platform
-    is_headless_host = (not visible_browser_available()) if headless_env is None else bool(headless_env)
+    env_headless = os.environ.get('CHECKIN_CLOUD_HEADLESS', '').strip() == '1'
+    is_headless_host = bool(force_headless) or env_headless or ((not visible_browser_available()) if headless_env is None else bool(headless_env))
     mem_mb = _detect_host_memory_mb() if memory_total_mb is None else memory_total_mb
 
     changed = False
@@ -837,9 +848,9 @@ def adapt_config_for_host(cfg_path, *, target_platform=None, headless_env=None, 
     proxy = str(raw.get('web_proxy') or '').strip()
     is_loopback, host, port = _is_loopback_proxy(proxy)
     if is_loopback and not _port_listening(host, port):
-        raw.pop('web_proxy', None)
+        raw['web_proxy'] = 'direct'
         changed = True
-        adaptations.append(f'检测到旧本地回环代理端口 {port} 在当前主机未监听，已自动清除旧 web_proxy 以便云端直连')
+        adaptations.append(f'检测到旧本地回环代理端口 {port} 在当前主机未监听，已自动将 web_proxy 切换为直连 (direct)')
 
     if is_headless_host:
         if not raw.get('web_headless'):
@@ -899,7 +910,7 @@ def adapt_config_for_host(cfg_path, *, target_platform=None, headless_env=None, 
     return adaptations
 
 
-def import_cloud_bundle(bundle_path, *, base_dir=None, cloud_adapt=True):
+def import_cloud_bundle(bundle_path, *, base_dir=None, cloud_adapt=True, force_headless=False):
     """Verify and import a cloud migration bundle into base_dir without overwriting with invalid data."""
     root = Path(base_dir or BASE_DIR).resolve()
     _, _, verified_entries = _verify_bundle_entries(bundle_path)
@@ -959,9 +970,12 @@ def import_cloud_bundle(bundle_path, *, base_dir=None, cloud_adapt=True):
                 if isinstance(storage, dict) and storage:
                     staged_file = profiles_root / f'{sname}.session.json'
                     atomic_write(staged_file, json.dumps({'local_storage': storage}, ensure_ascii=False))
+                    (profiles_root / f'{sname}.session.applied.bak').unlink(missing_ok=True)
                     if os.name != 'nt':
                         staged_file.chmod(0o600)
                     sessions_staged += 1
+                elif has_fresh_auth:
+                    (profiles_root / f'{sname}.session.applied.bak').unlink(missing_ok=True)
                 if sess.get('has_user_auth'):
                     sessions_with_auth += 1
                 if sess.get('has_user_auth') or sess.get('loggedin_marker'):
@@ -994,7 +1008,7 @@ def import_cloud_bundle(bundle_path, *, base_dir=None, cloud_adapt=True):
             dst.chmod(0o600)
         restored_files += 1
 
-    adaptations = adapt_config_for_host(root / 'config.yaml') if cloud_adapt else []
+    adaptations = adapt_config_for_host(root / 'config.yaml', force_headless=force_headless) if cloud_adapt else []
 
     return {
         'ok': True,
@@ -1014,14 +1028,26 @@ def _windows_cloud_scripts(version):
         'set "CHECKIN_HOME=%~dp0user_data"\r\n'
         'set "PLAYWRIGHT_BROWSERS_PATH=%~dp0user_data\\data\\browsers"\r\n'
         '"%~dp0app\\telegram-checkin.exe" --home "%~dp0user_data" --adapt-cloud >nul 2>nul\r\n'
-        '"%~dp0app\\telegram-checkin.exe" --home "%~dp0user_data" --doctor >nul 2>nul\r\n'
+        '"%~dp0app\\telegram-checkin.exe" --home "%~dp0user_data" --install-browser --no-shell --if-missing\r\n'
         'if errorlevel 1 (\r\n'
-        '  echo [1/2] 首次运行：正在按需下载单内核 Chromium 浏览器（免安装双内核）...\r\n'
-        '  "%~dp0app\\telegram-checkin.exe" --home "%~dp0user_data" --install-browser --no-shell\r\n'
+        '  echo Chromium 浏览器内核安装或校验失败，请检查网络或代理设置。\r\n'
+        '  if not "%CHECKIN_NO_BROWSER%"=="1" pause\r\n'
+        '  exit /b 1\r\n'
         ')\r\n'
         'echo 正在启动 Telegram Checkin 控制台: http://127.0.0.1:8577 ...\r\n'
         '"%~dp0app\\telegram-checkin.exe" --home "%~dp0user_data" --gui\r\n'
-        'if errorlevel 1 pause\r\n'
+        'if errorlevel 1 if not "%CHECKIN_NO_BROWSER%"=="1" pause\r\n'
+    )
+    headless_svc_bat = (
+        '@echo off\r\n'
+        'chcp 65001 >nul\r\n'
+        'set "CHECKIN_HOME=%~dp0user_data"\r\n'
+        'set "PLAYWRIGHT_BROWSERS_PATH=%~dp0user_data\\data\\browsers"\r\n'
+        'set "CHECKIN_NO_BROWSER=1"\r\n'
+        'set "CHECKIN_BACKGROUND_DAEMON=1"\r\n'
+        '"%~dp0app\\telegram-checkin.exe" --home "%~dp0user_data" --adapt-cloud --headless >nul 2>nul\r\n'
+        '"%~dp0app\\telegram-checkin.exe" --home "%~dp0user_data" --install-browser --no-shell --if-missing >nul 2>nul\r\n'
+        '"%~dp0app\\telegram-checkin.exe" --home "%~dp0user_data" --gui\r\n'
     )
     doctor_bat = (
         '@echo off\r\n'
@@ -1031,7 +1057,7 @@ def _windows_cloud_scripts(version):
         '"%~dp0app\\telegram-checkin.exe" --home "%~dp0user_data" --adapt-cloud\r\n'
         '"%~dp0app\\telegram-checkin.exe" --home "%~dp0user_data" --doctor --browser --network\r\n'
         'echo.\r\n'
-        'pause\r\n'
+        'if not "%CHECKIN_NO_BROWSER%"=="1" pause\r\n'
     )
     probe_bat = (
         '@echo off\r\n'
@@ -1041,27 +1067,94 @@ def _windows_cloud_scripts(version):
         '"%~dp0app\\telegram-checkin.exe" --home "%~dp0user_data" --adapt-cloud >nul 2>nul\r\n'
         '"%~dp0app\\telegram-checkin.exe" --home "%~dp0user_data" --probe\r\n'
         'echo.\r\n'
-        'pause\r\n'
+        'if not "%CHECKIN_NO_BROWSER%"=="1" pause\r\n'
+    )
+    autostart_ps1 = (
+        'param(\r\n'
+        '    [ValidateSet("boot", "logon")]\r\n'
+        '    [string]$Mode = "boot",\r\n'
+        '    [Parameter(Mandatory = $true)]\r\n'
+        '    [string]$ServiceBat,\r\n'
+        '    [Parameter(Mandatory = $true)]\r\n'
+        '    [string]$WorkDir,\r\n'
+        '    [string]$DryRunXml = ""\r\n'
+        ')\r\n'
+        '$ErrorActionPreference = "Stop"\r\n'
+        '$wd = $WorkDir.TrimEnd([char]92)\r\n'
+        'if ($wd.Length -eq 2 -and $wd[1] -eq [char]58) { $wd += [char]92 }\r\n'
+        '$escArgs = [System.Security.SecurityElement]::Escape("/c `"$ServiceBat`"")\r\n'
+        '$escWd = [System.Security.SecurityElement]::Escape($wd)\r\n'
+        'if ($Mode -eq "boot") {\r\n'
+        '    $triggerXml = "<BootTrigger><Enabled>true</Enabled><Delay>PT30S</Delay></BootTrigger>"\r\n'
+        '    $principalXml = "<UserId>S-1-5-18</UserId><RunLevel>HighestAvailable</RunLevel>"\r\n'
+        '} else {\r\n'
+        '    $curUser = [System.Security.SecurityElement]::Escape([System.Security.Principal.WindowsIdentity]::GetCurrent().Name)\r\n'
+        '    $triggerXml = "<LogonTrigger><Enabled>true</Enabled></LogonTrigger>"\r\n'
+        '    $principalXml = "<UserId>$curUser</UserId><LogonType>InteractiveToken</LogonType><RunLevel>HighestAvailable</RunLevel>"\r\n'
+        '}\r\n'
+        '$xml = @"\r\n'
+        '<?xml version="1.0" encoding="UTF-16"?>\r\n'
+        '<Task version="1.2" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">\r\n'
+        '  <Triggers>\r\n'
+        '    $triggerXml\r\n'
+        '  </Triggers>\r\n'
+        '  <Principals>\r\n'
+        '    <Principal id="Author">\r\n'
+        '      $principalXml\r\n'
+        '    </Principal>\r\n'
+        '  </Principals>\r\n'
+        '  <Settings>\r\n'
+        '    <MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy>\r\n'
+        '    <DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries>\r\n'
+        '    <StopIfGoingOnBatteries>false</StopIfGoingOnBatteries>\r\n'
+        '    <ExecutionTimeLimit>PT0S</ExecutionTimeLimit>\r\n'
+        '    <RestartOnFailure>\r\n'
+        '      <Interval>PT1M</Interval>\r\n'
+        '      <Count>3</Count>\r\n'
+        '    </RestartOnFailure>\r\n'
+        '  </Settings>\r\n'
+        '  <Actions Context="Author">\r\n'
+        '    <Exec>\r\n'
+        '      <Command>cmd.exe</Command>\r\n'
+        '      <Arguments>$escArgs</Arguments>\r\n'
+        '      <WorkingDirectory>$escWd</WorkingDirectory>\r\n'
+        '    </Exec>\r\n'
+        '  </Actions>\r\n'
+        '</Task>\r\n'
+        '"@\r\n'
+        'if ($DryRunXml) {\r\n'
+        '    [System.IO.File]::WriteAllText($DryRunXml, $xml, [System.Text.Encoding]::Unicode)\r\n'
+        '    exit 0\r\n'
+        '}\r\n'
+        '$xmlTmp = Join-Path ([System.IO.Path]::GetTempPath()) ("tg_checkin_autostart_" + [Guid]::NewGuid().ToString("N").Substring(0, 8) + ".xml")\r\n'
+        'try {\r\n'
+        '    [System.IO.File]::WriteAllText($xmlTmp, $xml, [System.Text.Encoding]::Unicode)\r\n'
+        '    & schtasks /Create /F /TN "TelegramCheckinWorkbench" /XML $xmlTmp\r\n'
+        '    if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }\r\n'
+        '} finally {\r\n'
+        '    Remove-Item -LiteralPath $xmlTmp -Force -ErrorAction SilentlyContinue\r\n'
+        '}\r\n'
     )
     autostart_on = (
         '@echo off\r\n'
         'chcp 65001 >nul\r\n'
-        'set "APP_EXE=%~dp0app\\telegram-checkin.exe"\r\n'
-        'set "DATA_HOME=%~dp0user_data"\r\n'
-        'schtasks /Create /F /TN "TelegramCheckinWorkbench" /SC ONLOGON /RL HIGHEST '
-        '/TR "\\"%APP_EXE%\\" --home \\"%DATA_HOME%\\" --gui"\r\n'
+        'set "TASK_MODE=boot"\r\n'
+        'if /I "%~1"=="/logon" set "TASK_MODE=logon"\r\n'
+        'powershell -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "%~dp0Install-AutoStart-Task.ps1" -Mode "%TASK_MODE%" -ServiceBat "%~dp0Run-Headless-Service.bat" -WorkDir "%~dp0"\r\n'
         'if errorlevel 1 (\r\n'
         '  echo 注册开机自启失败，请右键「以管理员身份运行」本脚本。\r\n'
-        ') else (\r\n'
-        '  echo 已注册登录自动启动任务 TelegramCheckinWorkbench。\r\n'
+        '  if not "%CHECKIN_NO_BROWSER%"=="1" pause\r\n'
+        '  exit /b 1\r\n'
         ')\r\n'
-        'pause\r\n'
+        'echo 已注册无人值守自启任务 TelegramCheckinWorkbench（无 72 小时限杀、失败自动重启）。\r\n'
+        'if /I "%TASK_MODE%"=="boot" echo 当前模式：系统开机后无需 RDP 登录即自动后台无头运行（可传参 /logon 改用登录触发）。\r\n'
+        'if not "%CHECKIN_NO_BROWSER%"=="1" pause\r\n'
     )
     autostart_off = (
         '@echo off\r\n'
         'chcp 65001 >nul\r\n'
         'schtasks /Delete /F /TN "TelegramCheckinWorkbench"\r\n'
-        'pause\r\n'
+        'if not "%CHECKIN_NO_BROWSER%"=="1" pause\r\n'
     )
     readme_txt = (
         f'Telegram Checkin Windows 云服务器开箱即用包 (v{version})\r\n'
@@ -1071,17 +1164,20 @@ def _windows_cloud_scripts(version):
         '保持 app\\、user_data\\ 与根目录启动脚本同级。\r\n\r\n'
         '二、快速上线步骤\r\n'
         '1. 先在旧本机退出 Telegram Checkin 控制台与定时任务，避免双端同时调度同一账号。\r\n'
-        '2. 双击 Start-GUI.bat：\r\n'
-        '   - 自动检测并清理云端未监听的旧本机回环代理，按云服务器内存自动收敛安全并发数；\r\n'
-        '   - 若包内未内置浏览器内核，首次启动会自动下载精简版单内核 Chromium（省去约 120 MB 冗余 headless_shell）；\r\n'
+        '2. 桌面首次启动可双击 Start-GUI.bat：\r\n'
+        '   - 自动检测云端未监听的旧本机回环代理并切换为 direct 直连，按云服务器内存自动收敛安全并发数；\r\n'
+        '   - 若包内未内置浏览器内核，仅在缺失时按需下载精简版单内核 Chromium（省去约 120 MB 冗余 headless_shell）；\r\n'
         '   - 自动在 http://127.0.0.1:8577 打开控制台并托管每日定时计划。\r\n'
-        '3. 可选核验：双击 Check-Doctor.bat 自检环境与网络；双击 Probe-Accounts-ReadOnly.bat 只读核验免扫码登录会话。\r\n'
-        '4. 常驻自启：右键以管理员身份运行 Install-AutoStart-Task.bat 可注册系统登录自动拉起。\r\n'
+        '3. 后台常驻运行：可运行 Run-Headless-Service.bat 纯无头常驻（自动强制开启无头模式、禁弹窗）。\r\n'
+        '4. 可选核验：双击 Check-Doctor.bat 自检环境与网络；双击 Probe-Accounts-ReadOnly.bat 只读核验免扫码登录会话。\r\n'
+        '5. 7x24 无人值守自启：右键以管理员身份运行 Install-AutoStart-Task.bat（搭配 Install-AutoStart-Task.ps1），默认注册系统开机 30 秒后后台无头自启（无需人工 RDP 登录），已解除 Windows 计划任务默认 72 小时强杀限制并开启失败自动重启（如需仅在登录桌面后触发可加参数 /logon）。\r\n'
     )
     return {
         'Start-GUI.bat': start_bat.encode('utf-8'),
+        'Run-Headless-Service.bat': headless_svc_bat.encode('utf-8'),
         'Check-Doctor.bat': doctor_bat.encode('utf-8'),
         'Probe-Accounts-ReadOnly.bat': probe_bat.encode('utf-8'),
+        'Install-AutoStart-Task.ps1': autostart_ps1.encode('utf-8-sig'),
         'Install-AutoStart-Task.bat': autostart_on.encode('utf-8'),
         'Uninstall-AutoStart-Task.bat': autostart_off.encode('utf-8'),
         'README-Windows-Cloud.txt': readme_txt.encode('utf-8'),

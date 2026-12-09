@@ -30,10 +30,12 @@
 ### 方式 A：使用 `--pack-cloud-ready` 开箱即用包（最快）
 1. 将本机生成的 `TelegramCheckin-Windows-Cloud-Ready.zip` 解压到云服务器英文目录（如 `C:\TelegramCheckin`）。
 2. 双击 `Start-GUI.bat`：
-   - 脚本会自动执行 `--adapt-cloud`（若原电脑设置了 `127.0.0.1` 代理而云服务器未监听该端口，会自动切换直连，并根据云服务器内存自动收敛安全并发数与启用 `low_resource_mode` 轻量省资源内核模式）；
-   - 若尚未内置浏览器，首次启动会自动下载**单内核精简版 Chromium**（`--no-shell`，免下载约 120 MB 重复无头壳），启动时还会自动关闭 Windows CMD `QuickEdit` 点击冻结挂起模式并启用 `gui.lock` 单实例守卫防多开锁冲突；
-   - 自动在 `http://127.0.0.1:8577` 打开控制台并托管每日全链路定时计划（发言自动避让签到锁、瞬时 0 发送故障自动补试、未确认项只读补查、重启自动接续发言）。
-3. 可右键以管理员身份运行 `Install-AutoStart-Task.bat` 一键注册 Windows 登录自动后台启动，或双击 `Probe-Accounts-ReadOnly.bat` 只读核验免扫码登录状态。
+   - 脚本会自动执行 `--adapt-cloud`（若原电脑设置了 `127.0.0.1` 代理而云服务器未监听该端口，会自动将 `web_proxy` 切换为 `direct` 直连，并按云服务器内存自动收敛安全并发数与启用 `low_resource_mode` 轻量省资源内核模式）；
+   - 若尚未内置浏览器，首次启动会通过 `--install-browser --no-shell --if-missing` 仅在缺失时按需下载**单内核精简版 Chromium**（免下载约 120 MB 重复无头壳，避免反复误触发下载）；启动时还会自动关闭 Windows CMD `QuickEdit` 点击冻结挂起模式并启用 `gui.lock` 单实例守卫防多开锁冲突；
+   - 自动在 `http://127.0.0.1:8577` 打开控制台并托管每日全链路定时计划（发言自动避让签到锁、瞬时 0 发送故障自动补试、未确认项只读补查、当日断点自动接续发言）。
+3. 无人值守后台与开机自启：
+   - 后台纯无头运行可直接使用 `Run-Headless-Service.bat`（自动注入 `CHECKIN_NO_BROWSER=1` 禁弹窗、执行 `--adapt-cloud --headless` 启用无头与省资源模式并常驻）；
+   - 右键以管理员身份运行 `Install-AutoStart-Task.bat`（搭配同级 `Install-AutoStart-Task.ps1`），默认注册**系统开机 30 秒后后台无头自启**（无需人工 RDP 登录、已通过 `ExecutionTimeLimit=PT0S` 解除计划任务默认 72 小时强杀限制并配置失败自动重启；如需仅在桌面登录后触发可传参 `Install-AutoStart-Task.bat /logon`），另可双击 `Probe-Accounts-ReadOnly.bat` 只读核验免扫码登录状态。
 
 ### 方式 B：官方独立包 + 迁移数据包
 1. 前往 [GitHub Releases](https://github.com/ElmaTony/telegram-checkin/releases/latest) 下载 `telegram-checkin-v*-windows-x64.zip`（建议同步校验 `.sha256`）解压至 `C:\telegram-checkin`。

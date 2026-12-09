@@ -735,6 +735,26 @@ async def main():
         assert await page.get_by_role('button', name='长文拆句', exact=True).is_visible()
         assert await page.get_by_role('button', name='导入 .txt', exact=True).is_visible()
 
+        corpus_check = await page.evaluate("""async () => {
+            const m = await import('/static/corpus.js');
+            const single = m.generateMessagerCorpus('', 40, {
+                categorizedBlocks: {
+                    cold_joke: [['单句一'], ['单句二']],
+                    skit: [['段子前一句', '段子后一句']],
+                },
+                category: 'cold_joke',
+            });
+            const multi = m.generateMessagerCorpus('', 40, {
+                categorizedBlocks: {
+                    cold_joke: [['单句一'], ['单句二']],
+                    skit: [['段子前一句', '段子后一句']],
+                },
+                category: 'skit',
+            });
+            return {singleMulti: single.multiLineBlocks, multiMulti: multi.multiLineBlocks};
+        }""")
+        assert corpus_check == {'singleMulti': False, 'multiMulti': True}, corpus_check
+
         await browser.close()
 
     assert not errors, errors

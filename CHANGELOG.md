@@ -1,5 +1,15 @@
 # 更新记录
 
+## 1.6.7 — 2026-12-09
+
+- **修复 Windows 自动更新延迟替换失效并全面加固云端 Windows 7×24 无人值守闭环**（`core/updater.py`、`core/migration.py`、`core/paths.py`、`app.py`、`web_engine.py`、`start_*.bat`）：
+  - **修复 Windows 无锁延迟更新变量赋值缺陷**：修正 `apply_update()` 在 `must_defer` 阶段将暂存计划写入局部变量 `plan_path` 导致 `swap_plan_path` 恒为空、无法拉起 PowerShell 外部替换器的问题；同步修复替换脚本中将 `socks5://` 代理错传给 `pip` 与未检查 `$pipProc.ExitCode` 的隐性缺陷，并对 `/api/status` 轮询的程序目录写权限检查启用内存 TTL 缓存以消除高频磁盘临时文件写删。
+  - **自动更新窗口与并发安全加固**：`AutoUpdateScheduler._is_schedule_imminent()` 纳入群聊发言近期预约与时段避让，下载/安装结束后重启前及 `gui.py` 异步更新回调均执行二次判忙，忙碌或临近调度时安全顺延并在空闲 tick 自动补重启。
+  - **升级 Windows 云服务器开箱自启与浏览器适配**：新增 `--install-browser --if-missing` 与 `--adapt-cloud/--import-data --headless`，清理未监听本地回环代理时改为显式写入 `web_proxy: direct` 避免扫描无关端口；新增 `Run-Headless-Service.bat` 与 `Install-AutoStart-Task.ps1`（默认系统开机 30 秒后无需 RDP 登录即无头自启、通过 `ExecutionTimeLimit=PT0S` 解除 72 小时强杀限制并开启失败自动重启，兼容 `/logon`），修复 `Start-GUI.bat` 误以 `--doctor` 触发重下，批处理在 `CHECKIN_NO_BROWSER=1` 下自动跳过 `pause`；修复 `_has_chromium()` 识别 `chromium_headless_shell-*` 及 `resolve_chromium_launch_options()` 跨缓存路径歧义；迁移会话写入 `.session.applied.bak` 至多重试 2 次并在 `is_logged_in()` 验证成功后清理，防止慢 IO 导致免扫码凭据丢失。
+- **修复全链路调度、并发互锁、语料分类与通知/历史可靠性细节**（`checkin.py`、`core/messager.py`、`gui.py`、`static/corpus.js`、`core/history.py`、`core/notifications.py`）：
+  - 修复 `maybe_auto_recheck()` 直接覆盖原 `retry_map` 导致同轮不可补查失败项被吞掉的问题，抽离 `_merge_unresolved_retry_map()` 完整保留未成功项；修复 `/api/cloud/export` 与 `/api/cloud/diagnose` 长时间运行未占 `_reserve` 并发锁的问题，补齐账号改名/删除/导入后的配置状态缓存主动失效及 `.session.applied.bak` 同步清理。
+  - 修复 `MessagerService` `auto_resume_messager` 未拦截跨日陈旧断点及误拒混合任务即时余量段的问题、`resolve_next_scheme_reservation()` 单次预约 `claimed_date` 判重与无锚点边界落穿、只读 `summary()` 未核对空闲锁误报 `active=True`、`caller_visible_ok` 在手动触发时被 `web_headless` 覆盖以及跨进程账号锁冲突改为短让步重试；修复 `corpus.js` 扫描全分类导致单句分类误切顺序模式；为 `core/history.py` CSV 写入加线程锁与 `PermissionError` 重试；增强 `core/notifications.py` 支持配置的 HTTP/SOCKS5 `web_proxy` 并在传输失败时自动回落直连不泄密。
+
 ## 1.6.6 — 2026-12-08
 
 - **彻底解决云端自动更新文件占用失败与下载极慢两大痛点**（`core/proxy.py`、`core/updater.py`、`gui.py`、`app.py`、`checkin.py`、`static/automation.js`、`static/app.js`、`tools/build_portable.py`）：

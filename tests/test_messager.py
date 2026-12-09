@@ -2366,6 +2366,106 @@ class MessagerApiAndRunnerTests(unittest.TestCase):
                 self.assertNotIn('removed-9', svc._state['recent_sent_texts'])
                 self.assertNotIn('removed-9', svc._state['task_cursors'])
 
+    def test_v167_auto_resume_date_guard_once_reservation_and_stale_summary(self):
+        tz = ZoneInfo('Asia/Hong_Kong')
+        cfg = copy.deepcopy(CFG_BASE)
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            # 1) resolve_next_scheme_reservation respects claimed_date & never falls through to weekly error on once mode
+            res_once = {'enabled': True, 'schedule_mode': 'once', 'once_anchor_date': '2026-12-09', 'start_time': '20:00', 'end_time': '21:00'}
+            now_d = datetime(2026, 12, 9, 20, 5, tzinfo=tz)
+            _, _, _, _, act, due, exp = messager.resolve_next_scheme_reservation('t1', res_once, now_d, claimed_date='2026-12-09')
+            self.assertFalse(act)
+            self.assertFalse(due)
+            self.assertTrue(exp)
+            res_once_no_anchor = {'enabled': True, 'schedule_mode': 'once', 'start_time': '20:00', 'end_time': '21:00'}
+            _, _, _, _, act2, _, exp2 = messager.resolve_next_scheme_reservation('t1', res_once_no_anchor, now_d, claimed_date='2026-12-10')
+            self.assertFalse(act2)
+            self.assertTrue(exp2)
+
+            # 2) summary with recover_on_init=False downgrades stale running state when lock is free
+            state_path = root / 'data' / 'messager-state.json'
+            state_path.parent.mkdir(parents=True, exist_ok=True)
+            stale_task = _valid_task(id='stale1', account='TesterA', total_count=5)
+            state_path.write_text(json.dumps({
+                'run_id': 'oldrun',
+                'status': 'running',
+                'task': stale_task,
+                'sent_count': 1,
+                'total_count': 5,
+                'runs': {
+                    'TesterA': {
+                        'run_id': 'oldrun',
+                        'account': 'TesterA',
+                        'status': 'running',
+                        'task': stale_task,
+                        'sent_count': 1,
+                        'total_count': 5,
+                        'started_at': '2026-12-09T10:00:00+08:00',
+                        'quota_date': '2026-12-09',
+                    }
+                },
+            }, ensure_ascii=False), encoding='utf-8')
+            svc_ro = messager.MessagerService(lambda: cfg, lambda: False, base_dir=root, recover_on_init=False)
+            snap = svc_ro.summary(cfg)
+            self.assertFalse(snap['active'])
+            self.assertEqual(snap['runs'][0]['status'], 'interrupted')
+
+            # 3) auto_resume rejects stale yesterday checkpoint and allows same-day non-window segment resume
+            class _NoopEngine:
+                last_draft_warning = None
+                async def launch(self): pass
+                async def ensure_login(self): pass
+                async def open_chat(self, *a, **kw): pass
+                async def detect_send_restriction(self, **kw): return None
+                async def snapshot_incoming(self, *a, **kw): return {'peer': '-100101', 'cutoff': 1.0, 'seen': []}
+                async def send_text(self, text): return '101'
+                async def close(self): pass
+                @asynccontextmanager
+                async def preserve_draft(self): yield
+
+            async def _fast_sleep(_s):
+                await asyncio.sleep(0)
+
+            async def _check_resume():
+                svc_res = messager.MessagerService(
+                    lambda: cfg, lambda: False, base_dir=root / 'res_test',
+                    engine_factory=lambda *a: _NoopEngine(), sleep_fn=_fast_sleep,
+                    post_send_settle=0.0, pre_send_settle=(0.0, 0.0),
+                )
+                loop = asyncio.get_running_loop()
+                win_task = _valid_task(
+                    id='mix1', account='TesterA', total_count=4,
+                    windows_enabled=True,
+                    windows=[{'start_time': '20:00', 'end_time': '21:00', 'count': 2}],
+                )
+                # Write stale interrupted slot from previous day
+                stale_dir = root / 'res_test' / 'data'
+                stale_dir.mkdir(parents=True, exist_ok=True)
+                with svc_res._lock:
+                    svc_res._state['runs']['TesterA'] = {
+                        'run_id': 'oldday', 'account': 'TesterA', 'status': 'interrupted',
+                        'task': win_task, 'sent_count': 1, 'total_count': 4,
+                        'quota_date': '2026-12-08', 'window_constrained': False,
+                        'started_at': '2026-12-08T10:00:00+08:00',
+                    }
+                    svc_res._save_state()
+                with patch.object(messager, 'local_now', return_value=datetime(2026, 12, 9, 10, 5, tzinfo=tz)):
+                    with self.assertRaisesRegex(ValueError, '跨日'):
+                        svc_res.continue_unfinished(cfg, loop, visible_ok=False, account='TesterA', auto_resume=True)
+
+                # Same-day immediate segment of mixed task outside sub-window resumes smoothly!
+                with svc_res._lock:
+                    svc_res._state['runs']['TesterA']['quota_date'] = '2026-12-09'
+                    svc_res._state['runs']['TesterA']['started_at'] = '2026-12-09T10:00:00+08:00'
+                    svc_res._save_state()
+                with patch.object(messager, 'local_now', return_value=datetime(2026, 12, 9, 10, 5, tzinfo=tz)):
+                    rid = svc_res.continue_unfinished(cfg, loop, visible_ok=False, account='TesterA', auto_resume=True)
+                    self.assertTrue(rid)
+                    await svc_res.wait_all_done()
+
+            asyncio.run(_check_resume())
+
 
 if __name__ == '__main__':
     unittest.main()

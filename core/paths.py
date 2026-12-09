@@ -40,7 +40,7 @@ def login_command(account):
 def _has_chromium(directory):
     try:
         path = Path(directory)
-        return path.is_dir() and any(path.glob('chromium-*'))
+        return path.is_dir() and (any(path.glob('chromium-*')) or any(path.glob('chromium_headless_shell-*')))
     except OSError:
         return False
 

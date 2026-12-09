@@ -11,7 +11,7 @@
   <p>No <code>api_id</code> or <code>api_hash</code> required · Built for desktop and 24/7 unattended low-spec Windows &amp; Linux cloud servers</p>
 
   <p>
-    <a href="#installation--quick-start"><strong>Download v1.6.6</strong></a> ·
+    <a href="#installation--quick-start"><strong>Download v1.6.7</strong></a> ·
     <a href="#core-capabilities">Capabilities</a> ·
     <a href="#unattended-cloud-pipeline">Cloud Pipeline</a> ·
     <a href="#screenshots">Screenshots</a> ·
@@ -165,7 +165,7 @@ Migrate signed-in Telegram sessions from your desktop to a **Windows Cloud Serve
 
 ### 2. Windows Cloud Server (Optimized for 1–2 GB RAM VMs)
 
-- **Cloud-Ready Zip**: Extract to an ASCII path (e.g. `C:\TelegramCheckin`) and run `Start-GUI.bat` — automatically strips dead loopback proxies, caps concurrency for low RAM, enables low-resource Chromium mode, disables Windows CMD `QuickEdit` click-freezes, and enforces single-instance lock protection. Run `Install-AutoStart-Task.bat` as Administrator to register logon autostart.
+- **Cloud-Ready Zip**: Extract to an ASCII path (e.g. `C:\TelegramCheckin`) and run `Start-GUI.bat` — automatically switches dead loopback proxies to `direct`, caps concurrency for low RAM, enables low-resource Chromium mode, disables Windows CMD `QuickEdit` click-freezes, installs single-kernel Chromium only when missing, and enforces single-instance lock protection. Use `Run-Headless-Service.bat` for silent headless hosting, and run `Install-AutoStart-Task.bat` as Administrator to register unattended boot autostart (runs 30s after boot without requiring RDP logon, with no 72-hour execution timeout and automatic restart on failure; pass `/logon` for interactive logon trigger).
 - **Standalone Package**: Extract `windows-x64.zip`, then upload `cloud-bundle.zip` directly from the Web UI (**Import Cloud Migration Bundle**) or run `.\telegram-checkin.exe --import-data cloud-bundle.zip`.
 
 ### 3. Linux Cloud Server One-Command Setup (Ubuntu 22.04 / 24.04)

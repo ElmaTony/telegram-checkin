@@ -92,7 +92,7 @@ class CloudMigrationTests(unittest.TestCase):
             self.assertEqual(imp['sessions_with_auth'], 1)
             imported_cfg = yaml.safe_load((dst / 'config.yaml').read_text(encoding='utf-8'))
             self.assertNotIn('web_browser_channel', imported_cfg)
-            self.assertNotIn('web_proxy', imported_cfg)
+            self.assertEqual(imported_cfg.get('web_proxy'), 'direct')
             imported_msg = json.loads((dst / 'data' / 'messager.json').read_text(encoding='utf-8'))
             self.assertEqual(imported_msg['tasks'][0]['messages'], ['定制语料一行'])
             session_file = dst / 'data' / 'web_profiles' / 'Alpha.session.json'
@@ -882,7 +882,7 @@ class CloudExperienceEnhancementsTests(unittest.TestCase):
             )
             self.assertGreaterEqual(len(adapts), 3)
             adapted = yaml.safe_load(win_cloud_cfg.read_text(encoding='utf-8'))
-            self.assertNotIn('web_proxy', adapted)
+            self.assertEqual(adapted.get('web_proxy'), 'direct')
             self.assertTrue(adapted['web_headless'])
             self.assertTrue(adapted['schedule']['headless'])
             self.assertEqual(adapted['messager_max_concurrency'], 1)
@@ -1765,6 +1765,247 @@ class ProxyAndDeferredSwapTests(unittest.TestCase):
                 self.assertTrue(rdata['restarting'])
                 self.assertTrue(rdata['deferred_swap'])
 
+    def test_v167_audit_regressions_cloud_updater_recheck_and_session(self):
+        from core import messager, paths
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            app_dir = root / 'win_portable'
+            base_dir = root / 'win_home'
+            pkg_dir = root / 'remote'
+            app_dir.mkdir()
+            base_dir.mkdir()
+            pkg_dir.mkdir()
+            (app_dir / 'VERSION').write_text('1.6.6\n', encoding='utf-8')
+            (app_dir / 'telegram-checkin.exe').write_bytes(b'old-exe')
+
+            zip_pkg = pkg_dir / 'telegram-checkin-v1.6.7-windows-x64.zip'
+            files_map = {'VERSION': '1.6.7\n', 'telegram-checkin.exe': b'new-exe'}
+            sha_map = {k: _sha256_bytes(v.encode('utf-8') if isinstance(v, str) else v) for k, v in files_map.items()}
+            with ZipFile(zip_pkg, 'w') as zf:
+                for rel, val in files_map.items():
+                    zf.writestr(f'telegram-checkin-v1.6.7-windows-x64/{rel}', val)
+                zf.writestr(
+                    'telegram-checkin-v1.6.7-windows-x64/NATIVE-MANIFEST.json',
+                    json.dumps({'version': '1.6.7', 'target': 'windows-x64', 'sha256': sha_map}),
+                )
+            zip_pkg.with_suffix('.zip.sha256').write_text(f"{_sha256_bytes(zip_pkg.read_bytes())}  {zip_pkg.name}\n", encoding='ascii')
+
+            rel_json = {
+                'tag_name': 'v1.6.7',
+                'draft': False,
+                'prerelease': False,
+                'assets': [
+                    {'name': zip_pkg.name, 'browser_download_url': 'https://example.invalid/' + zip_pkg.name},
+                    {'name': zip_pkg.name + '.sha256', 'browser_download_url': 'https://example.invalid/' + zip_pkg.name + '.sha256'},
+                ],
+            }
+
+            def fake_download(url, dest, cfg=None):
+                Path(dest).write_bytes((pkg_dir / url.rsplit('/', 1)[-1]).read_bytes())
+
+            # 1) apply_update on frozen Windows must populate swap_plan_path and point to an existing swap-plan.json
+            with (
+                patch.object(updater.os, 'name', 'nt'),
+                patch.object(updater, 'app_root_dir', return_value=app_dir),
+            ):
+                res = updater.apply_update(
+                    {},
+                    base_dir=base_dir,
+                    app_dir=app_dir,
+                    frozen_mode=True,
+                    target='windows-x64',
+                    fetch_json=lambda url, cfg=None: rel_json,
+                    download_fn=fake_download,
+                )
+            self.assertTrue(res['updated'])
+            self.assertTrue(res['deferred_swap'])
+            self.assertTrue(res['swap_plan_path'])
+            self.assertTrue(Path(res['swap_plan_path']).is_file())
+            snap = updater.read_update_status(base_dir=base_dir, app_dir=app_dir)
+            self.assertEqual(snap['swap_plan_path'], res['swap_plan_path'])
+
+            # 2) PS1 script filters non-HTTP proxies for pip and records failing exit code in success_status
+            ps_plan = updater._stage_deferred_swap(
+                {'a.py': app_dir / 'VERSION'},
+                'MANIFEST.json',
+                bdir=base_dir,
+                adir=app_dir,
+                cur_ver='1.6.6',
+                latest_ver='1.6.7',
+                info={'mode': 'source', 'target': 'windows-x64'},
+                frozen=False,
+                req_changed=True,
+                proxy_url='socks5://127.0.0.1:1080',
+            )
+            ps_script = updater._build_windows_swap_ps1(ps_plan, relaunch=False)
+            self.assertIn("'^https?://'", ps_script)
+            self.assertIn('$pipProc.ExitCode -ne 0', ps_script)
+
+            # 3) _cached_dir_writable caches writable checks cleanly
+            updater._WRITABLE_CACHE.clear()
+            self.assertTrue(updater._cached_dir_writable(app_dir, ttl=60.0))
+            cache_key = str(app_dir.resolve())
+            self.assertIn(cache_key, updater._WRITABLE_CACHE)
+            with patch.dict(updater._WRITABLE_CACHE, {cache_key: (updater.time.monotonic(), False)}):
+                self.assertFalse(updater._cached_dir_writable(app_dir, ttl=60.0))
+
+            # 4) AutoUpdateScheduler detects imminent messager reservations & defers restart if busy after apply
+            tasks_dir = base_dir / 'data'
+            tasks_dir.mkdir(parents=True, exist_ok=True)
+            cfg_au = {
+                'auto_update': {'enabled': True, 'check_interval_hours': 1, 'apply_automatically': True},
+                'accounts': [{'name': 'FixtureA', 'groups': [{'chat': '-101', 'message': '签到'}]}],
+            }
+            now_d = messager.local_now(cfg_au)
+            res_start = (now_d + messager.timedelta(minutes=5)).strftime('%H:%M')
+            res_end = (now_d + messager.timedelta(minutes=15)).strftime('%H:%M')
+            (tasks_dir / 'messager.json').write_text(json.dumps({
+                'tasks': [{
+                    'id': 'imm-task', 'account': 'FixtureA', 'chat': '-101', 'messages': ['测试'],
+                    'reservation': {'enabled': True, 'schedule_mode': 'daily', 'start_time': res_start, 'end_time': res_end, 'random_start': False},
+                }]
+            }, ensure_ascii=False), encoding='utf-8')
+            busy_box = [False]
+            restarts = []
+            sched_imm = updater.AutoUpdateScheduler(
+                lambda: cfg_au, lambda: busy_box[0],
+                on_restart_requested=lambda r: restarts.append(r),
+                base_dir=base_dir, app_dir=app_dir,
+            )
+            self.assertTrue(sched_imm._is_schedule_imminent(cfg_au, buffer_seconds=900))
+            (tasks_dir / 'messager.json').write_text('{"tasks": []}', encoding='utf-8')
+
+            def apply_turns_busy(c, *, base_dir=None, app_dir=None, check_data=None):
+                busy_box[0] = True
+                return {'ok': True, 'updated': True, 'applied_version': '1.6.7', 'restart_required': True, 'swap_plan_path': ''}
+
+            updater._save_update_status({
+                'current_version': '1.6.6', 'latest_version': '1.6.7', 'update_available': True,
+                'asset_url': 'https://example.invalid/a.zip', 'sha256_url': 'https://example.invalid/a.zip.sha256',
+                'checked_at': updater._utc_now_iso(), 'restart_required': False,
+            }, base_dir=base_dir)
+            sched_defer = updater.AutoUpdateScheduler(
+                lambda: cfg_au, lambda: busy_box[0],
+                on_restart_requested=lambda r: restarts.append(r),
+                base_dir=base_dir, app_dir=app_dir,
+                check_fn=lambda *a, **kw: {}, apply_fn=apply_turns_busy,
+            )
+            r_apply = asyncio.run(sched_defer.tick(force_check=False))
+            self.assertTrue(r_apply['updated'])
+            self.assertEqual(restarts, [])
+
+            # 5) maybe_auto_recheck merges sub_retry without dropping unrelated failures
+            st_mix = {
+                '_last': {
+                    'FixtureA': {
+                        '-101': {'date': '2026-12-09', 'confirm': 'failed', 'sent': False, 'error': '禁言'},
+                        '-102': {'date': '2026-12-09', 'confirm': 'unconfirmed', 'sent': True, 'actions': [{'sent': True, 'sent_mids': ['11'], 'boundary': {'peer': '-102'}}]},
+                    }
+                }
+            }
+            cfg_mix = {
+                'schedule': {'enabled': True, 'time': '09:00', 'timezone': 'Asia/Hong_Kong', 'auto_recheck': True, 'auto_recheck_delay_seconds': 0},
+                'accounts': [{'name': 'FixtureA', 'groups': [{'chat': '-101'}, {'chat': '-102'}]}],
+            }
+            async def fake_rec_ok(c, st, **kw):
+                return {}
+            with patch.object(checkin, 'load_state', return_value=st_mix):
+                _, merged = asyncio.run(checkin.maybe_auto_recheck(
+                    fake_rec_ok, cfg_mix, {'FixtureA': ['-101', '-102']}, today='2026-12-09', accounts=['FixtureA'], sleep_fn=lambda _: asyncio.sleep(0),
+                ))
+            self.assertEqual(merged, {'FixtureA': ['-101']})
+
+            # 6) _has_chromium detects headless_shell and resolve_chromium_launch_options avoids cross-dir {}
+            shell_only_dir = root / 'shell_only'
+            sh_bin = shell_only_dir / 'chromium_headless_shell-1200' / 'chrome-headless-shell-win64' / 'chrome-headless-shell.exe'
+            sh_bin.parent.mkdir(parents=True)
+            sh_bin.write_bytes(b'MZ')
+            self.assertTrue(paths._has_chromium(shell_only_dir))
+            other_cache_default = root / 'other_cache' / 'chromium-1200' / 'chrome-win64' / 'chrome.exe'
+            other_cache_default.parent.mkdir(parents=True)
+            other_cache_default.write_bytes(b'MZ')
+            class DummyPwShell:
+                class chromium:
+                    executable_path = str(other_cache_default)
+            with patch.object(migration, '_browser_cache_candidates', return_value=[shell_only_dir]):
+                opts = migration.resolve_chromium_launch_options(DummyPwShell, headless=True)
+            self.assertEqual(opts, {'executable_path': str(sh_bin)})
+
+            # 7) Windows Cloud scripts include Run-Headless-Service, Install-AutoStart-Task.ps1 (BootTrigger, PT0S) & --if-missing
+            scripts = migration._windows_cloud_scripts('1.6.7')
+            self.assertIn('Run-Headless-Service.bat', scripts)
+            self.assertIn('Install-AutoStart-Task.ps1', scripts)
+            svc_txt = scripts['Run-Headless-Service.bat'].decode('utf-8')
+            self.assertIn('CHECKIN_NO_BROWSER=1', svc_txt)
+            self.assertIn('--adapt-cloud --headless', svc_txt)
+            bat_task_txt = scripts['Install-AutoStart-Task.bat'].decode('utf-8')
+            self.assertIn('Install-AutoStart-Task.ps1', bat_task_txt)
+            self.assertIn('Run-Headless-Service.bat', bat_task_txt)
+            ps1_task_bytes = scripts['Install-AutoStart-Task.ps1']
+            ps1_task_txt = ps1_task_bytes.decode('utf-8-sig')
+            self.assertIn('BootTrigger', ps1_task_txt)
+            self.assertIn('<ExecutionTimeLimit>PT0S</ExecutionTimeLimit>', ps1_task_txt)
+            self.assertIn('--if-missing', scripts['Start-GUI.bat'].decode('utf-8'))
+            if os.name == 'nt':
+                import xml.etree.ElementTree as ET
+                ps_dir = root / 'Space Dir & Cloud'
+                ps_dir.mkdir(parents=True)
+                ps_file = ps_dir / 'Install-AutoStart-Task.ps1'
+                ps_file.write_bytes(ps1_task_bytes)
+                dry_xml = ps_dir / 'task.xml'
+                ps_check = subprocess.run(
+                    [
+                        'powershell.exe', '-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass',
+                        '-File', str(ps_file),
+                        '-Mode', 'boot',
+                        '-ServiceBat', str(ps_dir / 'Run-Headless-Service.bat'),
+                        '-WorkDir', str(ps_dir),
+                        '-DryRunXml', str(dry_xml),
+                    ],
+                    capture_output=True, text=True, timeout=25,
+                )
+                self.assertEqual(ps_check.returncode, 0, ps_check.stderr + ps_check.stdout)
+                parsed_xml = ET.fromstring(dry_xml.read_text(encoding='utf-16'))
+                self.assertIn('PT0S', dry_xml.read_text(encoding='utf-16'))
+                self.assertIsNotNone(parsed_xml)
+
+            # 8) _restore_migrated_session keeps .session.applied.bak for retry if marker was not confirmed, then cleans up
+            p_root = root / 'sess_profiles'
+            p_dir = p_root / 'SessAcc'
+            p_dir.mkdir(parents=True)
+            sess_json = p_root / 'SessAcc.session.json'
+            bak_json = p_root / 'SessAcc.session.applied.bak'
+            sess_json.write_text(json.dumps({'local_storage': {'user_auth': '{"id":777}'}}), encoding='utf-8')
+            class _FakeBr:
+                async def route(self, *a): pass
+                async def unroute(self, *a): pass
+            class _FakePg:
+                def __init__(self):
+                    self.evals = []
+                async def goto(self, *a, **kw): pass
+                async def evaluate(self, s, a=None):
+                    self.evals.append(a)
+                    return True
+            with patch.object(web_engine, 'PROFILES_DIR', p_root):
+                eng = web_engine.WebEngine({'name': 'SessAcc'}, {})
+                eng.browser = _FakeBr()
+                eng.page = _FakePg()
+                asyncio.run(eng._restore_migrated_session())
+                self.assertFalse(sess_json.exists())
+                self.assertTrue(bak_json.is_file())
+                self.assertEqual(json.loads(bak_json.read_text(encoding='utf-8'))['restore_attempts'], 1)
+                # Simulate interrupted boot before login confirmation -> marker missing -> second boot auto-reinjects from bak
+                eng.marker().unlink(missing_ok=True)
+                eng2 = web_engine.WebEngine({'name': 'SessAcc'}, {})
+                eng2.browser = _FakeBr()
+                eng2.page = _FakePg()
+                asyncio.run(eng2._restore_migrated_session())
+                self.assertTrue(eng2.page.evals)
+                self.assertEqual(json.loads(bak_json.read_text(encoding='utf-8'))['restore_attempts'], 2)
+                eng2._looks_logged_in_now = lambda: asyncio.sleep(0, result=True)
+                self.assertTrue(asyncio.run(eng2.is_logged_in()))
+                self.assertFalse(bak_json.exists())
 
 if __name__ == '__main__':
     unittest.main()

@@ -64,6 +64,18 @@ _CFG_CACHE = {'sig': None, 'data': None}
 _STATE_CACHE = {'sig': None, 'data': None}
 
 
+def _invalidate_cfg_cache():
+    with _CACHE_LOCK:
+        _CFG_CACHE['sig'] = None
+        _CFG_CACHE['data'] = None
+
+
+def _invalidate_state_cache():
+    with _CACHE_LOCK:
+        _STATE_CACHE['sig'] = None
+        _STATE_CACHE['data'] = None
+
+
 class _LoopNotReadyError(RuntimeError):
     pass
 
@@ -633,6 +645,7 @@ def api_automation_save():
             if (cfg.get('notifications') or {}).get('enabled') and not notifications.key_status()['configured']:
                 raise ValueError('启用微信推送前请先保存有效 SendKey')
             save_config(cfg)
+            _invalidate_cfg_cache()
         except BaseException:
             if key_change:
                 if previous_secret_raw is not None:
@@ -780,14 +793,15 @@ def api_config_save():
                     dst = PROFILES_DIR / new_profile
                     dst_marker = PROFILES_DIR / (new_profile + '.loggedin')
                     dst_session = PROFILES_DIR / (new_profile + '.session.json')
-                    if (dst.exists() or dst_marker.exists() or dst_session.exists()) and new_profile.casefold() not in moving_sources and old_profile.casefold() != new_profile.casefold():
+                    dst_bak = PROFILES_DIR / (new_profile + '.session.applied.bak')
+                    if (dst.exists() or dst_marker.exists() or dst_session.exists() or dst_bak.exists()) and new_profile.casefold() not in moving_sources and old_profile.casefold() != new_profile.casefold():
                         raise RuntimeError('新账号名对应的登录会话已存在，请更换名称')
                     pairs.append((old_profile, new_profile))
                 staging_root = PROFILES_DIR.parent / 'session-rename'
                 staging_dir = staging_root / uuid.uuid4().hex
                 staging_dir.mkdir(parents=True, exist_ok=True)
                 for idx, (old_profile, new_profile) in enumerate(pairs):
-                    for suffix in ('', '.loggedin', '.session.json'):
+                    for suffix in ('', '.loggedin', '.session.json', '.session.applied.bak'):
                         source = PROFILES_DIR / (old_profile + suffix)
                         target = PROFILES_DIR / (new_profile + suffix)
                         if source.exists() and old_profile != new_profile:
@@ -807,9 +821,11 @@ def api_config_save():
                         for old, val in popped.items():
                             bucket[active_renames[old]] = val
             save_config(cfg)
+            _invalidate_cfg_cache()
             config_written = True
             if active_renames:
                 save_state(state)
+                _invalidate_state_cache()
                 for old, new in active_renames.items():
                     MESSAGER.rename_account(old, new)
             for removed in old_names - new_names - set(active_renames.keys()):
@@ -833,7 +849,9 @@ def api_config_save():
                         temp.rename(source)
             if config_written and original_text is not None:
                 atomic_write(CONFIG_PATH, original_text)
+                _invalidate_cfg_cache()
                 save_state(original_state)
+                _invalidate_state_cache()
             raise
         finally:
             if staging_dir and staging_dir.exists():
@@ -1127,6 +1145,7 @@ def _scan(account_name, folder='', refresh=False, folders_only=False, topic_chat
                             dialog['is_forum'] = result['is_forum']
                             if result['is_forum']:dialog['type'] = '论坛群 · 含话题'
                 save_state(state)
+                _invalidate_state_cache()
                 return {'ok':True, **saved, 'cached':False}
             if folders_only:
                 return {'ok': True, 'folders': await engine.list_folders()}
@@ -1142,6 +1161,7 @@ def _scan(account_name, folder='', refresh=False, folders_only=False, topic_chat
                 if dialog.get('id') and dialog.get('title'):
                     state.setdefault('_titles', {})[str(dialog['id'])] = dialog['title']
             save_state(state)
+            _invalidate_state_cache()
             return {'ok': True, 'dialogs': dialogs, 'folders': folders, 'cached': False, 'updated': cache['updated']}
         except BaseException as error:
             failed = error
@@ -1189,11 +1209,14 @@ def _session_paths(name):
 def _delete_session(name):
     from web_engine import PROFILES_DIR
     profile, marker, session_file = _session_paths(name)
+    bak_file = (PROFILES_DIR.resolve() / (safe_name(name) + '.session.applied.bak')).resolve()
     with FileLock(account_lock_path(PROFILES_DIR.parent.parent, safe_name(name))):
         if profile.exists():
             shutil.rmtree(profile)
         marker.unlink(missing_ok=True)
         session_file.unlink(missing_ok=True)
+        if bak_file.parent == PROFILES_DIR.resolve():
+            bak_file.unlink(missing_ok=True)
 
 
 @app.post('/api/delete_session')
@@ -1213,6 +1236,7 @@ def api_delete_session():
         if isinstance(state.get('_chat_cache'), dict) and name in state['_chat_cache']:
             state['_chat_cache'].pop(name, None)
             save_state(state)
+            _invalidate_state_cache()
     return jsonify(ok=True)
 
 
@@ -1268,14 +1292,20 @@ def api_delete_account():
                 error = validate_config(cfg)
                 if error:
                     raise ValueError(error)
-                for source in (profile, marker, session_file):
+                bak_file = (PROFILES_DIR.resolve() / (safe_name(name) + '.session.applied.bak')).resolve()
+                session_sources = [profile, marker, session_file]
+                if bak_file.parent == PROFILES_DIR.resolve():
+                    session_sources.append(bak_file)
+                for source in session_sources:
                     if source.exists():
                         target = trash / source.name
                         source.rename(target)
                         staged.append((source, target))
                 save_config(cfg)
+                _invalidate_cfg_cache()
                 config_written = True
                 save_state(state)
+                _invalidate_state_cache()
                 committed = True
                 MESSAGER.remove_account(name)
             except BaseException:
@@ -1284,7 +1314,9 @@ def api_delete_account():
                         target.rename(source)
                 if config_written and original_text is not None:
                     atomic_write(CONFIG_PATH, original_text)
+                    _invalidate_cfg_cache()
                     save_state(original_state)
+                    _invalidate_state_cache()
                 raise
             finally:
                 # trash is an exact generated child of the verified task-owned trash root.
@@ -1568,14 +1600,14 @@ def api_messager_start():
                 data.get('preset_id'),
                 cfg,
                 BOT['loop'],
-                visible_ok=visible_browser_available() and not bool(cfg.get('web_headless', False)),
+                visible_ok=visible_browser_available(),
                 show_browser=show_browser,
                 ignore_windows=ignore_windows,
             )
         else:
             if scan_acc and str(data.get('account') or '').strip() == scan_acc:
                 raise RuntimeError(f'账号「{scan_acc}」正在读取会话或预检目标群，请等待完成后再启动发言')
-            run_id = MESSAGER.start(data, cfg, BOT['loop'], visible_ok=visible_browser_available() and not bool(cfg.get('web_headless', False)))
+            run_id = MESSAGER.start(data, cfg, BOT['loop'], visible_ok=visible_browser_available())
     return jsonify(ok=True, run_id=run_id), 202
 
 
@@ -1613,7 +1645,7 @@ def api_messager_continue():
         run_id_res = MESSAGER.continue_unfinished(
             cfg,
             BOT['loop'],
-            visible_ok=visible_browser_available() and not bool(cfg.get('web_headless', False)),
+            visible_ok=visible_browser_available(),
             show_browser=show_browser,
             account=account,
             run_id=run_id,
@@ -1649,7 +1681,7 @@ def api_messager_run_checkin_linked():
             cfg,
             BOT['loop'],
             accounts=accounts_scope,
-            visible_ok=visible_browser_available() and not bool(cfg.get('web_headless', False)),
+            visible_ok=visible_browser_available(),
             show_browser=show_browser,
             triggered_by_checkin=False,
         )
@@ -1709,6 +1741,20 @@ def api_update_apply():
             cb = _UPDATE_RESTART_CALLBACK
             if res.get('updated') and res.get('restart_required') and auto_restart and callable(cb):
                 ver = res.get('applied_version', '')
+                with _lock:
+                    _refresh_login()
+                    still_busy = bool(BOT['busy'] or BOT['scanning'] or MESSAGER.active)
+                if still_busy:
+                    log.info('[自动更新] 新版本 v%s 已就绪，当前有任务正在执行，已推迟自动重启', ver)
+                    updater._set_progress(
+                        'completed',
+                        f'v{ver} 安装完成，当前有任务运行已暂停自动重启，请在空闲时点击「重启服务」',
+                        in_progress=False,
+                        percent=100,
+                        cancellable=False,
+                        target_version=ver,
+                    )
+                    return
                 msg_txt = (
                     f'正在退出服务并由独立更新器无锁替换 v{ver}，随后自动重启…'
                     if res.get('deferred_swap')
@@ -1722,7 +1768,10 @@ def api_update_apply():
     res = updater.apply_update(cfg, base_dir=BASE_DIR)
     cb = _UPDATE_RESTART_CALLBACK
     if res.get('updated') and res.get('restart_required') and auto_restart and callable(cb):
-        if os.environ.get('INVOCATION_ID', '').strip() or data.get('auto_restart') is True or res.get('deferred_swap'):
+        with _lock:
+            _refresh_login()
+            still_busy = bool(BOT['busy'] or BOT['scanning'] or MESSAGER.active)
+        if not still_busy and (os.environ.get('INVOCATION_ID', '').strip() or data.get('auto_restart') is True or res.get('deferred_swap')):
             threading.Timer(1.5, lambda: cb(res)).start()
     return jsonify(**res)
 
@@ -1761,20 +1810,27 @@ def api_cloud_export():
         _refresh_login()
         if BOT['busy'] or BOT['scanning'] or MESSAGER.active:
             raise RuntimeError('当前有正在执行的签到或群聊发言任务，请等待完成后再导出迁移数据包')
+        job_id = _reserve('cloud_export', scanning=False, show_browser=False)
     tmp_dir = Path(tempfile.mkdtemp(prefix='tg_cloud_exp_'))
     bundle_path = tmp_dir / 'cloud-migration-bundle.zip'
+    failed = None
     try:
-        asyncio.run(
-            migration.export_cloud_bundle_async(
-                bundle_path,
-                base_dir=BASE_DIR,
-                include_messager=include_messager,
-                include_history=include_history,
+        with FileLock(BASE_DIR / 'data' / 'locks' / 'round.lock'):
+            asyncio.run(
+                migration.export_cloud_bundle_async(
+                    bundle_path,
+                    base_dir=BASE_DIR,
+                    include_messager=include_messager,
+                    include_history=include_history,
+                )
             )
-        )
-        payload_bytes = bundle_path.read_bytes()
+            payload_bytes = bundle_path.read_bytes()
+    except BaseException as err:
+        failed = err
+        raise
     finally:
         shutil.rmtree(tmp_dir, ignore_errors=True)
+        _release(job_id, 'failed' if failed else 'completed', str(failed) if failed else '')
     ver_tag = _app_version() or 'latest'
     return Response(
         payload_bytes,
@@ -1809,6 +1865,8 @@ def api_cloud_import():
                 res = migration.import_cloud_bundle(bundle_path, base_dir=BASE_DIR, cloud_adapt=True)
             except BadZipFile:
                 raise ValueError('上传的文件不是有效的 .zip 压缩包') from None
+            _invalidate_cfg_cache()
+            _invalidate_state_cache()
             if (listen_host and listen_host not in ('127.0.0.1', 'localhost', '::1')
                     and not env_token and old_token):
                 try:
@@ -1816,6 +1874,7 @@ def api_cloud_import():
                     if not str(new_cfg.get('gui_token') or '').strip():
                         new_cfg['gui_token'] = old_token
                         save_config(new_cfg)
+                        _invalidate_cfg_cache()
                         res.setdefault('adaptations', []).append('已保留当前控制台访问令牌以确保远程连接不中断')
                 except ValueError:
                     pass
@@ -1836,8 +1895,16 @@ def api_cloud_diagnose():
             cfg = read_cfg()
         except ValueError:
             cfg = {}
+        job_id = _reserve('cloud_diagnose', scanning=False, show_browser=False)
     from core.diagnostics import diagnose
-    report = asyncio.run(diagnose(browser=True, network=True, cfg=cfg))
+    failed = None
+    try:
+        report = asyncio.run(diagnose(browser=True, network=True, cfg=cfg))
+    except BaseException as err:
+        failed = err
+        raise
+    finally:
+        _release(job_id, 'failed' if failed else 'completed', str(failed) if failed else '')
     return jsonify(**report)
 
 

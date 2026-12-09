@@ -257,6 +257,29 @@ def _is_dir_writable(path):
         return False
 
 
+_ORIGINAL_IS_DIR_WRITABLE = _is_dir_writable
+_WRITABLE_CACHE_LOCK = threading.Lock()
+_WRITABLE_CACHE = {}
+
+
+def _cached_dir_writable(path, ttl=60.0):
+    if _is_dir_writable is not _ORIGINAL_IS_DIR_WRITABLE:
+        return _is_dir_writable(path)
+    try:
+        key = str(Path(path).resolve())
+    except OSError:
+        key = str(path)
+    now_m = time.monotonic()
+    with _WRITABLE_CACHE_LOCK:
+        hit = _WRITABLE_CACHE.get(key)
+        if hit is not None and (now_m - hit[0]) < ttl:
+            return hit[1]
+    val = bool(_is_dir_writable(path))
+    with _WRITABLE_CACHE_LOCK:
+        _WRITABLE_CACHE[key] = (time.monotonic(), val)
+    return val
+
+
 def _rmtree_force(path):
     target = Path(path)
     if not target.exists() and not target.is_symlink():
@@ -364,7 +387,7 @@ def read_update_status(base_dir=None, app_dir=None, *, can_self_restart=None):
         "swap_plan_path": swap_plan_path,
         "running_under_systemd": bool(os.environ.get("INVOCATION_ID", "").strip()),
         "can_self_restart": True if can_self_restart is None else bool(can_self_restart),
-        "app_writable": _is_dir_writable(adir),
+        "app_writable": _cached_dir_writable(adir),
         "app_dir": str(adir),
         "progress": prog,
     }
@@ -1146,6 +1169,7 @@ try {{
         }}
     }}
 
+    $pipWarn = ''
     if ($plan.pip_cmd -and @($plan.pip_cmd).Count -ge 3) {{
         Add-SwapLog "检测到依赖变化，同步更新 Python 依赖..."
         $pCmd = @($plan.pip_cmd)
@@ -1157,19 +1181,27 @@ try {{
         $pipPsi.WorkingDirectory = $appDir
         $pipPsi.UseShellExecute = $false
         $pipPsi.CreateNoWindow = $true
-        if ($plan.proxy_url) {{
-            $pipPsi.EnvironmentVariables['HTTP_PROXY'] = [string]$plan.proxy_url
-            $pipPsi.EnvironmentVariables['HTTPS_PROXY'] = [string]$plan.proxy_url
+        $rawProxy = if ($plan.proxy_url) {{ ([string]$plan.proxy_url).Trim() }} else {{ '' }}
+        if ($rawProxy -match '^https?://') {{
+            $pipPsi.EnvironmentVariables['HTTP_PROXY'] = $rawProxy
+            $pipPsi.EnvironmentVariables['HTTPS_PROXY'] = $rawProxy
         }}
         $pipProc = [System.Diagnostics.Process]::Start($pipPsi)
         if ($pipProc -and -not $pipProc.WaitForExit(300000)) {{
             try {{ $pipProc.Kill() }} catch {{}}
-            Add-SwapLog "警告：pip 依赖同步超时"
+            $pipWarn = "代码已升级，但 pip 依赖同步超时（超过 300 秒），请手动执行 pip install -r requirements.lock.txt"
+            Add-SwapLog $pipWarn
+        }} elseif ($pipProc -and $pipProc.ExitCode -ne 0) {{
+            $pipWarn = "代码已升级，但 pip 依赖同步失败（退出码 $($pipProc.ExitCode)），请手动执行 pip install -r requirements.lock.txt"
+            Add-SwapLog $pipWarn
         }}
     }}
 
     $swapOk = $true
     Add-SwapLog "全部更新文件替换完成，写入状态..."
+    if ($pipWarn -and $plan.success_status) {{
+        $plan.success_status | Add-Member -NotePropertyName 'last_error' -NotePropertyValue $pipWarn -Force
+    }}
     $succJson = $plan.success_status | ConvertTo-Json -Depth 10
     Write-Utf8NoBom ([string]$plan.status_path) $succJson
     Remove-DirTree ([string]$plan.staging_dir)
@@ -1516,7 +1548,7 @@ def apply_update(
                     cancellable=False,
                     target_version=latest_ver,
                 )
-                plan_path = str(
+                swap_plan_path = str(
                     _stage_deferred_swap(
                         verified_files,
                         manifest_name,
@@ -1767,6 +1799,33 @@ class AutoUpdateScheduler:
                     return True
         except Exception:
             pass
+        try:
+            from core import messager
+            tasks = messager.load_tasks(cfg, base_dir=self.base_dir)
+            if tasks:
+                msg_state = {}
+                ms_path = Path(self.base_dir) / "data" / "messager-state.json"
+                if ms_path.is_file():
+                    try:
+                        loaded = json.loads(ms_path.read_text(encoding="utf-8"))
+                        if isinstance(loaded, dict):
+                            msg_state = loaded
+                    except (OSError, ValueError):
+                        msg_state = {}
+                now_utc = datetime.now(timezone.utc)
+                for r in messager.compute_upcoming_reservations(tasks, msg_state, cfg=cfg):
+                    if not isinstance(r, dict) or r.get("expired"):
+                        continue
+                    if r.get("active_now"):
+                        return True
+                    for field in ("trigger_at", "start_at"):
+                        dt_val = _parse_iso(r.get(field))
+                        if dt_val is not None:
+                            rem = (dt_val.astimezone(timezone.utc) - now_utc).total_seconds()
+                            if -60 <= rem <= buffer_seconds:
+                                return True
+        except Exception:
+            pass
         return False
 
     async def tick(self, *, force_check=False, allow_apply=True):
@@ -1788,6 +1847,31 @@ class AutoUpdateScheduler:
 
         hours = max(1, min(168, int(au.get("check_interval_hours") or 24)))
         snap = read_update_status(base_dir=self.base_dir, app_dir=self.app_dir)
+        if (
+            allow_apply
+            and snap.get("restart_required")
+            and bool(au.get("apply_automatically"))
+            and not self.is_busy_fn()
+            and not self._is_schedule_imminent(cfg)
+            and self.on_restart_requested
+        ):
+            plan_p = str(snap.get("swap_plan_path") or "").strip()
+            ready_deferred = bool(snap.get("deferred_swap") and plan_p and Path(plan_p).is_file())
+            if snap.get("applied_pid") == os.getpid() or ready_deferred:
+                log.info("[自动更新] 当前已空闲且无临近调度，继续完成此前已安装的 v%s 重启生效", snap.get("applied_version", ""))
+                pending_res = {
+                    "ok": True,
+                    "updated": True,
+                    "applied_version": snap.get("applied_version", ""),
+                    "restart_required": True,
+                    "deferred_swap": bool(snap.get("deferred_swap")),
+                    "swap_plan_path": plan_p,
+                }
+                cb_res = self.on_restart_requested(pending_res)
+                if asyncio.iscoroutine(cb_res):
+                    await cb_res
+                return pending_res
+
         last_dt = _parse_iso(snap.get("checked_at"))
         due = force_check or last_dt is None or (datetime.now(timezone.utc) - last_dt).total_seconds() >= hours * 3600
         if due:
@@ -1818,9 +1902,13 @@ class AutoUpdateScheduler:
                     return {"skipped": True, "reason": "updater_locked"}
                 raise
             if res.get("updated") and res.get("restart_required") and self.on_restart_requested:
-                cb_res = self.on_restart_requested(res)
-                if asyncio.iscoroutine(cb_res):
-                    await cb_res
+                cur_cfg = self._safe_cfg() or cfg
+                if self.is_busy_fn() or self._is_schedule_imminent(cur_cfg):
+                    log.info("[自动更新] 新版本 v%s 已就绪，因当前有任务运行或临近调度，已顺延重启至下次空闲时段", res.get("applied_version", ""))
+                else:
+                    cb_res = self.on_restart_requested(res)
+                    if asyncio.iscoroutine(cb_res):
+                        await cb_res
             return res
         return {"ok": True, "updated": False, "update_available": bool(snap.get("update_available"))}
 

@@ -289,6 +289,49 @@ async def main(only=None):
     return 1 if retry_map else 0
 
 
+def _merge_unresolved_retry_map(cfg, fresh_state, today, prev_retry_map, sub_retry, *, attempted_targets=None, only=None, accounts=None):
+    merged_retry = {}
+    last_all = fresh_state.get('_last') or {}
+    selected_set = set(accounts) if accounts else None
+    prev_map = prev_retry_map or {}
+    sub_map = sub_retry or {}
+    targets_map = attempted_targets or {}
+    for acc in cfg.get('accounts') or []:
+        if not isinstance(acc, dict):
+            continue
+        aname = acc.get('name') or ''
+        if not aname or (only and aname != only) or (selected_set is not None and aname not in selected_set):
+            continue
+        done_acc = fresh_state.get(aname) or {}
+        acc_last = last_all.get(aname) or {}
+        attempted_set = {str(x) for x in (targets_map.get(aname) or [])}
+        sub_set = {str(x) for x in (sub_map.get(aname) or [])}
+        prev_set = {str(x) for x in (prev_map.get(aname) or [])}
+        unresolved = []
+        for grp in acc.get('groups') or []:
+            cid = str(grp.get('chat') or '')
+            if not cid:
+                continue
+            prev = acc_last.get(cid) if isinstance(acc_last, dict) else None
+            is_ok = (
+                isinstance(done_acc, dict)
+                and done_acc.get(cid) == today
+                and (not isinstance(prev, dict) or prev.get('date') != today or prev.get('confirm') == 'success')
+            )
+            if is_ok:
+                continue
+            if cid in attempted_set:
+                if cid in sub_set:
+                    unresolved.append(cid)
+            elif isinstance(prev, dict) and prev.get('date') == today and prev.get('confirm') != 'success':
+                unresolved.append(cid)
+            elif cid in prev_set or cid in sub_set:
+                unresolved.append(cid)
+        if unresolved:
+            merged_retry[aname] = unresolved
+    return merged_retry
+
+
 async def maybe_auto_retry_unsent(run_round_fn, cfg, retry_map, *, today, accounts=None, only=None, sleep_fn=asyncio.sleep):
     """每日定时签到后若存在确凿未发出（sent=False）且属于瞬时超时/网络抖动的失败项，冷却后安全自动补试一轮。"""
     schedule = cfg.get('schedule') if isinstance(cfg.get('schedule'), dict) else {}
@@ -318,32 +361,16 @@ async def maybe_auto_retry_unsent(run_round_fn, cfg, retry_map, *, today, accoun
             recheck=False,
         )
         fresh_state = load_state()
-        merged_retry = {}
-        last_all = fresh_state.get('_last') or {}
-        selected_set = set(accounts) if accounts else None
-        for acc in cfg.get('accounts') or []:
-            if not isinstance(acc, dict):
-                continue
-            aname = acc.get('name') or ''
-            if not aname or (only and aname != only) or (selected_set is not None and aname not in selected_set):
-                continue
-            done_acc = fresh_state.get(aname) or {}
-            acc_last = last_all.get(aname) or {}
-            unresolved = []
-            for grp in acc.get('groups') or []:
-                cid = str(grp.get('chat') or '')
-                if not cid:
-                    continue
-                prev = acc_last.get(cid) if isinstance(acc_last, dict) else None
-                is_ok = (isinstance(done_acc, dict) and done_acc.get(cid) == today and (not isinstance(prev, dict) or prev.get('date') != today or prev.get('confirm') == 'success'))
-                if not is_ok:
-                    if isinstance(prev, dict) and prev.get('date') == today and prev.get('confirm') != 'success':
-                        unresolved.append(cid)
-                    elif cid in (retry_map.get(aname) or []) or cid in ((sub_retry or {}).get(aname) or []):
-                        if not (isinstance(prev, dict) and prev.get('date') == today and prev.get('confirm') == 'success'):
-                            unresolved.append(cid)
-            if unresolved:
-                merged_retry[aname] = unresolved
+        merged_retry = _merge_unresolved_retry_map(
+            cfg,
+            fresh_state,
+            today,
+            retry_map,
+            sub_retry,
+            attempted_targets=targets,
+            only=only,
+            accounts=accounts,
+        )
         return fresh_state, merged_retry
     except asyncio.CancelledError:
         raise
@@ -379,7 +406,18 @@ async def maybe_auto_recheck(run_round_fn, cfg, retry_map, *, today, accounts=No
             accounts=accounts,
             recheck=True,
         )
-        return load_state(), next_retry
+        fresh_state = load_state()
+        merged_retry = _merge_unresolved_retry_map(
+            cfg,
+            fresh_state,
+            today,
+            retry_map,
+            next_retry,
+            attempted_targets=targets,
+            only=only,
+            accounts=accounts,
+        )
+        return fresh_state, merged_retry
     except asyncio.CancelledError:
         raise
     except Exception:

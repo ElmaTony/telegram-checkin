@@ -38,6 +38,8 @@ def main():
     parser.add_argument('--no-cloud-adapt', action='store_true', help='导入云端迁移包时不自动改写浏览器渠道与死代理配置')
     parser.add_argument('--only-shell', action='store_true', help='安装浏览器时仅下载轻量无头内核（适合无桌面云服务器，立省约 200 MB）')
     parser.add_argument('--no-shell', action='store_true', help='安装浏览器时仅下载单内核完整 Chromium（省去重复 headless_shell）')
+    parser.add_argument('--if-missing', action='store_true', help='仅在尚未安装 Playwright Chromium 内核时执行下载（防脚本重复拉取）')
+    parser.add_argument('--headless', action='store_true', help='环境适配时强制开启无头浏览器模式（适合无人值守云服务器）')
     parser.add_argument('--app-dir', metavar='DIR', help='构建云端开箱即用包时指定已编译独立程序目录')
     parser.add_argument('--with-browser', action='store_true', help='构建云端开箱即用包时内嵌单一浏览器内核供纯离线启动')
     args = parser.parse_args()
@@ -53,10 +55,12 @@ def main():
         parser.error('--no-history 需要同时使用 --export-data 或 --pack-cloud-ready')
     if args.no_cloud_adapt and not args.import_data:
         parser.error('--no-cloud-adapt 需要同时使用 --import-data')
-    if (args.only_shell or args.no_shell) and not args.install_browser:
-        parser.error('--only-shell / --no-shell 需要同时使用 --install-browser')
+    if (args.only_shell or args.no_shell or args.if_missing) and not args.install_browser:
+        parser.error('--only-shell / --no-shell / --if-missing 需要同时使用 --install-browser')
     if args.only_shell and args.no_shell:
         parser.error('--only-shell 与 --no-shell 不能同时使用')
+    if args.headless and not (args.adapt_cloud or args.import_data):
+        parser.error('--headless 需要同时使用 --adapt-cloud 或 --import-data')
     if (args.app_dir or args.with_browser) and not args.pack_cloud_ready:
         parser.error('--app-dir / --with-browser 需要同时使用 --pack-cloud-ready')
     if args.home:
@@ -68,6 +72,12 @@ def main():
     if args.version:
         print((RESOURCE_DIR/'VERSION').read_text(encoding='utf-8').strip())
     elif args.install_browser or args.install_browser_deps:
+        if args.install_browser and args.if_missing:
+            from core.migration import detect_installed_browsers
+            b_info = detect_installed_browsers(base_dir=BASE_DIR)
+            if b_info.get('full_chromium') or b_info.get('headless_shell'):
+                print('Chromium 内核已就绪，跳过重复下载')
+                return 0
         from playwright.__main__ import main as playwright_main
         pw_cmd = ['playwright', 'install-deps' if args.install_browser_deps else 'install']
         if args.install_browser and args.only_shell:
@@ -216,7 +226,7 @@ def main():
             print(json.dumps(res, ensure_ascii=False, indent=2))
             return 0
         if args.adapt_cloud:
-            adapts = migration.adapt_config_for_host(CONFIG_PATH)
+            adapts = migration.adapt_config_for_host(CONFIG_PATH, force_headless=args.headless)
             print(json.dumps({
                 'ok': True,
                 'config_path': str(CONFIG_PATH),
@@ -253,7 +263,11 @@ def main():
                 'has_secrets': bool(res.get('has_secrets')),
             }, ensure_ascii=False, indent=2))
             return 0
-        res = migration.import_cloud_bundle(args.import_data, cloud_adapt=not args.no_cloud_adapt)
+        res = migration.import_cloud_bundle(
+            args.import_data,
+            cloud_adapt=not args.no_cloud_adapt,
+            force_headless=args.headless,
+        )
         print(json.dumps({
             'ok': bool(res.get('ok', True)),
             'restored_files': int(res.get('restored_files') or 0),

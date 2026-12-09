@@ -155,9 +155,10 @@ export function generateMessagerCorpus(existingText = '', targetCount = 60, pool
  const replacedLegacy = !replaceExisting && !isPlaceholder && rawLines.length > 0 && isLegacySeedCorpus(rawLines, opts.legacyHashes);
  const existingLines = (isPlaceholder || replacedLegacy) ? [] : rawLines;
  const hasSource = Object.keys(categorizedBlocks).length > 0 || pool.length > 0;
- const hasMultiLineBlocks = Object.values(categorizedBlocks).some(
-  blocks => Array.isArray(blocks) && blocks.some(b => Array.isArray(b) && b.length > 1)
- );
+ const targetBlocks = (category !== 'all' && Array.isArray(categorizedBlocks[category]))
+  ? categorizedBlocks[category]
+  : Object.values(categorizedBlocks).flat();
+ const hasMultiLineBlocks = targetBlocks.some(b => Array.isArray(b) && b.length > 1);
  if (!hasSource) {
   return {
    text: existingLines.join('\n'),

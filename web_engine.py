@@ -15,6 +15,7 @@ import base64
 import hashlib
 import json
 import logging
+import os
 import re
 import sys
 import time
@@ -207,21 +208,42 @@ class WebEngine:
             await self.close()
             raise
 
+    def _session_backup_file(self):
+        return self.profile.parent / f"{self.profile.name}.session.applied.bak"
+
     async def _restore_migrated_session(self):
-        """Inject migrated localStorage session into the local origin completely offline and consume the staging file."""
+        """Inject migrated localStorage session offline and retain a verified backup until login is confirmed."""
         session_file = self.profile.parent / f"{self.profile.name}.session.json"
-        if not session_file.is_file() or session_file.is_symlink():
+        backup_file = self._session_backup_file()
+        source_file = None
+        if session_file.is_file() and not session_file.is_symlink():
+            source_file = session_file
+        elif (
+            not session_file.exists()
+            and not self.marker().is_file()
+            and backup_file.is_file()
+            and not backup_file.is_symlink()
+        ):
+            source_file = backup_file
+        if source_file is None:
             return
         if not (hasattr(self.browser, "route") and hasattr(self.page, "evaluate") and hasattr(self.page, "goto")):
             return
         try:
-            payload = json.loads(session_file.read_text(encoding="utf-8"))
+            payload = json.loads(source_file.read_text(encoding="utf-8"))
         except (OSError, ValueError) as err:
             log.warning('[%s] 无法读取待恢复的迁移会话文件：%s', self.name, err)
             return
-        storage = payload.get("local_storage") if isinstance(payload, dict) else None
+        if not isinstance(payload, dict):
+            source_file.unlink(missing_ok=True)
+            return
+        if source_file == backup_file and int(payload.get("restore_attempts") or 0) >= 2:
+            backup_file.unlink(missing_ok=True)
+            return
+        storage = payload.get("local_storage")
         if not isinstance(storage, dict) or not storage:
             session_file.unlink(missing_ok=True)
+            backup_file.unlink(missing_ok=True)
             return
 
         async def _offline_route(route):
@@ -267,8 +289,21 @@ class WebEngine:
                     self.marker().write_text("ok", encoding="utf-8")
                 except OSError:
                     pass
-            session_file.unlink(missing_ok=True)
-            log.info('[%s] 已从迁移数据包离线恢复 Telegram 登录会话（%d 项存储键）', self.name, len(storage))
+            next_bak = {**payload, "restore_attempts": int(payload.get("restore_attempts") or 0) + 1}
+            atomic_write(backup_file, json.dumps(next_bak, ensure_ascii=False))
+            if os.name != "nt":
+                try:
+                    backup_file.chmod(0o600)
+                except OSError:
+                    pass
+            if source_file == session_file:
+                session_file.unlink(missing_ok=True)
+            log.info(
+                '[%s] 已从迁移数据包离线恢复 Telegram 登录会话（%d 项存储键%s）',
+                self.name,
+                len(storage),
+                ' · 重试恢复' if source_file == backup_file else '',
+            )
         except Exception as err:
             log.warning('[%s] 离线恢复迁移会话未完成（保留原文件以便重试）：%s', self.name, err)
         finally:
@@ -369,6 +404,10 @@ class WebEngine:
                         self.marker().write_text("ok", encoding="utf-8")
                     except OSError:
                         pass
+                try:
+                    self._session_backup_file().unlink(missing_ok=True)
+                except OSError:
+                    pass
                 return True
             if hasattr(self.page, 'locator') and await self._visible(SEL_AUTH):
                 auth_hits += 1
@@ -378,6 +417,14 @@ class WebEngine:
                 auth_hits = 0
             await asyncio.sleep(.25)
         self.marker().unlink(missing_ok=True)
+        bak_file = self._session_backup_file()
+        if bak_file.is_file():
+            try:
+                bak_data = json.loads(bak_file.read_text(encoding="utf-8"))
+                if not isinstance(bak_data, dict) or int(bak_data.get("restore_attempts") or 0) >= 2:
+                    bak_file.unlink(missing_ok=True)
+            except (OSError, ValueError):
+                bak_file.unlink(missing_ok=True)
         return False
 
     async def login_interactive(self):

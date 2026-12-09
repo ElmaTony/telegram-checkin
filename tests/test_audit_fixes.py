@@ -1245,6 +1245,126 @@ class AuditFixGuiTests(unittest.TestCase):
             asyncio.run(runner._send_group_actions(eng, {}, 'A', group, {'reply_wait_seconds': reply_wait}, 0, 0, today='2026-12-03'))
             self.assertEqual(eng.waits, [expected_wait])
 
+    def test_v167_history_lock_cache_invalidation_export_guard_corpus_and_notify_proxy(self):
+        import concurrent.futures
+        from core import messager
+
+        # 1) append_history thread-safe under concurrent calls and retries PermissionError cleanly
+        hist_dir = self.root / 'hist_concurrent'
+        cfg_ok = {'accounts': [{'name': 'A', 'groups': [{'chat': '-101', 'title': 'Demo', 'message': '签到'}]}]}
+        with patch.object(history_mod, 'HISTORY_DIR', hist_dir):
+            def _write_one(idx):
+                history_mod.append_history('A', {'name': f'G{idx}', 'confirm': 'success', 'ok': True, 'sent': True})
+            with concurrent.futures.ThreadPoolExecutor(max_workers=6) as pool:
+                list(pool.map(_write_one, range(12)))
+            csv_files = list(hist_dir.glob('*.csv'))
+            self.assertEqual(len(csv_files), 1)
+            lines = csv_files[0].read_text(encoding='utf-8-sig').splitlines()
+            self.assertEqual(sum(1 for ln in lines if ln.startswith('时间,账号,群聊')), 1)
+            self.assertEqual(len(lines), 13)
+
+            real_open = open
+            calls = {'n': 0}
+            def flaky_open(file, mode='r', *args, **kwargs):
+                if str(file).endswith('.csv') and 'a' in mode and calls['n'] < 1:
+                    calls['n'] += 1
+                    raise PermissionError('transient lock')
+                return real_open(file, mode, *args, **kwargs)
+            with patch('builtins.open', side_effect=flaky_open), patch.object(history_mod.time, 'sleep'):
+                history_mod.append_history('A', {'name': 'RetryGroup', 'confirm': 'success', 'ok': True, 'sent': True})
+            lines_after = csv_files[0].read_text(encoding='utf-8-sig').splitlines()
+            self.assertEqual(len(lines_after), 14)
+
+        # 2) saving config via /api/config invalidates _CFG_CACHE cleanly
+        config.save_config(cfg_ok)
+        gui._invalidate_cfg_cache()
+        first = gui.read_cfg()
+        self.assertEqual(first['accounts'][0]['groups'][0]['title'], 'Demo')
+        self.assertIsNotNone(gui._CFG_CACHE['sig'])
+        upd_cfg = copy.deepcopy(cfg_ok)
+        upd_cfg['accounts'][0]['groups'][0]['title'] = 'Next'
+        with patch.object(gui, 'MESSAGER', messager.MessagerService(gui.read_cfg, lambda: False, base_dir=self.root, recover_on_init=False)):
+            save_r = self.client.post('/api/config', json={'cfg': upd_cfg})
+        self.assertEqual(save_r.status_code, 200)
+        self.assertIsNone(gui._CFG_CACHE['sig'])
+        self.assertEqual(gui.read_cfg()['accounts'][0]['groups'][0]['title'], 'Next')
+
+        # 3) /api/cloud/export reserves BOT lock during async export and releases cleanly after completion
+        config.save_config(cfg_ok)
+        gui._invalidate_cfg_cache()
+        observed_busy = []
+        async def fake_export_bundle(out_p, **kw):
+            observed_busy.append(bool(gui.BOT['busy']))
+            Path(out_p).write_bytes(b'PK-bundle')
+        with (
+            patch.object(gui.migration, 'export_cloud_bundle_async', side_effect=fake_export_bundle),
+            patch.object(gui, 'MESSAGER', messager.MessagerService(gui.read_cfg, lambda: False, base_dir=self.root, recover_on_init=False)),
+        ):
+            exp_resp = self.client.get('/api/cloud/export')
+        self.assertEqual(exp_resp.status_code, 200)
+        self.assertEqual(observed_busy, [True])
+        self.assertFalse(gui.BOT['busy'])
+
+        # 4) GUI manual messager endpoints respect visible_browser_available even if web_headless=True
+        cfg_hl = {**cfg_ok, 'web_headless': True}
+        config.save_config(cfg_hl)
+        gui._invalidate_cfg_cache()
+        cap_vis = []
+        fake_msg = messager.MessagerService(gui.read_cfg, lambda: False, base_dir=self.root, recover_on_init=False)
+        fake_msg.start = lambda data, cfg, loop, *, visible_ok=True, **kw: (cap_vis.append(visible_ok) or 'rid-1')
+        dummy_loop = type('DummyLoop', (), {'is_running': lambda self: True})()
+        with (
+            patch.object(gui, 'visible_browser_available', return_value=True),
+            patch.object(gui, 'MESSAGER', fake_msg),
+            patch.dict(gui.BOT, {'loop': dummy_loop, 'busy': False, 'scanning': False}),
+        ):
+            r_msg = self.client.post('/api/messager/start', json={
+                'account': 'A', 'chat': '-101', 'messages': ['测试'], 'show_browser': True,
+            })
+        self.assertEqual(r_msg.status_code, 202)
+        self.assertEqual(cap_vis, [True])
+
+        # 5) corpus.js checks selected category only when deciding multiLineBlocks
+        corpus_src = (ROOT / 'static' / 'corpus.js').read_text(encoding='utf-8')
+        self.assertIn("categorizedBlocks[category]", corpus_src)
+
+        # 6) notifications._post honors explicit cfg web_proxy and falls back to direct on transport error
+        class _RespOk:
+            def __enter__(self): return self
+            def __exit__(self, *a): pass
+            def read(self, n): return b'{"code":0}'
+
+        class _ProxyOpener:
+            def __init__(self, fail=False):
+                self.calls = 0
+                self.fail = fail
+            def open(self, req, timeout=10):
+                self.calls += 1
+                if self.fail:
+                    raise TimeoutError('proxy down')
+                return _RespOk()
+
+        p_ok = _ProxyOpener(fail=False)
+        with (
+            patch.object(notifications, 'resolve_proxy', return_value={'server': 'socks5://127.0.0.1:1080'}),
+            patch.object(notifications, 'build_opener_for_proxy', return_value=p_ok),
+        ):
+            n_res = notifications._post(KEY, '标题', '正文', cfg={'web_proxy': 'socks5://127.0.0.1:1080'})
+        self.assertTrue(n_res['ok'])
+        self.assertEqual(p_ok.calls, 1)
+
+        p_fail = _ProxyOpener(fail=True)
+        d_ok = _ProxyOpener(fail=False)
+        with (
+            patch.object(notifications, 'resolve_proxy', return_value={'server': 'http://127.0.0.1:7890'}),
+            patch.object(notifications, 'build_opener_for_proxy', return_value=p_fail),
+            patch.object(notifications.urllib.request, 'build_opener', return_value=d_ok),
+        ):
+            n_fb = notifications._post(KEY, '标题', '正文', cfg={'web_proxy': 'http://127.0.0.1:7890'})
+        self.assertTrue(n_fb['ok'])
+        self.assertEqual(p_fail.calls, 1)
+        self.assertEqual(d_ok.calls, 1)
+
 
 class AuditFixRegression20261204Tests(unittest.TestCase):
     def test_probe_account_close_exception_does_not_raise_name_error(self):

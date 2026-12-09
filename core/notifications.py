@@ -16,6 +16,7 @@ import urllib.request
 from . import BASE_DIR
 from .storage import atomic_write
 from .logic import judge_replies
+from .proxy import build_opener_for_proxy, format_proxy_url, resolve_proxy
 from .timeutil import now
 
 SECRETS_PATH = BASE_DIR / 'data' / 'secrets.json'
@@ -110,7 +111,7 @@ def _is_pre_http_handshake_error(error, *, has_http_proxy=False):
     return False
 
 
-def _post(key, title, description, *, short=''):
+def _post(key, title, description, *, short='', cfg=None):
     validate_key(key)
     match = re.fullmatch(r'sctp(\d+)t[A-Za-z0-9]+', key)
     url = f'https://{match[1]}.push.ft07.com/send/{key}.send' if match else f'https://sctapi.ftqq.com/{key}.send'
@@ -120,33 +121,50 @@ def _post(key, title, description, *, short=''):
         fields['short'] = re.sub(r'[\r\n]+', ' ', str(short))[:64]
     payload = urllib.parse.urlencode(fields).encode()
     req = urllib.request.Request(url, data=payload, headers={'Content-Type': 'application/x-www-form-urlencoded', 'User-Agent': 'telegram-checkin'})
-    proxies = urllib.request.getproxies()
-    has_http_proxy = any(str(proxies.get(k, '')).lower().startswith(('http://', 'https://')) for k in ('https', 'http'))
-    has_socks_only = any(str(v).lower().startswith('socks') for v in proxies.values()) and not has_http_proxy
+    explicit_proxy = str(cfg.get('web_proxy') or '').strip() if isinstance(cfg, dict) else ''
     try:
-        if has_socks_only:
-            opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
-            try:
-                cm = opener.open(req, timeout=10)
-            except (ssl.SSLError, TimeoutError, socket.timeout, urllib.error.URLError) as err:
-                if _is_pre_http_handshake_error(err):
-                    time.sleep(0.4)
+        cm = None
+        if explicit_proxy and explicit_proxy.lower() not in ('direct', 'none'):
+            pdict = resolve_proxy({'web_proxy': explicit_proxy})
+            purl = format_proxy_url(pdict) if pdict else ''
+            if purl:
+                try:
+                    cm = build_opener_for_proxy(purl).open(req, timeout=10)
+                except (ssl.SSLError, TimeoutError, socket.timeout, urllib.error.URLError, http.client.HTTPException, OSError) as exc:
+                    if isinstance(exc, urllib.error.HTTPError):
+                        raise
+                    cm = None
+                    try:
+                        cm = urllib.request.build_opener(urllib.request.ProxyHandler({})).open(req, timeout=10)
+                    except urllib.error.HTTPError:
+                        raise
+        if cm is None:
+            proxies = urllib.request.getproxies()
+            has_http_proxy = any(str(proxies.get(k, '')).lower().startswith(('http://', 'https://')) for k in ('https', 'http'))
+            has_socks_only = any(str(v).lower().startswith('socks') for v in proxies.values()) and not has_http_proxy
+            if has_socks_only:
+                opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+                try:
                     cm = opener.open(req, timeout=10)
-                else:
-                    raise
-        else:
-            try:
-                cm = urllib.request.urlopen(req, timeout=10)
-            except (ssl.SSLError, TimeoutError, socket.timeout, urllib.error.URLError) as err:
-                if _is_pre_http_handshake_error(err, has_http_proxy=has_http_proxy):
-                    if has_http_proxy:
-                        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+                except (ssl.SSLError, TimeoutError, socket.timeout, urllib.error.URLError) as err:
+                    if _is_pre_http_handshake_error(err):
+                        time.sleep(0.4)
                         cm = opener.open(req, timeout=10)
                     else:
-                        time.sleep(0.4)
-                        cm = urllib.request.urlopen(req, timeout=10)
-                else:
-                    raise
+                        raise
+            else:
+                try:
+                    cm = urllib.request.urlopen(req, timeout=10)
+                except (ssl.SSLError, TimeoutError, socket.timeout, urllib.error.URLError) as err:
+                    if _is_pre_http_handshake_error(err, has_http_proxy=has_http_proxy):
+                        if has_http_proxy:
+                            opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+                            cm = opener.open(req, timeout=10)
+                        else:
+                            time.sleep(0.4)
+                            cm = urllib.request.urlopen(req, timeout=10)
+                    else:
+                        raise
         with cm as response:
             data = json.loads(response.read(65536))
         if not isinstance(data, dict) or type(data.get('code')) is not int or data['code'] != 0:
@@ -164,7 +182,7 @@ def _post(key, title, description, *, short=''):
 def send(title, description, *, kind='round', cfg=None, short=''):
     try:
         key = get_key()
-        result = _post(key, title, description, short=short) if key else {'ok': False, 'error': '尚未配置 Server酱 SendKey'}
+        result = _post(key, title, description, short=short, cfg=cfg) if key else {'ok': False, 'error': '尚未配置 Server酱 SendKey'}
     except ValueError as error:
         result = {'ok': False, 'error': str(error)}
     result.update(time=now(cfg).isoformat(timespec='seconds'), kind=kind)
