@@ -151,6 +151,7 @@ _PROGRESS_LOCK = threading.RLock()
 _CANCEL_EVENT = threading.Event()
 _ACTIVE_DOWNLOAD_RESP_LOCK = threading.Lock()
 _ACTIVE_DOWNLOAD_RESP = None
+_ACTIVE_DOWNLOAD_CANCEL = None
 _PROGRESS = {
     "in_progress": False,
     "phase": "idle",
@@ -230,6 +231,9 @@ def _set_progress(
 def _close_active_download_response():
     with _ACTIVE_DOWNLOAD_RESP_LOCK:
         resp = _ACTIVE_DOWNLOAD_RESP
+        evt = _ACTIVE_DOWNLOAD_CANCEL
+    if evt is not None:
+        evt.set()
     if resp is not None:
         try:
             resp.close()
@@ -621,7 +625,7 @@ def _emit_dl_progress(on_progress, done_b, total_b, *, speed_bps=0, via=""):
 
 
 def _default_download(url, dest_path, cfg=None, *, on_progress=None, cancel_event=None, preferred_proxy=None):
-    global _ACTIVE_DOWNLOAD_RESP
+    global _ACTIVE_DOWNLOAD_RESP, _ACTIVE_DOWNLOAD_CANCEL
     dest = Path(dest_path)
     dest.parent.mkdir(parents=True, exist_ok=True)
     candidates = resolve_update_proxy_candidates(cfg)
@@ -657,6 +661,7 @@ def _default_download(url, dest_path, cfg=None, *, on_progress=None, cancel_even
             try:
                 with _ACTIVE_DOWNLOAD_RESP_LOCK:
                     _ACTIVE_DOWNLOAD_RESP = resp
+                    _ACTIVE_DOWNLOAD_CANCEL = cancel_event
                 with resp, open(part_file, "wb") as fh:
                     total = 0
                     try:
@@ -724,6 +729,7 @@ def _default_download(url, dest_path, cfg=None, *, on_progress=None, cancel_even
                 with _ACTIVE_DOWNLOAD_RESP_LOCK:
                     if _ACTIVE_DOWNLOAD_RESP is resp:
                         _ACTIVE_DOWNLOAD_RESP = None
+                        _ACTIVE_DOWNLOAD_CANCEL = None
         if last_err is not None:
             raise last_err
         raise OSError("更新包下载失败")

@@ -1525,6 +1525,7 @@ class ProxyAndDeferredSwapTests(unittest.TestCase):
             self.assertEqual([rel for rel, _ in delta], ['diff.txt', 'MANIFEST.json'])
 
             download_started = threading.Event()
+            cancel_evt = threading.Event()
 
             class SlowHandler(http.server.BaseHTTPRequestHandler):
                 def do_GET(self):
@@ -1533,6 +1534,8 @@ class ProxyAndDeferredSwapTests(unittest.TestCase):
                     self.end_headers()
                     download_started.set()
                     for _ in range(32):
+                        if cancel_evt.is_set():
+                            break
                         try:
                             self.wfile.write(b'x' * 32768)
                             self.wfile.flush()
@@ -1548,7 +1551,6 @@ class ProxyAndDeferredSwapTests(unittest.TestCase):
                 try:
                     port = srv.server_address[1]
                     dl_dest = root / 'pkg.zip'
-                    cancel_evt = threading.Event()
                     err_box = []
 
                     def _worker():
@@ -1559,7 +1561,7 @@ class ProxyAndDeferredSwapTests(unittest.TestCase):
                                 {'auto_update': {'proxy': 'direct'}},
                                 cancel_event=cancel_evt,
                             )
-                        except updater.UpdateCancelledError as exc:
+                        except Exception as exc:
                             err_box.append(exc)
 
                     t = threading.Thread(target=_worker, daemon=True)
@@ -1571,7 +1573,8 @@ class ProxyAndDeferredSwapTests(unittest.TestCase):
                     cancel_evt.set()
                     t.join(timeout=5)
                     self.assertTrue(err_box, 'Expected UpdateCancelledError')
-                    self.assertFalse(dl_dest.with_name(dl_dest.name + '.part').exists())
+                    self.assertIsInstance(err_box[0], updater.UpdateCancelledError)
+                    self.assertEqual(list(root.glob('pkg.zip.part*')), [])
                 finally:
                     srv.shutdown()
                     updater._CANCEL_EVENT.clear()

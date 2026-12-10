@@ -6,7 +6,7 @@ from pathlib import Path
 from zipfile import ZipFile, ZipInfo, ZIP_DEFLATED
 
 ROOT = Path(__file__).resolve().parents[1]
-FILES = ('VERSION', 'CHANGELOG.md', 'README.md', 'README_EN.md', 'LICENSE', '.gitignore',
+FILES = ('VERSION', 'CHANGELOG.md', 'README.md', 'README_EN.md', 'LICENSE', '.gitignore', '.gitattributes',
          'app.py', 'telegram-checkin.spec', 'checkin.py', 'gui.py', 'gui.html', 'web_engine.py', 'requirements.txt', 'requirements-build.txt',
          'requirements.lock.txt', 'config.example.yaml', 'start_gui.bat', 'start_checkin.bat',
          'docs/CLOUD.md', 'docs/CONFIGURATION.md',
