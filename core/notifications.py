@@ -8,6 +8,7 @@ import os
 import re
 import socket
 import ssl
+import threading
 import time
 import urllib.error
 import urllib.parse
@@ -124,20 +125,21 @@ def _post(key, title, description, *, short='', cfg=None):
     explicit_proxy = str(cfg.get('web_proxy') or '').strip() if isinstance(cfg, dict) else ''
     try:
         cm = None
-        if explicit_proxy and explicit_proxy.lower() not in ('direct', 'none'):
+        if explicit_proxy.lower() in ('direct', 'none'):
+            cm = urllib.request.build_opener(urllib.request.ProxyHandler({})).open(req, timeout=10)
+        elif explicit_proxy:
             pdict = resolve_proxy({'web_proxy': explicit_proxy})
             purl = format_proxy_url(pdict) if pdict else ''
             if purl:
                 try:
                     cm = build_opener_for_proxy(purl).open(req, timeout=10)
-                except (ssl.SSLError, TimeoutError, socket.timeout, urllib.error.URLError, http.client.HTTPException, OSError) as exc:
-                    if isinstance(exc, urllib.error.HTTPError):
-                        raise
-                    cm = None
-                    try:
+                except urllib.error.HTTPError as http_exc:
+                    if http_exc.code in (407, 502, 503, 504):
                         cm = urllib.request.build_opener(urllib.request.ProxyHandler({})).open(req, timeout=10)
-                    except urllib.error.HTTPError:
+                    else:
                         raise
+                except (ssl.SSLError, TimeoutError, socket.timeout, urllib.error.URLError, http.client.HTTPException, OSError):
+                    cm = urllib.request.build_opener(urllib.request.ProxyHandler({})).open(req, timeout=10)
         if cm is None:
             proxies = urllib.request.getproxies()
             has_http_proxy = any(str(proxies.get(k, '')).lower().startswith(('http://', 'https://')) for k in ('https', 'http'))
@@ -215,7 +217,6 @@ def _reason(result, cfg):
                 or (
                     a.get('sent')
                     and not any('.' not in str(m) for m in (a.get('sent_mids') or []))
-                    and (a.get('warning') or a.get('sent_mids'))
                 )
             )
             for a in actions
@@ -291,12 +292,16 @@ def round_message(cfg, state, *, only=None, chats=None, accounts=None, error='',
     counts = {'success': 0, 'unconfirmed': 0, 'failed': 0, 'pending': 0}
     rows, per_account = [], {}
     for account in cfg.get('accounts', []):
+        if not only and account.get('enabled') is False:
+            continue
         if only and account['name'] != only:
             continue
         if accounts and account['name'] not in accounts:
             continue
         for group in account.get('groups', []):
             chat = str(group['chat'])
+            if chats is None and group.get('enabled') is False:
+                continue
             if chats is not None and chat not in chats:
                 continue
             result = state.get('_last', {}).get(account['name'], {}).get(chat, {})
@@ -379,6 +384,7 @@ def send_preview(cfg, state):
 
 
 _MESSAGER_SENT_KEYS = []
+_MESSAGER_SENT_LOCK = threading.Lock()
 
 
 async def notify_round(cfg, state, **kwargs):
@@ -426,8 +432,9 @@ def notify_messager_event(cfg, run_info):
 
     run_id = str(run_info.get('run_id') or '').strip()
     dedup_key = f'{run_id}:{status}:{bool(unmet)}' if run_id else ''
-    if dedup_key and dedup_key in _MESSAGER_SENT_KEYS:
-        return {'skipped': True, 'duplicate': True}
+    with _MESSAGER_SENT_LOCK:
+        if dedup_key and dedup_key in _MESSAGER_SENT_KEYS:
+            return {'skipped': True, 'duplicate': True}
 
     current = now(cfg)
     account = _md(run_info.get('account') or '未知账号', 50)
@@ -462,9 +469,11 @@ def notify_messager_event(cfg, run_info):
     try:
         res = send(title, _fit_description(lines), kind='messager', cfg=cfg, short=short)
         if dedup_key:
-            _MESSAGER_SENT_KEYS.append(dedup_key)
-            if len(_MESSAGER_SENT_KEYS) > 500:
-                del _MESSAGER_SENT_KEYS[:-500]
+            with _MESSAGER_SENT_LOCK:
+                if dedup_key not in _MESSAGER_SENT_KEYS:
+                    _MESSAGER_SENT_KEYS.append(dedup_key)
+                if len(_MESSAGER_SENT_KEYS) > 500:
+                    del _MESSAGER_SENT_KEYS[:-500]
         return res
     except Exception:
         log.warning('群聊发言通知未完成，任务状态已保留')

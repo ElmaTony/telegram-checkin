@@ -297,11 +297,15 @@ class DistributionTests(unittest.TestCase):
     def test_native_package_must_match_clean_exact_source_commit(self):
         with tempfile.TemporaryDirectory() as directory:
             archive=Path(directory)/'fixture.zip'
+            payload=b'1.2.0'
+            digest=hashlib.sha256(payload).hexdigest()
             def write(**extra):
-                data={'version':'1.2.0','target':'windows-x64','commit':'source-commit','dirty':False,**extra}
-                with ZipFile(archive,'w') as z:z.writestr('app/NATIVE-MANIFEST.json',json.dumps(data))
+                data={'version':'1.2.0','target':'windows-x64','commit':'source-commit','dirty':False,'sha256':{'VERSION':digest},**extra}
+                with ZipFile(archive,'w') as z:
+                    z.writestr('app/VERSION',payload)
+                    z.writestr('app/NATIVE-MANIFEST.json',json.dumps(data))
             write();validate_artifact(archive,'1.2.0','windows-x64','source-commit')
-            for extra in ({'dirty':True},{'commit':'wrong'},{'target':'linux-x64'}):
+            for extra in ({'dirty':True},{'commit':'wrong'},{'target':'linux-x64'},{'sha256':{}},{'sha256':{'VERSION':'0'*64}}):
                 write(**extra)
                 with self.assertRaises(ValueError):validate_artifact(archive,'1.2.0','windows-x64','source-commit')
 

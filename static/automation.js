@@ -129,6 +129,14 @@ export function findCheckinScheduleConflict(checkinHhmm,windows=[],bufferMin=30)
  return null;
 }
 
+export function scheduleConflictHtml(s,msgWindows=[]){
+ const list=Array.isArray(msgWindows)?msgWindows:[];
+ const conflict=s?.enabled?findCheckinScheduleConflict(s.time,list,30):null;
+ return conflict
+  ?`<div class="dialog-error" role="alert">定时签到时间（${esc(s.time)}）与已启用的群聊发言时间段「${esc(conflict.name||conflict.start_time)}」（${esc(conflict.start_time)}–${esc(conflict.end_time)}）间隔仅 ${conflict.gap} 分钟（须至少间隔 30 分钟）。</div>`
+  :(list.length?`<p class="small-note">已启用定时发言时段（${list.map(w=>`${esc(w.start_time)}–${esc(w.end_time)}`).join('、')}），签到时间须间隔 ≥ 30 分钟。</p>`:'');
+}
+
 function tzItemHtml(id,label,current){
  const selected=String(current||'').trim()===id;
  const offset=tzOffset(id);
@@ -246,14 +254,17 @@ export function updateLiveCardHtml(state,savedZone){
  const busy=Boolean(state.status?.busy);
  const upd=state.updateStatus||state.status?.update_status||state.automation?.update_status||{};
  const prog=upd.progress||{};
+ const phase=String(prog.phase||'');
  const isReconnecting=state.reconnectingUntil>Date.now();
  const inProg=Boolean(state.applyingUpdate||prog.in_progress||isReconnecting);
  const updAvail=Boolean(upd.update_available&&upd.latest_version);
  const canInstall=Boolean(updAvail&&upd.asset_url&&upd.sha256_url&&upd.app_writable!==false);
+ const canSelfRestart=upd.can_self_restart!==false;
  const checkedText=upd.checked_at?formatTime(upd.checked_at,savedZone)||upd.checked_at:'尚未检查';
  const modeText=`${upd.mode==='portable'?'独立运行包':'源码部署'}${upd.target?` · ${upd.target}`:''}`;
  const pct=isReconnecting?100:Math.round(Math.max(5,Math.min(100,Number(prog.percent||(state.applyingUpdate?15:0)))));
- const isDeferred=isReconnecting&&(prog.phase==='deferred_swap'||upd.deferred_swap);
+ const isSwappingPhase=phase==='swapping'||phase==='deferred_swap';
+ const isDeferred=isReconnecting&&(isSwappingPhase||Boolean(upd.deferred_swap));
  const phaseMsg=isReconnecting
   ?(isDeferred?'正在由外部无锁替换器更新程序并重启服务，请稍候…':'新版本服务正在平滑重启，正在自动重连控制台…')
   :(prog.phase_text||(state.applyingUpdate?'正在准备下载并校验更新包…':''));
@@ -266,12 +277,15 @@ export function updateLiveCardHtml(state,savedZone){
   spdStr?`${spdStr}/s`:'',
   fmtEta(prog.eta_seconds)
  ].filter(Boolean).join(' · ');
- const errHtml=upd.last_error?`<div class="dialog-error update-error-box">${esc(upd.last_error)}</div>`:'';
+ const isWarnSwap=upd.last_swap_result==='succeeded_with_warning';
+ const errHtml=upd.last_error?`<div class="dialog-error update-error-box${isWarnSwap?' is-warn':''}">${esc(upd.last_error)}</div>`:'';
+ const targetVer=upd.applied_version||upd.latest_version;
  const updSummary=upd.restart_required
-  ?`新版本 v${upd.applied_version||upd.latest_version} 已安装就绪，点击下方「立即重启启用」即可生效`
+  ?(canSelfRestart?`新版本 v${targetVer} 已安装就绪，点击下方「立即重启启用」即可生效`:`新版本 v${targetVer} 已安装就绪，当前运行环境不支持页内远程重启，请手动重启服务进程以启用`)
   :updAvail
    ?`发现新版本 v${upd.latest_version}${upd.asset_name?`（${upd.asset_name}）`:''}${upd.app_writable===false?'（当前目录无写权限，无法直接覆写）':(!upd.asset_url||!upd.sha256_url)?'（当前平台安装包或校验信息暂未就绪）':'，升级将自动保留全部账号会话与配置'}`
    :`${modeText} · 上次检查：${checkedText}`;
+ const manualRestartHint=upd.restart_required&&!canSelfRestart?'<p class="small-note update-manual-hint">提示：检测到以非独立托管模式运行，请在启动终端或容器内手动重启本程序。</p>':'';
  const progressHtml=inProg?`<div class="update-progress-box" role="status" aria-live="polite">
   <div class="update-progress-head"><span>${esc(phaseMsg)}</span><strong class="mono">${pct}%</strong></div>
   <div class="update-progress-track"><span style="width:${pct}%"></span></div>
@@ -280,11 +294,11 @@ export function updateLiveCardHtml(state,savedZone){
  const cleanNotes=String(upd.notes||'').trim();
  const notesHtml=(cleanNotes&&(updAvail||upd.restart_required))?`<details class="release-notes-preview"><summary>查看 v${esc(upd.latest_version||upd.applied_version)} 更新内容摘要</summary><div class="release-notes-body">${esc(cleanNotes)}</div></details>`:'';
  const primaryActionBtn=upd.restart_required
-  ?button('restart-service',isReconnecting?'正在重启重连…':`立即重启启用 v${esc(upd.applied_version||upd.latest_version)}`,{kind:'small',primary:true,iconName:'refresh',disabled:Boolean(busy||inProg)})
+  ?button('restart-service',isReconnecting?'正在重启重连…':(!canSelfRestart?`请手动重启（v${esc(targetVer)}）`:`立即重启启用 v${esc(targetVer)}`),{kind:'small',primary:canSelfRestart,iconName:'refresh',disabled:Boolean(busy||inProg||!canSelfRestart)})
   :button('apply-update',inProg?'正在升级…':(updAvail?`一键安装并重启（v${esc(upd.latest_version)}）`:'已是最新版本'),{kind:'small',primary:canInstall,iconName:'play',disabled:Boolean(busy||state.checkingUpdate||inProg||!canInstall)});
  const cancelBtn=(inProg&&prog.cancellable&&!isReconnecting)?button('cancel-update',prog.cancelling?'正在取消…':'取消下载',{kind:'small ghost',iconName:'close',disabled:Boolean(prog.cancelling)}):'';
  const releaseLink=(upd.release_url&&/^https?:\/\//i.test(String(upd.release_url).trim())&&(updAvail||upd.restart_required))?`<a class="btn-link small ghost" href="${esc(upd.release_url)}" target="_blank" rel="noreferrer">发行页 ↗</a>`:'';
- return `<p class="cloud-update-summary">${esc(updSummary)}</p>${errHtml}${progressHtml}${notesHtml}<div class="actions section-gap">${button('check-update',state.checkingUpdate?'正在检查…':'检查新版本',{kind:'small',iconName:'refresh',disabled:Boolean(busy||state.checkingUpdate||inProg)})}${primaryActionBtn}${cancelBtn}${releaseLink}</div>`;
+ return `<p class="cloud-update-summary">${esc(updSummary)}</p>${manualRestartHint}${errHtml}${progressHtml}${notesHtml}<div class="actions section-gap">${button('check-update',state.checkingUpdate?'正在检查…':'检查新版本',{kind:'small',iconName:'refresh',disabled:Boolean(busy||state.checkingUpdate||inProg)})}${primaryActionBtn}${cancelBtn}${releaseLink}</div>`;
 }
 
 export function automationView(state){
@@ -296,8 +310,7 @@ export function automationView(state){
  const accountsList=state.status?.accounts||[];
  const canClearKey=Boolean(data.key?.configured&&data.key.source!=='environment');
  const msgWindows=Array.isArray(data.messager_windows)?data.messager_windows:[];
- const conflict=s.enabled?findCheckinScheduleConflict(s.time,msgWindows,30):null;
- const conflictHtml=conflict?`<div class="dialog-error" role="alert">定时签到时间（${esc(s.time)}）与已启用的群聊发言时间段「${esc(conflict.name||conflict.start_time)}」（${esc(conflict.start_time)}–${esc(conflict.end_time)}）间隔仅 ${conflict.gap} 分钟（须至少间隔 30 分钟）。</div>`:(msgWindows.length?`<p class="small-note">已启用定时发言时段（${msgWindows.map(w=>`${esc(w.start_time)}–${esc(w.end_time)}`).join('、')}），签到时间须间隔 ≥ 30 分钟。</p>`:'');
+ const conflictHtml=scheduleConflictHtml(s,msgWindows);
  const keyTag=state.automationClearKey?'待清除密钥':data.key?.configured?'密钥已配置'+(data.key.source==='environment'?' · 环境变量':''):'尚未配置密钥';
  const keyPlaceholder=state.automationClearKey?'将移除已保存的密钥；或直接输入新密钥覆盖':data.key?.configured?'已配置，留空保留原密钥':'粘贴 SCT 或 sctp 开头的 SendKey';
  const extraSch=state.automationExtra||{
@@ -357,9 +370,9 @@ export function automationView(state){
   <section class="panel ${s.enabled?'':'is-disabled-module'}">
    <div class="panel-heading"><div><div class="eyebrow">每日计划</div><h2>每天自动签到</h2></div><label class="check-label switch-toggle"><input type="checkbox" data-schedule="enabled" ${s.enabled?'checked':''}><span>启用</span></label></div>
    <div class="fields automation-two-col">${timePickerField(s.time,state.openPicker==='time')}${timezonePickerField(s.timezone,state.openPicker==='timezone',state.tzQuery,state.tzShowAll)}
-    <fieldset class="account-scope span-full"><legend>执行账号范围</legend><div class="actions"><label class="check-label"><input type="radio" name="schedule-scope" data-schedule-scope="all" ${state.automationScope==='all'?'checked':''}>全部账号</label><label class="check-label"><input type="radio" name="schedule-scope" data-schedule-scope="selected" ${state.automationScope==='selected'?'checked':''}>指定账号</label></div>${state.automationScope==='selected'?`<div class="schedule-accounts">${accountsList.length?accountsList.map(a=>`<label class="check-label"><input type="checkbox" data-schedule-account="${esc(a.name)}" ${s.accounts.includes(a.name)?'checked':''}>${esc(a.name)}</label>`).join(''):'<p class="small-note">还没有配置账号，请先在「账号与规则」中添加。</p>'}</div>`:''}</fieldset>
+    <fieldset class="account-scope span-full"><legend>执行账号范围</legend><div class="actions"><label class="check-label"><input type="radio" name="schedule-scope" data-schedule-scope="all" ${state.automationScope==='all'?'checked':''}>全部账号</label><label class="check-label"><input type="radio" name="schedule-scope" data-schedule-scope="selected" ${state.automationScope==='selected'?'checked':''}>指定账号</label></div>${state.automationScope==='selected'?`<div class="schedule-accounts">${accountsList.length?accountsList.map(a=>`<label class="check-label"><input type="checkbox" data-schedule-account="${esc(a.name)}" ${s.accounts.includes(a.name)?'checked':''}>${esc(a.name)}${a.enabled===false?' <span class="tag tag-muted">已停用</span>':''}</label>`).join(''):'<p class="small-note">还没有配置账号，请先在「账号与规则」中添加。</p>'}</div>`:''}</fieldset>
    </div>
-   ${conflictHtml}
+   <div id="schedule-conflict-box">${conflictHtml}</div>
    <div class="runtime-card compact-runtime">
     <div class="compact-status-row"><span class="eyebrow">下次执行</span><strong class="automation-next">${runtime.settings?.enabled?esc(formatTime(runtime.next_run,savedZone)||'等待执行'):'定时签到未启用'}</strong></div>
     <p class="small-note automation-last">上次：${esc(labels[runtime.last_run?.status]||'尚无定时执行记录')}${runtime.last_run?.started?' · '+esc(formatTime(runtime.last_run.started,savedZone)):''}</p>

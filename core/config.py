@@ -77,8 +77,11 @@ def validate_config(cfg):
         return '定时账号必须为不重复的账号名数组（空数组代表全部）'
     if any(name not in {a.get('name') for a in accounts if isinstance(a, dict) and isinstance(a.get('name'), str)} for name in selected):
         return '定时账号不存在，请重新选择'
-    if schedule.get('enabled') and not any(a.get('groups') for a in accounts if isinstance(a, dict) and (not selected or a.get('name') in selected)):
-        return '启用定时签到前请配置至少一个签到会话'
+    if schedule.get('enabled') and not any(
+        a.get('enabled') is not False and any((not isinstance(g, dict) or g.get('enabled') is not False) for g in (a.get('groups') or []))
+        for a in accounts if isinstance(a, dict) and (not selected or a.get('name') in selected)
+    ):
+        return '启用定时签到前请配置至少一个已启用的账号和签到会话'
     for key in ('enabled', 'only_on_issues', 'messager_alerts'):
         if key in notifications and not isinstance(notifications[key], bool):
             return f'notifications.{key} 必须是布尔值'
@@ -101,9 +104,28 @@ def validate_config(cfg):
         conc = cfg['messager_max_concurrency']
         if isinstance(conc, bool) or not isinstance(conc, int) or not 1 <= conc <= 10:
             return 'messager_max_concurrency 必须是 1–10 的整数'
+    def _validate_proxy_text(raw_value, field_label):
+        if not isinstance(raw_value, str):
+            return f'{field_label} 必须是字符串'
+        val = raw_value.strip()
+        if val and val.lower() not in ('direct', 'none'):
+            from core.proxy import _build_proxy_dict
+            if _build_proxy_dict(val) is None:
+                return f'{field_label} 格式无效，请填写 http(s):// 或 socks5:// 代理地址'
+        return None
+
     for key in ('web_proxy', 'web_proxy_host', 'gui_host', 'gui_token'):
         if key in cfg and not isinstance(cfg[key], str):
             return f'{key} 必须是字符串'
+    if 'web_proxy' in cfg:
+        proxy_err = _validate_proxy_text(cfg['web_proxy'], 'web_proxy')
+        if proxy_err:
+            return proxy_err
+    raw_gui_host = str(cfg.get('gui_host') or '').strip()
+    if raw_gui_host:
+        import os
+        if raw_gui_host.lower().strip('[]') not in ('127.0.0.1', 'localhost', '::1') and not str(cfg.get('gui_token') or '').strip() and not os.environ.get('CHECKIN_GUI_TOKEN', '').strip():
+            return 'gui_host 绑定非本地地址时必须配置 gui_token（或设置 CHECKIN_GUI_TOKEN 环境变量）'
     for key in ("group_delay_seconds", "account_delay_seconds"):
         if key in cfg and not _range(cfg[key]):
             return f"{key} 必须是 0–3600 秒，范围下限不能大于上限"
@@ -136,81 +158,94 @@ def validate_config(cfg):
         if profile in seen:
             return f"账号「{account['name']}」与其他账号的会话文件名冲突，请换一个账号名"
         seen.add(profile)
+        if 'enabled' in account and not isinstance(account['enabled'], bool):
+            return f"账号「{account['name']}」的 enabled 必须是布尔值"
+        if 'web_proxy' in account:
+            proxy_err = _validate_proxy_text(account['web_proxy'], f"账号「{account['name']}」的 web_proxy")
+            if proxy_err:
+                return proxy_err
         groups = account.get("groups", [])
         if not isinstance(groups, list):
             return f"账号「{account['name']}」的 groups 必须是数组"
         chats = set()
         primary_systems = set()
-        for group in groups:
+        for g_idx, group in enumerate(groups, 1):
             if not isinstance(group, dict):
-                return "每个群配置必须是对象"
+                return f"账号「{account['name']}」第 {g_idx} 个群配置必须是对象"
             chat = str(group.get("chat") or "").strip().lstrip("#")
+            title_hint = clean_title(group.get("title", "")) if isinstance(group.get("title"), str) else ""
+            group_ctx = f"账号「{account['name']}」群「{title_hint or chat or f'第 {g_idx} 个'}」"
             if not re.fullmatch(r"-?\d+|@[A-Za-z0-9_]{3,}", chat):
-                return f"账号「{account['name']}」有群没填有效 chat（@用户名 或数字 ID）"
+                return f"{group_ctx}：没填有效 chat（@用户名 或数字 ID）"
             if chat.casefold() in chats:
                 return f"账号「{account['name']}」重复配置了会话 {chat}，请合并为多步动作"
             chats.add(chat.casefold())
+            if 'enabled' in group and not isinstance(group['enabled'], bool):
+                return f"{group_ctx}：enabled 必须是布尔值"
+            if 'reply_wait_seconds' in group and (isinstance(group['reply_wait_seconds'], list) or not _range(group['reply_wait_seconds'])):
+                return f"{group_ctx}：reply_wait_seconds 必须是 0–3600 秒的数字"
             if group.get("reply_mode", cfg.get("reply_mode", "reply_only")) not in ("after", "reply_only"):
-                return "群的 reply_mode 无效（after / reply_only）"
+                return f"{group_ctx}：reply_mode 无效（after / reply_only）"
             for key in ("title", "topic", "folder", "share_group"):
                 if key in group:
                     if not isinstance(group[key], str):
-                        return f"群的 {key} 必须是字符串"
+                        return f"{group_ctx}：{key} 必须是字符串"
                     if any(c in group[key] for c in ("\r", "\n")):
-                        return f"群的 {key} 不能包含换行符"
+                        return f"{group_ctx}：{key} 不能包含换行符"
             if 'is_forum' in group and not isinstance(group['is_forum'], bool):
-                return 'is_forum 必须是布尔值'
+                return f"{group_ctx}：is_forum 必须是布尔值"
             if group.get('is_forum') and not clean_title(group.get('topic', '')):
-                return '论坛群必须选择发送话题'
+                return f"{group_ctx}：论坛群必须选择发送话题"
             if group.get('topic_id') is not None and (not isinstance(group['topic_id'], str) or not re.fullmatch(r'[1-9]\d*', group['topic_id']) or not clean_title(group.get('topic', ''))):
-                return 'topic_id 必须是正整数字符串，并同时填写话题名称'
+                return f"{group_ctx}：topic_id 必须是正整数字符串，并同时填写话题名称"
             if 'primary' in group and not isinstance(group['primary'], bool):
-                return 'primary 必须是布尔值'
+                return f"{group_ctx}：primary 必须是布尔值"
             norm_share = str(group.get('share_group') or '').strip()
             if group.get('primary') and norm_share:
                 if norm_share in primary_systems:
-                    return '每个共用系统只能指定一个主签到群'
+                    return f"{group_ctx}：每个共用系统只能指定一个主签到群"
                 primary_systems.add(norm_share)
             for key in ("success_keywords", "fail_keywords"):
                 if key in group and not _words(group[key]):
-                    return f"群的 {key} 必须是字符串数组"
+                    return f"{group_ctx}：{key} 必须是字符串数组"
             actions = group.get("actions")
             if actions is not None and (not isinstance(actions, list) or not actions or any(not isinstance(a, dict) for a in actions)):
-                return "actions 必须是非空动作数组"
-            for action in actions or [group]:
+                return f"{group_ctx}：actions 必须是非空动作数组"
+            for a_idx, action in enumerate(actions or [group], 1):
+                action_ctx = f"{group_ctx} 动作 #{a_idx}" if actions else group_ctx
                 method = action.get("method")
                 if method is not None and method not in VALID_METHODS:
-                    return f"method「{method}」无效（{'/'.join(VALID_METHODS)}）"
+                    return f"{action_ctx}：method「{method}」无效（{'/'.join(VALID_METHODS)}）"
                 for key in ("message", "image", "click_button"):
                     value = action.get(key)
                     if value is not None and (
                         (not isinstance(value, str) and (not value or not _words(value)))
                         or (isinstance(value, str) and key in ("image", "click_button") and not value.strip())
                     ):
-                        return f"动作的 {key} 不能为空且必须是字符串或非空字符串数组"
+                        return f"{action_ctx}：{key} 不能为空且必须是字符串或非空字符串数组"
                 eff_method = method or infer_method(action)
                 if eff_method in ("image_text", "image_only") and not _has_text(action.get("image")):
-                    return "图片签到必须配置图片路径"
+                    return f"{action_ctx}：图片签到必须配置图片路径"
                 if eff_method == "image_text" and not _has_text(action.get("message")):
-                    return "图片＋文字签到必须配置说明文字"
+                    return f"{action_ctx}：图片＋文字签到必须配置说明文字"
                 if eff_method == "command_button" and not click_steps(action):
-                    return "口令＋按钮签到必须配置按钮文字"
+                    return f"{action_ctx}：口令＋按钮签到必须配置按钮文字"
                 if eff_method in ("command", "command_button") and not _has_text(action.get("message")):
-                    return "口令签到必须配置口令"
+                    return f"{action_ctx}：口令签到必须配置口令"
                 if eff_method == "text" and "message" in action and not _has_text(action.get("message")):
-                    return "文字签到消息不能为空"
+                    return f"{action_ctx}：文字签到消息不能为空"
                 if eff_method == "button_only":
                     label = action.get("click_button")
                     if not isinstance(label, str) or not label.strip() or any(c in label for c in ("\r", "\n")):
-                        return "仅按钮签到必须填写一个按钮的完整文字"
+                        return f"{action_ctx}：仅按钮签到必须填写一个按钮的完整文字"
                     reference = action.get("button_message")
                     if reference is not None and reference != "":
                         try:
                             button_message_ref(reference)
                         except ValueError as error:
-                            return str(error)
+                            return f"{action_ctx}：{error}"
                     elif chat.startswith("-"):
-                        return "群聊的仅按钮签到需要指定消息链接或数字消息 ID"
+                        return f"{action_ctx}：群聊的仅按钮签到需要指定消息链接或数字消息 ID"
     return None
 
 
@@ -218,9 +253,15 @@ def normalize_config(cfg):
     """Normalize group identifiers and whitespace-padded metadata in place."""
     if not isinstance(cfg, dict):
         return cfg
+    if isinstance(cfg.get("web_proxy"), str):
+        cfg["web_proxy"] = cfg["web_proxy"].strip()
     for account in cfg.get("accounts") or []:
         if not isinstance(account, dict):
             continue
+        if isinstance(account.get("web_proxy"), str):
+            account["web_proxy"] = account["web_proxy"].strip()
+            if not account["web_proxy"]:
+                account.pop("web_proxy", None)
         for group in account.get("groups") or []:
             if not isinstance(group, dict):
                 continue

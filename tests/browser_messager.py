@@ -176,6 +176,7 @@ async def main():
                                     'schedule_mode': 'manual',
                                     'start_time': prev_r.get('start_time', '20:00'),
                                     'end_time': prev_r.get('end_time', '20:30'),
+                                    'stop_time': str(prev_r.get('stop_time') or ''),
                                     'weekdays': list(prev_r.get('weekdays') or []),
                                     'random_start': bool(prev_r.get('random_start')),
                                 }
@@ -186,6 +187,7 @@ async def main():
                                     'schedule_mode': mode,
                                     'start_time': body['start_time'],
                                     'end_time': body['end_time'],
+                                    'stop_time': str(body.get('stop_time') or '').strip(),
                                     'weekdays': weekdays,
                                     'random_start': bool(body.get('random_start')),
                                     **({'once_anchor_date': '2026-12-01'} if mode == 'once' else {}),
@@ -213,6 +215,7 @@ async def main():
                             'random_start': bool(r.get('random_start')),
                             'start_time': r['start_time'],
                             'end_time': r['end_time'],
+                            'stop_time': str(r.get('stop_time') or ''),
                             'count': int(t.get('total_count') or 0),
                             'anchor_date': r.get('once_anchor_date') or '2026-12-01',
                             'seconds_until_start': 3600,
@@ -567,6 +570,9 @@ async def main():
         await page.locator('#reserve-preset-meta').get_by_text('预计', exact=False).wait_for()
         await page.locator('#reserve-start-time').fill('21:00')
         await page.locator('#reserve-end-time').fill('21:30')
+        await page.locator('#reserve-stop-enabled').check()
+        await page.locator('#reserve-stop-wrap').wait_for(state='visible')
+        await page.locator('#reserve-stop-time').fill('23:30')
         await page.locator('#messager-reserve-form input[name="schedule_mode"][value="weekly"]').check()
         await page.locator('#reserve-weekdays-wrap').wait_for(state='visible')
         for cb in await page.locator('#reserve-weekdays-wrap input[name="weekdays"]').all():
@@ -575,10 +581,12 @@ async def main():
         await page.locator('#reserve-weekdays-wrap input[name="weekdays"][value="5"]').check()
         await page.get_by_role('button', name='确认预约', exact=True).click()
         last_reserve = next(reversed([p['body'] for p in posts if p['path'] == '/api/messager/reserve']))
-        assert 'count' not in last_reserve and last_reserve['schedule_mode'] == 'weekly' and last_reserve['weekdays'] == [3, 5], last_reserve
+        assert 'count' not in last_reserve and last_reserve['schedule_mode'] == 'weekly' and last_reserve['weekdays'] == [3, 5] and last_reserve.get('stop_time') == '23:30', last_reserve
         await page.locator('#messager-reservations-bar').wait_for(state='visible')
         await page.locator('#messager-reservations-bar').get_by_text('每周三、五', exact=False).wait_for()
         await page.locator('#messager-reservations-bar').get_by_text('21:00–21:30', exact=False).wait_for()
+        await page.locator('#messager-reservations-bar').get_by_text('23:30 停止', exact=False).wait_for()
+        await page.locator('.messager-preset-card').filter(has_text='23:30停').wait_for()
         await page.locator('.messager-res-item').filter(has_text='21:00–21:30').get_by_text('完成', exact=False).wait_for()
         # Sub-windows must remain completely untouched after setting whole-scheme reservation
         assert await page.locator('#messager-win-start-0').input_value() == '20:00'

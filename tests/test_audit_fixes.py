@@ -1514,6 +1514,212 @@ class AuditFixRegression20261204Tests(unittest.TestCase):
         self.assertNotIn('var(--ink)', app_css)
         self.assertIn('--mono:', app_css)
 
+    def test_v168_config_messager_runner_security_and_scheduling(self):
+        import io
+        import urllib.error
+        import yaml
+        from core import messager, proxy
+
+        # 1) config validation: account enabled/web_proxy, group enabled/reply_wait_seconds, non-loopback token, error context
+        ok_cfg = {
+            'accounts': [
+                {
+                    'name': 'AccA',
+                    'enabled': False,
+                    'web_proxy': 'socks5://127.0.0.1:1080',
+                    'groups': [{'chat': '-101', 'title': 'DemoGrp', 'enabled': False, 'reply_wait_seconds': 15, 'method': 'text', 'message': 'hi'}],
+                }
+            ]
+        }
+        self.assertIsNone(config.validate_config(ok_cfg))
+        norm_target = {'accounts': [{'name': 'AccA', 'web_proxy': '   ', 'groups': [{'chat': ' -101 ', 'title': 'DemoGrp'}]}]}
+        config.normalize_config(norm_target)
+        self.assertNotIn('web_proxy', norm_target['accounts'][0])
+
+        self.assertIsNotNone(config.validate_config({'accounts': [], 'web_proxy': 'http://'}))
+        self.assertIsNotNone(config.validate_config({'accounts': [{'name': 'AccA', 'web_proxy': 'bad://', 'groups': []}]}))
+        with patch.dict(os.environ, {'CHECKIN_GUI_TOKEN': ''}):
+            self.assertIn('gui_token', config.validate_config({'accounts': [], 'gui_host': '0.0.0.0'}))
+        with patch.dict(os.environ, {'CHECKIN_GUI_TOKEN': 'env-tok'}):
+            self.assertIsNone(config.validate_config({'accounts': [], 'gui_host': '0.0.0.0'}))
+        self.assertIsNotNone(config.validate_config({'accounts': [{'name': 'AccA', 'enabled': False, 'groups': [{'chat': '-101', 'message': 'hi'}]}], 'schedule': {'enabled': True}}))
+        ctx_err = config.validate_config({'accounts': [{'name': 'CtxAcc', 'groups': [{'chat': '-101', 'title': 'CtxGroup', 'reply_wait_seconds': -5}]}]})
+        self.assertIn('CtxAcc', ctx_err)
+        self.assertIn('CtxGroup', ctx_err)
+
+        # 2) Flat /api/config save, batch account swap + removal + rollback, /api/delete_account had_selected
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cfg_path = root / 'config.yaml'
+            state_path = root / 'state.json'
+            profiles_dir = root / 'data' / 'web_profiles'
+            profiles_dir.mkdir(parents=True)
+            base_cfg = {
+                'accounts': [
+                    {'name': 'A', 'groups': [{'chat': '-101', 'method': 'text', 'message': 'hi'}]},
+                    {'name': 'B', 'groups': [{'chat': '-102', 'method': 'text', 'message': 'hi'}]},
+                    {'name': 'C', 'groups': [{'chat': '-103', 'method': 'text', 'message': 'hi'}]},
+                ],
+                'schedule': {'enabled': True, 'time': '09:00', 'accounts': ['C']},
+            }
+            cfg_path.write_text(yaml.safe_dump(base_cfg, allow_unicode=True), encoding='utf-8')
+            state_path.write_text(json.dumps({'A': {'-101': '2026-12-09'}, 'C': {'-103': '2026-12-09'}, '_last': {'C': {'-103': {'confirm': 'success'}}}}), encoding='utf-8')
+            svc = messager.MessagerService(lambda: gui.read_cfg(), lambda: bool(gui.BOT.get('busy')), base_dir=root)
+            svc.save_tasks([
+                {'id': 'tA', 'name': 'TaskA', 'account': 'A', 'chat': '-101', 'messages': ['a'], 'total_count': 5, 'interval_min_seconds': 3, 'interval_max_seconds': 5},
+                {'id': 'tB', 'name': 'TaskB', 'account': 'B', 'chat': '-102', 'messages': ['b'], 'total_count': 5, 'interval_min_seconds': 3, 'interval_max_seconds': 5},
+                {'id': 'tC', 'name': 'TaskC', 'account': 'C', 'chat': '-103', 'messages': ['c'], 'total_count': 5, 'interval_min_seconds': 3, 'interval_max_seconds': 5},
+            ], base_cfg)
+            client = gui.app.test_client()
+            with (
+                patch.object(gui, 'BASE_DIR', root),
+                patch.object(gui, 'CONFIG_PATH', cfg_path),
+                patch('core.config.CONFIG_PATH', cfg_path),
+                patch('core.state.STATE_PATH', state_path),
+                patch.object(gui, 'load_state', lambda: state.load_state()),
+                patch.object(gui, 'save_state', lambda s: state.save_state(s)),
+                patch('web_engine.PROFILES_DIR', profiles_dir),
+                patch.object(gui, 'MESSAGER', svc),
+                patch.dict(gui.BOT, {'busy': False, 'scanning': False, 'job': {}}),
+            ):
+                gui._invalidate_cfg_cache()
+                gui._invalidate_state_cache()
+                rev0 = client.get('/api/config').get_json()['_revision']
+                flat_payload = copy.deepcopy(base_cfg)
+                flat_payload['revision'] = rev0
+                flat_payload['renames'] = {}
+                r_flat = client.post('/api/config', json=flat_payload)
+                self.assertEqual(r_flat.status_code, 200)
+                saved_disk = yaml.safe_load(cfg_path.read_text(encoding='utf-8'))
+                self.assertNotIn('revision', saved_disk)
+                self.assertNotIn('renames', saved_disk)
+
+                # Atomic swap A <-> B and remove C (with rollback on subsequent exception first)
+                swapped_cfg = {
+                    'accounts': [
+                        {'name': 'B', 'groups': [{'chat': '-101', 'method': 'text', 'message': 'hi'}]},
+                        {'name': 'A', 'groups': [{'chat': '-102', 'method': 'text', 'message': 'hi'}]},
+                    ],
+                    'schedule': {'enabled': True, 'time': '09:00', 'accounts': ['A']},
+                }
+                with patch.object(svc, 'apply_account_changes', side_effect=RuntimeError('boom')):
+                    r_fail = client.post('/api/config', json={'cfg': swapped_cfg, 'renames': {'A': 'B', 'B': 'A'}})
+                    self.assertEqual(r_fail.status_code, 409)
+                self.assertEqual([a['name'] for a in yaml.safe_load(cfg_path.read_text(encoding='utf-8'))['accounts']], ['A', 'B', 'C'])
+
+                r_swap = client.post('/api/config', json={'cfg': swapped_cfg, 'renames': {'A': 'B', 'B': 'A'}})
+                self.assertEqual(r_swap.status_code, 200)
+                tasks_after = {t['id']: t['account'] for t in svc.get_payload(swapped_cfg)['tasks']}
+                self.assertEqual(tasks_after, {'tA': 'B', 'tB': 'A'})
+                st_after = json.loads(state_path.read_text(encoding='utf-8'))
+                self.assertNotIn('C', st_after)
+
+                # /api/delete_account deletes the only selected schedule account ('B' after rename A->B) while 'A' remains -> auto disables schedule
+                r_del = client.post('/api/delete_account', json={'account': 'B'})
+                self.assertEqual(r_del.status_code, 200)
+                final_cfg = yaml.safe_load(cfg_path.read_text(encoding='utf-8'))
+                self.assertFalse(final_cfg['schedule']['enabled'])
+                self.assertEqual(final_cfg['schedule']['accounts'], [])
+
+        # 3) CSV injection sanitization, custom keyword priority & links, scheduler .bak recovery, notifications direct proxy
+        self.assertEqual(history_mod._csv_safe_cell('=CMD()\nnext'), "'=CMD() / next")
+        self.assertEqual(history_mod._csv_safe_cell('\t+1'), "'\t+1")
+        self.assertEqual(logic.judge_replies({'fail_keywords': ['今日名额已满']}, {'success_keywords': ['成功']}, ['签到成功，今日名额已满']), 'failed')
+        self.assertEqual(logic.judge_replies({}, {}, ['是否确认继续签到？若成功会再通知，失败可重试']), 'unconfirmed')
+        self.assertEqual(logic.button_message_ref('https://www.telegram.me/c/123456/78'), ('78', '-123456', None))
+
+        with tempfile.TemporaryDirectory() as stmp:
+            rt_path = Path(stmp) / 'schedule-state.json'
+            with patch.object(scheduler, 'STATE_PATH', rt_path):
+                scheduler.write_runtime({'last_date': '2026-12-10', 'job_id': 'job-1'})
+                rt_path.write_text('{corrupt', encoding='utf-8')
+                self.assertEqual(scheduler.read_runtime(), {'last_date': '2026-12-10', 'job_id': 'job-1'})
+
+        events = []
+        class _FakeResp:
+            def __enter__(self):
+                return self
+            def __exit__(self, *args):
+                return False
+            def read(self, size=-1):
+                return b'{"code":0}'
+        class _FakeOpener:
+            def __init__(self, tag, fail_code=None):
+                self.tag = tag
+                self.fail_code = fail_code
+            def open(self, req, timeout=10):
+                events.append(self.tag)
+                if self.fail_code is not None:
+                    raise urllib.error.HTTPError(req.full_url, self.fail_code, 'Err', {}, io.BytesIO(b'{}'))
+                return _FakeResp()
+        with (
+            patch.object(notifications, 'resolve_proxy', return_value={'server': 'http://127.0.0.1:7890'}),
+            patch.object(notifications, 'build_opener_for_proxy', side_effect=lambda u: _FakeOpener('proxy:' + u, fail_code=400)),
+            patch.object(notifications.urllib.request, 'build_opener', side_effect=lambda *a: _FakeOpener('direct')),
+        ):
+            r_dir = notifications._post('SCT' + 'a' * 24, 't', 'd', cfg={'web_proxy': 'direct'})
+            self.assertTrue(r_dir['ok'])
+            self.assertEqual(events, ['direct'])
+            events.clear()
+            r_400 = notifications._post('SCT' + 'a' * 24, 't', 'd', cfg={'web_proxy': 'http://127.0.0.1:7890'})
+            self.assertFalse(r_400['ok'])
+            self.assertEqual(events, ['proxy:http://127.0.0.1:7890'])
+        events.clear()
+        with (
+            patch.object(notifications, 'resolve_proxy', return_value={'server': 'http://127.0.0.1:7890'}),
+            patch.object(notifications, 'build_opener_for_proxy', side_effect=lambda u: _FakeOpener('proxy:' + u, fail_code=502)),
+            patch.object(notifications.urllib.request, 'build_opener', side_effect=lambda *a: _FakeOpener('direct')),
+        ):
+            r_502 = notifications._post('SCT' + 'a' * 24, 't', 'd', cfg={'web_proxy': 'http://127.0.0.1:7890'})
+            self.assertTrue(r_502['ok'])
+            self.assertEqual(events, ['proxy:http://127.0.0.1:7890', 'direct'])
+
+        # 4) runner skips disabled accounts/groups on full run, but permits explicit single run
+        called = []
+        async def fake_worker(acc, cfg, st_obj, today, lo, hi, wait_seconds, chats, *a, **kw):
+            called.append(acc['name'])
+            return {}
+        run_cfg = {
+            'accounts': [
+                {'name': 'DisAcc', 'enabled': False, 'groups': [{'chat': '-101'}]},
+                {'name': 'DisGrpAcc', 'groups': [{'chat': '-301', 'enabled': False}]},
+                {'name': 'OnAcc', 'groups': [{'chat': '-201', 'enabled': False}, {'chat': '-202'}]},
+            ]
+        }
+        with tempfile.TemporaryDirectory() as rtmp, patch.object(runner, 'BASE_DIR', Path(rtmp)), patch.object(runner, 'load_state', return_value={}), patch.object(runner, 'prune_state'), patch.object(runner, 'save_capture'), patch.object(runner, '_web_account_worker', side_effect=fake_worker):
+            asyncio.run(runner.run_web_round(run_cfg, {}))
+            self.assertEqual(called, ['OnAcc'])
+            called.clear()
+            asyncio.run(runner.run_web_round(run_cfg, {}, only='DisAcc'))
+            self.assertEqual(called, ['DisAcc'])
+
+        sent_chats = []
+        class _DummyWebEngine:
+            def __init__(self, *a, **kw): pass
+            async def launch(self): pass
+            async def ensure_login(self): pass
+            async def close(self): pass
+        async def _fake_send(engine, st_obj, acc_name, group, cfg_obj, lo, hi, today=''):
+            sent_chats.append(str(group['chat']))
+            return group, [{'ok': True, 'confirm': 'success'}], None, None
+        def _fake_result(group, actions, engine=None, error=None, cfg=None):
+            return {'chat': str(group['chat']), 'confirm': 'success' if not error else 'failed', 'sent': True}
+        with patch.object(web_engine, 'WebEngine', _DummyWebEngine), patch.object(runner, '_send_group_actions', side_effect=_fake_send), patch.object(runner, '_result', side_effect=_fake_result), patch.object(runner, '_store'):
+            asyncio.run(runner._web_account_worker(run_cfg['accounts'][2], run_cfg, {}, '2026-12-10', 0, 0, 0, None))
+            self.assertEqual(sent_chats, ['-202'])
+            sent_chats.clear()
+            asyncio.run(runner._web_account_worker(run_cfg['accounts'][2], run_cfg, {}, '2026-12-10', 0, 0, 0, ['-201']))
+            self.assertEqual(sent_chats, ['-201'])
+
+        # 5) Frontend JS contracts for v1.6.8
+        core_js = (ROOT / 'static' / 'core.js').read_text(encoding='utf-8')
+        msg_js = (ROOT / 'static' / 'messager.js').read_text(encoding='utf-8')
+        app_js = (ROOT / 'static' / 'app.js').read_text(encoding='utf-8')
+        self.assertIn('uploadFile', core_js)
+        self.assertIn('hydrateAuthImages', core_js)
+        self.assertIn('if(!draft.id)', msg_js)
+        self.assertIn('telegram.me', app_js)
+
 
 if __name__ == '__main__':
     unittest.main()

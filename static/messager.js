@@ -109,7 +109,7 @@ export function formatWeekdaysLabel(weekdays){
 
 export function normalizeSchemeReservation(raw){
  if(!raw||typeof raw!=='object'){
-  return {enabled:false,schedule_mode:'manual',start_time:'20:00',end_time:'20:30',weekdays:[],random_start:false};
+  return {enabled:false,schedule_mode:'manual',start_time:'20:00',end_time:'20:30',stop_time:'',weekdays:[],random_start:false};
  }
  const rawMode=String(raw.schedule_mode||'').trim().toLowerCase();
  const smode=['manual','once','daily','weekly'].includes(rawMode)?rawMode:(raw.enabled===true?(normalizeWeekdays(raw.weekdays).length?'weekly':'once'):'manual');
@@ -120,6 +120,7 @@ export function normalizeSchemeReservation(raw){
   schedule_mode:enabled?smode:'manual',
   start_time:String(raw.start_time||'20:00').trim(),
   end_time:String(raw.end_time||'20:30').trim(),
+  stop_time:String(raw.stop_time||'').trim(),
   weekdays,
   random_start:Boolean(raw.random_start),
  };
@@ -225,7 +226,19 @@ function canonicalMessagerTask(src,fromDraft=false){
 }
 
 export function isMessagerDraftDirty(draft,savedTasks){
- if(!draft?.id||!Array.isArray(savedTasks))return false;
+ if(!draft)return false;
+ if(!draft.id){
+  return Boolean(
+   String(draft.chat||'').trim()
+   ||String(draft.name||'').trim()
+   ||String(draft.messagesText||'').trim()
+   ||draft.windows_enabled
+   ||draft.delete_after_enabled
+   ||draft.join_checkin
+   ||draft.reservation?.enabled
+  );
+ }
+ if(!Array.isArray(savedTasks))return false;
  const saved=savedTasks.find(t=>String(t?.id||'')===String(draft.id));
  if(!saved)return false;
  return JSON.stringify(canonicalMessagerTask(draft,true))!==JSON.stringify(canonicalMessagerTask(saved,false));
@@ -932,6 +945,7 @@ function messagerSlotBodyHtml(runtime,zone='Asia/Hong_Kong',serverTime=null,{sho
  const topicLabel=runtime.topic||runtime.task?.topic||'';
  const queuedCount=Number(runtime.queued_count||0);
  const linkedTag=runtime.triggered_by_checkin?'<span class="tag tag-checkin">签到联动</span>':'';
+ const stopCutTag=(isActive&&runtime.hard_stop_time)?`<span class="tag">${esc(runtime.hard_stop_time)} 自动停止</span>`:'';
  const queueTag=queuedCount>0?`<span class="tag">后续排队 ${queuedCount} 个</span>`:'';
  const accAttr=messagerAccountAttr(runtime);
  const inlineSlotCtrls=(showAccountControls&&isActive)
@@ -953,7 +967,7 @@ function messagerSlotBodyHtml(runtime,zone='Asia/Hong_Kong',serverTime=null,{sho
  const headingPrefix=showAccountControls&&accName?`<span class="tag">${esc(accName)}</span> `:'';
  return `<div class="messager-runtime-head">
    <div><div class="eyebrow">${showAccountControls?'账号发言槽位':'发言执行状态'}</div><h2>${headingPrefix}${esc(targetLabel)}${topicLabel?` · ${esc(topicLabel)}`:''}</h2></div>
-   <div class="messager-runtime-right">${linkedTag}${queueTag}<span class="status-badge ${meta.cls}"><span aria-hidden="true">${meta.symbol}</span>${esc(meta.label)}</span><strong class="messager-progress-num">${sent} / ${Number(runtime.total_count||0)}${esc(delStat)}</strong>${inlineSlotCtrls}</div>
+   <div class="messager-runtime-right">${linkedTag}${stopCutTag}${queueTag}<span class="status-badge ${meta.cls}"><span aria-hidden="true">${meta.symbol}</span>${esc(meta.label)}</span><strong class="messager-progress-num">${sent} / ${Number(runtime.total_count||0)}${esc(delStat)}</strong>${inlineSlotCtrls}</div>
   </div>
   <div class="messager-progress-track" role="progressbar" aria-valuenow="${sent}" aria-valuemin="0" aria-valuemax="${Number(runtime.total_count||0)}"><span class="messager-progress-fill ${meta.cls}" style="width:${pct}%"></span></div>
   <p class="small-note messager-phase-line">${esc(runtime.phase||runtime.stop_reason||'准备就绪')}${countdown?` · <strong>${esc(countdown)}</strong>`:''}${etaTag?` · <span class="messager-eta-badge">${esc(etaTag)}</span>`:''}</p>
@@ -1000,7 +1014,7 @@ export function messagerReservationsBarHtml(reservations,active=false,{zone='Asi
    <div class="messager-res-main">
     <strong>${esc(r.task_name||r.target_name||r.chat)}</strong>
     <span class="tag ${modeCls}">${esc(modeLbl)}</span>
-    <span class="mono messager-res-window">${esc(r.start_time)}–${esc(r.end_time)}${isScheme?' 启动':''}</span>
+    <span class="mono messager-res-window">${esc(r.start_time)}–${esc(r.end_time)}${isScheme?' 启动':''}${isScheme&&r.stop_time?` · ${esc(r.stop_time)} 停止`:''}</span>
     <span class="small-note">${esc(r.account)} → ${esc(r.target_name||r.chat)} · ${Number(r.count||0)} 条 · ${esc(timeTip)}${esc(etaNote)}</span>
    </div>
    <div class="actions">${isScheme?button('messager-preset-reserve','调整预约',{kind:'small',disabled:active,extra:`data-id="${esc(r.task_id)}"`}):''}${button('messager-preset-cancel-reserve','取消预约',{kind:'small ghost',disabled:active,extra:`data-id="${esc(r.task_id)}"${winAttr}`})}</div>
@@ -1022,12 +1036,13 @@ export function messagerPresetsHtml(tasks,active,currentDraftId='',todayTaskCoun
   const anyDaily=wins.some(w=>normalizeWindowScheduleMode(w)==='daily');
   const resCfg=normalizeSchemeReservation(t.reservation);
   const resEnabled=resCfg.enabled;
+  const stopSuffix=resCfg.stop_time?`（${resCfg.stop_time}停）`:'';
   const resBadge=resEnabled
    ?(resCfg.schedule_mode==='weekly'
-     ?`${formatWeekdaysLabel(resCfg.weekdays)} ${resCfg.start_time}–${resCfg.end_time}启动`
+     ?`${formatWeekdaysLabel(resCfg.weekdays)} ${resCfg.start_time}–${resCfg.end_time}启动${stopSuffix}`
      :resCfg.schedule_mode==='daily'
-      ?`每日 ${resCfg.start_time}–${resCfg.end_time}启动`
-      :`单次预约 ${resCfg.start_time}–${resCfg.end_time}`)
+      ?`每日 ${resCfg.start_time}–${resCfg.end_time}启动${stopSuffix}`
+      :`单次预约 ${resCfg.start_time}–${resCfg.end_time}${stopSuffix}`)
    :'';
   const tagText=winEnabled
    ?(wins.length>1?`${anyDaily?'每日定时 · ':''}${wins.length} 个特定时段`:`${anyDaily?'每日定时 · ':''}${wins[0].start_time}–${wins[0].end_time}`)

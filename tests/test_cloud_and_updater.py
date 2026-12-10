@@ -2096,6 +2096,106 @@ class ProxyAndDeferredSwapTests(unittest.TestCase):
         self.assertEqual(sess.qr_seq, 1)
         self.assertEqual(sess.qr_image, sample_data_url)
 
+    def test_v168_cloud_token_images_and_restart_gate(self):
+        import base64
+        import gui
+        from core import messager
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cfg_path = root / 'config.yaml'
+            state_path = root / 'state.json'
+            (root / 'data').mkdir()
+            cfg_data = {
+                'gui_token': 'tok-v168-secret',
+                'accounts': [
+                    {'name': 'Alpha', 'groups': [{'chat': '-101', 'method': 'text', 'message': '签到'}]},
+                ],
+            }
+            cfg_path.write_text(yaml.safe_dump(cfg_data, allow_unicode=True), encoding='utf-8')
+            state_path.write_text('{}', encoding='utf-8')
+            svc = messager.MessagerService(lambda: gui.read_cfg(), lambda: bool(gui.BOT.get('busy')), base_dir=root)
+            client = gui.app.test_client()
+            hdrs = {'X-Token': 'tok-v168-secret'}
+            with (
+                patch.object(gui, 'BASE_DIR', root),
+                patch.object(gui, 'CONFIG_PATH', cfg_path),
+                patch('core.config.CONFIG_PATH', cfg_path),
+                patch('core.state.STATE_PATH', state_path),
+                patch.object(gui, 'MESSAGER', svc),
+                patch.dict(gui.BOT, {'busy': False, 'scanning': False, 'job': {}}),
+                patch.dict(gui._RUNTIME_LISTEN, {'host': '127.0.0.1', 'token': 'tok-v168-secret'}),
+                patch.dict(gui._RESTART_STATE, {'closing': False, 'pending': False}),
+            ):
+                gui._invalidate_cfg_cache()
+                gui._invalidate_state_cache()
+
+                # 1) /api/config hides gui_token and exposes _effective_low_resource_mode
+                cfg_resp = client.get('/api/config', headers=hdrs)
+                self.assertEqual(cfg_resp.status_code, 200)
+                cjson = cfg_resp.get_json()
+                self.assertNotIn('gui_token', cjson)
+                self.assertIsInstance(cjson.get('_effective_low_resource_mode'), bool)
+
+                # 2) /api/images/upload & /api/images/preview with auth and traversal defense
+                sample_png = base64.b64decode(
+                    'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII='
+                )
+                up_resp = client.post(
+                    '/api/images/upload',
+                    headers=hdrs,
+                    data={'file': (io.BytesIO(sample_png), 'Checkin Demo.png')},
+                    content_type='multipart/form-data',
+                )
+                self.assertEqual(up_resp.status_code, 200)
+                rel_path = up_resp.get_json()['path']
+                self.assertTrue(rel_path.startswith('images/'))
+                self.assertTrue((root / rel_path).is_file())
+
+                bad_ext = client.post(
+                    '/api/images/upload',
+                    headers=hdrs,
+                    data={'file': (io.BytesIO(b'hello'), 'note.txt')},
+                    content_type='multipart/form-data',
+                )
+                self.assertEqual(bad_ext.status_code, 400)
+
+                self.assertEqual(client.get(f'/api/images/preview?path={rel_path}').status_code, 401)
+                prev_ok = client.get(f'/api/images/preview?path={rel_path}', headers=hdrs)
+                self.assertEqual(prev_ok.status_code, 200)
+                self.assertEqual(prev_ok.headers.get('X-Content-Type-Options'), 'nosniff')
+                self.assertEqual(prev_ok.data, sample_png)
+                self.assertEqual(client.get('/api/images/preview?path=../config.yaml', headers=hdrs).status_code, 403)
+                self.assertEqual(client.get('/api/images/preview?path=data/secrets.json', headers=hdrs).status_code, 403)
+
+                # 3) /api/cloud/import preserves existing gui_token even on loopback & reloads messager
+                bundle_file = root / 'export.zip'
+                migration.export_cloud_bundle(bundle_file, base_dir=root)
+                with patch.object(svc, 'reload_from_disk', wraps=svc.reload_from_disk) as mock_reload:
+                    imp_resp = client.post(
+                        '/api/cloud/import',
+                        headers=hdrs,
+                        data={'file': (io.BytesIO(bundle_file.read_bytes()), 'cloud.zip')},
+                        content_type='multipart/form-data',
+                    )
+                self.assertEqual(imp_resp.status_code, 200)
+                self.assertTrue(mock_reload.called)
+                reloaded_cfg = yaml.safe_load(cfg_path.read_text(encoding='utf-8'))
+                self.assertEqual(reloaded_cfg.get('gui_token'), 'tok-v168-secret')
+
+                # 4) Restart gate blocks new checkin & messager tasks
+                gui._RESTART_STATE['pending'] = True
+                r_chk = client.post('/api/checkin_now', headers=hdrs, json={})
+                self.assertGreaterEqual(r_chk.status_code, 400)
+                r_msg = client.post('/api/messager/start', headers=hdrs, json={'account': 'Alpha', 'chat': '-101', 'messages': ['hi']})
+                self.assertGreaterEqual(r_msg.status_code, 400)
+
+        # 5) Deploy templates are strict LF without CR bytes
+        root_repo = Path(__file__).resolve().parents[1]
+        for dep_name in ('install-cloud.sh', 'telegram-checkin.service', 'telegram-checkin-portable.service'):
+            raw = (root_repo / 'deploy' / dep_name).read_bytes()
+            self.assertNotIn(b'\r', raw, f'{dep_name} contains CRLF')
+
 
 if __name__ == '__main__':
     unittest.main()

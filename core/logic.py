@@ -41,11 +41,14 @@ def pick(value):
 
 
 def delay_range(value, default):
-    """把配置里的间隔（数字或 [最小, 最大]）归一成 (lo, hi)。"""
-    if isinstance(value, (int, float)):
+    """把配置里的间隔（数字或单/双元素列表）归一成 (lo, hi)。"""
+    if isinstance(value, (int, float)) and not isinstance(value, bool):
         return float(value), float(value)
-    if isinstance(value, (list, tuple)) and len(value) >= 2:
-        return float(value[0]), float(value[1])
+    if isinstance(value, (list, tuple)):
+        if len(value) == 1:
+            return float(value[0]), float(value[0])
+        if len(value) >= 2:
+            return float(value[0]), float(value[1])
     return float(default[0]), float(default[1])
 
 
@@ -70,7 +73,7 @@ def button_message_ref(value):
         return value, None, None
     raw = value if re.match(r"^https?://", value, re.I) else "https://" + value
     parsed = urlsplit(raw)
-    if parsed.scheme.lower() not in ("http", "https") or parsed.netloc.lower() != "t.me" or parsed.fragment:
+    if parsed.scheme.lower() not in ("http", "https") or parsed.netloc.lower() not in ("t.me", "www.t.me", "telegram.me", "www.telegram.me") or parsed.fragment:
         raise ValueError("请输入 Telegram 消息链接或数字消息 ID")
     match = _BUTTON_PATH.fullmatch(parsed.path)
     if not match:
@@ -190,16 +193,22 @@ def judge_replies(g, cfg, replies, replied=None):
         return "success"
     if g_fail and any(_kw_hit(text, k) for k in g_fail):
         return "failed"
-    # 兜底全池时全局失败词必须带签到语境：繁忙群闲聊里「失败/无法/错误」
-    # 这类泛词随机出现（游戏结算、日常吐槽），命中即误判成失败
     eff_fail = fail if exact else [k for k in fail
                                    if ("签" in str(k) or "打卡" in str(k))]
     succ_hit = any(_kw_hit(terminal_text if str(k).strip() in _GENERIC_RESULT_WORDS else text, k) for k in succ)
-    if succ_hit and _ALREADY_SIGNED.search(terminal_text or text):
+    if terminal_text.strip() and succ_hit and _ALREADY_SIGNED.search(terminal_text):
         return "success"
-    if any(_kw_hit(terminal_text if str(k).strip() in _GENERIC_RESULT_WORDS else text, k) for k in eff_fail):
+    specific_fail = [k for k in eff_fail if str(k).strip() not in _GENERIC_RESULT_WORDS]
+    specific_succ = [k for k in succ if str(k).strip() not in _GENERIC_RESULT_WORDS]
+    generic_fail = [k for k in eff_fail if str(k).strip() in _GENERIC_RESULT_WORDS]
+    generic_succ = [k for k in succ if str(k).strip() in _GENERIC_RESULT_WORDS]
+    if any(_kw_hit(text, k) for k in specific_fail):
         return "failed"
-    if succ_hit:
+    if any(_kw_hit(text, k) for k in specific_succ):
+        return "success"
+    if terminal_text.strip() and any(_kw_hit(terminal_text, k) for k in generic_fail):
+        return "failed"
+    if terminal_text.strip() and any(_kw_hit(terminal_text, k) for k in generic_succ):
         return "success"
     return "unconfirmed"
 
@@ -329,8 +338,8 @@ def _compile_template(tpl):
     out, pos = [], 0
     for m in _PLACEHOLDER.finditer(tpl):
         out.append(_esc_seg(tpl[pos:m.start()]))
-        # 数字两侧都允许空白：`X位` 与 `172 位`、`172位` 都能对上
-        out.append(r"\s*(\d{1,9})\s*")
+        # 数字两侧都允许空白：`X位` 与 `172 位`、`172位` 及小数 `+1.5` 都能对上
+        out.append(r"\s*(\d{1,9}(?:\.\d{1,6})?)\s*")
         pos = m.end()
     out.append(_esc_seg(tpl[pos:]))
     return re.compile("".join(out), re.S)
@@ -362,6 +371,13 @@ _PERMANENT_FAILURE_MARKERS = (
     "图片不存在",
     "不支持的图片格式",
     "用户取消",
+    "不可发言",
+    "话题 ID 已不可用",
+    "编辑历史消息",
+    "未关闭的图片预览",
+    "FLOOD_WAIT",
+    "官方频控",
+    "Too Many Requests",
 )
 
 
@@ -405,7 +421,7 @@ def collect_unsent_retry_targets(cfg, state, today, *, only=None, accounts=None)
         if not isinstance(account, dict):
             continue
         acc_name = account.get("name") or ""
-        if not acc_name:
+        if not acc_name or account.get("enabled") is False:
             continue
         if only and acc_name != only:
             continue
@@ -415,7 +431,7 @@ def collect_unsent_retry_targets(cfg, state, today, *, only=None, accounts=None)
         done_acc = (state or {}).get(acc_name) or {}
         if not isinstance(acc_last, dict):
             continue
-        groups = [g for g in (account.get("groups") or []) if isinstance(g, dict)]
+        groups = [g for g in (account.get("groups") or []) if isinstance(g, dict) and g.get("enabled") is not False]
         settled_systems = set()
         for grp in groups:
             sys_name = grp.get("share_group")
@@ -457,7 +473,7 @@ def collect_recheck_targets(cfg, state, today, *, only=None, accounts=None):
         if not isinstance(account, dict):
             continue
         acc_name = account.get("name") or ""
-        if not acc_name:
+        if not acc_name or account.get("enabled") is False:
             continue
         if only and acc_name != only:
             continue
@@ -468,7 +484,7 @@ def collect_recheck_targets(cfg, state, today, *, only=None, accounts=None):
             continue
         eligible = []
         for group in account.get("groups") or []:
-            if not isinstance(group, dict):
+            if not isinstance(group, dict) or group.get("enabled") is False:
                 continue
             chat = str(group.get("chat") or "")
             if not chat:

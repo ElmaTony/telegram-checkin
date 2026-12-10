@@ -46,12 +46,13 @@ def build(root=ROOT):
         def add(name, data):
             info = ZipInfo(prefix+'/'+name, date_time=(2020,1,1,0,0,0))
             info.compress_type = ZIP_DEFLATED
-            info.external_attr = 0o100644 << 16
+            is_exec = name.endswith('.sh') or name in ('app.py', 'checkin.py')
+            info.external_attr = (0o100755 if is_exec else 0o100644) << 16
             archive.writestr(info, data)
         for source in sources:
             name = source.relative_to(root).as_posix()
             data = source.read_bytes()
-            if source.suffix in ('.sh', '.service'):
+            if source.suffix in ('.sh', '.service') or source.name.endswith('.env.example'):
                 data = data.replace(b'\r\n', b'\n')
             manifest[name] = hashlib.sha256(data).hexdigest()
             add(name, data)

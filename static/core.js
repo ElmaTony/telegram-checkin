@@ -3,7 +3,14 @@ export const copy = value => structuredClone(value);
 export const lines = value => Array.isArray(value) ? value.join('\n') : String(value ?? '');
 export const words = value => value.split('\n').map(s => s.trim()).filter(Boolean);
 export const normalizeValue = value => { const result=words(value); return result.length===1?result[0]:result; };
-export const range = (value, fallback=[1,3]) => typeof value==='number'?[value,value]:Array.isArray(value)&&value.length===2?value:fallback;
+export const range = (value, fallback=[1,3]) => {
+ if(typeof value==='number'&&Number.isFinite(value))return [value,value];
+ if(Array.isArray(value)){
+  if(value.length===1)return [Number(value[0]),Number(value[0])];
+  if(value.length>=2)return [value[0],value[1]];
+ }
+ return [...fallback];
+};
 export const formatTime = (value,zone='Asia/Hong_Kong') => {if(!value)return '';try{return new Date(value).toLocaleString('zh-CN',{timeZone:zone,hour12:false});}catch{return String(value);}};
 export const methods = {text:'文字签到',command:'口令签到',command_button:'口令＋按钮',button_only:'仅按钮',image_text:'图片＋文字',image_only:'仅图片'};
 export const sourceLabels = {button_popup:'机器人按钮反馈弹窗',shared:'共用系统代签',reply_to_sent:'明确回复本次消息',mention_self:'明确提及本账号',private_chat:'本次发送后的私聊反馈',unknown:'尚无可信归属证据',legacy:'旧版记录 · 未留存归属证据'};
@@ -13,14 +20,14 @@ const paths = {close:'M6 6l12 12M18 6L6 18',send:'m21 3-6.5 18-4-7.5L3 9.5 21 3Z
 export const icon = name => `<svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="${paths[name]||paths.settings}"></path></svg>`;
 export const button = (action,label,{primary=false,iconName='',extra='',disabled=false,kind=''}={}) => `<button type="button" data-action="${action}" class="${primary?'primary ':''}${kind}" ${disabled?'disabled':''} ${extra}>${iconName?icon(iconName):''}${label}</button>`;
 export const keyOf = row => JSON.stringify([row.account,row.chat]);
-export const flatten = status => (status?.accounts||[]).flatMap(a=>(a.groups||[]).map(g=>({...g,account:a.name,login:a.status})));
+export const flatten = status => (status?.accounts||[]).flatMap(a=>(a.groups||[]).map(g=>({...g,account:a.name,account_enabled:a.enabled!==false,login:a.status})));
 export function isSystemBlocked(row,rows=[]){
  if(row.done||row.confirm)return false;
  if(row.system_blocked)return true;
  if(!row.share_group)return false;
  return rows.some(other=>other.account===row.account&&String(other.chat)!==String(row.chat)&&other.share_group===row.share_group&&(other.done||other.confirm==='success'||other.confirm==='unconfirmed'||other.sent===true||(other.sent===null&&Boolean(other.confirm))));
 }
-export const isRunnableTodo = (row,rows=[]) => !row.done&&row.confirm!=='success'&&!isSystemBlocked(row,rows);
+export const isRunnableTodo = (row,rows=[]) => row.enabled!==false&&row.account_enabled!==false&&!row.done&&row.confirm!=='success'&&!isSystemBlocked(row,rows);
 export const actionsOf = group => copy(group.actions?.length?group.actions:[{method:group.method||(group.image?(group.message?'image_text':'image_only'):group.click_button?'command_button':'text'),message:group.message??'签到',image:group.image||'',click_button:group.click_button||'',button_message:group.button_message||''}]);
 export const conversationLabels = {group:'群组/频道',forum:'论坛话题',private:'私聊/机器人',unknown:'类型待识别'};
 export function conversationKind(row){
@@ -68,10 +75,11 @@ export function statusInfo(row){
  if(row.confirm==='success')return {code:'success',label:row.source==='shared'?'共享成功':row.source==='legacy'?'旧版判定成功':'已确认',symbol:row.source==='legacy'?'~':'✓',legacy:row.source==='legacy'};
  if(row.confirm==='unconfirmed')return {code:'unconfirmed',label:sendUncertain(row)?'发送待核对':'已发未确认',symbol:'◷'};
  if(row.confirm==='failed')return {code:'failed',label:row.sent===false?'未发送 · 失败':'执行失败',symbol:'!'};
+ if(!row.confirm&&(row.enabled===false||row.account_enabled===false))return {code:'disabled',label:'已停用',symbol:'–'};
  return {code:'pending',label:'待执行',symbol:'○'};
 }
 export const badge = row => {const s=statusInfo(row);return `<span class="status-badge ${s.code}${s.legacy?' legacy':''}"><span aria-hidden="true">${s.symbol}</span>${s.label}</span>`;};
-export function notify(message,error=false){const el=document.createElement('div');el.className='toast'+(error?' error':'');el.textContent=message;const host=document.querySelector('#notifications');while(host.children.length>=2)host.firstElementChild.remove();host.append(el);if(typeof host.showPopover==='function'){try{host.hidePopover();host.showPopover();}catch{}}setTimeout(()=>{el.remove();if(!host.children.length&&typeof host.hidePopover==='function'){try{host.hidePopover();}catch{}}},error?8000:4000);}
+export function notify(message,error=false){const el=document.createElement('div');const cls=error==='warn'?' warn':(error?' error':'');el.className='toast'+cls;el.textContent=message;const host=document.querySelector('#notifications');while(host.children.length>=2)host.firstElementChild.remove();host.append(el);if(typeof host.showPopover==='function'){try{host.hidePopover();host.showPopover();}catch{}}setTimeout(()=>{el.remove();if(!host.children.length&&typeof host.hidePopover==='function'){try{host.hidePopover();}catch{}}},error?8000:4000);}
 export function getSavedToken(){return sessionStorage.getItem('gui_token')||localStorage.getItem('gui_token')||'';}
 export function clearSavedToken(){try{sessionStorage.removeItem('gui_token');localStorage.removeItem('gui_token');}catch{}}
 export function syncLockButton(){const btn=document.querySelector('#logout-token-btn');if(btn)btn.hidden=!getSavedToken();}
@@ -99,6 +107,41 @@ export async function download(path,filename){
  if(response.status===401){handleUnauthorized(tok);throw new Error('请输入访问令牌');}
  if(!response.ok){const info=await response.json().catch(()=>null);throw new Error(info?.error||`下载失败 (${response.status})`);}
  const url=URL.createObjectURL(await response.blob());const link=document.createElement('a');link.href=url;link.download=filename;link.click();setTimeout(()=>URL.revokeObjectURL(url),1000);
+}
+export async function uploadFile(path,file){
+ const tok=getSavedToken();
+ const fd=new FormData();
+ fd.append('file',file);
+ const response=await fetch(path,{method:'POST',headers:{'X-Token':tok},body:fd});
+ if(response.status===401){handleUnauthorized(tok);throw new Error('请输入有效访问令牌');}
+ const result=await response.json().catch(()=>({error:'上传响应异常，请查看运行日志'}));
+ if(!response.ok||result.ok===false)throw new Error(result.error||`上传失败 (${response.status})`);
+ return result;
+}
+const _authImgCache=new Map();
+export async function hydrateAuthImages(root){
+ if(!root)return;
+ const imgs=[...root.querySelectorAll('img[data-auth-src]')];
+ await Promise.all(imgs.map(async img=>{
+  const src=img.dataset.authSrc||'';
+  if(!src)return;
+  const cached=_authImgCache.get(src);
+  if(cached){img.src=cached;img.dataset.loaded='1';return;}
+  try{
+   const tok=getSavedToken();
+   const resp=await fetch(src,{headers:{'X-Token':tok}});
+   if(!resp.ok)throw new Error(`HTTP ${resp.status}`);
+   const url=URL.createObjectURL(await resp.blob());
+   if(_authImgCache.size>=60){
+    const firstKey=_authImgCache.keys().next().value;
+    if(firstKey){try{URL.revokeObjectURL(_authImgCache.get(firstKey));}catch{}_authImgCache.delete(firstKey);}
+   }
+   _authImgCache.set(src,url);
+   if(img.isConnected){img.src=url;img.dataset.loaded='1';}
+  }catch{
+   if(img.isConnected){img.hidden=true;const holder=img.parentElement?.querySelector('.image-preview-fallback');if(holder)holder.hidden=false;}
+  }
+ }));
 }
 export const option = (value,label,selected) => `<option value="${esc(value)}" ${String(value)===String(selected)?'selected':''}>${esc(label)}</option>`;
 export const field = (label,control,hint='') => `<label class="field"><span>${label}</span>${control}${hint?`<small>${hint}</small>`:''}</label>`;

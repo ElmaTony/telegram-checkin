@@ -8,6 +8,7 @@ import hashlib
 import io
 import json
 import logging
+import mimetypes
 import os
 import re
 import secrets
@@ -30,7 +31,7 @@ from flask import Flask, Response, jsonify, request
 from werkzeug.exceptions import HTTPException
 
 from core import BASE_DIR
-from core.paths import RESOURCE_DIR, account_lock_path, login_command, visible_browser_available
+from core.paths import RESOURCE_DIR, account_lock_path, login_command, resolve_image_path, visible_browser_available
 from core.config import CONFIG_PATH, load_config, normalize_config, safe_name, save_config, validate_config
 from core.history import HISTORY_DIR
 from core.locks import FileLock, disable_windows_quick_edit
@@ -57,7 +58,7 @@ _lock = threading.RLock()
 _test_push_lock = threading.Lock()
 SCHEDULER = None
 _RUNTIME_LISTEN = {'host': None, 'token': ''}
-_RESTART_STATE = {'closing': False}
+_RESTART_STATE = {'closing': False, 'pending': False}
 _ORIGINAL_LOAD_STATE = load_state
 _CACHE_LOCK = threading.RLock()
 _CFG_CACHE = {'sig': None, 'data': None}
@@ -99,6 +100,7 @@ def read_cfg():
         value = yaml.safe_load(CONFIG_PATH.read_text(encoding='utf-8')) or {}
         if not isinstance(value, dict):
             raise ValueError('配置必须是对象')
+        normalize_config(value)
         with _CACHE_LOCK:
             _CFG_CACHE['sig'] = sig
             _CFG_CACHE['data'] = copy.deepcopy(value)
@@ -189,7 +191,47 @@ def _refresh_login():
             BOT['job'].update(status=status, error=error, ended=f'{_safe_now():%H:%M:%S}')
 
 
+def _assert_not_restarting():
+    if _RESTART_STATE.get('pending') or _RESTART_STATE.get('closing'):
+        raise RuntimeError('服务即将重启以应用更新，请稍候片刻再操作')
+
+
+def _schedule_graceful_restart(cb, payload, delay_sec, target_ver):
+    with _lock:
+        if _RESTART_STATE.get('pending') or _RESTART_STATE.get('closing'):
+            return False
+        _RESTART_STATE['pending'] = True
+
+    def _fire():
+        with _lock:
+            _refresh_login()
+            still_busy = bool(BOT['busy'] or BOT['scanning'] or MESSAGER.active)
+            if still_busy:
+                _RESTART_STATE['pending'] = False
+        if still_busy:
+            log.info('[自动更新] 新版本 v%s 已就绪，当前有任务正在执行，已推迟自动重启', target_ver)
+            updater._set_progress(
+                'restart_deferred',
+                f'v{target_ver} 安装完成，当前有任务运行已暂停自动重启，请在空闲时点击「立即重启启用」',
+                in_progress=False,
+                percent=100,
+                cancellable=False,
+                target_version=target_ver,
+            )
+            return
+        try:
+            cb(payload)
+        finally:
+            if not _RESTART_STATE.get('closing'):
+                with _lock:
+                    _RESTART_STATE['pending'] = False
+
+    threading.Timer(delay_sec, _fire).start()
+    return True
+
+
 def _reserve(mode, scanning=False, show_browser=True, scan_account=''):
+    _assert_not_restarting()
     _refresh_login()
     if BOT['busy'] or BOT['scanning']:
         raise RuntimeError(_busy_msg())
@@ -224,6 +266,8 @@ async def _submit_scheduled(cfg, current):
     await MESSAGER.wait_until_idle_slot(timeout=90.0)
     with _lock:
         _refresh_login()
+        if _RESTART_STATE.get('pending') or _RESTART_STATE.get('closing'):
+            return False
         if BOT['busy'] or BOT['scanning']:
             return False
         try:
@@ -480,16 +524,24 @@ def api_status():
                            'name': group.get('title') or state.get('_titles', {}).get(chat) or chat,
                            'method': infer_method(actions[0]), 'methods': [infer_method(action) for action in actions], 'action_count': len(actions),
                            'share_group': group.get('share_group', ''), 'topic': group.get('topic', ''),
+                           'enabled': group.get('enabled') is not False,
+                           'reply_wait_seconds': group.get('reply_wait_seconds'),
                            'system_blocked': bool(group.get('share_group') and group.get('share_group') in blocked and not done and not latest.get('confirm')),
                            'topic_id': group.get('topic_id'), 'is_forum': bool(group.get('is_forum') or group.get('topic') or chat in forum_ids),
                            'source': latest.get('source') or ('legacy' if latest or done else 'unknown'),
                            'done': done, 'confirm': latest.get('confirm') or ('success' if done else None),
                            'can_recheck': recheck_eligible(latest, today)})
         try:
-            is_logged = (profiles_dir / f"{safe_name(account['name'])}.loggedin").is_file()
+            prof = safe_name(account['name'])
+            is_logged = (profiles_dir / f'{prof}.loggedin').is_file()
+            staged_session = (profiles_dir / f'{prof}.session.json').is_file()
         except ValueError:
             is_logged = False
+            staged_session = False
         accounts.append({'name': account['name'], 'status': '上次已登录' if is_logged else '待扫码',
+                         'enabled': account.get('enabled') is not False,
+                         'web_proxy': str(account.get('web_proxy') or ''),
+                         'staged_session': staged_session,
                          'done': sum(g['confirm'] == 'success' for g in groups), 'total': len(groups), 'groups': groups})
     with _lock:
         _refresh_login()
@@ -521,7 +573,9 @@ def api_automation_get():
         if not isinstance(t, dict):
             continue
         label = t.get('name') or t.get('title') or t.get('chat') or ''
-        for w in messager.iter_scheduled_windows(t, include_once=True):
+        res = t.get('reservation')
+        has_scheme_res = bool(isinstance(res, dict) and res.get('enabled'))
+        for w in messager.iter_scheduled_windows(t, include_once=True, include_checkin_linked=not has_scheme_res):
             messager_windows.append({
                 'id': f"{t.get('id', '')}::{w.get('id', '')}",
                 'name': label,
@@ -531,7 +585,6 @@ def api_automation_get():
                 'daily_enabled': bool(w.get('daily_enabled')),
                 'once_enabled': bool(w.get('once_enabled')),
             })
-        res = t.get('reservation')
         if isinstance(res, dict) and res.get('enabled') and res.get('start_time') and res.get('end_time'):
             messager_windows.append({
                 'id': f"{t.get('id', '')}::__scheme__",
@@ -650,6 +703,8 @@ def api_automation_save():
             if key_change:
                 if previous_secret_raw is not None:
                     atomic_write(notifications.SECRETS_PATH, previous_secret_raw)
+                    if os.name != 'nt':
+                        notifications.SECRETS_PATH.chmod(0o600)
                 elif notifications.SECRETS_PATH.exists():
                     try:
                         notifications.SECRETS_PATH.unlink()
@@ -684,7 +739,7 @@ def api_config_get():
     cfg = read_cfg()
     rev = revision(cfg)
     public_cfg = {k: v for k, v in cfg.items() if k != 'gui_token'}
-    return jsonify(**public_cfg, _revision=rev)
+    return jsonify(**public_cfg, _revision=rev, _effective_low_resource_mode=migration.is_low_resource_mode(cfg))
 
 
 @app.post('/api/config/parse')
@@ -716,14 +771,80 @@ def _verify_revision(data, current):
         raise RuntimeError('配置已被其他窗口修改，请重新载入并合并你的草稿')
 
 
+_ALLOWED_IMAGE_EXTS = {'.png', '.jpg', '.jpeg', '.gif', '.webp', '.bmp'}
+_MAX_IMAGE_UPLOAD_BYTES = 10 * 1024 * 1024
+
+
+@app.post('/api/images/upload')
+def api_images_upload():
+    uploaded = request.files.get('file') if request.files else None
+    if uploaded is None:
+        raise ValueError('请选择要上传的图片文件')
+    raw_name = str(uploaded.filename or '')
+    ext = Path(raw_name).suffix.lower()
+    if ext not in _ALLOWED_IMAGE_EXTS:
+        raise ValueError('仅支持 png / jpg / jpeg / gif / webp / bmp 格式图片')
+    raw_bytes = uploaded.read(_MAX_IMAGE_UPLOAD_BYTES + 1)
+    if not raw_bytes:
+        raise ValueError('图片文件不能为空')
+    if len(raw_bytes) > _MAX_IMAGE_UPLOAD_BYTES:
+        raise ValueError('图片文件大小不能超过 10 MB')
+    stem = re.sub(r'[^A-Za-z0-9._-]+', '-', Path(raw_name).stem).strip('._-') or 'image'
+    digest = hashlib.sha256(raw_bytes).hexdigest()[:16]
+    fname = f'{stem[:32]}-{digest}{ext}'
+    img_dir = BASE_DIR / 'images'
+    img_dir.mkdir(parents=True, exist_ok=True)
+    dest = img_dir / fname
+    if not dest.exists():
+        tmp = img_dir / f'.{fname}.{uuid.uuid4().hex}.tmp'
+        try:
+            tmp.write_bytes(raw_bytes)
+            os.replace(tmp, dest)
+        finally:
+            if tmp.exists():
+                try:
+                    tmp.unlink()
+                except OSError:
+                    pass
+    rel_path = f'images/{fname}'
+    return jsonify(ok=True, path=rel_path, url=f'/api/images/preview?path={urllib.parse.quote(rel_path, safe="/")}')
+
+
+@app.get('/api/images/preview')
+def api_images_preview():
+    raw_path = str(request.args.get('path') or '').strip()
+    if not raw_path:
+        raise ValueError('缺少图片路径参数')
+    images_root = (BASE_DIR / 'images').resolve()
+    resolved = resolve_image_path(raw_path, base_dir=BASE_DIR).resolve()
+    try:
+        resolved.relative_to(images_root)
+    except ValueError:
+        return jsonify(error='仅支持预览 images 目录内的图片'), 403
+    if resolved.suffix.lower() not in _ALLOWED_IMAGE_EXTS:
+        return jsonify(error='不支持的图片格式'), 403
+    if not resolved.is_file():
+        return jsonify(error='图片文件不存在'), 404
+    mimetype, _ = mimetypes.guess_type(str(resolved))
+    return Response(
+        resolved.read_bytes(),
+        mimetype=mimetype or 'application/octet-stream',
+        headers={'X-Content-Type-Options': 'nosniff', 'Cache-Control': 'private, max-age=300'},
+    )
+
+
 @app.post('/api/config')
 def api_config_save():
     data = body()
+    has_wrapper = 'cfg' in data
     cfg = data.get('cfg', data)
     if not isinstance(cfg, dict):
         raise ValueError('配置必须是对象')
     cfg = copy.deepcopy(cfg)
     cfg.pop('_revision', None)
+    if not has_wrapper:
+        cfg.pop('revision', None)
+        cfg.pop('renames', None)
     renames = data.get('renames', {})
     if not isinstance(renames, dict) or any(not isinstance(k, str) or not isinstance(v, str) for k, v in renames.items()):
         raise ValueError('renames 必须是账号名映射')
@@ -731,7 +852,7 @@ def api_config_save():
     if len(set(active_renames.values())) != len(active_renames):
         raise ValueError('不能将多个旧账号同时改名为同一账号')
     if active_renames and isinstance(cfg.get('schedule'), dict) and isinstance(cfg['schedule'].get('accounts'), list):
-        cfg['schedule']['accounts'] = [active_renames.get(name, name) for name in cfg['schedule']['accounts']]
+        cfg['schedule']['accounts'] = list(dict.fromkeys(active_renames.get(name, name) for name in cfg['schedule']['accounts']))
     from web_engine import PROFILES_DIR
     warnings = []
     with _lock, FileLock(BASE_DIR / 'data' / 'locks' / 'round.lock'):
@@ -758,10 +879,11 @@ def api_config_save():
                 cfg['schedule']['accounts'] = filtered
                 if (cfg['schedule'].get('enabled') is True and current['schedule'].get('enabled') is True
                         and ((had_selected and not filtered) or not any(
-                            a.get('groups') for a in cfg['accounts'] if isinstance(a, dict) and (not filtered or a.get('name') in filtered)
+                            a.get('enabled') is not False and any((not isinstance(g, dict) or g.get('enabled') is not False) for g in (a.get('groups') or []))
+                            for a in cfg['accounts'] if isinstance(a, dict) and (not filtered or a.get('name') in filtered)
                         ))):
                     cfg['schedule']['enabled'] = False
-                    warnings.append('已自动关闭定时计划（当前计划范围内已无签到会话）')
+                    warnings.append('已自动关闭定时计划（当前计划范围内已无可用签到会话）')
         error = validate_config(cfg)
         if error:
             raise ValueError(error)
@@ -772,12 +894,14 @@ def api_config_save():
         for old, new in active_renames.items():
             if old not in old_names or new not in new_names:
                 raise ValueError('改名映射中的账号不存在')
-        blocked_acc = next((acc for acc in ({*active_renames.keys(), *(old_names - new_names)}) if MESSAGER.uses_account(acc)), None)
+        removed_accounts = old_names - new_names - set(active_renames.keys())
+        blocked_acc = next((acc for acc in ({*active_renames.keys(), *removed_accounts}) if MESSAGER.uses_account(acc)), None)
         if blocked_acc:
             raise RuntimeError(f'账号「{blocked_acc}」正在执行群聊发言任务，请先停止发言任务后再修改或移除')
         state = load_state()
         locks, staged_moves, final_moves = [], [], []
         staging_dir = None
+        messager_snapshot = None
         original_state = copy.deepcopy(state)
         original_text = CONFIG_PATH.read_text(encoding='utf-8') if CONFIG_PATH.exists() else None
         config_written = False
@@ -820,17 +944,34 @@ def api_config_save():
                         popped = {old: bucket.pop(old) for old in active_renames if old in bucket}
                         for old, val in popped.items():
                             bucket[active_renames[old]] = val
+            if removed_accounts:
+                for rem in sorted(removed_accounts):
+                    state.pop(rem, None)
+                    for key in ('_last', '_chat_cache'):
+                        bucket = state.get(key)
+                        if isinstance(bucket, dict):
+                            bucket.pop(rem, None)
+                    try:
+                        rem_prof = safe_name(rem)
+                        if any((PROFILES_DIR / f'{rem_prof}{suf}').exists() for suf in ('', '.loggedin', '.session.json', '.session.applied.bak')):
+                            warnings.append(f'账号「{rem}」已从配置移除，但本地登录会话仍保留（如需彻底清理请手动删除会话文件）')
+                    except ValueError:
+                        pass
+                if isinstance(state.get('_titles'), dict):
+                    remaining_chats = {str(g.get('chat')) for a in cfg.get('accounts', []) for g in a.get('groups', [])}
+                    for title_chat in list(state['_titles'].keys()):
+                        if title_chat not in remaining_chats:
+                            state['_titles'].pop(title_chat, None)
             save_config(cfg)
             _invalidate_cfg_cache()
             config_written = True
-            if active_renames:
+            if active_renames or removed_accounts:
                 save_state(state)
                 _invalidate_state_cache()
-                for old, new in active_renames.items():
-                    MESSAGER.rename_account(old, new)
-            for removed in old_names - new_names - set(active_renames.keys()):
-                MESSAGER.remove_account(removed)
+                messager_snapshot = MESSAGER.apply_account_changes(active_renames, removed_accounts)
         except BaseException:
+            if messager_snapshot is not None:
+                MESSAGER.restore_account_snapshot(messager_snapshot)
             if final_moves:
                 rollback_dir = PROFILES_DIR.parent / 'session-rename' / ('rb-' + uuid.uuid4().hex)
                 rollback_dir.mkdir(parents=True, exist_ok=True)
@@ -1106,8 +1247,10 @@ def _scan(account_name, folder='', refresh=False, folders_only=False, topic_chat
     account = next((a for a in cfg.get('accounts', []) if a['name'] == account_name), None)
     if not account:
         raise ValueError('找不到指定账号')
-    if topic_chat is not None and (not isinstance(topic_chat, str) or not re.fullmatch(r'-?[0-9]+', topic_chat.strip())):
-        raise ValueError('请先选择数字会话 ID')
+    if topic_chat is not None:
+        if not isinstance(topic_chat, str) or not re.fullmatch(r'-?[0-9]+', topic_chat.strip()):
+            raise ValueError('请先选择数字会话 ID')
+        topic_chat = topic_chat.strip()
     cache = load_state().get('_chat_cache', {}).get(account_name, {})
     topic_cache = cache.get('topics', {}).get(topic_chat, {})
     # Windows clocks can round datetime.now() slightly behind time.time().
@@ -1282,13 +1425,15 @@ def api_delete_account():
                         if title_chat not in remaining_chats:
                             state['_titles'].pop(title_chat, None)
                 if isinstance(cfg.get('schedule'), dict) and isinstance(cfg['schedule'].get('accounts'), list):
+                    had_selected = bool(cfg['schedule']['accounts'])
                     cfg['schedule']['accounts'] = [acc for acc in cfg['schedule']['accounts'] if acc != name]
-                    if cfg['schedule'].get('enabled') and not any(
-                        a.get('groups') for a in cfg['accounts']
+                    if cfg['schedule'].get('enabled') and ((had_selected and not cfg['schedule']['accounts']) or not any(
+                        a.get('enabled') is not False and any((not isinstance(g, dict) or g.get('enabled') is not False) for g in (a.get('groups') or []))
+                        for a in cfg['accounts']
                         if not cfg['schedule']['accounts'] or a['name'] in cfg['schedule']['accounts']
-                    ):
+                    )):
                         cfg['schedule']['enabled'] = False
-                        warnings.append('已自动关闭定时计划（删除账号后已无定时签到会话）')
+                        warnings.append('已自动关闭定时计划（删除账号后已无可用定时签到会话）')
                 error = validate_config(cfg)
                 if error:
                     raise ValueError(error)
@@ -1535,48 +1680,53 @@ def api_messager_get():
 @app.post('/api/messager/tasks')
 def api_messager_save_tasks():
     data = body()
-    cfg = read_cfg()
-    normalize_config(cfg)
-    return jsonify(ok=True, **MESSAGER.save_tasks(data.get('tasks'), cfg))
+    with _lock:
+        cfg = read_cfg()
+        normalize_config(cfg)
+        return jsonify(ok=True, **MESSAGER.save_tasks(data.get('tasks'), cfg))
 
 
 @app.post('/api/messager/presets/rename')
 def api_messager_rename_preset():
     data = body()
-    cfg = read_cfg()
-    normalize_config(cfg)
-    return jsonify(ok=True, **MESSAGER.rename_preset(data.get('id'), data.get('name'), cfg))
+    with _lock:
+        cfg = read_cfg()
+        normalize_config(cfg)
+        return jsonify(ok=True, **MESSAGER.rename_preset(data.get('id'), data.get('name'), cfg))
 
 
 @app.post('/api/messager/reserve')
 def api_messager_reserve():
     data = body()
-    cfg = read_cfg()
-    error = validate_config(cfg)
-    if error:
-        raise ValueError(error)
-    normalize_config(cfg)
-    mode = 'manual' if data.get('action') == 'cancel' else data.get('schedule_mode', 'once')
-    res = MESSAGER.reserve_preset(
-        data.get('preset_id'),
-        cfg,
-        start_time=data.get('start_time'),
-        end_time=data.get('end_time'),
-        schedule_mode=mode,
-        weekdays=data.get('weekdays'),
-        random_start=data.get('random_start'),
-        window_count=data.get('count'),
-        window_id=data.get('window_id'),
-        name=data.get('name'),
-        show_browser=data.get('show_browser'),
-    )
-    return jsonify(ok=True, **res)
+    with _lock:
+        cfg = read_cfg()
+        error = validate_config(cfg)
+        if error:
+            raise ValueError(error)
+        normalize_config(cfg)
+        mode = 'manual' if data.get('action') == 'cancel' else data.get('schedule_mode', 'once')
+        res = MESSAGER.reserve_preset(
+            data.get('preset_id'),
+            cfg,
+            start_time=data.get('start_time'),
+            end_time=data.get('end_time'),
+            stop_time=data.get('stop_time'),
+            schedule_mode=mode,
+            weekdays=data.get('weekdays'),
+            random_start=data.get('random_start'),
+            window_count=data.get('count'),
+            window_id=data.get('window_id'),
+            name=data.get('name'),
+            show_browser=data.get('show_browser'),
+        )
+        return jsonify(ok=True, **res)
 
 
 @app.post('/api/messager/start')
 def api_messager_start():
     data = body()
     with _lock:
+        _assert_not_restarting()
         _refresh_login()
         if BOT['busy'] and not BOT['scanning']:
             raise RuntimeError('当前正在执行签到或体检任务，请等待完成后再启动群聊发言')
@@ -1631,6 +1781,7 @@ def api_messager_continue():
     if show_browser is not None and not isinstance(show_browser, bool):
         raise ValueError('show_browser 必须是布尔值')
     with _lock:
+        _assert_not_restarting()
         _refresh_login()
         if BOT['busy'] and not BOT['scanning']:
             raise RuntimeError('当前正在执行签到或体检任务，请等待完成后再继续群聊发言')
@@ -1663,6 +1814,7 @@ def api_messager_run_checkin_linked():
     if show_browser is not None and not isinstance(show_browser, bool):
         raise ValueError('show_browser 必须是布尔值')
     with _lock:
+        _assert_not_restarting()
         _refresh_login()
         if BOT['busy'] and not BOT['scanning']:
             raise RuntimeError('当前正在执行签到或体检任务，请等待完成后再启动群聊发言')
@@ -1722,7 +1874,8 @@ _UPDATE_RESTART_CALLBACK = None
 def api_update_check():
     body()
     cfg = read_cfg()
-    res = updater.check_for_updates(cfg, base_dir=BASE_DIR)
+    res = updater.check_for_updates(cfg, base_dir=BASE_DIR, refresh_writable=True)
+    res['can_self_restart'] = bool(_UPDATE_RESTART_CALLBACK)
     return jsonify(**res)
 
 
@@ -1732,6 +1885,7 @@ def api_update_apply():
     run_async = bool(data.get('async', False))
     auto_restart = bool(data.get('auto_restart', True))
     with _lock:
+        _assert_not_restarting()
         _refresh_login()
         if BOT['busy'] or BOT['scanning'] or MESSAGER.active:
             raise RuntimeError('当前有正在执行的签到或群聊发言任务，请等待完成后再更新')
@@ -1747,8 +1901,8 @@ def api_update_apply():
                 if still_busy:
                     log.info('[自动更新] 新版本 v%s 已就绪，当前有任务正在执行，已推迟自动重启', ver)
                     updater._set_progress(
-                        'completed',
-                        f'v{ver} 安装完成，当前有任务运行已暂停自动重启，请在空闲时点击「重启服务」',
+                        'restart_deferred',
+                        f'v{ver} 安装完成，当前有任务运行已暂停自动重启，请在空闲时点击「立即重启启用」',
                         in_progress=False,
                         percent=100,
                         cancellable=False,
@@ -1760,8 +1914,8 @@ def api_update_apply():
                     if res.get('deferred_swap')
                     else f'v{ver} 安装完成，正在平滑重启服务…'
                 )
-                updater._set_progress('restarting', msg_txt, in_progress=True, percent=100, cancellable=False)
-                threading.Timer(1.2, lambda: cb(res)).start()
+                updater._set_progress('restarting', msg_txt, in_progress=True, percent=100, cancellable=False, target_version=ver)
+                _schedule_graceful_restart(cb, res, 1.2, ver)
 
         started = updater.start_async_update(cfg, base_dir=BASE_DIR, on_complete=_after_async)
         return jsonify(**started), 202
@@ -1771,8 +1925,10 @@ def api_update_apply():
         with _lock:
             _refresh_login()
             still_busy = bool(BOT['busy'] or BOT['scanning'] or MESSAGER.active)
-        if not still_busy and (os.environ.get('INVOCATION_ID', '').strip() or data.get('auto_restart') is True or res.get('deferred_swap')):
-            threading.Timer(1.5, lambda: cb(res)).start()
+        if not still_busy:
+            ver = res.get('applied_version', '')
+            if updater.is_systemd_managed() or auto_restart or res.get('deferred_swap'):
+                _schedule_graceful_restart(cb, res, 1.5, ver)
     return jsonify(**res)
 
 
@@ -1787,6 +1943,7 @@ def api_update_cancel():
 def api_update_restart():
     body()
     with _lock:
+        _assert_not_restarting()
         _refresh_login()
         if BOT['busy'] or BOT['scanning'] or MESSAGER.active:
             raise RuntimeError('当前有正在执行的签到或群聊发言任务，请等待完成后再重启服务')
@@ -1794,11 +1951,14 @@ def api_update_restart():
     if not callable(cb):
         raise RuntimeError('当前嵌入运行环境不支持远程自重启，请在服务器终端手动重启进程')
     snap = updater.read_update_status(base_dir=BASE_DIR)
+    swap_plan = str(snap.get('swap_plan_path') or '').strip()
+    if swap_plan and not Path(swap_plan).is_file():
+        raise RuntimeError('更新暂存替换计划已缺失或过期，请先重新点击「立即更新」下载安装包')
     target_ver = snap.get('applied_version') or snap.get('current_version') or _app_version()
     deferred = bool(snap.get('deferred_swap'))
     updater._set_progress('restarting', f'正在平滑重启控制台服务（v{target_ver}）…', in_progress=True, percent=100, cancellable=False, target_version=target_ver)
-    payload = {'applied_version': target_ver, 'swap_plan_path': snap.get('swap_plan_path', '')}
-    threading.Timer(0.8, lambda: cb(payload)).start()
+    payload = {'applied_version': target_ver, 'swap_plan_path': swap_plan}
+    _schedule_graceful_restart(cb, payload, 0.8, target_ver)
     return jsonify(ok=True, restarting=True, deferred_swap=deferred, target_version=target_ver), 202
 
 
@@ -1867,8 +2027,7 @@ def api_cloud_import():
                 raise ValueError('上传的文件不是有效的 .zip 压缩包') from None
             _invalidate_cfg_cache()
             _invalidate_state_cache()
-            if (listen_host and listen_host not in ('127.0.0.1', 'localhost', '::1')
-                    and not env_token and old_token):
+            if not env_token and old_token:
                 try:
                     new_cfg = read_cfg()
                     if not str(new_cfg.get('gui_token') or '').strip():
@@ -1878,7 +2037,7 @@ def api_cloud_import():
                         res.setdefault('adaptations', []).append('已保留当前控制台访问令牌以确保远程连接不中断')
                 except ValueError:
                     pass
-            MESSAGER.recover_stale_state()
+            MESSAGER.reload_from_disk()
     finally:
         shutil.rmtree(tmp_dir, ignore_errors=True)
     return jsonify(**res)
@@ -1952,6 +2111,7 @@ def api_messager_probe():
 def api_messager_cleanup():
     body()
     with _lock:
+        _assert_not_restarting()
         _refresh_login()
         if BOT['busy'] or BOT['scanning']:
             raise RuntimeError('当前正在执行签到、体检或扫描任务，请等待完成后再清理待删消息')
@@ -2108,7 +2268,8 @@ def run():
     if host not in ('127.0.0.1', 'localhost', '::1') and not token:
         raise ValueError('监听非本机地址前必须设置 CHECKIN_GUI_TOKEN 或 gui_token')
     _RUNTIME_LISTEN.update(host=host, token=token)
-    _RESTART_STATE['closing'] = False
+    with _lock:
+        _RESTART_STATE.update(closing=False, pending=False)
     url = f'http://{host}:{port}'
     from waitress import create_server
     restart_wait = os.environ.pop('CHECKIN_RESTART_WAIT', '').strip() == '1'
@@ -2158,7 +2319,7 @@ def run():
         ver_str = str(res.get('applied_version') or '')
         restart_plan['version'] = ver_str
         restart_plan['swap_plan_path'] = str(res.get('swap_plan_path') or '')
-        under_systemd = bool(os.environ.get('INVOCATION_ID', '').strip())
+        under_systemd = updater.is_systemd_managed()
         if under_systemd:
             log.info('[自动更新] 新版本 v%s 已就绪，正在释放锁并优雅退出以便 systemd 重启服务', ver_str)
         elif restart_plan['swap_plan_path']:
@@ -2266,11 +2427,17 @@ def run():
         if restart_plan['spawn_needed'] or restart_plan['swap_plan_path']:
             try:
                 if restart_plan['swap_plan_path']:
-                    new_pid = updater.spawn_deferred_swap_helper(
-                        restart_plan['swap_plan_path'],
-                        relaunch=bool(restart_plan['spawn_needed']),
-                    )
-                    log.info('[自动更新] 已在全部锁释放后拉起外部替换器（v%s，辅助 PID=%s）', restart_plan['version'], new_pid)
+                    try:
+                        new_pid = updater.spawn_deferred_swap_helper(
+                            restart_plan['swap_plan_path'],
+                            relaunch=bool(restart_plan['spawn_needed']),
+                        )
+                        log.info('[自动更新] 已在全部锁释放后拉起外部替换器（v%s，辅助 PID=%s）', restart_plan['version'], new_pid)
+                    except Exception:
+                        log.exception('[自动更新] 启动外部替换器失败，尝试直接拉起接替服务进程（v%s）', restart_plan['version'])
+                        if restart_plan['spawn_needed']:
+                            new_pid = updater.spawn_replacement_process()
+                            log.info('[自动更新] 已通过兜底路径拉起接替服务进程（v%s，PID=%s）', restart_plan['version'], new_pid)
                 else:
                     new_pid = updater.spawn_replacement_process()
                     log.info('[自动更新] 已在全部锁释放后拉起新版本服务进程（v%s，PID=%s）', restart_plan['version'], new_pid)

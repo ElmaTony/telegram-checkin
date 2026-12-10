@@ -1,5 +1,20 @@
 # 更新记录
 
+## 1.6.8 — 2026-12-10
+
+- **新增群聊发言任务预约「每日最晚停止时间（`stop_time`）」与顶层状态同步**（`core/messager.py`、`gui.py`、`static/messager.js`、`static/workbench.js`、`static/app.js`）：
+  - 在整套方案预约弹窗新增**「设定每天最晚停止时间」**勾选开关与 `HH:MM` 输入框（支持 `H:MM` 失焦自动补零，支持晚于启动窗结束时间的同日截止或早于启动时间的跨零点次日凌晨截止，自动拒绝与开始时间相同或早于启动时间窗结束点的无效设置）；取消预约保留原 `stop_time` 便于复用，显式置空即可清除。
+  - 运行达到每日最晚停止时间后安全停发剩余消息并记录 `stopped_by_cutoff`，**绝不强行加速或压缩设定的句间／批间间隔**；已发送且开启「自动撤回」的消息继续执行到期自动清理，当日完结后不触发 `auto_resume_messager` 自动续发，次日起按预约计划恢复；过点启动亦自动跳过。
+  - 完善 `_sync_primary_state_locked()`、`default_runtime_state()` 与 `_default_slot_state()` 对 `hard_stop_time`、`hard_stop_at` 与 `stopped_by_cutoff` 的同步，使预约排队栏、预设卡片、顶部运行栏与工作台关联任务卡片一致显示截止时间提示。
+- **全面升级工具设置、账号配置、群聊规则管理与前端交互体验**（`core/config.py`、`gui.py`、`static/*.js`、`static/app.css`）：
+  - 新增**账号级 `enabled` 启停开关、列表排序与账号级独立代理 `web_proxy`**（支持在账号面板独立配置与清空规范化），以及**群级 `enabled` 启停开关、单群独立 `reply_wait_seconds`（0–3600 秒）等待上限、跨账号复制规则**。
+  - 动作规则升级支持**多图列表上传与安全隔离预览**：新增 `/api/images/upload`（严格限制在 `BASE_DIR/images` 目录内）与带 `X-Content-Type-Options: nosniff` 响应头的 `/api/images/preview`，前端通过 `X-Token` 拉取 Blob 鉴权展示缩略图。
+  - 完善前端稳定性与交互细节：规则弹窗支持 `Ctrl+S` 快捷提交、设置页通过 `_effective_low_resource_mode` 准确回显轻量省资源模式实际生效状态、新增 `web_proxy_host` 配置支持、基于配置快照的精确未保存脏检查、未保存发言草稿防丢守护与定时冲突实时提示同步。
+- **检修签到全链路、云端安全校验、事务一致性与分发包校验**（`core/config.py`、`core/runner.py`、`core/messager.py`、`web_engine.py`、`gui.py`、`tests/test_distribution.py`）：
+  - **收紧非本地监听鉴权与调度边界校验**：修正 `_is_loopback_host('0.0.0.0')` 原先误判为回环的漏洞，严格限制仅 `127.0.0.1` / `localhost` / `::1` 免令牌，非本地 `gui_host` 强制要求设置 `gui_token` 或 `CHECKIN_GUI_TOKEN` 环境变量；启用每日定时任务强制校验至少存在一个已启用账号及已启用群；多步动作与群组校验报错补充明确上下文。
+  - **全链路运行与浏览器引擎细节修复**：`run_web_round()` 与 `_web_account_worker()` 跳过已停用账号／全停用群账号及单群 `enabled: false` 目标，保留显式指定单账号／单群执行通道；校准 `web_engine.py` 对发送不确定点击与回复预览／删帖前的边界防护；`api_cloud_import()` 对非回环服务保留既有 `gui_token` 并调用 `MESSAGER.reload_from_disk()` 同步重启前状态。
+  - **状态与事务一致性加固**：`api_config_save()` 自动剥离元数据键、对 `schedule.accounts` 去重并校验关闭空定时，删号同步清理 `state` 并提示残余本地会话，配合 `MESSAGER.apply_account_changes()` 与 `restore_account_snapshot()` 保证账号改名／删除原子回滚；`_scan()` 清理 `topic_chat` 首尾空白，`api_delete_account()` 修复 `had_selected` 判定，`api_automation_save()` 写入失败回滚并锁定 `secrets.json` `0o600` 权限；更新 `test_distribution.py` 与构建清单校验 `NATIVE-MANIFEST.json` 非空 `sha256` 映射。
+
 ## 1.6.7 — 2026-12-09
 
 - **修复 Windows 自动更新延迟替换失效并全面加固云端 Windows 7×24 无人值守闭环**（`core/updater.py`、`core/migration.py`、`core/paths.py`、`app.py`、`web_engine.py`、`start_*.bat`）：

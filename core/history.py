@@ -27,6 +27,13 @@ def result_detail(r):
     return '已发送，尚无可信关联反馈' if r.get('sent') or r.get('ok') else '未发送，原因未记录'
 
 
+def _csv_safe_cell(value):
+    collapsed = str(value or "").replace("\r\n", " / ").replace("\n", " / ").replace("\r", " / ")
+    if collapsed.lstrip().startswith(("=", "+", "-", "@")) or collapsed.startswith(("\t", "\r")):
+        return "'" + collapsed
+    return collapsed
+
+
 def append_history(account, r):
     """每条结果立刻追加进 history/年-月.csv，中途崩溃也不丢。"""
     try:
@@ -35,7 +42,13 @@ def append_history(account, r):
             ts = local_now()
             path = HISTORY_DIR / f"{ts:%Y-%m}.csv"
             detail = result_detail(r)
-            row = [f"{ts:%Y-%m-%d %H:%M:%S}", account, r["name"], status_of(r), detail]
+            row = [
+                f"{ts:%Y-%m-%d %H:%M:%S}",
+                _csv_safe_cell(account),
+                _csv_safe_cell(r["name"]),
+                status_of(r),
+                _csv_safe_cell(detail),
+            ]
             for attempt in range(4):
                 try:
                     is_new = not path.exists() or path.stat().st_size == 0

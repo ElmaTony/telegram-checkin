@@ -2,7 +2,7 @@
 import asyncio
 import json
 import logging
-from datetime import datetime, time as dt_time, timedelta
+from datetime import datetime, time as dt_time, timedelta, timezone
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from . import BASE_DIR
@@ -17,21 +17,30 @@ log = logging.getLogger('checkin')
 
 
 def read_runtime():
-    if not STATE_PATH.exists():
+    bak_path = STATE_PATH.with_suffix('.json.bak')
+    if not STATE_PATH.exists() and not bak_path.exists():
         return {}
-    try:
-        result = json.loads(STATE_PATH.read_text(encoding='utf-8'))
-        if not isinstance(result, dict) or (result and (not isinstance(result.get('last_date'), str) or not isinstance(result.get('job_id'), str))):
-            raise ValueError()
-        if result:
-            datetime.strptime(result['last_date'], '%Y-%m-%d')
-        return result
-    except (OSError, ValueError) as error:
-        raise RuntimeError('定时任务状态无法读取，已停止自动执行；请保留文件并人工核对') from error
+    for path in (STATE_PATH, bak_path):
+        if not path.exists():
+            continue
+        try:
+            result = json.loads(path.read_text(encoding='utf-8'))
+            if not isinstance(result, dict) or (result and (not isinstance(result.get('last_date'), str) or not isinstance(result.get('job_id'), str))):
+                raise ValueError()
+            if result:
+                datetime.strptime(result['last_date'], '%Y-%m-%d')
+            if path != STATE_PATH:
+                log.warning('定时任务状态文件损坏，已使用最近有效备份')
+            return result
+        except (OSError, ValueError):
+            continue
+    raise RuntimeError('定时任务状态无法读取，已停止自动执行；请保留文件并人工核对')
 
 
 def write_runtime(value):
-    atomic_write(STATE_PATH, json.dumps(value, ensure_ascii=False, indent=2))
+    data = json.dumps(value, ensure_ascii=False, indent=2)
+    atomic_write(STATE_PATH, data)
+    atomic_write(STATE_PATH.with_suffix('.json.bak'), data)
 
 
 def _schedule_options(cfg):
@@ -52,9 +61,10 @@ def describe(cfg, current=None):
         current = (current or now(cfg)).astimezone(tz)
         target = _target_time(current, tz, options['time'])
         claimed = runtime.get('last_date', '') >= current.date().isoformat()
-        if claimed or (target <= current and not options['catch_up'] and (current-target).total_seconds() >= 60):
+        delay_sec = (current.astimezone(timezone.utc) - target.astimezone(timezone.utc)).total_seconds()
+        if claimed or (delay_sec >= 0 and not options['catch_up'] and delay_sec >= 60):
             target = datetime.combine(current.date() + timedelta(days=1), target.time(), tzinfo=tz)
-        next_run = (current if target < current else target).isoformat(timespec='seconds') if options['enabled'] else None
+        next_run = (current if target.astimezone(timezone.utc) < current.astimezone(timezone.utc) else target).isoformat(timespec='seconds') if options['enabled'] else None
         return {'settings': options, 'next_run': next_run, 'last_run': runtime, 'error': ''}
     except (ValueError, RuntimeError, KeyError, ZoneInfoNotFoundError, OSError) as error:
         return {'settings': options, 'next_run': None, 'last_run': {}, 'error': str(error)}
@@ -69,7 +79,7 @@ def is_due(cfg, runtime, current):
     if runtime.get('last_date', '') >= current.date().isoformat():
         return False
     target = _target_time(current, tz, options['time'])
-    delay = (current-target).total_seconds()
+    delay = (current.astimezone(timezone.utc) - target.astimezone(timezone.utc)).total_seconds()
     return delay >= 0 and (options['catch_up'] or delay < 60)
 
 
@@ -98,6 +108,7 @@ class DailyScheduler:
         self.submit = submit
         self.active = False
         self.error = ''
+        self._consec_errors = 0
 
     async def tick(self):
         try:
@@ -111,11 +122,13 @@ class DailyScheduler:
                 # submit reserves GUI/CLI and durably claims before it can send.
                 await self.submit(cfg, current)
             self.error = ''
+            self._consec_errors = 0
         except (Exception, SystemExit) as error:
             message = str(error)
             if message != self.error:
                 log.warning('定时任务：%s', message)
             self.error = message
+            self._consec_errors += 1
 
     async def run(self):
         lock = FileLock(BASE_DIR / 'data' / 'locks' / 'scheduler.lock', busy_message='其他进程正在管理定时任务')
@@ -139,7 +152,8 @@ class DailyScheduler:
                 self.error = str(error)
             while True:
                 await self.tick()
-                await asyncio.sleep(10)
+                wait_sec = 10 if self._consec_errors <= 1 else (30 if self._consec_errors == 2 else 60)
+                await asyncio.sleep(wait_sec)
         finally:
             self.active = False
             lock.release()

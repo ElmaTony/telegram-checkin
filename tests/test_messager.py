@@ -2466,6 +2466,170 @@ class MessagerApiAndRunnerTests(unittest.TestCase):
 
             asyncio.run(_check_resume())
 
+    def test_v168_scheme_reservation_daily_stop_time_cutoff(self):
+        tz = ZoneInfo('Asia/Hong_Kong')
+        cfg = copy.deepcopy(CFG_BASE)
+        corpus = [f'自动停止测试消息 {i}' for i in range(1, 20)]
+
+        # 1) Validation & overnight stop_time resolution
+        with self.assertRaisesRegex(ValueError, '格式'):
+            messager.normalize_scheme_reservation({
+                'enabled': True, 'schedule_mode': 'daily',
+                'start_time': '20:00', 'end_time': '20:30', 'stop_time': '25:99',
+            })
+        with self.assertRaisesRegex(ValueError, '不能与预约开始时间相同'):
+            messager.normalize_scheme_reservation({
+                'enabled': True, 'schedule_mode': 'daily',
+                'start_time': '20:00', 'end_time': '20:30', 'stop_time': '20:00',
+            })
+        with self.assertRaisesRegex(ValueError, '不能早于预约启动时间窗结束时间'):
+            messager.normalize_scheme_reservation({
+                'enabled': True, 'schedule_mode': 'daily',
+                'start_time': '20:00', 'end_time': '20:30', 'stop_time': '20:15',
+            })
+
+        norm_cross = messager.normalize_scheme_reservation({
+            'enabled': True, 'schedule_mode': 'daily',
+            'start_time': '23:00', 'end_time': '23:20', 'stop_time': '01:30',
+        })
+        self.assertEqual(norm_cross['stop_time'], '01:30')
+        stop_cross_dt = messager.resolve_reservation_stop_dt(
+            norm_cross, datetime(2026, 12, 9, 23, 5, tzinfo=tz), tzinfo=tz
+        )
+        self.assertEqual(stop_cross_dt, datetime(2026, 12, 10, 1, 30, tzinfo=tz))
+
+        # 2) Runtime cutoff stops safely without compressing intervals and still deletes sent messages
+        async def _run_cutoff():
+            with tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                clock = [datetime(2026, 12, 9, 20, 0, 0, tzinfo=tz)]
+                sleep_calls = []
+                deleted_mids = []
+                sent_counter = [0]
+
+                async def clock_sleep(sec):
+                    sec_f = max(0.0, float(sec))
+                    sleep_calls.append(sec_f)
+                    clock[0] = clock[0] + messager.timedelta(seconds=sec_f)
+                    await asyncio.sleep(0)
+
+                class _DeleteFakeEngine:
+                    last_draft_warning = None
+                    def __init__(self):
+                        self.last_sent_mids = set()
+                    async def launch(self): pass
+                    async def ensure_login(self): pass
+                    async def open_chat(self, *a, **kw): pass
+                    async def detect_send_restriction(self, **kw): return None
+                    async def snapshot_incoming(self, *a, **kw): return {'peer': '-100101', 'cutoff': 1.0, 'seen': []}
+                    async def send_text(self, text):
+                        sent_counter[0] += 1
+                        mid = str(500 + sent_counter[0])
+                        self.last_sent_mids.add(mid)
+                        return mid
+                    async def delete_own_message(self, mid, expected_text, *, sent_ts=None, allow_hash_jump=True):
+                        deleted_mids.append(str(mid))
+                        return {'ok': True, 'status': 'deleted'}
+                    async def close(self): pass
+                    @asynccontextmanager
+                    async def preserve_draft(self): yield
+
+                svc = messager.MessagerService(
+                    lambda: cfg, lambda: False, base_dir=root,
+                    engine_factory=lambda *a: _DeleteFakeEngine(),
+                    sleep_fn=clock_sleep, post_send_settle=0.0, pre_send_settle=(0.0, 0.0),
+                    rng=random.Random(11),
+                )
+                svc.save_tasks([_valid_task(
+                    id='cut1', name='每日最晚停止测试',
+                    messages=corpus,
+                    total_count=10,
+                    batch_size=10,
+                    interval_min_seconds=120,
+                    interval_max_seconds=120,
+                    rest_min_seconds=60,
+                    rest_max_seconds=60,
+                    windows_enabled=False,
+                    delete_after_enabled=True,
+                    delete_after_seconds=30,
+                )], cfg)
+                with patch.object(messager, 'local_now', side_effect=lambda *_: clock[0]):
+                    res_set = svc.reserve_preset(
+                        'cut1', cfg,
+                        start_time='20:00', end_time='20:05', stop_time='20:06',
+                        schedule_mode='daily', random_start=False,
+                    )
+                    self.assertEqual(res_set['reserved_task']['reservation']['stop_time'], '20:06')
+                    self.assertEqual(res_set['upcoming_reservations'][0]['stop_time'], '20:06')
+                    self.assertTrue(res_set['upcoming_reservations'][0]['stop_at'])
+
+                    # Cancel preserves previous stop_time; explicit empty stop_time clears it
+                    res_cancel = svc.reserve_preset('cut1', cfg, schedule_mode='manual')
+                    self.assertEqual(res_cancel['reserved_task']['reservation']['stop_time'], '20:06')
+                    res_re = svc.reserve_preset(
+                        'cut1', cfg,
+                        start_time='20:00', end_time='20:05', stop_time='',
+                        schedule_mode='daily', random_start=False,
+                    )
+                    self.assertEqual(res_re['reserved_task']['reservation']['stop_time'], '')
+                    svc.reserve_preset(
+                        'cut1', cfg,
+                        start_time='20:00', end_time='20:05', stop_time='20:06',
+                        schedule_mode='daily', random_start=False,
+                    )
+
+                    loop = asyncio.get_running_loop()
+                    self.assertTrue(svc.scheduler_tick(loop, visible_ok=False))
+                    for _ in range(200):
+                        if not svc.active:
+                            break
+                        await asyncio.sleep(0.01)
+
+                    snap = svc.summary(cfg)
+                    self.assertEqual(snap['status'], 'completed')
+                    self.assertIn('已到达每日最晚停止时间（20:06）', snap['phase'])
+                    self.assertFalse(snap['can_continue'])
+                    self.assertLess(snap['sent_count'], 10)
+                    self.assertGreaterEqual(snap['sent_count'], 1)
+                    self.assertEqual(snap['hard_stop_time'], '20:06')
+                    self.assertEqual(snap['deleted_count'], snap['sent_count'])
+                    self.assertEqual(snap['pending_delete_count'], 0)
+                    self.assertEqual(len(deleted_mids), snap['sent_count'])
+                    # Must not compress 120s intra-batch interval when approaching hard_stop_ts
+                    # (delete_after=30 splits each ~120s wait into ~30s delete pause + ~90s remainder)
+                    self.assertGreaterEqual(len(sleep_calls), 5, sleep_calls)
+                    self.assertGreaterEqual(sleep_calls[0] + sleep_calls[1], 115.0, sleep_calls)
+                    self.assertGreaterEqual(sleep_calls[2] + sleep_calls[3], 115.0, sleep_calls)
+                    self.assertLessEqual(snap['sent_count'], 4)
+
+                    # Stopped by cutoff never triggers auto_resume and skips late scheduler_tick
+                    with self.assertRaisesRegex(ValueError, '没有可续发|每日最晚停止时间'):
+                        svc.continue_unfinished(cfg, loop, visible_ok=False, account='TesterA', auto_resume=True)
+                    clock[0] = datetime(2026, 12, 9, 20, 6, 30, tzinfo=tz)
+                    self.assertFalse(svc.scheduler_tick(loop, visible_ok=False))
+
+                    # Also verify stopped_by_cutoff flag explicitly blocks auto_resume even on interrupted status
+                    with svc._lock:
+                        svc._state['runs']['TesterA']['status'] = 'interrupted'
+                        svc._state['runs']['TesterA']['stopped_by_cutoff'] = True
+                        svc._save_state()
+                    with self.assertRaisesRegex(ValueError, '每日最晚停止时间'):
+                        svc.continue_unfinished(cfg, loop, visible_ok=False, account='TesterA', auto_resume=True)
+
+                    # Next day daily reservation starts normally even after previous day's cutoff stop
+                    clock[0] = datetime(2026, 12, 10, 20, 1, 0, tzinfo=tz)
+                    self.assertTrue(svc.scheduler_tick(loop, visible_ok=False))
+                    for _ in range(200):
+                        if not svc.active:
+                            break
+                        await asyncio.sleep(0.01)
+                    snap2 = svc.summary(cfg)
+                    self.assertEqual(snap2['status'], 'completed')
+                    self.assertIn('已到达每日最晚停止时间（20:06）', snap2['phase'])
+                    self.assertEqual(snap2['hard_stop_time'], '20:06')
+
+        asyncio.run(_run_cutoff())
+
 
 if __name__ == '__main__':
     unittest.main()

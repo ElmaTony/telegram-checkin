@@ -73,6 +73,7 @@ class ChatRestrictedError(RuntimeError):
 
 class WebEngine:
     def __init__(self, acc, cfg):
+        self.acc = acc if isinstance(acc, dict) else {"name": str(acc)}
         self.name = acc["name"]
         self.cfg = cfg
         self.profile = PROFILES_DIR / safe_name(self.name)
@@ -132,7 +133,9 @@ class WebEngine:
                     self._topic_ids = cache
             except (OSError, ValueError):
                 pass  # A disposable navigation hint; never an authority for sending.
-            proxy = await asyncio.to_thread(resolve_proxy, self.cfg)
+            acc_proxy = str(self.acc.get("web_proxy") or "").strip() if isinstance(self.acc, dict) else ""
+            proxy_cfg = {**self.cfg, "web_proxy": acc_proxy} if acc_proxy else self.cfg
+            proxy = await asyncio.to_thread(resolve_proxy, proxy_cfg)
             self.pw = await async_playwright().start()
             use_lite = False
             try:
@@ -208,8 +211,18 @@ class WebEngine:
             await self.close()
             raise
 
+    def _session_file(self):
+        return self.profile.parent / f"{self.profile.name}.session.json"
+
     def _session_backup_file(self):
         return self.profile.parent / f"{self.profile.name}.session.applied.bak"
+
+    def _cleanup_staged_session_files(self):
+        for p in (self._session_file(), self._session_backup_file()):
+            try:
+                p.unlink(missing_ok=True)
+            except OSError:
+                pass
 
     async def _restore_migrated_session(self):
         """Inject migrated localStorage session offline and retain a verified backup until login is confirmed."""
@@ -387,8 +400,9 @@ class WebEngine:
                                        "请检查网络及已配置的代理；浏览器尚未进入会话，本次未发送。") from error
                 log.warning('[%s] Telegram 连接暂时中断，重试打开网页（%d/2）', self.name, attempt + 1)
                 await asyncio.sleep(.5 * (attempt + 1))
-        deadline = time.monotonic() + 12
+        deadline = time.monotonic() + 20
         auth_hits = 0
+        saw_login_form = False
         while time.monotonic() < deadline:
             if await self._looks_logged_in_now():
                 if hasattr(self.page, 'wait_for_function'):
@@ -412,10 +426,15 @@ class WebEngine:
             if hasattr(self.page, 'locator') and await self._visible(SEL_AUTH):
                 auth_hits += 1
                 if auth_hits >= 2:
+                    saw_login_form = True
                     break
             else:
                 auth_hits = 0
             await asyncio.sleep(.25)
+        if not saw_login_form:
+            raise RuntimeError(
+                "Telegram 网页版加载超时，未能确认登录态；请检查网络或代理（已保留既有登录标记，本次未发送）"
+            )
         self.marker().unlink(missing_ok=True)
         bak_file = self._session_backup_file()
         if bak_file.is_file():
@@ -437,6 +456,7 @@ class WebEngine:
             if await self.is_logged_in():
                 print("✅ 该账号已是登录状态，无需扫码")
                 self.marker().write_text("ok", encoding="utf-8")
+                self._cleanup_staged_session_files()
                 return True
             print("请在打开的浏览器窗口中扫码登录（Settings → Devices → Link Desktop Device）")
             print("登录成功后这里会自动检测到，无需任何按键（最长等 5 分钟）……")
@@ -454,6 +474,7 @@ class WebEngine:
                             pass
                         await asyncio.sleep(0.8)
                         self.marker().write_text("ok", encoding="utf-8")
+                        self._cleanup_staged_session_files()
                         print("✅ 登录成功，会话已保存，浏览器窗口将自动关闭")
                         return True
                 except Exception:
@@ -707,7 +728,8 @@ class WebEngine:
             handle = await self.page.wait_for_function(pick, arg={'peer':ref}, timeout=3500, polling='raf')
             await handle.dispose()
             if topic:
-                state = await self.page.evaluate(self._CHAT_VIEW_JS, {'peer':ref,'title':str(topic).strip()})
+                topic_clean = clean_title(topic) or str(topic).strip()
+                state = await self.page.evaluate(self._CHAT_VIEW_JS, {'peer':ref,'title':topic_clean})
                 if state['matches']:
                     return await self._enter_topic(str(topic), timeout=5)
             row = self.page.locator(f'.chatlist-chat[data-peer-id="{ref}"]:not(.topics-slider *):visible').first
@@ -866,7 +888,7 @@ class WebEngine:
         state_js = """options => {
             const state = (""" + self._CHAT_VIEW_JS + """)(options);
             const info = state.info;
-            const compOk = options.require_composer ? info.composer_peer===options.peer : (!info.composer_peer || info.composer_peer===options.peer);
+            const compOk = !info.composer_peer || info.composer_peer===options.peer;
             const opened = info.pid===options.peer && compOk && info.title===options.title &&
                 info.topic_id && (!options.id || info.topic_id===options.id);
             const pane = [...document.querySelectorAll('.topics-slider .topics-container')].find(p => p.checkVisibility() &&
@@ -875,7 +897,7 @@ class WebEngine:
         }"""
         opened_js = """options => {
             const info = (""" + self._CHAT_VIEW_JS + """)();
-            const compOk = options.require_composer ? info.composer_peer===options.peer : (!info.composer_peer || info.composer_peer===options.peer);
+            const compOk = !info.composer_peer || info.composer_peer===options.peer;
             return info.pid===options.peer && compOk && info.title===options.title &&
                 info.topic_id===options.id ? info : false;
         }"""
@@ -911,7 +933,7 @@ class WebEngine:
             await handle.dispose()
             info = state['info']
             comp_peer = info.get('composer_peer')
-            comp_ok = (comp_peer == peer) if self._require_composer else (comp_peer is None or comp_peer == peer)
+            comp_ok = (comp_peer is None or comp_peer == peer)
             if (info.get('pid') == peer and comp_ok and info.get('title') == topic_norm
                     and info.get('topic_id') and (not cached or info['topic_id'] == cached)):
                 self._remember_topic(peer, raw_topic, info['topic_id'])
@@ -1329,7 +1351,7 @@ class WebEngine:
             except Exception as error:
                 log.debug('列表定位失败，改用重载恢复：%s', error)
         await self.page.reload(wait_until="domcontentloaded", timeout=12000)
-        if topic and (self._configured_topic_id or self._topic_ids.get(target_ref, {}).get(str(topic).strip())):
+        if topic:
             peer_cache = self._topic_ids.get(target_ref, {})
             direct_tid = self._configured_topic_id or peer_cache.get(str(topic).strip()) or peer_cache.get(clean_title(topic))
             if direct_tid:
@@ -1370,10 +1392,14 @@ class WebEngine:
 
     async def _composer_text(self):
         try:
-            return await self.page.evaluate("""() => {
-                const el = [...document.querySelectorAll(
+            return await self.page.evaluate(r"""() => {
+                const chats = [...document.querySelectorAll('.chat.active')].filter(c => c.checkVisibility());
+                const root = chats[chats.length - 1] || document;
+                const el = [...root.querySelectorAll(
                     "div[contenteditable='true'].input-message-input, div[contenteditable='true'][data-peer-id]")].find(e=>e.checkVisibility());
-                return el ? el.textContent.trim() : '';
+                if (!el) return '';
+                const raw = (typeof el.innerText === 'string' ? el.innerText : (el.textContent || ''));
+                return raw.replace(/\r\n?/g, '\n').replace(/[\u200b-\u200f\uFEFF]/g, '').trim();
             }""")
         except Exception:
             return ""
@@ -1521,7 +1547,27 @@ class WebEngine:
         self._automation_text = None
         self._dispatch_attempted = False
         await self.assert_destination(require_composer=True)
-        if hasattr(self.page, 'locator') and await self.page.locator('.chat-input .btn-send.edit:visible, .chat-input button.edit:visible').count():
+        if hasattr(self.page, 'evaluate'):
+            blocked_state = await self.page.evaluate(r"""() => {
+                const chats = [...document.querySelectorAll('.chat.active')].filter(c => c.checkVisibility());
+                const root = chats[chats.length - 1] || document;
+                const vis = el => el && typeof el.checkVisibility === 'function' && el.checkVisibility();
+                if ([...root.querySelectorAll('.chat-input .btn-send.edit, .chat-input button.edit')].some(vis)) {
+                    return 'edit';
+                }
+                if ([...root.querySelectorAll('.chat-input .reply-wrapper.is-visible, .chat-input .reply-wrapper:not(.hide)')].some(el => {
+                    if (!vis(el)) return false;
+                    return Boolean((el.textContent || '').trim() || el.querySelector('.reply-title, .reply-subtitle'));
+                })) {
+                    return 'reply';
+                }
+                return '';
+            }""")
+            if blocked_state == 'edit':
+                raise RuntimeError('当前输入框正处于编辑历史消息状态，已停止发送并保留原编辑内容')
+            if blocked_state == 'reply':
+                raise RuntimeError('当前输入框存在未发送的回复引用，已停止发送并保留原回复状态')
+        elif hasattr(self.page, 'locator') and await self.page.locator('.chat-input .btn-send.edit:visible, .chat-input button.edit:visible').count():
             raise RuntimeError('当前输入框正处于编辑历史消息状态，已停止发送并保留原编辑内容')
         composer = await self._first(SEL_COMPOSER)
         text, html = await composer.inner_text(), await composer.inner_html()
@@ -1550,12 +1596,15 @@ class WebEngine:
             yield
         finally:
             self._cutting_draft = False
-            task=asyncio.create_task(self._restore_draft(record, backup))
-            try:
-                await asyncio.shield(task)
-            except asyncio.CancelledError:
-                await task
-                raise
+            task = asyncio.create_task(self._restore_draft(record, backup))
+            cancelled = False
+            while not task.done():
+                try:
+                    await asyncio.shield(task)
+                except asyncio.CancelledError:
+                    cancelled = True
+            if cancelled:
+                raise asyncio.CancelledError()
 
     async def _restore_draft(self, record, backup):
         try:
@@ -1603,7 +1652,11 @@ class WebEngine:
                 raise RuntimeError('原草稿包含表情或富文本元素，未能确认完整恢复')
             if fallback and any(tag in record['html'].lower() for tag in ('<strong','<em>','<a ','<code','custom-emoji','data-type="mention"')):
                 raise RuntimeError('草稿文字已恢复，富文本格式需要核对')
-            await asyncio.sleep(.7)  # Allow Telegram Web enough time to sync restored draft to cloud.
+            try:
+                await composer.evaluate("el => el.dispatchEvent(new Event('input', {bubbles: true}))")
+            except Exception:
+                pass
+            await asyncio.sleep(1.6)  # Allow Telegram Web enough time to sync restored draft to cloud.
             backup.unlink(missing_ok=True)
             log.info('[%s] 已恢复原会话草稿',self.name)
         except Exception as error:
@@ -1699,23 +1752,22 @@ class WebEngine:
                         )
                         if all_removed or mod_notice:
                             own = self._self_peer
-                            fast_reply = [
-                                r for r in items
-                                if not r.get('out') and not r.get('pending')
-                                and str(r.get('mid', '')) not in seen
-                                and r.get('ts', 0) >= cutoff
-                                and not self._MODERATION_DELETE_NOTICE_RE.search(str(r.get('t') or ''))
-                                and (
-                                    (own and (r.get('mentions') or []) == [own])
-                                    or bool(r.get('replyDeleted'))
-                                    or bool(_EXPLICIT_RESULT.search(str(r.get('t') or '')))
-                                )
-                            ]
+                            other_in_mids = {str(x.get('mid') or '') for x in items if not x.get('out') and x.get('mid')}
+                            fast_reply = []
+                            for r in items:
+                                if r.get('out') or r.get('pending') or str(r.get('mid', '')) in seen or r.get('ts', 0) < cutoff:
+                                    continue
+                                if self._MODERATION_DELETE_NOTICE_RE.search(str(r.get('t') or '')):
+                                    continue
+                                mentions = [str(m) for m in (r.get('mentions') or []) if m]
+                                if mentions and (not own or any(m != str(own) for m in mentions)):
+                                    continue
+                                rm_val = str(r.get('rm') or '').strip()
+                                if rm_val and (rm_val in seen or rm_val in other_in_mids):
+                                    continue
+                                if (own and mentions == [str(own)]) or bool(r.get('replyDeleted')) or bool(_EXPLICIT_RESULT.search(str(r.get('t') or ''))):
+                                    fast_reply.append(r)
                             if fast_reply:
-                                for r in fast_reply:
-                                    rm_val = str(r.get('rm') or '').strip()
-                                    if rm_val and rm_val not in seen:
-                                        self.last_sent_mids.add(rm_val)
                                 self._last_send_confirmed_by_reply = True
                                 return
             mid = await self._last_out_mid()
@@ -1767,13 +1819,14 @@ class WebEngine:
 
     async def _click_send_button(self, on_dispatch=None):
         if not self.page or not hasattr(self.page, 'query_selector_all'):
-            return False
+            return 'not_found'
         try:
             controls = await self.page.query_selector_all(self._SEL_SEND_BTN)
         except Exception:
-            return False
+            return 'not_found'
         target = None
         best_score = 0
+        dispatched = False
         peer = str(self._expected_peer) if self._expected_peer is not None else ''
         try:
             for control in controls:
@@ -1806,13 +1859,14 @@ class WebEngine:
                 else:
                     await control.dispose()
             if target is None:
-                return False
+                return 'not_found'
             if on_dispatch is not None:
                 on_dispatch()
+            dispatched = True
             await target.click(timeout=1500)
-            return True
+            return 'clicked'
         except Exception:
-            return False
+            return 'uncertain' if dispatched else 'not_found'
         finally:
             if target is not None:
                 try:
@@ -1823,7 +1877,7 @@ class WebEngine:
     async def _raise_if_unsent_restricted(self, pre_mid, capture_since, composer=None):
         if await self._has_new_outgoing_since(pre_mid, capture_since):
             return
-        restriction = await self.detect_send_restriction(since_ts=None, check_popups=True)
+        restriction = await self.detect_send_restriction(since_ts=capture_since, check_popups=True)
         if not restriction:
             return
         await self._clear_unsent_automation_text(composer)
@@ -1839,6 +1893,22 @@ class WebEngine:
         err.uncertain = False
         raise err
 
+    async def _assert_pre_send_unrestricted(self):
+        restriction = await self.detect_send_restriction(since_ts=None, check_popups=False)
+        if not restriction:
+            return
+        kind = restriction.get('kind')
+        reason = restriction.get('reason') or '当前会话限制发言，本次未发送'
+        if kind == 'frozen':
+            err = AccountFrozenError(reason)
+        elif kind in ('restricted', 'slow_mode'):
+            err = ChatRestrictedError(reason)
+        else:
+            err = RuntimeError(reason)
+        err.sent = False
+        err.uncertain = False
+        raise err
+
     async def send_text(self, text):
         await self._assert_media_clear()
         await self.assert_destination(require_composer=True)
@@ -1846,6 +1916,7 @@ class WebEngine:
             raise ValueError("签到文字不能为空")
         if await self._composer_text():
             raise RuntimeError("目标输入框已有草稿，已保留草稿并停止发送")
+        await self._assert_pre_send_unrestricted()
         self._automation_text = str(text)
         self._dispatch_attempted = False
         composer = await self._focus_composer()
@@ -1864,8 +1935,10 @@ class WebEngine:
             self._dispatch_attempted = True
 
         capture_since = time.time()
-        clicked_btn = await self._click_send_button(on_dispatch=_mark_dispatched)
-        if clicked_btn:
+        btn_state = await self._click_send_button(on_dispatch=_mark_dispatched)
+        clicked_btn = btn_state == 'clicked'
+        uncertain_btn = btn_state == 'uncertain'
+        if btn_state in ('clicked', 'uncertain'):
             self._start_send_clock(capture_since)
             for _ in range(25):
                 await asyncio.sleep(.1)
@@ -1874,10 +1947,15 @@ class WebEngine:
                     return
 
         has_new_out = await self._has_new_outgoing_since(pre_mid, capture_since)
-        if clicked_btn and has_new_out:
+        if btn_state in ('clicked', 'uncertain') and has_new_out:
             await self._track_sent_mid(pre_mid)
             return
-        need_keyboard = not clicked_btn or not has_new_out
+        if uncertain_btn:
+            await self._raise_if_unsent_restricted(pre_mid, capture_since, composer)
+            error = RuntimeError("点击发送按钮时发生异常，发送状态待核对；请先核对 Telegram，不要重发")
+            error.sent = error.uncertain = True
+            raise error
+        need_keyboard = btn_state == 'not_found' or not has_new_out
         if need_keyboard:
             try:
                 cur_text = (await self._composer_text()).strip()
@@ -1923,9 +2001,20 @@ class WebEngine:
             if not clicked_btn and not await self._has_new_outgoing_since(pre_mid, capture_since):
                 cur_after_enter = (await self._composer_text()).strip()
                 if cur_after_enter == str(text).strip():
-                    if await self._click_send_button(on_dispatch=_mark_dispatched):
-                        clicked_btn = True
+                    retry_btn = await self._click_send_button(on_dispatch=_mark_dispatched)
+                    if retry_btn in ('clicked', 'uncertain'):
+                        clicked_btn = retry_btn == 'clicked'
                         self._start_send_clock(capture_since)
+                        if retry_btn == 'uncertain':
+                            for _ in range(20):
+                                await asyncio.sleep(.1)
+                                if not await self._composer_text():
+                                    await self._track_sent_mid(pre_mid)
+                                    return
+                            await self._raise_if_unsent_restricted(pre_mid, capture_since, composer)
+                            error = RuntimeError("发送按钮状态不明，请先核对消息，不要重发")
+                            error.sent = error.uncertain = True
+                            raise error
 
         for _ in range(20):
             await asyncio.sleep(.1)
@@ -2031,6 +2120,7 @@ class WebEngine:
         在预览层的「添加说明」里填字 → 点预览层的发送按钮。
         """
         await self.assert_destination(require_composer=True)
+        await self._assert_pre_send_unrestricted()
         self._automation_text = str(caption) if caption else None
         path = resolve_image_path(image_path)
         if not path.is_file():
@@ -2256,6 +2346,7 @@ class WebEngine:
                                 clicked_now = True
                             except Exception as click_err:
                                 if 'not attached to the DOM' not in str(click_err):
+                                    click_err.uncertain = True
                                     raise
                             if clicked_now:
                                 self.send_started_monotonic = time.monotonic()
@@ -2688,11 +2779,12 @@ class WebEngine:
             capture.scan = () => document.querySelectorAll(`.bubbles .bubble[data-mid][data-peer-id="${CSS.escape(String(options.peer))}"]`).forEach(capture.read);
             capture.observer=new MutationObserver(mutations => {
                 // Bots can remove a command before the next poll, or even in the same DOM batch.
+                const touched = new Set();
                 for (const mutation of mutations) {
                     for (const node of mutation.addedNodes) {
                         if (node.nodeType !== 1) continue;
-                        capture.read(node);
-                        if (node.querySelectorAll) node.querySelectorAll('.bubble[data-mid]').forEach(capture.read);
+                        if (node.matches?.('.bubble[data-mid]')) touched.add(node);
+                        if (node.querySelectorAll) node.querySelectorAll('.bubble[data-mid]').forEach(n => touched.add(n));
                     }
                     for (const node of mutation.removedNodes) {
                         if (node.nodeType !== 1) continue;
@@ -2705,8 +2797,10 @@ class WebEngine:
                         if (node.querySelectorAll) node.querySelectorAll('.bubble[data-mid]').forEach(markRemoved);
                     }
                     const target = mutation.target.nodeType === 1 ? mutation.target : mutation.target.parentElement;
-                    if (target) capture.read(target.closest('.bubble[data-mid]'));
+                    const hostBubble = target?.closest?.('.bubble[data-mid]');
+                    if (hostBubble) touched.add(hostBubble);
                 }
+                touched.forEach(b => capture.read(b));
             });
             capture.observer.observe(document.body,{subtree:true,childList:true,characterData:true,attributes:true,attributeFilter:['data-mid','data-reply-to-mid','data-peer-id','data-timestamp','class']});
             window.__checkinCapture=capture;
@@ -2889,7 +2983,7 @@ class WebEngine:
                         last_related = time.monotonic()
                         if is_complete is None or is_complete(replied):
                             break
-                if not jumped_back and getattr(self, '_jumped_button_slice', False) and not replied and time.monotonic() - loop_started_at >= 1.2:
+                if not jumped_back and getattr(self, '_jumped_button_slice', False) and not replied and time.monotonic() - loop_started_at >= 2.5:
                     jumped_back = True
                     self._jumped_button_slice = False
                     if hasattr(self.page, 'evaluate'):
@@ -2958,8 +3052,15 @@ class WebEngine:
                     deleted_cmd_reply = False
                     if not exact and not private and not mentioned_self and not edited_button and own_deleted_seen:
                         is_mod_notice = bool(self._MODERATION_DELETE_NOTICE_RE.search(effective_text))
+                        mentions = [str(m) for m in (record.get("mentions") or []) if m]
+                        other_mentioned = bool(mentions) and not mentioned_self
+                        rm_str = str(record.get("rm") or "").strip()
+                        rm_points_other = bool(rm_str and (
+                            rm_str in baseline_seen
+                            or any(not other.get("out") and str(other.get("mid") or "") == rm_str for other in items)
+                        ))
                         in_window = sent_ref <= 0 or (int(sent_ref) - 2 <= int(record.get("ts") or 0) <= int(sent_ref) + 12)
-                        if not is_mod_notice and in_window:
+                        if not is_mod_notice and not other_mentioned and not rm_points_other and in_window:
                             adjacent_ok = False
                             if allowed_int_mids and mid.isdigit():
                                 mid_int = int(mid)
@@ -3854,7 +3955,19 @@ class HeadlessQrLoginSession:
         self._cancel_requested = False
         self._task = None
         self._action_lock = asyncio.Lock()
+        self._close_lock = asyncio.Lock()
+        self._closed = False
         self._done_event = asyncio.Event()
+
+    async def _close_engine_once(self):
+        async with self._close_lock:
+            if self._closed:
+                return
+            self._closed = True
+            try:
+                await self.engine.close()
+            except Exception:
+                pass
 
     def is_active(self):
         return self.status in ('starting', 'waiting_qr', 'awaiting_password')
@@ -3895,6 +4008,8 @@ class HeadlessQrLoginSession:
                 self.engine.marker().write_text('ok', encoding='utf-8')
             except OSError:
                 pass
+        if hasattr(self.engine, '_cleanup_staged_session_files'):
+            self.engine._cleanup_staged_session_files()
         self.status = 'completed'
         self.qr_image = ''
         self.password_error = ''
@@ -4139,6 +4254,7 @@ class HeadlessQrLoginSession:
                                 self.status = 'awaiting_password'
                                 self.phase = '扫码已确认，请输入 Telegram 两步验证密码'
                         else:
+                            self.password_error = ''
                             await self._capture_qr_once()
                     except asyncio.CancelledError:
                         raise
@@ -4169,14 +4285,11 @@ class HeadlessQrLoginSession:
             try:
                 await asyncio.wait_for(self._action_lock.acquire(), timeout=3.0)
                 try:
-                    await self.engine.close()
+                    await self._close_engine_once()
                 finally:
                     self._action_lock.release()
             except asyncio.TimeoutError:
-                try:
-                    await self.engine.close()
-                except Exception:
-                    pass
+                await self._close_engine_once()
             except Exception:
                 pass
             self._done_event.set()
@@ -4203,6 +4316,8 @@ class HeadlessQrLoginSession:
                 return self.snapshot()
             if self.status != 'awaiting_password':
                 raise RuntimeError('当前登录状态已变化，请核对弹窗状态')
+            if self.password_submitting:
+                raise RuntimeError('正在提交验证密码，请稍候')
             self.password_submitting = True
             self.password_error = ''
             self.phase = '正在校验两步验证密码…'
@@ -4247,7 +4362,12 @@ class HeadlessQrLoginSession:
                     except Exception:
                         err_txt = ''
                     if err_txt:
-                        self.password_error = '两步验证密码不正确，请核对后重试'
+                        lower_err = err_txt.lower()
+                        if any(k in lower_err for k in ('flood', 'too many requests', '频繁', '稍后再试', 'network', 'disconnected', 'timeout')):
+                            sanitized = re.sub(r'https?://\S+', '', err_txt).strip()
+                            self.password_error = f'两步验证遇到限流或网络异常：{sanitized[:120]}'
+                        else:
+                            self.password_error = '两步验证密码不正确，请核对后重试'
                         self.phase = self.password_error
                         try:
                             await pwd_el.fill('')

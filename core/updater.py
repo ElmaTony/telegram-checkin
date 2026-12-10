@@ -19,7 +19,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 import uuid
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from zipfile import ZipFile
 
@@ -92,9 +92,55 @@ def current_version(app_dir=None):
     return "0.0.0"
 
 
+def is_systemd_managed():
+    """Distinguish real systemd service units from Linux desktop user-session scopes carrying INVOCATION_ID."""
+    explicit = os.environ.get("CHECKIN_MANAGED_BY", "").strip().lower()
+    if explicit == "systemd":
+        return True
+    if explicit in ("foreground", "manual", "0", "false"):
+        return False
+    if not os.environ.get("INVOCATION_ID", "").strip():
+        return False
+    if sys.platform == "linux":
+        try:
+            cg = Path("/proc/self/cgroup").read_text(encoding="utf-8", errors="ignore")
+            if (".scope" in cg or "user@" in cg or "session-" in cg) and ".service" not in cg:
+                return False
+        except OSError:
+            pass
+        try:
+            if sys.stdin is not None and sys.stdin.isatty():
+                return False
+        except Exception:
+            pass
+    return True
+
+
 BOOT_ID = uuid.uuid4().hex[:12]
 BOOT_VERSION = current_version()
-BOOT_ARGV = list(sys.argv)
+
+
+def _normalized_relaunch_argv():
+    argv = list(sys.argv[1:])
+    out = []
+    i = 0
+    while i < len(argv):
+        arg = argv[i]
+        if arg == "--home" and i + 1 < len(argv):
+            out.extend(["--home", str(Path(argv[i + 1]).expanduser().resolve())])
+            i += 2
+            continue
+        if arg.startswith("--home="):
+            val = arg.split("=", 1)[1]
+            out.append("--home=" + str(Path(val).expanduser().resolve()))
+            i += 1
+            continue
+        out.append(arg)
+        i += 1
+    return out
+
+
+BOOT_ARGV = [sys.argv[0] if sys.argv else "", *_normalized_relaunch_argv()]
 BOOT_SCRIPT = (
     Path(sys.argv[0]).resolve()
     if (not is_frozen_install() and sys.argv and sys.argv[0] and Path(sys.argv[0]).is_file())
@@ -103,6 +149,8 @@ BOOT_SCRIPT = (
 
 _PROGRESS_LOCK = threading.RLock()
 _CANCEL_EVENT = threading.Event()
+_ACTIVE_DOWNLOAD_RESP_LOCK = threading.Lock()
+_ACTIVE_DOWNLOAD_RESP = None
 _PROGRESS = {
     "in_progress": False,
     "phase": "idle",
@@ -114,6 +162,7 @@ _PROGRESS = {
     "eta_seconds": None,
     "via": "",
     "cancellable": False,
+    "cancelling": False,
     "target_version": "",
     "error": "",
     "updated_at": "",
@@ -141,10 +190,13 @@ def _set_progress(
     eta_seconds=...,
     via=None,
     cancellable=None,
+    cancelling=None,
     target_version=None,
     error=None,
 ):
     with _PROGRESS_LOCK:
+        if _CANCEL_EVENT.is_set() and str(phase or "") in ("checking", "downloading", "verifying") and in_progress is not False:
+            return dict(_PROGRESS)
         _PROGRESS["phase"] = str(phase or "idle")
         _PROGRESS["phase_text"] = str(phase_text or "")
         if in_progress is not None:
@@ -163,12 +215,26 @@ def _set_progress(
             _PROGRESS["via"] = str(via or "")
         if cancellable is not None:
             _PROGRESS["cancellable"] = bool(cancellable)
+        if cancelling is not None:
+            _PROGRESS["cancelling"] = bool(cancelling)
+        elif str(phase or "") not in ("checking", "downloading", "verifying"):
+            _PROGRESS["cancelling"] = False
         if target_version is not None:
             _PROGRESS["target_version"] = str(target_version or "")
         if error is not None:
             _PROGRESS["error"] = str(error or "")
         _PROGRESS["updated_at"] = _utc_now_iso()
         return dict(_PROGRESS)
+
+
+def _close_active_download_response():
+    with _ACTIVE_DOWNLOAD_RESP_LOCK:
+        resp = _ACTIVE_DOWNLOAD_RESP
+    if resp is not None:
+        try:
+            resp.close()
+        except Exception:
+            pass
 
 
 def cancel_async_update():
@@ -188,8 +254,11 @@ def cancel_async_update():
         _CANCEL_EVENT.set()
         _PROGRESS["phase_text"] = "正在取消下载并清理临时文件…"
         _PROGRESS["cancellable"] = False
+        _PROGRESS["cancelling"] = True
         _PROGRESS["updated_at"] = _utc_now_iso()
-        return {"ok": True, "cancelled": True, "progress": dict(_PROGRESS)}
+        snap = dict(_PROGRESS)
+    _close_active_download_response()
+    return {"ok": True, "cancelled": True, "progress": snap}
 
 
 def parse_semver(value):
@@ -262,7 +331,7 @@ _WRITABLE_CACHE_LOCK = threading.Lock()
 _WRITABLE_CACHE = {}
 
 
-def _cached_dir_writable(path, ttl=60.0):
+def _cached_dir_writable(path, ttl=60.0, *, refresh=False):
     if _is_dir_writable is not _ORIGINAL_IS_DIR_WRITABLE:
         return _is_dir_writable(path)
     try:
@@ -270,10 +339,11 @@ def _cached_dir_writable(path, ttl=60.0):
     except OSError:
         key = str(path)
     now_m = time.monotonic()
-    with _WRITABLE_CACHE_LOCK:
-        hit = _WRITABLE_CACHE.get(key)
-        if hit is not None and (now_m - hit[0]) < ttl:
-            return hit[1]
+    if not refresh:
+        with _WRITABLE_CACHE_LOCK:
+            hit = _WRITABLE_CACHE.get(key)
+            if hit is not None and (now_m - hit[0]) < ttl:
+                return hit[1]
     val = bool(_is_dir_writable(path))
     with _WRITABLE_CACHE_LOCK:
         _WRITABLE_CACHE[key] = (time.monotonic(), val)
@@ -336,7 +406,7 @@ def _resolve_repo(cfg=None, repo=None):
     return urllib.parse.urlsplit(DEFAULT_REPO_URL).path.strip("/")
 
 
-def read_update_status(base_dir=None, app_dir=None, *, can_self_restart=None):
+def read_update_status(base_dir=None, app_dir=None, *, can_self_restart=None, refresh_writable=False):
     adir = Path(app_dir).resolve() if app_dir else app_root_dir()
     cur_ver = current_version(app_dir=adir)
     path = update_status_path(base_dir)
@@ -353,6 +423,11 @@ def read_update_status(base_dir=None, app_dir=None, *, can_self_restart=None):
     restart_req = bool(data.get("restart_required"))
     deferred_swap = bool(data.get("deferred_swap"))
     swap_plan_path = str(data.get("swap_plan_path") or "")
+    if deferred_swap and swap_plan_path and not Path(swap_plan_path).is_file():
+        deferred_swap = False
+        swap_plan_path = ""
+        if applied_ver != cur_ver:
+            restart_req = False
     is_real_install = app_dir is None or Path(app_dir).resolve() == Path(app_root_dir()).resolve()
     if applied_ver:
         if is_real_install:
@@ -377,6 +452,7 @@ def read_update_status(base_dir=None, app_dir=None, *, can_self_restart=None):
         "release_url": str(data.get("release_url") or ""),
         "published_at": str(data.get("published_at") or ""),
         "notes": str(data.get("notes") or ""),
+        "etag": str(data.get("etag") or ""),
         "checked_at": str(data.get("checked_at") or ""),
         "last_error": str(data.get("last_error") or ""),
         "applied_version": applied_ver,
@@ -385,18 +461,38 @@ def read_update_status(base_dir=None, app_dir=None, *, can_self_restart=None):
         "restart_required": restart_req,
         "deferred_swap": deferred_swap,
         "swap_plan_path": swap_plan_path,
-        "running_under_systemd": bool(os.environ.get("INVOCATION_ID", "").strip()),
+        "last_swap_result": str(data.get("last_swap_result") or ""),
+        "last_swap_from": str(data.get("last_swap_from") or ""),
+        "last_swap_to": str(data.get("last_swap_to") or ""),
+        "last_swap_at": str(data.get("last_swap_at") or ""),
+        "last_swap_error": str(data.get("last_swap_error") or ""),
+        "failed_version": str(data.get("failed_version") or ""),
+        "consecutive_failures": int(data.get("consecutive_failures") or 0),
+        "next_retry_at": str(data.get("next_retry_at") or ""),
+        "running_under_systemd": is_systemd_managed(),
         "can_self_restart": True if can_self_restart is None else bool(can_self_restart),
-        "app_writable": _cached_dir_writable(adir),
+        "app_writable": _cached_dir_writable(adir, refresh=refresh_writable),
         "app_dir": str(adir),
         "progress": prog,
     }
 
 
+_TRANSIENT_STATUS_KEYS = frozenset({
+    "progress",
+    "boot_id",
+    "boot_version",
+    "running_under_systemd",
+    "can_self_restart",
+    "app_writable",
+    "app_dir",
+})
+
+
 def _save_update_status(payload, base_dir=None):
     path = update_status_path(base_dir)
     path.parent.mkdir(parents=True, exist_ok=True)
-    atomic_write(path, json.dumps(payload, ensure_ascii=False, indent=2))
+    clean = {k: v for k, v in (payload or {}).items() if k not in _TRANSIENT_STATUS_KEYS}
+    atomic_write(path, json.dumps(clean, ensure_ascii=False, indent=2))
 
 
 def _proxy_url_from_cfg(cfg):
@@ -412,14 +508,98 @@ def _http_open(url, cfg=None, *, timeout=GITHUB_API_TIMEOUT, headers=None):
     return resp
 
 
-def _default_fetch_json(url, cfg=None):
+def _is_github_api_url(url):
+    try:
+        return urllib.parse.urlsplit(str(url)).hostname == "api.github.com"
+    except ValueError:
+        return False
+
+
+def _default_fetch_json(url, cfg=None, *, etag=None):
+    headers = {"Accept": "application/vnd.github+json"}
+    if _is_github_api_url(url):
+        gh_tok = os.environ.get("GITHUB_TOKEN", "").strip() or os.environ.get("GH_TOKEN", "").strip()
+        if gh_tok:
+            headers["Authorization"] = f"Bearer {gh_tok}"
+        if etag:
+            headers["If-None-Match"] = str(etag)
     with _http_open(
         url,
         cfg=cfg,
         timeout=GITHUB_API_TIMEOUT,
-        headers={"Accept": "application/vnd.github+json"},
+        headers=headers,
     ) as resp:
-        return json.loads(resp.read().decode("utf-8"))
+        new_etag = ""
+        try:
+            new_etag = str((resp.headers.get("ETag") if getattr(resp, "headers", None) else "") or "").strip()
+        except Exception:
+            pass
+        payload = json.loads(resp.read().decode("utf-8"))
+        if isinstance(payload, dict) and new_etag:
+            payload["_etag"] = new_etag
+        return payload
+
+
+class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+def _fetch_latest_via_web_redirect(repo_slug, cfg=None, *, frozen_mode, target):
+    """Fallback without consuming GitHub API quota when api.github.com returns 403/429."""
+    web_url = f"https://github.com/{repo_slug}/releases/latest"
+    req_headers = {"User-Agent": f"telegram-checkin/{current_version()}"}
+    for proxy_url, _lbl in resolve_update_proxy_candidates(cfg):
+        try:
+            opener = build_opener_for_proxy(proxy_url) if proxy_url else urllib.request.build_opener(urllib.request.ProxyHandler({}))
+            # Temporarily suppress auto-redirect using custom opener handler order
+            handlers = [h for h in opener.handlers if not isinstance(h, urllib.request.HTTPRedirectHandler)]
+            handlers.append(_NoRedirectHandler())
+            no_redir_opener = urllib.request.OpenerDirector()
+            for h in handlers:
+                no_redir_opener.add_handler(h)
+            req = urllib.request.Request(web_url, headers=req_headers, method="HEAD")
+            try:
+                with no_redir_opener.open(req, timeout=GITHUB_API_TIMEOUT) as r:
+                    final_url = str(r.geturl() or "")
+                    loc = str(r.headers.get("Location") or "") if getattr(r, "headers", None) else ""
+            except urllib.error.HTTPError as he:
+                loc = str(he.headers.get("Location") or "") if getattr(he, "headers", None) else ""
+                final_url = ""
+                try:
+                    he.close()
+                except Exception:
+                    pass
+                if he.code not in (301, 302, 303, 307, 308):
+                    continue
+            cand = loc or final_url
+            m = re.search(r"/releases/tag/(v?\d+\.\d+\.\d+)(?:[/?#]|$)", cand)
+            if not m:
+                continue
+            tag = m.group(1)
+            ver = tag.lstrip("vV")
+            clean_tag = f"v{ver}"
+            if frozen_mode:
+                ext = ".zip" if str(target).startswith("windows") else ".tar.gz"
+                asset_name = f"telegram-checkin-v{ver}-{target}{ext}"
+            else:
+                asset_name = f"telegram-checkin-v{ver}.zip"
+            dl_base = f"https://github.com/{repo_slug}/releases/download/{clean_tag}"
+            return {
+                "tag_name": clean_tag,
+                "draft": False,
+                "prerelease": False,
+                "html_url": f"https://github.com/{repo_slug}/releases/tag/{clean_tag}",
+                "published_at": "",
+                "body": "",
+                "assets": [
+                    {"name": asset_name, "browser_download_url": f"{dl_base}/{asset_name}"},
+                    {"name": asset_name + ".sha256", "browser_download_url": f"{dl_base}/{asset_name}.sha256"},
+                ],
+            }
+        except Exception:
+            continue
+    return None
 
 
 def _format_speed(speed_bps):
@@ -440,10 +620,15 @@ def _emit_dl_progress(on_progress, done_b, total_b, *, speed_bps=0, via=""):
         on_progress(done_b, total_b)
 
 
-def _default_download(url, dest_path, cfg=None, *, on_progress=None, cancel_event=None):
+def _default_download(url, dest_path, cfg=None, *, on_progress=None, cancel_event=None, preferred_proxy=None):
+    global _ACTIVE_DOWNLOAD_RESP
     dest = Path(dest_path)
     dest.parent.mkdir(parents=True, exist_ok=True)
     candidates = resolve_update_proxy_candidates(cfg)
+    if preferred_proxy is not None:
+        pref = [c for c in candidates if c[0] == preferred_proxy]
+        rest = [c for c in candidates if c[0] != preferred_proxy]
+        candidates = [*pref, *rest] if pref else [(preferred_proxy, "已连通通道"), *candidates]
     req_headers = {"User-Agent": f"telegram-checkin/{current_version()}"}
     part_file = dest.with_name(dest.name + f".part-{uuid.uuid4().hex[:6]}")
     last_err = None
@@ -470,6 +655,8 @@ def _default_download(url, dest_path, cfg=None, *, on_progress=None, cancel_even
                 continue
 
             try:
+                with _ACTIVE_DOWNLOAD_RESP_LOCK:
+                    _ACTIVE_DOWNLOAD_RESP = resp
                 with resp, open(part_file, "wb") as fh:
                     total = 0
                     try:
@@ -512,6 +699,10 @@ def _default_download(url, dest_path, cfg=None, *, on_progress=None, cancel_even
                                 speed_bps=int(smooth_bps),
                                 via=via_label,
                             )
+                if cancel_event is not None and cancel_event.is_set():
+                    raise UpdateCancelledError("用户已取消更新下载")
+                if total > 0 and downloaded != total:
+                    raise OSError(f"下载内容被截断（预期 {total} 字节，实际 {downloaded} 字节）")
                 os.replace(part_file, dest)
                 return chosen_proxy, via_label
             except UpdateCancelledError:
@@ -522,11 +713,17 @@ def _default_download(url, dest_path, cfg=None, *, on_progress=None, cancel_even
                     continue
                 raise
             except Exception as dl_err:
+                if cancel_event is not None and cancel_event.is_set():
+                    raise UpdateCancelledError("用户已取消更新下载") from dl_err
                 last_err = dl_err
                 part_file.unlink(missing_ok=True)
                 if idx + 1 < len(candidates):
                     log.info("[自动更新] 经 %s 下载中断（%s），尝试切换下一通道…", via_label, dl_err)
                     continue
+            finally:
+                with _ACTIVE_DOWNLOAD_RESP_LOCK:
+                    if _ACTIVE_DOWNLOAD_RESP is resp:
+                        _ACTIVE_DOWNLOAD_RESP = None
         if last_err is not None:
             raise last_err
         raise OSError("更新包下载失败")
@@ -552,16 +749,52 @@ def _match_release_asset(release, version, *, frozen_mode, target):
     return asset_name, by_name.get(asset_name, ""), by_name.get(sha_name, "")
 
 
-def check_for_updates(cfg=None, *, base_dir=None, app_dir=None, repo=None, frozen_mode=None, target=None, fetch_json=None):
+def check_for_updates(cfg=None, *, base_dir=None, app_dir=None, repo=None, frozen_mode=None, target=None, fetch_json=None, refresh_writable=False):
     frozen = is_frozen_install() if frozen_mode is None else bool(frozen_mode)
     tgt = target or current_target()
     cur_ver = current_version(app_dir=app_dir)
-    prev = read_update_status(base_dir=base_dir, app_dir=app_dir)
+    prev = read_update_status(base_dir=base_dir, app_dir=app_dir, refresh_writable=refresh_writable)
     repo_slug = _resolve_repo(cfg, repo=repo)
     api_url = f"https://api.github.com/repos/{repo_slug}/releases/latest"
-    fetcher = fetch_json or _default_fetch_json
     try:
-        release = fetcher(api_url, cfg)
+        new_etag = str(prev.get("etag") or "")
+        if fetch_json is not None:
+            release = fetch_json(api_url, cfg)
+        else:
+            try:
+                release = _default_fetch_json(api_url, cfg, etag=new_etag or None)
+                if isinstance(release, dict) and release.get("_etag"):
+                    new_etag = str(release.pop("_etag"))
+            except urllib.error.HTTPError as http_err:
+                if http_err.code == 304 and prev.get("latest_version") and prev.get("asset_url"):
+                    try:
+                        http_err.close()
+                    except Exception:
+                        pass
+                    same_ver = str(prev.get("latest_version") or cur_ver)
+                    up_avail = is_newer_version(same_ver, cur_ver)
+                    if prev.get("deferred_swap") and prev.get("applied_version") == same_ver:
+                        up_avail = False
+                    cached_status = {
+                        **prev,
+                        "ok": True,
+                        "current_version": cur_ver,
+                        "update_available": up_avail,
+                        "checked_at": _utc_now_iso(),
+                        "last_error": "",
+                    }
+                    _save_update_status(cached_status, base_dir=base_dir)
+                    return cached_status
+                if http_err.code in (403, 429):
+                    try:
+                        http_err.close()
+                    except Exception:
+                        pass
+                    release = _fetch_latest_via_web_redirect(repo_slug, cfg, frozen_mode=frozen, target=tgt)
+                    if release is None:
+                        raise
+                else:
+                    raise
         if not isinstance(release, dict):
             raise ValueError("GitHub Release 响应格式异常")
         if release.get("draft") or release.get("prerelease"):
@@ -572,6 +805,8 @@ def check_for_updates(cfg=None, *, base_dir=None, app_dir=None, repo=None, froze
             raise ValueError(f"无法识别正式版本号：{tag}")
         asset_name, asset_url, sha_url = _match_release_asset(release, latest_ver, frozen_mode=frozen, target=tgt)
         update_avail = is_newer_version(latest_ver, cur_ver)
+        if prev.get("deferred_swap") and prev.get("applied_version") == latest_ver:
+            update_avail = False
         status = {
             **prev,
             "ok": True,
@@ -586,6 +821,7 @@ def check_for_updates(cfg=None, *, base_dir=None, app_dir=None, repo=None, froze
             "release_url": str(release.get("html_url") or ""),
             "published_at": str(release.get("published_at") or ""),
             "notes": str(release.get("body") or "")[:4000],
+            "etag": new_etag,
             "checked_at": _utc_now_iso(),
             "last_error": "",
         }
@@ -748,7 +984,11 @@ def _read_manifest_sha_map(manifest_path):
 def _ensure_posix_exec(dest_file, rel_posix):
     if os.name == "nt":
         return
-    if rel_posix in ("telegram-checkin", "app.py", "checkin.py", "deploy/install-cloud.sh") or rel_posix.endswith("/playwright/driver/node"):
+    if (
+        rel_posix in ("telegram-checkin", "app.py", "checkin.py")
+        or rel_posix.endswith(".sh")
+        or rel_posix.endswith("/playwright/driver/node")
+    ):
         try:
             os.chmod(dest_file, os.stat(dest_file).st_mode | stat.S_IXUSR)
         except OSError:
@@ -780,10 +1020,42 @@ def _compute_delta_files(verified_files, manifest_name, app_dir):
     return changed
 
 
-def _install_staging_files(staging_root, verified_files, manifest_name, app_dir):
+def _make_staging_work_dir(bdir, prefix):
+    work_root = Path(bdir) / "data" / "upgrade_work"
+    try:
+        work_root.mkdir(parents=True, exist_ok=True)
+        return Path(tempfile.mkdtemp(prefix=prefix, dir=str(work_root)))
+    except OSError:
+        return Path(tempfile.mkdtemp(prefix=prefix))
+
+
+def _cleanup_obsolete_artifacts(stale, app_root):
+    if stale.suffix == ".py":
+        pycache = stale.parent / "__pycache__"
+        if pycache.is_dir():
+            try:
+                for pyc in pycache.glob(f"{stale.stem}.*.pyc"):
+                    pyc.unlink(missing_ok=True)
+                if not any(pycache.iterdir()):
+                    pycache.rmdir()
+            except OSError:
+                pass
+    parent = stale.parent
+    while parent != app_root and app_root in parent.parents:
+        try:
+            if not any(parent.iterdir()):
+                parent.rmdir()
+                parent = parent.parent
+            else:
+                break
+        except OSError:
+            break
+
+
+def _install_staging_files(staging_root, verified_files, manifest_name, app_dir, *, base_dir=None):
     app_root = Path(app_dir).resolve()
     trash_dir = app_root / ".upgrade_trash" / uuid.uuid4().hex[:8]
-    backup_dir = Path(tempfile.mkdtemp(prefix="tg_upd_bak_"))
+    backup_dir = _make_staging_work_dir(base_dir, "tg_upd_bak_") if base_dir else Path(tempfile.mkdtemp(prefix="tg_upd_bak_"))
     old_keys = _read_existing_manifest_keys(app_root, manifest_name)
     delta_items = _compute_delta_files(verified_files, manifest_name, app_root)
     written_targets = []
@@ -843,10 +1115,12 @@ def _install_staging_files(staging_root, verified_files, manifest_name, app_dir)
                 _clear_readonly(stale)
                 try:
                     stale.unlink()
+                    _cleanup_obsolete_artifacts(stale, app_root)
                 except PermissionError:
                     try:
                         trash_dir.mkdir(parents=True, exist_ok=True)
                         os.replace(stale, trash_dir / f"stale_{uuid.uuid4().hex[:6]}_{stale.name}")
+                        _cleanup_obsolete_artifacts(stale, app_root)
                     except OSError:
                         pass
                 except OSError:
@@ -860,8 +1134,8 @@ def _install_staging_files(staging_root, verified_files, manifest_name, app_dir)
             except OSError:
                 pass
         for orig_file, bak_file in reversed(backed_up):
+            tmp_bak = orig_file.parent / f".rb_{uuid.uuid4().hex[:8]}_{orig_file.name}"
             try:
-                tmp_bak = orig_file.parent / f".rb_{uuid.uuid4().hex[:8]}_{orig_file.name}"
                 shutil.copy2(bak_file, tmp_bak)
                 _clear_readonly(orig_file)
                 try:
@@ -872,9 +1146,26 @@ def _install_staging_files(staging_root, verified_files, manifest_name, app_dir)
                     os.replace(tmp_bak, orig_file)
             except OSError:
                 pass
+            finally:
+                try:
+                    tmp_bak.unlink(missing_ok=True)
+                except OSError:
+                    pass
         raise
     finally:
         _rmtree_force(backup_dir)
+
+
+def _failure_backoff_fields(prev, target_ver):
+    same_ver = str((prev or {}).get("failed_version") or "") == str(target_ver or "")
+    fails = (int((prev or {}).get("consecutive_failures") or 0) + 1) if same_ver else 1
+    delay_sec = min(86400, 1800 * (4 ** max(0, fails - 1)))
+    next_iso = (datetime.now(timezone.utc) + timedelta(seconds=delay_sec)).replace(microsecond=0).isoformat()
+    return {
+        "failed_version": str(target_ver or ""),
+        "consecutive_failures": fails,
+        "next_retry_at": next_iso,
+    }
 
 
 def _stage_deferred_swap(
@@ -922,12 +1213,13 @@ def _stage_deferred_swap(
 
     pip_cmd = None
     if not frozen and req_changed:
-        pip_cmd = [sys.executable, "-m", "pip", "install", "-r", str(Path(adir) / "requirements.lock.txt")]
+        pip_cmd = [sys.executable, "-m", "pip", "install", "--no-input", "--disable-pip-version-check", "-r", str(Path(adir) / "requirements.lock.txt")]
 
     now_iso = _utc_now_iso()
     cur_pid = os.getpid()
+    clean_info = {k: v for k, v in (info or {}).items() if k not in _TRANSIENT_STATUS_KEYS}
     success_status = {
-        **info,
+        **clean_info,
         "ok": True,
         "current_version": latest_ver,
         "latest_version": latest_ver,
@@ -939,9 +1231,18 @@ def _stage_deferred_swap(
         "deferred_swap": False,
         "swap_plan_path": "",
         "last_error": "",
+        "last_swap_result": "succeeded",
+        "last_swap_from": cur_ver,
+        "last_swap_to": latest_ver,
+        "last_swap_at": now_iso,
+        "last_swap_error": "",
+        "failed_version": "",
+        "consecutive_failures": 0,
+        "next_retry_at": "",
     }
+    fail_backoff = _failure_backoff_fields(clean_info, latest_ver)
     fail_status_base = {
-        **info,
+        **clean_info,
         "ok": True,
         "current_version": cur_ver,
         "latest_version": latest_ver,
@@ -952,6 +1253,11 @@ def _stage_deferred_swap(
         "restart_required": False,
         "deferred_swap": False,
         "swap_plan_path": "",
+        "last_swap_result": "failed",
+        "last_swap_from": cur_ver,
+        "last_swap_to": latest_ver,
+        "last_swap_at": now_iso,
+        **fail_backoff,
     }
     plan = {
         "parent_pid": cur_pid,
@@ -971,7 +1277,7 @@ def _stage_deferred_swap(
         "relaunch_cwd": str(adir),
         "show_console": _has_visible_windows_console(),
         "pip_cmd": pip_cmd,
-        "proxy_url": str(proxy_url or ""),
+        "proxy_url": str(proxy_url or "") if pip_cmd else "",
     }
     plan_path = stage_dir / "swap-plan.json"
     atomic_write(plan_path, json.dumps(plan, ensure_ascii=False, indent=2))
@@ -1003,17 +1309,12 @@ function Write-Utf8NoBom([string]$path, [string]$text) {{
         try {{
             if ([System.IO.File]::Exists($path)) {{
                 [System.IO.File]::SetAttributes($path, [System.IO.FileAttributes]::Normal)
+                [System.IO.File]::Replace($tmp, $path, [NullString]::Value)
+            }} else {{
+                [System.IO.File]::Move($tmp, $path)
             }}
-            [System.IO.File]::Move($tmp, $path)
             return
         }} catch {{
-            try {{
-                if ([System.IO.File]::Exists($path)) {{
-                    [System.IO.File]::Delete($path)
-                    [System.IO.File]::Move($tmp, $path)
-                    return
-                }}
-            }} catch {{}}
             Start-Sleep -Milliseconds 120
         }}
     }}
@@ -1155,15 +1456,26 @@ try {{
     foreach ($obs in @($plan.obsolete)) {{
         if (-not $obs) {{ continue }}
         $stale = $appDir
-        foreach ($pt in (([string]$obs) -split '/')) {{ $stale = Join-Path $stale $pt }}
+        $obsBak = $backupDir
+        foreach ($pt in (([string]$obs) -split '/')) {{
+            $stale = Join-Path $stale $pt
+            $obsBak = Join-Path $obsBak $pt
+        }}
         if ([System.IO.File]::Exists($stale)) {{
             try {{
+                $obsBakDir = [System.IO.Path]::GetDirectoryName($obsBak)
+                if (-not [System.IO.Directory]::Exists($obsBakDir)) {{
+                    [System.IO.Directory]::CreateDirectory($obsBakDir) | Out-Null
+                }}
+                [System.IO.File]::Copy($stale, $obsBak, $true)
+                $backedUp.Add(@{{ dst = $stale; bak = $obsBak }}) | Out-Null
                 [System.IO.File]::SetAttributes($stale, [System.IO.FileAttributes]::Normal)
                 [System.IO.File]::Delete($stale)
             }} catch {{
                 try {{
                     [System.IO.Directory]::CreateDirectory($trashDir) | Out-Null
-                    [System.IO.File]::Move($stale, (Join-Path $trashDir ([System.IO.Path]::GetFileName($stale))))
+                    $obsTrashed = Join-Path $trashDir ([Guid]::NewGuid().ToString('N').Substring(0, 6) + '_' + [System.IO.Path]::GetFileName($stale))
+                    [System.IO.File]::Move($stale, $obsTrashed)
                 }} catch {{}}
             }}
         }}
@@ -1181,18 +1493,31 @@ try {{
         $pipPsi.WorkingDirectory = $appDir
         $pipPsi.UseShellExecute = $false
         $pipPsi.CreateNoWindow = $true
+        $pipPsi.RedirectStandardOutput = $true
+        $pipPsi.RedirectStandardError = $true
         $rawProxy = if ($plan.proxy_url) {{ ([string]$plan.proxy_url).Trim() }} else {{ '' }}
         if ($rawProxy -match '^https?://') {{
             $pipPsi.EnvironmentVariables['HTTP_PROXY'] = $rawProxy
             $pipPsi.EnvironmentVariables['HTTPS_PROXY'] = $rawProxy
+        }} elseif ($rawProxy -match '^socks') {{
+            $pipPsi.EnvironmentVariables['ALL_PROXY'] = $rawProxy
+            $pipPsi.EnvironmentVariables['HTTPS_PROXY'] = $rawProxy
         }}
         $pipProc = [System.Diagnostics.Process]::Start($pipPsi)
+        $outTask = $pipProc.StandardOutput.ReadToEndAsync()
+        $errTask = $pipProc.StandardError.ReadToEndAsync()
         if ($pipProc -and -not $pipProc.WaitForExit(300000)) {{
             try {{ $pipProc.Kill() }} catch {{}}
             $pipWarn = "代码已升级，但 pip 依赖同步超时（超过 300 秒），请手动执行 pip install -r requirements.lock.txt"
             Add-SwapLog $pipWarn
         }} elseif ($pipProc -and $pipProc.ExitCode -ne 0) {{
-            $pipWarn = "代码已升级，但 pip 依赖同步失败（退出码 $($pipProc.ExitCode)），请手动执行 pip install -r requirements.lock.txt"
+            $errSnippet = ''
+            try {{
+                $combined = ($outTask.GetAwaiter().GetResult() + "`n" + $errTask.GetAwaiter().GetResult()) -replace '([a-zA-Z0-9]+://)[^@\\s]+@', '$1***@'
+                $lines = @($combined -split '\\r?\\n' | Where-Object {{ $_.Trim() -ne '' }})
+                if ($lines.Count -gt 0) {{ $errSnippet = ' · ' + $lines[$lines.Count - 1].Substring(0, [Math]::Min(160, $lines[$lines.Count - 1].Length)) }}
+            }} catch {{}}
+            $pipWarn = "代码已升级，但 pip 依赖同步失败（退出码 $($pipProc.ExitCode)$errSnippet），请手动执行 pip install -r requirements.lock.txt"
             Add-SwapLog $pipWarn
         }}
     }}
@@ -1201,6 +1526,8 @@ try {{
     Add-SwapLog "全部更新文件替换完成，写入状态..."
     if ($pipWarn -and $plan.success_status) {{
         $plan.success_status | Add-Member -NotePropertyName 'last_error' -NotePropertyValue $pipWarn -Force
+        $plan.success_status | Add-Member -NotePropertyName 'last_swap_result' -NotePropertyValue 'succeeded_with_warning' -Force
+        $plan.success_status | Add-Member -NotePropertyName 'last_swap_error' -NotePropertyValue $pipWarn -Force
     }}
     $succJson = $plan.success_status | ConvertTo-Json -Depth 10
     Write-Utf8NoBom ([string]$plan.status_path) $succJson
@@ -1219,19 +1546,38 @@ try {{
             }} catch {{}}
         }}
     }}
+    $rbErrors = 0
     for ($i = $backedUp.Count - 1; $i -ge 0; $i--) {{
         $item = $backedUp[$i]
-        try {{
-            if ([System.IO.File]::Exists($item.dst)) {{
-                [System.IO.File]::SetAttributes($item.dst, [System.IO.FileAttributes]::Normal)
+        $rbOk = $false
+        for ($r = 0; $r -lt 5; $r++) {{
+            try {{
+                $rbParent = [System.IO.Path]::GetDirectoryName($item.dst)
+                if ($rbParent -and -not [System.IO.Directory]::Exists($rbParent)) {{
+                    [System.IO.Directory]::CreateDirectory($rbParent) | Out-Null
+                }}
+                if ([System.IO.File]::Exists($item.dst)) {{
+                    [System.IO.File]::SetAttributes($item.dst, [System.IO.FileAttributes]::Normal)
+                }}
+                [System.IO.File]::Copy($item.bak, $item.dst, $true)
+                $rbOk = $true
+                break
+            }} catch {{
+                Start-Sleep -Milliseconds 120
             }}
-            [System.IO.File]::Copy($item.bak, $item.dst, $true)
-        }} catch {{}}
+        }}
+        if (-not $rbOk) {{
+            $rbErrors++
+            Add-SwapLog ("回滚恢复文件失败：" + $item.dst)
+        }}
     }}
     if ($plan -and $plan.fail_status_base -and $plan.status_path) {{
         try {{
             $failObj = $plan.fail_status_base
-            $failObj | Add-Member -NotePropertyName 'last_error' -NotePropertyValue ("退出后替换文件失败（已回滚保留原版本）：" + $swapErr) -Force
+            $rbNote = if ($rbErrors -gt 0) {{ "回滚中有 $rbErrors 个文件恢复异常" }} else {{ "已回滚保留原版本" }}
+            $fullFailErr = "退出后替换文件失败（" + $rbNote + "）：" + $swapErr
+            $failObj | Add-Member -NotePropertyName 'last_error' -NotePropertyValue $fullFailErr -Force
+            $failObj | Add-Member -NotePropertyName 'last_swap_error' -NotePropertyValue $fullFailErr -Force
             $failJson = $failObj | ConvertTo-Json -Depth 10
             Write-Utf8NoBom ([string]$plan.status_path) $failJson
         }} catch {{}}
@@ -1239,15 +1585,6 @@ try {{
     if ($plan -and $plan.staging_dir) {{ Remove-DirTree ([string]$plan.staging_dir) }}
 }} finally {{
     Remove-DirTree $backupDir
-    if ($plan -and $plan.log_path) {{
-        try {{
-            $logDir = [System.IO.Path]::GetDirectoryName([string]$plan.log_path)
-            if ($logDir -and -not [System.IO.Directory]::Exists($logDir)) {{
-                [System.IO.Directory]::CreateDirectory($logDir) | Out-Null
-            }}
-            [System.IO.File]::AppendAllLines([string]$plan.log_path, $LogLines, $Utf8NoBom)
-        }} catch {{}}
-    }}
     if ($ShouldRelaunch -and $plan -and $plan.relaunch_cmd -and @($plan.relaunch_cmd).Count -ge 1) {{
         try {{
             $cmdArr = @($plan.relaunch_cmd)
@@ -1269,7 +1606,21 @@ try {{
             if (-not [bool]$plan.show_console) {{
                 $psi.CreateNoWindow = $true
             }}
-            [System.Diagnostics.Process]::Start($psi) | Out-Null
+            $startedProc = [System.Diagnostics.Process]::Start($psi)
+            if ($startedProc) {{
+                Add-SwapLog ("已拉起接替服务进程（PID=" + $startedProc.Id + "）")
+            }}
+        }} catch {{
+            Add-SwapLog ("拉起接替服务进程失败：" + $_.Exception.Message)
+        }}
+    }}
+    if ($plan -and $plan.log_path) {{
+        try {{
+            $logDir = [System.IO.Path]::GetDirectoryName([string]$plan.log_path)
+            if ($logDir -and -not [System.IO.Directory]::Exists($logDir)) {{
+                [System.IO.Directory]::CreateDirectory($logDir) | Out-Null
+            }}
+            [System.IO.File]::AppendAllLines([string]$plan.log_path, $LogLines, $Utf8NoBom)
         }} catch {{}}
     }}
     try {{
@@ -1306,7 +1657,6 @@ def spawn_deferred_swap_helper(plan_path, *, relaunch=True):
     creationflags = (
         getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
         | getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
-        | getattr(subprocess, "DETACHED_PROCESS", 0x00000008)
     )
     proc = subprocess.Popen(
         cmd,
@@ -1386,11 +1736,13 @@ def apply_update(
             )
             if _CANCEL_EVENT.is_set():
                 raise UpdateCancelledError("用户已取消更新")
+            if info.get("ok") is False:
+                raise RuntimeError(info.get("last_error") or "检查更新失败")
         except UpdateCancelledError as c_err:
-            _set_progress("cancelled", str(c_err), in_progress=False, cancellable=False, speed_bps=0, eta_seconds=None, error="")
+            _set_progress("cancelled", str(c_err), in_progress=False, cancellable=False, cancelling=False, speed_bps=0, eta_seconds=None, error="")
             return {"ok": True, "updated": False, "cancelled": True, "reason": "cancelled"}
         except Exception as chk_err:
-            _set_progress("failed", f"检查新版本失败：{chk_err}", in_progress=False, cancellable=False, speed_bps=0, eta_seconds=None, error=str(chk_err))
+            _set_progress("failed", f"检查新版本失败：{chk_err}", in_progress=False, cancellable=False, cancelling=False, speed_bps=0, eta_seconds=None, error=str(chk_err))
             raise
         cur_ver = current_version(app_dir=adir)
         latest_ver = str(info.get("latest_version") or cur_ver)
@@ -1417,13 +1769,14 @@ def apply_update(
                 f"程序目录 {adir} 当前运行用户无写权限，无法原地更新；"
                 f"请在服务器执行 sudo chown -R <服务用户> {adir} 授权，或使用管理员权限运行 --update"
             )
-            err_status = {**read_update_status(base_dir=bdir, app_dir=adir), "last_error": msg}
+            prev_snap = read_update_status(base_dir=bdir, app_dir=adir)
+            err_status = {**prev_snap, "last_error": msg, **_failure_backoff_fields(prev_snap, latest_ver)}
             _save_update_status(err_status, base_dir=bdir)
             _set_progress("failed", msg, in_progress=False, cancellable=False, target_version=latest_ver, error=msg)
             raise PermissionError(msg)
 
         req_before = _sha256_file(adir / "requirements.lock.txt") if (not frozen and (adir / "requirements.lock.txt").is_file()) else ""
-        tmp_work = Path(tempfile.mkdtemp(prefix="tg_update_"))
+        tmp_work = _make_staging_work_dir(bdir, "tg_update_")
         warning = ""
         deferred_swap = False
         swap_plan_path = ""
@@ -1484,7 +1837,13 @@ def apply_update(
                     on_progress=_on_dl_progress,
                     cancel_event=_CANCEL_EVENT,
                 )
-                _default_download(sha_url, sha_file, cfg, cancel_event=_CANCEL_EVENT)
+                _default_download(
+                    sha_url,
+                    sha_file,
+                    cfg,
+                    cancel_event=_CANCEL_EVENT,
+                    preferred_proxy=chosen_proxy,
+                )
             else:
                 downloader(asset_url, archive_file, cfg)
                 downloader(sha_url, sha_file, cfg)
@@ -1502,7 +1861,7 @@ def apply_update(
                 cancellable=True,
                 target_version=latest_ver,
             )
-            expected_sha = _parse_sha256_text(sha_file.read_text(encoding="utf-8"))
+            expected_sha = _parse_sha256_text(sha_file.read_text(encoding="utf-8-sig"))
             actual_sha = _sha256_file(archive_file)
             if actual_sha != expected_sha:
                 raise ValueError(f"安装包 SHA-256 校验失败（预期 {expected_sha[:12]}…，实际 {actual_sha[:12]}…）")
@@ -1512,32 +1871,31 @@ def apply_update(
             staging_root, verified_files, manifest_name = _locate_staging_root(
                 extract_dir, latest_ver, frozen_mode=frozen, target=tgt
             )
-            if _CANCEL_EVENT.is_set():
-                raise UpdateCancelledError("用户已取消更新")
+            with _PROGRESS_LOCK:
+                if _CANCEL_EVENT.is_set():
+                    raise UpdateCancelledError("用户已取消更新")
+                _set_progress(
+                    "installing",
+                    f"正在安装 v{latest_ver}（保留全部账号会话与配置）…",
+                    in_progress=True,
+                    percent=90,
+                    cancellable=False,
+                    cancelling=False,
+                    target_version=latest_ver,
+                )
 
-            _set_progress(
-                "installing",
-                f"正在安装 v{latest_ver}（保留全部账号会话与配置）…",
-                in_progress=True,
-                percent=90,
-                cancellable=False,
-                target_version=latest_ver,
-            )
-            # On Windows running a frozen installation from adir, or whenever live handles block replacement,
-            # stage the verified delta to data/upgrade_staging so a detached helper replaces files after exit.
-            must_defer = os.name == "nt" and frozen and adir == Path(app_root_dir()).resolve()
+            req_after_file = verified_files.get("requirements.lock.txt") if not frozen else None
+            req_changed = bool(req_after_file and _sha256_file(req_after_file) != req_before)
+            must_defer = os.name == "nt" and adir == Path(app_root_dir()).resolve() and (frozen or req_changed)
             if not must_defer:
                 try:
-                    _install_staging_files(staging_root, verified_files, manifest_name, adir)
+                    _install_staging_files(staging_root, verified_files, manifest_name, adir, base_dir=bdir)
                 except PermissionError as perm_err:
                     if os.name == "nt":
                         log.info("[自动更新] 目标文件当前被占用（%s），自动切换为退出后安全替换模式", perm_err)
                         must_defer = True
                     else:
                         raise
-
-            req_after_file = verified_files.get("requirements.lock.txt") if not frozen else None
-            req_changed = bool(req_after_file and _sha256_file(req_after_file) != req_before)
 
             if must_defer:
                 _set_progress(
@@ -1565,11 +1923,16 @@ def apply_update(
                 deferred_swap = True
             elif not frozen and req_changed and (adir / "requirements.lock.txt").is_file():
                 _set_progress("dependencies", "正在同步更新 Python 依赖库…", in_progress=True, percent=95, cancellable=False, target_version=latest_ver)
-                cmd = [sys.executable, "-m", "pip", "install", "-r", str(adir / "requirements.lock.txt")]
+                cmd = [sys.executable, "-m", "pip", "install", "--no-input", "--disable-pip-version-check", "-r", str(adir / "requirements.lock.txt")]
                 pip_env = dict(os.environ)
-                if chosen_proxy and urllib.parse.urlsplit(chosen_proxy).scheme in ("http", "https"):
-                    pip_env["HTTP_PROXY"] = chosen_proxy
-                    pip_env["HTTPS_PROXY"] = chosen_proxy
+                if chosen_proxy:
+                    psch = urllib.parse.urlsplit(chosen_proxy).scheme.lower()
+                    if psch in ("http", "https"):
+                        pip_env["HTTP_PROXY"] = chosen_proxy
+                        pip_env["HTTPS_PROXY"] = chosen_proxy
+                    elif psch.startswith("socks"):
+                        pip_env["ALL_PROXY"] = chosen_proxy
+                        pip_env["HTTPS_PROXY"] = chosen_proxy
                 try:
                     if pip_runner is not None:
                         pip_runner(cmd)
@@ -1592,15 +1955,17 @@ def apply_update(
                     warning = f"代码已升级，但依赖同步失败（{pip_exc}{out_tail}），请手动执行 pip install -r requirements.lock.txt"
                     log.warning("[自动更新] %s", warning)
         except UpdateCancelledError as c_err:
-            _set_progress("cancelled", str(c_err), in_progress=False, cancellable=False, speed_bps=0, eta_seconds=None, error="")
+            _set_progress("cancelled", str(c_err), in_progress=False, cancellable=False, cancelling=False, speed_bps=0, eta_seconds=None, error="")
             return {"ok": True, "updated": False, "cancelled": True, "reason": "cancelled"}
         except Exception as err:
+            prev_snap = read_update_status(base_dir=bdir, app_dir=adir)
             err_status = {
-                **read_update_status(base_dir=bdir, app_dir=adir),
+                **prev_snap,
                 "last_error": str(err),
+                **_failure_backoff_fields(prev_snap, latest_ver),
             }
             _save_update_status(err_status, base_dir=bdir)
-            _set_progress("failed", f"更新未完成：{err}", in_progress=False, cancellable=False, speed_bps=0, eta_seconds=None, target_version=latest_ver, error=str(err))
+            _set_progress("failed", f"更新未完成：{err}", in_progress=False, cancellable=False, cancelling=False, speed_bps=0, eta_seconds=None, target_version=latest_ver, error=str(err))
             raise
         finally:
             _rmtree_force(tmp_work)
@@ -1620,6 +1985,14 @@ def apply_update(
             "deferred_swap": deferred_swap,
             "swap_plan_path": swap_plan_path,
             "last_error": warning,
+            "last_swap_result": "" if deferred_swap else ("succeeded_with_warning" if warning else "succeeded"),
+            "last_swap_from": "" if deferred_swap else cur_ver,
+            "last_swap_to": "" if deferred_swap else latest_ver,
+            "last_swap_at": "" if deferred_swap else now_iso,
+            "last_swap_error": "" if deferred_swap else warning,
+            "failed_version": "",
+            "consecutive_failures": 0,
+            "next_retry_at": "",
         }
         _save_update_status(new_status, base_dir=bdir)
         done_txt = (
@@ -1638,7 +2011,7 @@ def apply_update(
             "deferred_swap": deferred_swap,
             "swap_plan_path": swap_plan_path,
             "warning": warning,
-            "running_under_systemd": bool(os.environ.get("INVOCATION_ID", "").strip()),
+            "running_under_systemd": is_systemd_managed(),
             "can_self_restart": True,
         }
 
@@ -1736,9 +2109,15 @@ def start_async_update(cfg=None, *, base_dir=None, app_dir=None, on_complete=Non
         except Exception as exc:
             if UPDATER_BUSY_MESSAGE in str(exc):
                 log.info("[自动更新] 已有另一更新流程正在执行，本次异步请求自动合并等待")
+                with _PROGRESS_LOCK:
+                    if _PROGRESS.get("in_progress") and _PROGRESS.get("phase") == "checking" and _PROGRESS.get("percent", 0) <= 10 and not is_updater_locked(bdir):
+                        _PROGRESS["in_progress"] = False
+                        _PROGRESS["phase"] = "idle"
+                        _PROGRESS["phase_text"] = ""
+                        _PROGRESS["cancellable"] = False
                 return
             log.warning("[自动更新] 后台升级任务失败：%s", exc)
-            _set_progress("failed", f"更新失败：{exc}", in_progress=False, cancellable=False, speed_bps=0, eta_seconds=None, error=str(exc))
+            _set_progress("failed", f"更新失败：{exc}", in_progress=False, cancellable=False, cancelling=False, speed_bps=0, eta_seconds=None, error=str(exc))
 
     threading.Thread(target=_worker, name="async-updater", daemon=True).start()
     return {"ok": True, "started": True, "progress": get_update_progress()}
@@ -1888,6 +2267,18 @@ class AutoUpdateScheduler:
             and not self._is_schedule_imminent(cfg)
             and not is_updater_locked(self.base_dir)
         ):
+            if snap.get("app_writable") is False:
+                log.warning("[自动更新] 程序目录 %s 无写权限，自动安装已跳过", snap.get("app_dir", ""))
+                return {"ok": True, "updated": False, "skipped": True, "reason": "not_writable"}
+            fails = int(snap.get("consecutive_failures") or 0)
+            failed_ver = str(snap.get("failed_version") or "")
+            target_ver = str(snap.get("latest_version") or "")
+            if failed_ver and failed_ver == target_ver and fails > 0:
+                if fails >= 3:
+                    return {"ok": True, "updated": False, "skipped": True, "reason": "failure_backoff_cap"}
+                retry_dt = _parse_iso(snap.get("next_retry_at"))
+                if retry_dt is not None and retry_dt > datetime.now(timezone.utc):
+                    return {"ok": True, "updated": False, "skipped": True, "reason": "failure_backoff"}
             try:
                 res = await asyncio.to_thread(
                     self.apply_fn,

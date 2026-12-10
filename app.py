@@ -4,6 +4,7 @@ import asyncio
 import json
 import os
 import sys
+from pathlib import Path
 
 
 def main():
@@ -64,8 +65,8 @@ def main():
     if (args.app_dir or args.with_browser) and not args.pack_cloud_ready:
         parser.error('--app-dir / --with-browser 需要同时使用 --pack-cloud-ready')
     if args.home:
-        os.environ['CHECKIN_HOME'] = args.home
-    from core.locks import disable_windows_quick_edit
+        os.environ['CHECKIN_HOME'] = str(Path(args.home).expanduser().resolve())
+    from core.locks import FileLock, disable_windows_quick_edit
     from core.paths import BASE_DIR, RESOURCE_DIR, configure_browser_path
     disable_windows_quick_edit()
     configure_browser_path()
@@ -75,9 +76,30 @@ def main():
         if args.install_browser and args.if_missing:
             from core.migration import detect_installed_browsers
             b_info = detect_installed_browsers(base_dir=BASE_DIR)
-            if b_info.get('full_chromium') or b_info.get('headless_shell'):
+            if args.no_shell:
+                ready = bool(b_info.get('full_chromium'))
+            elif args.only_shell:
+                ready = bool(b_info.get('headless_shell'))
+            else:
+                ready = bool(b_info.get('full_chromium') or b_info.get('headless_shell'))
+            if ready:
                 print('Chromium 内核已就绪，跳过重复下载')
                 return 0
+        if args.install_browser and not any(os.environ.get(k, '').strip() for k in ('HTTPS_PROXY', 'https_proxy', 'HTTP_PROXY', 'http_proxy')):
+            try:
+                from core.config import read_config
+                from core.proxy import resolve_update_proxy_candidates
+                try:
+                    pw_cfg = read_config()
+                except Exception:
+                    pw_cfg = {}
+                for p_url, _p_lbl in resolve_update_proxy_candidates(pw_cfg):
+                    if p_url and p_url.lower().startswith(('http://', 'https://')):
+                        os.environ['HTTP_PROXY'] = p_url
+                        os.environ['HTTPS_PROXY'] = p_url
+                        break
+            except Exception:
+                pass
         from playwright.__main__ import main as playwright_main
         pw_cmd = ['playwright', 'install-deps' if args.install_browser_deps else 'install']
         if args.install_browser and args.only_shell:
@@ -147,10 +169,31 @@ def main():
                     confirm = 'pending'
                 counts[confirm] += 1
         msg_svc = messager.MessagerService(lambda: cfg, lambda: False, recover_on_init=False)
+        from core.migration import detect_installed_browsers, is_low_resource_mode
+        b_info = detect_installed_browsers(BASE_DIR)
+        if b_info['full_chromium'] and b_info['headless_shell']:
+            kernel_mode = 'dual'
+        elif b_info['headless_shell']:
+            kernel_mode = 'headless_shell'
+        elif b_info['full_chromium']:
+            kernel_mode = 'single_full'
+        elif b_info['system_edge'] or b_info['system_chrome']:
+            kernel_mode = 'system_browser'
+        else:
+            kernel_mode = 'missing'
+        gui_lock_probe = FileLock(BASE_DIR / 'data' / 'locks' / 'gui.lock')
+        service_running = False
+        if gui_lock_probe.try_acquire():
+            gui_lock_probe.release()
+        else:
+            service_running = True
         print(json.dumps({
             'ok': not cfg_error,
             'version': ver,
             'data_home': str(BASE_DIR),
+            'service_running': service_running,
+            'browser_kernel_mode': kernel_mode,
+            'low_resource_mode': is_low_resource_mode(cfg, headless=bool(cfg.get('web_headless', False))),
             'config_exists': CONFIG_PATH.is_file(),
             'config_error': cfg_error,
             'today': today,
@@ -256,6 +299,7 @@ def main():
                 'size_bytes': int(res.get('size_bytes') or 0),
                 'files_count': int(res.get('files_count') or 0),
                 'images_count': int(res.get('images_count') or 0),
+                'missing_images': res.get('missing_images') or [],
                 'accounts_total': int(res.get('accounts_total') or 0),
                 'accounts_with_auth': int(res.get('accounts_with_auth') or 0),
                 'has_messager': bool(res.get('has_messager')),
@@ -274,6 +318,7 @@ def main():
             'sessions_staged': int(res.get('sessions_staged') or 0),
             'sessions_with_auth': int(res.get('sessions_with_auth') or 0),
             'account_names': res.get('account_names') or [],
+            'missing_images': res.get('missing_images') or [],
             'adaptations_count': len(res.get('adaptations') or []),
             'adaptations': res.get('adaptations') or [],
         }, ensure_ascii=False, indent=2))

@@ -18,7 +18,7 @@ from zipfile import ZipFile, ZipInfo, ZIP_DEFLATED
 import yaml
 
 from . import BASE_DIR
-from .config import normalize_config, safe_name
+from .config import normalize_config, safe_name, validate_config
 from .diagnostics import _memory_snapshot_mb
 from .locks import FileLock
 from .paths import RESOURCE_DIR, account_lock_path, configure_browser_path, resolve_image_path, visible_browser_available
@@ -120,18 +120,27 @@ _FULL_CHROMIUM_REL_BINS = (
     ('chrome-win64', 'chrome.exe'),
     ('chrome-win', 'chrome.exe'),
     ('chrome-linux64', 'chrome'),
+    ('chrome-linux-arm64', 'chrome'),
     ('chrome-linux', 'chrome'),
+    ('chrome-mac-arm64', 'Google Chrome for Testing.app', 'Contents', 'MacOS', 'Google Chrome for Testing'),
+    ('chrome-mac-x64', 'Google Chrome for Testing.app', 'Contents', 'MacOS', 'Google Chrome for Testing'),
+    ('chrome-mac', 'Google Chrome for Testing.app', 'Contents', 'MacOS', 'Google Chrome for Testing'),
     ('chrome-mac-arm64', 'Chromium.app', 'Contents', 'MacOS', 'Chromium'),
+    ('chrome-mac-x64', 'Chromium.app', 'Contents', 'MacOS', 'Chromium'),
     ('chrome-mac', 'Chromium.app', 'Contents', 'MacOS', 'Chromium'),
 )
 _HEADLESS_SHELL_REL_BINS = (
     ('chrome-headless-shell-win64', 'chrome-headless-shell.exe'),
     ('chrome-headless-shell-win', 'chrome-headless-shell.exe'),
     ('chrome-headless-shell-linux64', 'chrome-headless-shell'),
+    ('chrome-headless-shell-linux-arm64', 'chrome-headless-shell'),
     ('chrome-headless-shell-linux', 'chrome-headless-shell'),
     ('chrome-headless-shell-mac-arm64', 'chrome-headless-shell'),
+    ('chrome-headless-shell-mac-x64', 'chrome-headless-shell'),
     ('chrome-headless-shell-mac', 'chrome-headless-shell'),
+    ('chrome-linux', 'headless_shell'),
 )
+_MAX_BUNDLE_UNCOMPRESSED_BYTES = 128 * 1024 * 1024
 
 
 def _normalize_rel_image_str(raw):
@@ -159,7 +168,7 @@ def _collect_dir_files(root, rel_dir):
     return out
 
 
-def _prepare_export_config_and_images(root, cfg):
+def _prepare_export_config_and_images(root, cfg, *, missing_out=None):
     """Copy cfg for bundle export, deduplicate referenced images by SHA-256 and normalize image paths."""
     if not isinstance(cfg, dict) or not cfg:
         return None, []
@@ -167,18 +176,42 @@ def _prepare_export_config_and_images(root, cfg):
     root_resolved = root.resolve()
     images_root = (root_resolved / 'images').resolve()
 
+    has_any_image = False
+    for acc in (cloned.get('accounts') or []):
+        if not isinstance(acc, dict):
+            continue
+        for grp in (acc.get('groups') or []):
+            if not isinstance(grp, dict):
+                continue
+            targets = grp.get('actions') if isinstance(grp.get('actions'), list) and grp.get('actions') else [grp]
+            for act in targets:
+                if isinstance(act, dict) and act.get('image'):
+                    has_any_image = True
+                    break
+            if has_any_image:
+                break
+        if has_any_image:
+            break
+
     existing_sha_to_arc = {}
-    for arcname, fpath in _collect_dir_files(root_resolved, 'images'):
-        if fpath.suffix.lower() not in _ALLOWED_IMAGE_EXTS:
-            continue
-        try:
-            digest_full = hashlib.sha256(fpath.read_bytes()).hexdigest()
-        except OSError:
-            continue
-        existing_sha_to_arc.setdefault(digest_full, (arcname, fpath))
+    if has_any_image:
+        for arcname, fpath in _collect_dir_files(root_resolved, 'images'):
+            if fpath.suffix.lower() not in _ALLOWED_IMAGE_EXTS:
+                continue
+            try:
+                digest_full = hashlib.sha256(fpath.read_bytes()).hexdigest()
+            except OSError:
+                continue
+            existing_sha_to_arc.setdefault(digest_full, (arcname, fpath))
 
     selected_images = {}  # arcname -> Path
     sha_to_selected_arc = {}  # full_sha -> arcname
+    missing_seen = set()
+
+    def _record_missing(raw_text):
+        if missing_out is not None and raw_text and raw_text not in missing_seen:
+            missing_seen.add(raw_text)
+            missing_out.append(raw_text)
 
     def _remap_single(raw_val):
         text = str(raw_val or '').strip()
@@ -189,12 +222,15 @@ def _prepare_export_config_and_images(root, cfg):
         try:
             resolved = src.resolve()
         except OSError:
+            _record_missing(text)
             return norm
         if not resolved.is_file() or resolved.is_symlink() or resolved.suffix.lower() not in _ALLOWED_IMAGE_EXTS:
+            _record_missing(text)
             return norm
         try:
             raw_bytes = resolved.read_bytes()
         except OSError:
+            _record_missing(text)
             return norm
         full_sha = hashlib.sha256(raw_bytes).hexdigest()
         if full_sha in sha_to_selected_arc:
@@ -298,11 +334,16 @@ def _browser_cache_candidates(base_dir=None):
     return unique
 
 
+def _browser_rev_key(path_obj):
+    m = re.search(r'-(\d+)$', path_obj.name)
+    return (int(m.group(1)) if m else -1, path_obj.name)
+
+
 def _scan_browser_kind(candidates, glob_pattern, rel_bins):
     for cache_dir in candidates:
         if not cache_dir.is_dir():
             continue
-        for sub in sorted(cache_dir.glob(glob_pattern), reverse=True):
+        for sub in sorted(cache_dir.glob(glob_pattern), key=_browser_rev_key, reverse=True):
             for rel in rel_bins:
                 exe = sub.joinpath(*rel)
                 if exe.is_file():
@@ -348,6 +389,19 @@ def detect_installed_browsers(base_dir=None):
     }
 
 
+def _extract_browser_root_and_rev(exe_path):
+    """Extract (cache_root_path, revision_int_or_None) from a Playwright browser binary path."""
+    try:
+        p = Path(exe_path).resolve()
+    except OSError:
+        p = Path(exe_path)
+    for anc in p.parents:
+        m = re.fullmatch(r'(?:chromium|chromium_headless_shell)-(\d+)', anc.name)
+        if m:
+            return anc.parent, int(m.group(1))
+    return (p.parents[2] if len(p.parents) > 2 else p.parent), None
+
+
 def resolve_chromium_launch_options(pw, *, headless=True, channel=None, base_dir=None):
     """Resolve Playwright launch kwargs so single-kernel installs (only full or only headless-shell) work seamlessly."""
     if channel:
@@ -356,14 +410,20 @@ def resolve_chromium_launch_options(pw, *, headless=True, channel=None, base_dir
     default_exists = bool(isinstance(default_exe, str) and default_exe and Path(default_exe).is_file())
     info = detect_installed_browsers(base_dir=base_dir)
     if headless:
-        # Playwright 1.49+ defaults headless=True to chromium_headless_shell; if only full chromium is bundled,
-        # pass its executable_path explicitly so we never need to bundle both kernels (~120 MB saved).
+        # Playwright 1.49+ defaults headless=True to chromium_headless_shell; if only full chromium is bundled
+        # or only an outdated headless_shell revision remains, pass executable_path explicitly.
         if info['headless_shell']:
-            shell_p = Path(info['headless_shell']).resolve()
+            shell_root, shell_rev = _extract_browser_root_and_rev(info['headless_shell'])
             if default_exists:
-                def_p = Path(default_exe).resolve()
-                if len(def_p.parents) > 2 and shell_p.is_relative_to(def_p.parents[2]):
-                    return {}
+                def_root, def_rev = _extract_browser_root_and_rev(default_exe)
+                if shell_root == def_root:
+                    if def_rev is not None and shell_rev is not None:
+                        if def_rev == shell_rev:
+                            return {}
+                        if def_rev > shell_rev:
+                            return {'executable_path': default_exe}
+                    else:
+                        return {}
             return {'executable_path': info['headless_shell']}
         if info['full_chromium']:
             return {'executable_path': info['full_chromium']}
@@ -534,20 +594,39 @@ async def _export_single_account_session(sname, profiles_root, root, channel, se
     backup_file = profiles_root / f'{sname}.session.applied.bak'
     has_marker = marker_file.is_file()
     storage = {}
-    if pdir.is_dir() and not pdir.is_symlink():
-        async with sem:
-            storage = await extract_profile_local_storage(pdir, lock_base_dir=root, channel=channel)
-    if not storage:
+
+    def _read_staged_storage():
         for cand in (staged_file, backup_file):
             if cand.is_file() and not cand.is_symlink():
                 try:
                     staged_payload = json.loads(cand.read_text(encoding='utf-8'))
                     if isinstance(staged_payload, dict) and isinstance(staged_payload.get('local_storage'), dict):
-                        storage = staged_payload['local_storage']
-                        if storage:
-                            break
+                        if staged_payload['local_storage']:
+                            return staged_payload['local_storage']
                 except (OSError, ValueError):
                     pass
+        return {}
+
+    has_staged_hint = any(cand.is_file() and not cand.is_symlink() for cand in (staged_file, backup_file))
+    has_browser_data = False
+    if pdir.is_dir() and not pdir.is_symlink():
+        # Fresh import creates empty pdir (or only checkin-topics.json/checkin-drafts) while holding .session.json.
+        has_browser_data = any(
+            entry.name not in ('checkin-topics.json', 'checkin-drafts')
+            for entry in pdir.iterdir()
+        )
+    if pdir.is_dir() and not pdir.is_symlink() and (has_browser_data or not has_staged_hint):
+        async with sem:
+            try:
+                storage = await extract_profile_local_storage(pdir, lock_base_dir=root, channel=channel)
+            except Exception:
+                staged_fallback = _read_staged_storage()
+                if staged_fallback:
+                    storage = staged_fallback
+                else:
+                    raise
+    if not storage:
+        storage = _read_staged_storage()
     has_auth = bool(storage.get('user_auth'))
     topics_data = None
     topics_path = pdir / 'checkin-topics.json'
@@ -583,7 +662,7 @@ async def export_cloud_bundle_async(
     base_dir=None,
     include_messager=True,
     include_history=True,
-    max_parallel=3,
+    max_parallel=None,
 ):
     """Export persistent config, deduplicated images, optional messager/history, secrets and offline sessions."""
     root = Path(base_dir or BASE_DIR).resolve()
@@ -602,7 +681,12 @@ async def export_cloud_bundle_async(
     profile_names = _collect_profile_dirs(root, cfg)
     profiles_root = root / 'data' / 'web_profiles'
 
-    sem = asyncio.Semaphore(max(1, min(6, int(max_parallel or 3))))
+    if max_parallel is None:
+        mem_mb = _detect_host_memory_mb()
+        eff_parallel = 1 if (isinstance(mem_mb, int) and 0 < mem_mb <= 2600) else 3
+    else:
+        eff_parallel = max(1, min(6, int(max_parallel or 3)))
+    sem = asyncio.Semaphore(eff_parallel)
     extracted_list = await asyncio.gather(
         *(_export_single_account_session(sname, profiles_root, root, channel, sem) for sname in profile_names)
     )
@@ -612,7 +696,8 @@ async def export_cloud_bundle_async(
     manifest_files = {}
     has_messager = bool(include_messager) and (root / 'data' / 'messager.json').is_file()
     has_secrets = (root / 'data' / 'secrets.json').is_file()
-    export_cfg, referenced_images = _prepare_export_config_and_images(root, cfg)
+    missing_images = []
+    export_cfg, referenced_images = _prepare_export_config_and_images(root, cfg, missing_out=missing_images)
     history_entries = _collect_dir_files(root, 'history') if include_history else []
     history_csvs = [(arc, fp) for arc, fp in history_entries if fp.suffix.lower() == '.csv']
     has_history = bool(history_csvs)
@@ -654,6 +739,7 @@ async def export_cloud_bundle_async(
                 'has_messager_tasks': has_messager,
                 'has_history': has_history,
                 'has_secrets': has_secrets,
+                'missing_images': missing_images,
                 'files': manifest_files,
             }
             manifest_bytes = json.dumps(manifest, ensure_ascii=False, indent=2).encode('utf-8')
@@ -679,6 +765,7 @@ async def export_cloud_bundle_async(
         'accounts_with_auth': accounts_with_auth,
         'files_count': len(manifest_files),
         'images_count': len(referenced_images),
+        'missing_images': missing_images,
         'has_messager': has_messager,
         'has_history': has_history,
         'has_secrets': has_secrets,
@@ -721,6 +808,7 @@ def _verify_bundle_entries(bundle_path):
             raise ValueError('迁移包清单损坏')
 
         verified_entries = {}
+        total_uncompressed = 0
         for info in archive.infolist():
             if info.is_dir():
                 continue
@@ -731,7 +819,12 @@ def _verify_bundle_entries(bundle_path):
                 continue
             if clean_name not in files_sha:
                 raise ValueError(f'迁移包包含未登记文件：{clean_name}')
+            if total_uncompressed + int(info.file_size or 0) > _MAX_BUNDLE_UNCOMPRESSED_BYTES:
+                raise ValueError('迁移包解压体积超过安全上限（128 MB）')
             data = archive.read(info.filename)
+            total_uncompressed += len(data)
+            if total_uncompressed > _MAX_BUNDLE_UNCOMPRESSED_BYTES:
+                raise ValueError('迁移包解压体积超过安全上限（128 MB）')
             if hashlib.sha256(data).hexdigest() != files_sha[clean_name]:
                 raise ValueError(f'迁移包文件校验失败（SHA-256 不匹配）：{clean_name}')
             verified_entries[clean_name] = data
@@ -740,6 +833,40 @@ def _verify_bundle_entries(bundle_path):
             missing = sorted(set(files_sha) - set(verified_entries))
             raise ValueError(f'迁移包缺少清单登记的文件：{", ".join(missing)}')
     return src, manifest, verified_entries
+
+
+def _find_missing_bundle_images(cfg_obj, entry_keys, *, base_dir=None):
+    if not isinstance(cfg_obj, dict):
+        return []
+    missing = []
+    seen = set()
+    key_set = set(entry_keys)
+    for acc in (cfg_obj.get('accounts') or []):
+        if not isinstance(acc, dict):
+            continue
+        for grp in (acc.get('groups') or []):
+            if not isinstance(grp, dict):
+                continue
+            targets = grp.get('actions') if isinstance(grp.get('actions'), list) and grp.get('actions') else [grp]
+            for act in targets:
+                if not isinstance(act, dict) or act.get('image') is None:
+                    continue
+                imgs = act['image'] if isinstance(act['image'], list) else [act['image']]
+                for item in imgs:
+                    txt = str(item or '').strip()
+                    if not txt:
+                        continue
+                    norm = _normalize_rel_image_str(txt)
+                    found = norm in key_set
+                    if not found and base_dir is not None:
+                        try:
+                            found = resolve_image_path(norm, base_dir=base_dir).is_file()
+                        except OSError:
+                            found = False
+                    if not found and norm not in seen:
+                        seen.add(norm)
+                        missing.append(norm)
+    return missing
 
 
 def inspect_cloud_bundle(bundle_path):
@@ -757,6 +884,21 @@ def inspect_cloud_bundle(bundle_path):
                     auth_names.append(sname)
             except ValueError:
                 pass
+    cfg_valid = True
+    cfg_error = ''
+    missing_images = list(manifest.get('missing_images') or []) if isinstance(manifest.get('missing_images'), list) else []
+    if 'config.yaml' in verified_entries:
+        try:
+            parsed_cfg = yaml.safe_load(verified_entries['config.yaml'].decode('utf-8')) or {}
+            err = validate_config(parsed_cfg)
+            if err:
+                cfg_valid = False
+                cfg_error = err
+            elif not missing_images:
+                missing_images = _find_missing_bundle_images(parsed_cfg, verified_entries.keys())
+        except (UnicodeDecodeError, yaml.YAMLError, ValueError) as err:
+            cfg_valid = False
+            cfg_error = str(err)
     return {
         'ok': True,
         'path': str(src),
@@ -773,6 +915,9 @@ def inspect_cloud_bundle(bundle_path):
         'has_history': any(k.startswith('history/') for k in verified_entries),
         'has_secrets': bool('data/secrets.json' in verified_entries),
         'images_count': sum(1 for k in verified_entries if k.startswith('images/')),
+        'missing_images': missing_images,
+        'config_valid': cfg_valid,
+        'config_error': cfg_error,
     }
 
 
@@ -911,32 +1056,105 @@ def adapt_config_for_host(cfg_path, *, target_platform=None, headless_env=None, 
 
 
 def import_cloud_bundle(bundle_path, *, base_dir=None, cloud_adapt=True, force_headless=False):
-    """Verify and import a cloud migration bundle into base_dir without overwriting with invalid data."""
+    """Verify and atomically import a cloud migration bundle into base_dir without leaving half-written state."""
     root = Path(base_dir or BASE_DIR).resolve()
     _, _, verified_entries = _verify_bundle_entries(bundle_path)
-    root.mkdir(parents=True, exist_ok=True)
 
-    for rel in ('config.yaml', 'state.json', 'data/messager.json', 'data/secrets.json'):
-        existing = root / rel
-        if existing.is_file():
-            backup = existing.with_name(existing.name + '.pre-import.bak')
-            shutil.copy2(existing, backup)
-
-    restored_files = 0
-    sessions_staged = 0
-    sessions_with_auth = 0
-    account_names = []
+    # Phase 1: Validate every entry and configuration before mutating target files or profiles.
+    profiles_root = root / 'data' / 'web_profiles'
+    parsed_sessions = []
+    parsed_cfg = None
     for arcname, data in verified_entries.items():
         if arcname.startswith('sessions/') and arcname.endswith('.session.json'):
             sname = arcname[len('sessions/'):-len('.session.json')]
             if '/' in sname or not sname:
                 raise ValueError(f'无效会话名：{arcname}')
             sess = json.loads(data.decode('utf-8'))
-            profiles_root = root / 'data' / 'web_profiles'
-            profiles_root.mkdir(parents=True, exist_ok=True)
+            if not isinstance(sess, dict):
+                raise ValueError(f'会话文件格式无效：{arcname}')
             pdir = (profiles_root / sname).resolve()
             if not pdir.is_relative_to(profiles_root.resolve()):
                 raise ValueError(f'非法会话路径：{sname}')
+            parsed_sessions.append((sname, pdir, sess))
+            continue
+        allowed_prefix = (
+            arcname in _ROOT_IMPORT_ALLOWED_FILES
+            or arcname in _DATA_JSON_FILES
+            or arcname.startswith(('history/', 'images/'))
+        )
+        if not allowed_prefix:
+            raise ValueError(f'不允许写入路径：{arcname}')
+        dst = (root / arcname).resolve()
+        if not dst.is_relative_to(root):
+            raise ValueError(f'目标路径越界：{arcname}')
+        if arcname == 'config.yaml':
+            loaded_cfg = yaml.safe_load(data.decode('utf-8')) or {}
+            if not isinstance(loaded_cfg, dict):
+                raise ValueError('迁移包中的 config.yaml 必须是对象')
+            cfg_err = validate_config(loaded_cfg)
+            if cfg_err:
+                raise ValueError(f'迁移包配置校验失败：{cfg_err}')
+            parsed_cfg = loaded_cfg
+        elif arcname in (*_DATA_JSON_FILES, 'state.json', 'state.json.bak'):
+            loaded_json = json.loads(data.decode('utf-8'))
+            if not isinstance(loaded_json, dict):
+                raise ValueError(f'迁移包 JSON 数据格式无效：{arcname}')
+
+    root.mkdir(parents=True, exist_ok=True)
+    host_adapt_notes = []
+
+    # Preserve existing target host bindings/tokens and non-empty SendKey against empty placeholders.
+    existing_cfg_path = root / 'config.yaml'
+    existing_cfg = {}
+    if existing_cfg_path.is_file():
+        try:
+            loaded_old = yaml.safe_load(existing_cfg_path.read_text(encoding='utf-8')) or {}
+            if isinstance(loaded_old, dict):
+                existing_cfg = loaded_old
+        except (OSError, yaml.YAMLError):
+            existing_cfg = {}
+    if parsed_cfg is not None and existing_cfg:
+        for host_key in ('gui_token', 'gui_host', 'gui_port'):
+            old_val = existing_cfg.get(host_key)
+            has_old = (isinstance(old_val, str) and bool(old_val.strip())) or (host_key == 'gui_port' and isinstance(old_val, int))
+            if has_old and parsed_cfg.get(host_key) != old_val:
+                parsed_cfg[host_key] = old_val
+                if host_key == 'gui_token':
+                    host_adapt_notes.append('已保留当前主机的控制台访问令牌以确保远程连接不中断')
+                elif host_key in ('gui_host', 'gui_port'):
+                    host_adapt_notes.append(f'已保留当前主机的控制台监听配置 ({host_key})')
+
+    skip_empty_secrets = False
+    if 'data/secrets.json' in verified_entries and (root / 'data' / 'secrets.json').is_file():
+        try:
+            new_sec = json.loads(verified_entries['data/secrets.json'].decode('utf-8'))
+            old_sec = json.loads((root / 'data' / 'secrets.json').read_text(encoding='utf-8'))
+            if isinstance(old_sec, dict) and str(old_sec.get('serverchan_sendkey') or '').strip():
+                if not (isinstance(new_sec, dict) and str(new_sec.get('serverchan_sendkey') or '').strip()):
+                    skip_empty_secrets = True
+                    host_adapt_notes.append('迁移包未携带有效 SendKey，已保留目标主机原有通知密钥')
+        except (OSError, ValueError):
+            pass
+
+    backup_rels = (*_ROOT_IMPORT_ALLOWED_FILES, *_DATA_JSON_FILES)
+    backed_files = []
+    created_files = []
+    for rel in backup_rels:
+        existing = root / rel
+        if existing.is_file():
+            backup = existing.with_name(existing.name + '.pre-import.bak')
+            shutil.copy2(existing, backup)
+            backed_files.append((existing, backup))
+
+    restored_files = 0
+    sessions_staged = 0
+    sessions_with_auth = 0
+    account_names = []
+    staged_profile_backups = []
+    created_profile_artifacts = []
+    try:
+        for sname, pdir, sess in parsed_sessions:
+            profiles_root.mkdir(parents=True, exist_ok=True)
             account_names.append(sname)
             with FileLock(account_lock_path(root, sname)):
                 storage = sess.get('local_storage') or {}
@@ -958,7 +1176,13 @@ def import_cloud_bundle(bundle_path, *, base_dir=None, cloud_adapt=True, force_h
                                     preserved_drafts[df.name] = df.read_text(encoding='utf-8')
                                 except OSError:
                                     pass
-                    shutil.rmtree(pdir, ignore_errors=True)
+                    bak_dir = profiles_root / f'.{sname}.pre-import.dirbak'
+                    if bak_dir.exists():
+                        shutil.rmtree(bak_dir, ignore_errors=True)
+                    pdir.rename(bak_dir)
+                    staged_profile_backups.append((pdir, bak_dir))
+                if not pdir.exists():
+                    created_profile_artifacts.append(pdir)
                 pdir.mkdir(parents=True, exist_ok=True)
                 if preserved_topics is not None and sess.get('topics') is None:
                     atomic_write(pdir / 'checkin-topics.json', preserved_topics)
@@ -969,6 +1193,8 @@ def import_cloud_bundle(bundle_path, *, base_dir=None, cloud_adapt=True, force_h
                         atomic_write(ddir / dname, dval)
                 if isinstance(storage, dict) and storage:
                     staged_file = profiles_root / f'{sname}.session.json'
+                    if not staged_file.exists():
+                        created_profile_artifacts.append(staged_file)
                     atomic_write(staged_file, json.dumps({'local_storage': storage}, ensure_ascii=False))
                     (profiles_root / f'{sname}.session.applied.bak').unlink(missing_ok=True)
                     if os.name != 'nt':
@@ -976,10 +1202,13 @@ def import_cloud_bundle(bundle_path, *, base_dir=None, cloud_adapt=True, force_h
                     sessions_staged += 1
                 elif has_fresh_auth:
                     (profiles_root / f'{sname}.session.applied.bak').unlink(missing_ok=True)
-                if sess.get('has_user_auth'):
+                if has_fresh_auth:
                     sessions_with_auth += 1
-                if sess.get('has_user_auth') or sess.get('loggedin_marker'):
-                    atomic_write(profiles_root / f'{sname}.loggedin', 'ok')
+                if has_fresh_auth or sess.get('loggedin_marker'):
+                    marker = profiles_root / f'{sname}.loggedin'
+                    if not marker.exists():
+                        created_profile_artifacts.append(marker)
+                    atomic_write(marker, 'ok')
                 if sess.get('topics') is not None:
                     atomic_write(pdir / 'checkin-topics.json', json.dumps(sess['topics'], ensure_ascii=False, indent=2))
                 drafts = sess.get('drafts')
@@ -990,25 +1219,72 @@ def import_cloud_bundle(bundle_path, *, base_dir=None, cloud_adapt=True, force_h
                         clean_dname = Path(str(dname)).name
                         if clean_dname and isinstance(dval, str):
                             atomic_write(ddir / clean_dname, dval)
-            continue
 
-        allowed_prefix = (
-            arcname in _ROOT_IMPORT_ALLOWED_FILES
-            or arcname in _DATA_JSON_FILES
-            or arcname.startswith(('history/', 'images/'))
-        )
-        if not allowed_prefix:
-            raise ValueError(f'不允许写入路径：{arcname}')
-        dst = (root / arcname).resolve()
-        if not dst.is_relative_to(root):
-            raise ValueError(f'目标路径越界：{arcname}')
-        dst.parent.mkdir(parents=True, exist_ok=True)
-        atomic_write(dst, data)
-        if os.name != 'nt' and arcname in ('data/secrets.json', 'config.yaml'):
-            dst.chmod(0o600)
-        restored_files += 1
+        for arcname, data in verified_entries.items():
+            if arcname.startswith('sessions/') and arcname.endswith('.session.json'):
+                continue
+            if arcname == 'data/secrets.json' and skip_empty_secrets:
+                continue
+            dst = (root / arcname).resolve()
+            existed = dst.exists()
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            if arcname == 'config.yaml' and parsed_cfg is not None:
+                atomic_write(dst, yaml.safe_dump(parsed_cfg, allow_unicode=True, sort_keys=False))
+            else:
+                atomic_write(dst, data)
+            if not existed:
+                created_files.append(dst)
+            if os.name != 'nt' and arcname in ('data/secrets.json', 'config.yaml'):
+                dst.chmod(0o600)
+            restored_files += 1
+    except BaseException:
+        for new_p in reversed(created_files):
+            try:
+                if new_p.is_file():
+                    new_p.unlink()
+            except OSError:
+                pass
+        for orig_p, bak_p in reversed(backed_files):
+            try:
+                if bak_p.is_file():
+                    shutil.copy2(bak_p, orig_p)
+            except OSError:
+                pass
+        for art in reversed(created_profile_artifacts):
+            try:
+                if art.is_dir():
+                    shutil.rmtree(art, ignore_errors=True)
+                elif art.is_file():
+                    art.unlink()
+            except OSError:
+                pass
+        for pdir, bak_dir in reversed(staged_profile_backups):
+            try:
+                if pdir.is_dir():
+                    shutil.rmtree(pdir, ignore_errors=True)
+                if bak_dir.is_dir():
+                    bak_dir.rename(pdir)
+            except OSError:
+                pass
+        raise
+    else:
+        for _pdir, bak_dir in staged_profile_backups:
+            if bak_dir.is_dir():
+                shutil.rmtree(bak_dir, ignore_errors=True)
 
-    adaptations = adapt_config_for_host(root / 'config.yaml', force_headless=force_headless) if cloud_adapt else []
+    adaptations = list(host_adapt_notes)
+    if cloud_adapt:
+        adaptations.extend(adapt_config_for_host(root / 'config.yaml', force_headless=force_headless))
+
+    final_cfg = parsed_cfg
+    if (root / 'config.yaml').is_file():
+        try:
+            loaded_final = yaml.safe_load((root / 'config.yaml').read_text(encoding='utf-8')) or {}
+            if isinstance(loaded_final, dict):
+                final_cfg = loaded_final
+        except (OSError, yaml.YAMLError):
+            pass
+    missing_images = _find_missing_bundle_images(final_cfg, verified_entries.keys(), base_dir=root)
 
     return {
         'ok': True,
@@ -1018,6 +1294,7 @@ def import_cloud_bundle(bundle_path, *, base_dir=None, cloud_adapt=True, force_h
         'sessions_with_auth': sessions_with_auth,
         'account_names': sorted(account_names),
         'adaptations': adaptations,
+        'missing_images': missing_images,
     }
 
 
@@ -1034,9 +1311,11 @@ def _windows_cloud_scripts(version):
         '  if not "%CHECKIN_NO_BROWSER%"=="1" pause\r\n'
         '  exit /b 1\r\n'
         ')\r\n'
-        'echo 正在启动 Telegram Checkin 控制台: http://127.0.0.1:8577 ...\r\n'
+        'echo 正在启动 Telegram Checkin 控制台 (默认 http://127.0.0.1:8577，可在 config.yaml 自定义 gui_host/gui_port) ...\r\n'
         '"%~dp0app\\telegram-checkin.exe" --home "%~dp0user_data" --gui\r\n'
-        'if errorlevel 1 if not "%CHECKIN_NO_BROWSER%"=="1" pause\r\n'
+        'set "EXIT_CODE=%ERRORLEVEL%"\r\n'
+        'if not "%EXIT_CODE%"=="0" if not "%EXIT_CODE%"=="75" if not "%CHECKIN_NO_BROWSER%"=="1" pause\r\n'
+        'exit /b %EXIT_CODE%\r\n'
     )
     headless_svc_bat = (
         '@echo off\r\n'
@@ -1045,8 +1324,14 @@ def _windows_cloud_scripts(version):
         'set "PLAYWRIGHT_BROWSERS_PATH=%~dp0user_data\\data\\browsers"\r\n'
         'set "CHECKIN_NO_BROWSER=1"\r\n'
         'set "CHECKIN_BACKGROUND_DAEMON=1"\r\n'
-        '"%~dp0app\\telegram-checkin.exe" --home "%~dp0user_data" --adapt-cloud --headless >nul 2>nul\r\n'
-        '"%~dp0app\\telegram-checkin.exe" --home "%~dp0user_data" --install-browser --no-shell --if-missing >nul 2>nul\r\n'
+        'if not exist "%~dp0user_data\\logs" mkdir "%~dp0user_data\\logs" 2>nul\r\n'
+        'set "BOOT_LOG=%~dp0user_data\\logs\\bootstrap.log"\r\n'
+        '"%~dp0app\\telegram-checkin.exe" --home "%~dp0user_data" --adapt-cloud --headless >>"%BOOT_LOG%" 2>&1\r\n'
+        '"%~dp0app\\telegram-checkin.exe" --home "%~dp0user_data" --install-browser --no-shell --if-missing >>"%BOOT_LOG%" 2>&1\r\n'
+        'if errorlevel 1 (\r\n'
+        '  echo [%DATE% %TIME%] Chromium 内核安装或校验失败，等待自启服务重试 >>"%BOOT_LOG%"\r\n'
+        '  exit /b 1\r\n'
+        ')\r\n'
         '"%~dp0app\\telegram-checkin.exe" --home "%~dp0user_data" --gui\r\n'
     )
     doctor_bat = (
@@ -1069,6 +1354,38 @@ def _windows_cloud_scripts(version):
         'echo.\r\n'
         'if not "%CHECKIN_NO_BROWSER%"=="1" pause\r\n'
     )
+    status_bat = (
+        '@echo off\r\n'
+        'chcp 65001 >nul\r\n'
+        'set "CHECKIN_HOME=%~dp0user_data"\r\n'
+        'set "PLAYWRIGHT_BROWSERS_PATH=%~dp0user_data\\data\\browsers"\r\n'
+        '"%~dp0app\\telegram-checkin.exe" --home "%~dp0user_data" --status\r\n'
+        'echo.\r\n'
+        'echo [Windows 计划任务状态]\r\n'
+        'schtasks /Query /TN "TelegramCheckinWorkbench" /V /FO LIST 2>nul\r\n'
+        'if errorlevel 1 echo 尚未注册开机自启计划任务 TelegramCheckinWorkbench\r\n'
+        'echo.\r\n'
+        'if not "%CHECKIN_NO_BROWSER%"=="1" pause\r\n'
+    )
+    logs_bat = (
+        '@echo off\r\n'
+        'chcp 65001 >nul\r\n'
+        'set "LOG_FILE=%~dp0user_data\\logs\\checkin.log"\r\n'
+        'set "BOOT_LOG=%~dp0user_data\\logs\\bootstrap.log"\r\n'
+        'if exist "%LOG_FILE%" (\r\n'
+        '  echo === 最近运行日志：%LOG_FILE% ===\r\n'
+        '  powershell -NoProfile -Command "Get-Content -LiteralPath \'%LOG_FILE%\' -Encoding UTF8 -Tail 80"\r\n'
+        ') else (\r\n'
+        '  echo 尚未生成运行日志：%LOG_FILE%\r\n'
+        ')\r\n'
+        'if exist "%BOOT_LOG%" (\r\n'
+        '  echo.\r\n'
+        '  echo === 后台引导日志：%BOOT_LOG% ===\r\n'
+        '  powershell -NoProfile -Command "Get-Content -LiteralPath \'%BOOT_LOG%\' -Encoding UTF8 -Tail 30"\r\n'
+        ')\r\n'
+        'echo.\r\n'
+        'if not "%CHECKIN_NO_BROWSER%"=="1" pause\r\n'
+    )
     autostart_ps1 = (
         'param(\r\n'
         '    [ValidateSet("boot", "logon")]\r\n'
@@ -1080,9 +1397,11 @@ def _windows_cloud_scripts(version):
         '    [string]$DryRunXml = ""\r\n'
         ')\r\n'
         '$ErrorActionPreference = "Stop"\r\n'
-        '$wd = $WorkDir.TrimEnd([char]92)\r\n'
+        '$cleanWd = $WorkDir.Trim().Trim([char]34)\r\n'
+        '$wd = [System.IO.Path]::GetFullPath($cleanWd).TrimEnd([char]92)\r\n'
         'if ($wd.Length -eq 2 -and $wd[1] -eq [char]58) { $wd += [char]92 }\r\n'
-        '$escArgs = [System.Security.SecurityElement]::Escape("/c `"$ServiceBat`"")\r\n'
+        '$cleanBat = [System.IO.Path]::GetFullPath($ServiceBat.Trim().Trim([char]34))\r\n'
+        '$escArgs = [System.Security.SecurityElement]::Escape("/d /c `"`"$cleanBat`"`"")\r\n'
         '$escWd = [System.Security.SecurityElement]::Escape($wd)\r\n'
         'if ($Mode -eq "boot") {\r\n'
         '    $triggerXml = "<BootTrigger><Enabled>true</Enabled><Delay>PT30S</Delay></BootTrigger>"\r\n'
@@ -1140,7 +1459,7 @@ def _windows_cloud_scripts(version):
         'chcp 65001 >nul\r\n'
         'set "TASK_MODE=boot"\r\n'
         'if /I "%~1"=="/logon" set "TASK_MODE=logon"\r\n'
-        'powershell -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "%~dp0Install-AutoStart-Task.ps1" -Mode "%TASK_MODE%" -ServiceBat "%~dp0Run-Headless-Service.bat" -WorkDir "%~dp0"\r\n'
+        'powershell -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "%~dp0Install-AutoStart-Task.ps1" -Mode "%TASK_MODE%" -ServiceBat "%~dp0Run-Headless-Service.bat" -WorkDir "%~dp0."\r\n'
         'if errorlevel 1 (\r\n'
         '  echo 注册开机自启失败，请右键「以管理员身份运行」本脚本。\r\n'
         '  if not "%CHECKIN_NO_BROWSER%"=="1" pause\r\n'
@@ -1168,8 +1487,8 @@ def _windows_cloud_scripts(version):
         '   - 自动检测云端未监听的旧本机回环代理并切换为 direct 直连，按云服务器内存自动收敛安全并发数；\r\n'
         '   - 若包内未内置浏览器内核，仅在缺失时按需下载精简版单内核 Chromium（省去约 120 MB 冗余 headless_shell）；\r\n'
         '   - 自动在 http://127.0.0.1:8577 打开控制台并托管每日定时计划。\r\n'
-        '3. 后台常驻运行：可运行 Run-Headless-Service.bat 纯无头常驻（自动强制开启无头模式、禁弹窗）。\r\n'
-        '4. 可选核验：双击 Check-Doctor.bat 自检环境与网络；双击 Probe-Accounts-ReadOnly.bat 只读核验免扫码登录会话。\r\n'
+        '3. 后台常驻运行：可运行 Run-Headless-Service.bat 纯无头常驻（自动强制开启无头模式、禁弹窗，引导日志写入 user_data\\logs\\bootstrap.log）。\r\n'
+        '4. 可选核验：双击 Check-Doctor.bat 自检环境；Probe-Accounts-ReadOnly.bat 只读核验免扫码登录；Check-Status.bat 查看运行态与计划任务；View-Logs.bat 查看最近日志。\r\n'
         '5. 7x24 无人值守自启：右键以管理员身份运行 Install-AutoStart-Task.bat（搭配 Install-AutoStart-Task.ps1），默认注册系统开机 30 秒后后台无头自启（无需人工 RDP 登录），已解除 Windows 计划任务默认 72 小时强杀限制并开启失败自动重启（如需仅在登录桌面后触发可加参数 /logon）。\r\n'
     )
     return {
@@ -1177,10 +1496,12 @@ def _windows_cloud_scripts(version):
         'Run-Headless-Service.bat': headless_svc_bat.encode('utf-8'),
         'Check-Doctor.bat': doctor_bat.encode('utf-8'),
         'Probe-Accounts-ReadOnly.bat': probe_bat.encode('utf-8'),
+        'Check-Status.bat': status_bat.encode('utf-8'),
+        'View-Logs.bat': logs_bat.encode('utf-8'),
         'Install-AutoStart-Task.ps1': autostart_ps1.encode('utf-8-sig'),
         'Install-AutoStart-Task.bat': autostart_on.encode('utf-8'),
         'Uninstall-AutoStart-Task.bat': autostart_off.encode('utf-8'),
-        'README-Windows-Cloud.txt': readme_txt.encode('utf-8'),
+        'README-Windows-Cloud.txt': readme_txt.encode('utf-8-sig'),
     }
 
 
@@ -1211,6 +1532,8 @@ async def build_cloud_ready_package_async(
     """Build a clean, deduplicated, lock-free Windows/portable Cloud-Ready package with staged offline sessions."""
     root = Path(base_dir or BASE_DIR).resolve()
     portable_dir = _resolve_portable_app_dir(app_dir=app_dir, base_dir=root)
+    if not (portable_dir / 'telegram-checkin.exe').is_file():
+        raise ValueError(f'--pack-cloud-ready 需要 Windows 独立程序目录（缺少 telegram-checkin.exe）：{portable_dir}')
     out_path = Path(output_path).resolve()
     out_path.parent.mkdir(parents=True, exist_ok=True)
     tmp_zip = out_path.with_name(f'.{out_path.name}.tmp-{os.getpid()}')
@@ -1265,7 +1588,10 @@ async def build_cloud_ready_package_async(
 
             if include_browser:
                 b_info = detect_installed_browsers(base_dir=root)
-                chosen_exe = b_info['full_chromium'] or b_info['headless_shell']
+                win_candidates = [p for p in (b_info['full_chromium'], b_info['headless_shell']) if p and Path(p).name.lower().endswith('.exe')]
+                chosen_exe = win_candidates[0] if win_candidates else None
+                if (b_info['full_chromium'] or b_info['headless_shell']) and not chosen_exe:
+                    raise ValueError('--with-browser 内嵌浏览器内核与 Windows 开箱包平台不匹配（需要 Windows .exe 浏览器内核）')
                 if chosen_exe:
                     exe_path = Path(chosen_exe).resolve()
                     # Locate the top chromium-<rev> directory (parent of chrome-win64 / chrome-linux64)
@@ -1286,7 +1612,11 @@ async def build_cloud_ready_package_async(
             tmp_zip.unlink(missing_ok=True)
         shutil.rmtree(tmp_stage, ignore_errors=True)
 
-    sha_hex = hashlib.sha256(out_path.read_bytes()).hexdigest()
+    sha_h = hashlib.sha256()
+    with open(out_path, 'rb') as fh:
+        while chunk := fh.read(128 * 1024):
+            sha_h.update(chunk)
+    sha_hex = sha_h.hexdigest()
     sha_path = out_path.with_name(out_path.name + '.sha256')
     sha_path.write_text(f'{sha_hex}  {out_path.name}\n', encoding='ascii')
 

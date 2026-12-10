@@ -17,6 +17,8 @@ reply_mode: reply_only
 # web_browser_channel: msedge
 # 命令行是否后台运行；控制台手动任务另有“显示签到过程”选项，默认勾选
 web_headless: false
+# gui_host: 127.0.0.1        # 改为 0.0.0.0 等非本机监听时，必须配置 gui_token 或 CHECKIN_GUI_TOKEN
+# gui_port: 8577
 # 轻量省资源浏览器模式（推荐 1-2G 低配 Windows / Linux 云主机开启；未填时自动按环境识别）
 low_resource_mode: true
 
@@ -57,10 +59,14 @@ fail_keywords:
 
 accounts:
   - name: my_account          # 账号名，要和 web_profiles 下的目录名一致
+    enabled: true             # 可设为 false 暂停整账号参与常规整轮签到（仍支持显式单号测试）
+    # web_proxy: http://127.0.0.1:7890  # 可选：为该账号指定独立代理或 direct 直连
     groups:
       # ① 最基本：发一句文字
       - chat: '-1001234567890'
         title: 示例群 A
+        enabled: true         # 可设为 false 临时跳过此群常规签到
+        # reply_wait_seconds: 10  # 可选：覆盖此群的回复等待上限（0-3600 秒）
         method: text
         message: 签到
         reply_mode: after

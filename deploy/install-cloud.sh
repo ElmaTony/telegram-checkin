@@ -15,10 +15,16 @@ GUI_HOST="127.0.0.1"
 GUI_PORT="8577"
 BUNDLE_PATH=""
 TARGET_TAG=""
+PROXY_URL=""
+PLAYWRIGHT_HOST=""
 AUTO_START=1
 WITH_TOKEN=0
 FULL_BROWSER=0
 SWAP_MB=0
+HOST_SET=0
+PORT_SET=0
+HOME_SET=0
+TOKEN_SET=0
 
 usage() {
   cat <<'EOF'
@@ -30,12 +36,14 @@ usage() {
   --host <地址>           控制台监听地址（默认: 127.0.0.1；设置非回环地址时自动生成访问令牌）
   --public                便捷开启公网/局域网监听（等价于 --host 0.0.0.0，并自动生成访问令牌）
   --with-token            即使监听 127.0.0.1 也生成控制台访问令牌 CHECKIN_GUI_TOKEN
+  --proxy <URL>           下载与部署阶段使用的代理地址（如 http://127.0.0.1:7890）
+  --playwright-host <URL> 自定义 Playwright 浏览器下载镜像源
   --full-browser          下载完整版桌面 Chromium（默认仅装轻量无头内核 --only-shell，立省约 200 MB）
   --swap <MB>             当主机未启用 Swap 时自动创建指定 MB 的 /swapfile（如 --swap 2048 防低配主机 OOM）
   --install-dir <目录>    程序安装目录（默认: /opt/telegram-checkin）
   --home <目录>           配置、会话、历史数据目录（默认: /var/lib/telegram-checkin）
   --user <用户名>         运行服务的系统用户（默认: telegram-checkin）
-  --version <标签>        指定版本如 v1.6.3（默认拉取最新正式版）
+  --version <标签>        指定版本如 v1.6.8（默认拉取最新正式版）
   --repo <owner/repo>     指定 GitHub 仓库（默认官方发行仓库）
   --no-start              仅安装配置，暂不启动 systemd 服务
   -h, --help              显示此帮助信息
@@ -45,14 +53,16 @@ EOF
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --bundle) BUNDLE_PATH="${2:-}"; shift 2 ;;
-    --port) GUI_PORT="${2:-}"; shift 2 ;;
-    --host) GUI_HOST="${2:-}"; shift 2 ;;
-    --public) GUI_HOST="0.0.0.0"; WITH_TOKEN=1; shift ;;
-    --with-token) WITH_TOKEN=1; shift ;;
+    --port) GUI_PORT="${2:-}"; PORT_SET=1; shift 2 ;;
+    --host) GUI_HOST="${2:-}"; HOST_SET=1; shift 2 ;;
+    --public) GUI_HOST="0.0.0.0"; WITH_TOKEN=1; HOST_SET=1; TOKEN_SET=1; shift ;;
+    --with-token) WITH_TOKEN=1; TOKEN_SET=1; shift ;;
+    --proxy) PROXY_URL="${2:-}"; shift 2 ;;
+    --playwright-host) PLAYWRIGHT_HOST="${2:-}"; shift 2 ;;
     --full-browser) FULL_BROWSER=1; shift ;;
     --swap) SWAP_MB="${2:-0}"; shift 2 ;;
     --install-dir) INSTALL_DIR="${2:-}"; shift 2 ;;
-    --home) DATA_DIR="${2:-}"; shift 2 ;;
+    --home) DATA_DIR="${2:-}"; HOME_SET=1; shift 2 ;;
     --user) SERVICE_USER="${2:-}"; shift 2 ;;
     --version) TARGET_TAG="${2:-}"; shift 2 ;;
     --repo) REPO="${2:-}"; shift 2 ;;
@@ -74,6 +84,13 @@ if [[ $EUID -ne 0 ]]; then
   exit 1
 fi
 
+if [[ $HOME_SET -eq 0 && -f "$ENV_FILE" ]]; then
+  EXISTING_HOME="$(grep '^CHECKIN_HOME=' "$ENV_FILE" 2>/dev/null | tail -n 1 | cut -d= -f2- | tr -d "\"' \r" || true)"
+  if [[ -n "$EXISTING_HOME" && "$EXISTING_HOME" != "/" ]]; then
+    DATA_DIR="${EXISTING_HOME%/}"
+  fi
+fi
+
 ARCH="$(uname -m)"
 case "$ARCH" in
   x86_64|amd64) TARGET="linux-x64" ;;
@@ -93,22 +110,52 @@ if [[ -n "$BUNDLE_PATH" && ! -f "$BUNDLE_PATH" ]]; then
   exit 1
 fi
 
+CURL_COMMON=(-fL --retry 3 --retry-delay 2 --connect-timeout 15)
+if [[ -n "$PROXY_URL" ]]; then
+  CURL_COMMON+=(-x "$PROXY_URL")
+  export HTTP_PROXY="$PROXY_URL" HTTPS_PROXY="$PROXY_URL"
+fi
+if [[ -n "$PLAYWRIGHT_HOST" ]]; then
+  export PLAYWRIGHT_DOWNLOAD_HOST="$PLAYWRIGHT_HOST"
+fi
+GH_AUTH_TOKEN="${GITHUB_TOKEN:-${GH_TOKEN:-}}"
+API_HEADERS=(-H "Accept: application/vnd.github+json")
+if [[ -n "$GH_AUTH_TOKEN" ]]; then
+  API_HEADERS+=(-H "Authorization: Bearer ${GH_AUTH_TOKEN}")
+fi
+
 # 低配云主机内存与 Swap 检测 / 自动初始化
 MEM_TOTAL_MB="$(awk '/^MemTotal:/ {print int($2/1024)}' /proc/meminfo 2>/dev/null || echo 0)"
 SWAP_TOTAL_MB="$(awk '/^SwapTotal:/ {print int($2/1024)}' /proc/meminfo 2>/dev/null || echo 0)"
 if [[ "$SWAP_MB" =~ ^[0-9]+$ ]] && [[ "$SWAP_MB" -ge 256 ]] && [[ "$SWAP_TOTAL_MB" -lt 256 ]]; then
   if [[ ! -f /swapfile ]]; then
     echo "==> 检测到主机内存 ${MEM_TOTAL_MB} MB 且无活跃 Swap，正在创建 ${SWAP_MB} MB /swapfile..."
-    (fallocate -l "${SWAP_MB}M" /swapfile 2>/dev/null || dd if=/dev/zero of=/swapfile bs=1M count="$SWAP_MB" status=none)
-    chmod 600 /swapfile
-    mkswap /swapfile >/dev/null
-    if swapon /swapfile; then
+    SWAP_READY=0
+    if fallocate -l "${SWAP_MB}M" /swapfile 2>/dev/null; then
+      chmod 600 /swapfile
+      if mkswap /swapfile >/dev/null 2>&1 && swapon /swapfile 2>/dev/null; then
+        SWAP_READY=1
+      fi
+    fi
+    if [[ $SWAP_READY -eq 0 ]]; then
+      rm -f /swapfile
+      if dd if=/dev/zero of=/swapfile bs=1M count="$SWAP_MB" status=none 2>/dev/null; then
+        chmod 600 /swapfile
+        if mkswap /swapfile >/dev/null 2>&1 && swapon /swapfile 2>/dev/null; then
+          SWAP_READY=1
+        fi
+      fi
+    fi
+    if [[ $SWAP_READY -eq 1 ]]; then
       if ! grep -q '^/swapfile ' /etc/fstab 2>/dev/null; then
         echo '/swapfile none swap sw 0 0' >> /etc/fstab
       fi
     else
-      echo "==> [警告] swapon /swapfile 失败，已跳过写入 /etc/fstab" >&2
+      rm -f /swapfile
+      echo "==> [警告] 自动创建并启用 /swapfile 失败，已清理临时文件" >&2
     fi
+  elif ! grep -q '^/swapfile ' /proc/swaps 2>/dev/null; then
+    swapon /swapfile 2>/dev/null || echo "==> [警告] /swapfile 已存在但激活失败，请手动核对权限" >&2
   fi
 elif [[ "$MEM_TOTAL_MB" -gt 0 && "$MEM_TOTAL_MB" -le 2200 && "$SWAP_TOTAL_MB" -lt 256 ]]; then
   echo "==> [提示] 当前云主机内存仅 ${MEM_TOTAL_MB} MB 且未开启 Swap；如需防多进程峰值内存溢出，可追加 --swap 2048"
@@ -122,8 +169,9 @@ else
 fi
 
 echo "==> 正在查询发布版本信息 (${REPO})..."
-RELEASE_JSON="$(curl -fsSL -H "Accept: application/vnd.github+json" "$API_URL")"
-PARSED_INFO="$(printf '%s' "$RELEASE_JSON" | TARGET="$TARGET" python3 -c '
+PARSED_INFO=""
+if RELEASE_JSON="$(curl "${CURL_COMMON[@]}" -s "${API_HEADERS[@]}" "$API_URL" 2>/dev/null)"; then
+  PARSED_INFO="$(printf '%s' "$RELEASE_JSON" | TARGET="$TARGET" python3 -c '
 import json, os, sys
 rel = json.load(sys.stdin)
 tag = str(rel.get("tag_name") or "").strip()
@@ -139,7 +187,27 @@ print(ver)
 print(expected)
 print(pkg_url)
 print(sha_url)
-')"
+' 2>/dev/null || true)"
+fi
+
+if [[ -z "$PARSED_INFO" ]]; then
+  if [[ -n "$TARGET_TAG" ]]; then
+    TAG_FALLBACK="v${TARGET_TAG#v}"
+  else
+    REDIRECT_URL="$(curl -sI --connect-timeout 15 ${PROXY_URL:+-x "$PROXY_URL"} -o /dev/null -w '%{redirect_url}' "https://github.com/${REPO}/releases/latest" || true)"
+    TAG_FALLBACK="${REDIRECT_URL##*/}"
+  fi
+  if [[ "$TAG_FALLBACK" =~ ^v?[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+    VER_FALLBACK="${TAG_FALLBACK#v}"
+    TAG_CLEAN="v${VER_FALLBACK}"
+    PKG_FALLBACK="telegram-checkin-v${VER_FALLBACK}-${TARGET}.tar.gz"
+    PKG_URL_FALLBACK="https://github.com/${REPO}/releases/download/${TAG_CLEAN}/${PKG_FALLBACK}"
+    PARSED_INFO="$(printf '%s\n%s\n%s\n%s\n' "$VER_FALLBACK" "$PKG_FALLBACK" "$PKG_URL_FALLBACK" "${PKG_URL_FALLBACK}.sha256")"
+  else
+    echo "无法从 GitHub 获取发行版本信息（可能触发 API 限流），请检查网络、配置 --proxy 或设置 GITHUB_TOKEN" >&2
+    exit 1
+  fi
+fi
 
 VERSION="$(printf '%s\n' "$PARSED_INFO" | sed -n '1p')"
 PKG_NAME="$(printf '%s\n' "$PARSED_INFO" | sed -n '2p')"
@@ -148,40 +216,66 @@ SHA_URL="$(printf '%s\n' "$PARSED_INFO" | sed -n '4p')"
 
 TMP_DIR="$(mktemp -d /tmp/tg-checkin-install.XXXXXX)"
 TMP_BUNDLE=""
-cleanup_install() {
+WAS_ACTIVE=0
+ROLLED_BAK=0
+rollback_on_error() {
+  local rc=$?
+  if [[ $rc -ne 0 && $ROLLED_BAK -eq 1 && -d "${INSTALL_DIR}.bak" ]]; then
+    echo "==> [错误] 部署中断，正在回滚原有程序目录..." >&2
+    rm -rf "${INSTALL_DIR}.failed" 2>/dev/null || true
+    if [[ -d "$INSTALL_DIR" ]]; then
+      mv "$INSTALL_DIR" "${INSTALL_DIR}.failed" || true
+    fi
+    if mv "${INSTALL_DIR}.bak" "$INSTALL_DIR"; then
+      rm -rf "${INSTALL_DIR}.failed" 2>/dev/null || true
+      if [[ $WAS_ACTIVE -eq 1 ]]; then
+        systemctl start "$SERVICE_NAME" 2>/dev/null || true
+      fi
+    fi
+  fi
   if [[ -n "${TMP_BUNDLE:-}" && -f "$TMP_BUNDLE" ]]; then
     rm -f "$TMP_BUNDLE"
   fi
   rm -rf "$TMP_DIR"
+  exit $rc
 }
-trap cleanup_install EXIT
+trap rollback_on_error EXIT
 
 echo "==> 正在下载 ${PKG_NAME}..."
-curl -fL --retry 3 -o "${TMP_DIR}/${PKG_NAME}" "$PKG_URL"
-curl -fL --retry 3 -o "${TMP_DIR}/${PKG_NAME}.sha256" "$SHA_URL"
+curl "${CURL_COMMON[@]}" -o "${TMP_DIR}/${PKG_NAME}" "$PKG_URL"
+curl "${CURL_COMMON[@]}" -o "${TMP_DIR}/${PKG_NAME}.sha256" "$SHA_URL"
 
 echo "==> 正在校验 SHA-256 完整性..."
 (cd "$TMP_DIR" && sha256sum -c "${PKG_NAME}.sha256")
 
 echo "==> 正在创建服务账号与数据目录..."
+NOLOGIN_BIN="$(command -v nologin || echo /bin/false)"
 if ! id -u "$SERVICE_USER" >/dev/null 2>&1; then
-  useradd --system --create-home --shell /usr/sbin/nologin "$SERVICE_USER"
+  useradd --system --create-home --user-group --shell "$NOLOGIN_BIN" "$SERVICE_USER"
 fi
+SERVICE_GROUP="$(id -gn "$SERVICE_USER")"
 
 mkdir -p "$INSTALL_DIR" "$DATA_DIR"
-chown -R "${SERVICE_USER}:${SERVICE_USER}" "$DATA_DIR"
+chown -R "${SERVICE_USER}:${SERVICE_GROUP}" "$DATA_DIR"
 chmod 700 "$DATA_DIR"
 
 EXTRACT_DIR="${TMP_DIR}/extract"
 mkdir -p "$EXTRACT_DIR"
 tar -xzf "${TMP_DIR}/${PKG_NAME}" -C "$EXTRACT_DIR"
-INNER_DIR="$(find "$EXTRACT_DIR" -mindepth 1 -maxdepth 1 -type d | head -n 1)"
+INNER_DIR=""
+for cand in "${EXTRACT_DIR}"/*; do
+  if [[ -d "$cand" && -f "${cand}/telegram-checkin" ]]; then
+    INNER_DIR="$cand"
+    break
+  fi
+done
 if [[ -z "$INNER_DIR" || ! -f "${INNER_DIR}/telegram-checkin" ]]; then
   echo "解压包结构异常，未找到可执行文件 telegram-checkin" >&2
   exit 1
 fi
 
 if systemctl is-active --quiet "$SERVICE_NAME" 2>/dev/null; then
+  WAS_ACTIVE=1
   echo "==> 检测到正在运行的旧服务，先平滑停止..."
   systemctl stop "$SERVICE_NAME"
 fi
@@ -190,22 +284,17 @@ echo "==> 正在安装程序文件到 ${INSTALL_DIR}..."
 rm -rf "${INSTALL_DIR}.new"
 mv "$INNER_DIR" "${INSTALL_DIR}.new"
 chmod +x "${INSTALL_DIR}.new/telegram-checkin"
-HAS_BAK=0
 if [[ -d "$INSTALL_DIR" ]]; then
   rm -rf "${INSTALL_DIR}.bak"
   mv "$INSTALL_DIR" "${INSTALL_DIR}.bak"
-  HAS_BAK=1
+  ROLLED_BAK=1
 fi
-if ! mv "${INSTALL_DIR}.new" "$INSTALL_DIR"; then
-  echo "==> [错误] 切换新版本目录失败，正在回滚原目录..." >&2
-  if [[ $HAS_BAK -eq 1 && -d "${INSTALL_DIR}.bak" ]]; then
-    mv "${INSTALL_DIR}.bak" "$INSTALL_DIR" || true
-  fi
-  rm -rf "${INSTALL_DIR}.new" || true
-  exit 1
+mv "${INSTALL_DIR}.new" "$INSTALL_DIR"
+if [[ "$SERVICE_GROUP" == "$SERVICE_USER" ]]; then
+  chown -R "${SERVICE_USER}:${SERVICE_USER}" "$INSTALL_DIR"
+else
+  chown -R "${SERVICE_USER}:${SERVICE_GROUP}" "$INSTALL_DIR"
 fi
-rm -rf "${INSTALL_DIR}.bak"
-chown -R "${SERVICE_USER}:${SERVICE_USER}" "$INSTALL_DIR"
 chmod 755 "$INSTALL_DIR" "${INSTALL_DIR}/telegram-checkin"
 
 echo "==> 正在安装 Chromium 系统依赖..."
@@ -213,34 +302,48 @@ if ! "${INSTALL_DIR}/telegram-checkin" --install-browser-deps; then
   echo "==> [警告] 自动安装浏览器系统依赖未完成（非 Debian/Ubuntu 发行版请手动安装 Chromium 依赖）" >&2
 fi
 
-if [[ "$FULL_BROWSER" -eq 1 ]]; then
-  echo "==> 正在为服务账号安装完整单内核 Chromium 浏览器 (--no-shell)..."
-  runuser -u "$SERVICE_USER" -- "${INSTALL_DIR}/telegram-checkin" --home "$DATA_DIR" --install-browser --no-shell
-else
-  echo "==> 正在为服务账号安装轻量无头 Chromium 内核 (--only-shell，立省约 200 MB)..."
-  runuser -u "$SERVICE_USER" -- "${INSTALL_DIR}/telegram-checkin" --home "$DATA_DIR" --install-browser --only-shell
+RUN_ENV=(
+  "CHECKIN_HOME=${DATA_DIR}"
+  "PLAYWRIGHT_BROWSERS_PATH=${DATA_DIR}/data/browsers"
+)
+if [[ -n "$PROXY_URL" ]]; then
+  RUN_ENV+=("HTTP_PROXY=${PROXY_URL}" "HTTPS_PROXY=${PROXY_URL}")
+fi
+if [[ -n "$PLAYWRIGHT_HOST" ]]; then
+  RUN_ENV+=("PLAYWRIGHT_DOWNLOAD_HOST=${PLAYWRIGHT_HOST}")
 fi
 
+if [[ "$FULL_BROWSER" -eq 1 ]]; then
+  echo "==> 正在为服务账号安装完整单内核 Chromium 浏览器 (--no-shell --if-missing)..."
+  runuser -u "$SERVICE_USER" -- env "${RUN_ENV[@]}" "${INSTALL_DIR}/telegram-checkin" --home "$DATA_DIR" --install-browser --no-shell --if-missing
+else
+  echo "==> 正在为服务账号安装轻量无头 Chromium 内核 (--only-shell --if-missing，立省约 200 MB)..."
+  runuser -u "$SERVICE_USER" -- env "${RUN_ENV[@]}" DISPLAY="" WAYLAND_DISPLAY="" "${INSTALL_DIR}/telegram-checkin" --home "$DATA_DIR" --install-browser --only-shell --if-missing
+fi
+
+ADAPT_FLAGS=()
+if [[ "$FULL_BROWSER" -eq 0 ]]; then
+  ADAPT_FLAGS+=(--headless)
+fi
 if [[ -n "$BUNDLE_PATH" ]]; then
   echo "==> 正在校验并导入跨平台迁移数据包..."
   TMP_BUNDLE="${DATA_DIR}/.import-bundle.zip"
   cp "$BUNDLE_PATH" "$TMP_BUNDLE"
-  chown "${SERVICE_USER}:${SERVICE_USER}" "$TMP_BUNDLE"
+  chown "${SERVICE_USER}:${SERVICE_GROUP}" "$TMP_BUNDLE"
   chmod 600 "$TMP_BUNDLE"
-  runuser -u "$SERVICE_USER" -- "${INSTALL_DIR}/telegram-checkin" --home "$DATA_DIR" --import-data "$TMP_BUNDLE"
+  runuser -u "$SERVICE_USER" -- env "${RUN_ENV[@]}" DISPLAY="" WAYLAND_DISPLAY="" "${INSTALL_DIR}/telegram-checkin" --home "$DATA_DIR" --import-data "$TMP_BUNDLE" "${ADAPT_FLAGS[@]}"
   rm -f "$TMP_BUNDLE"
   TMP_BUNDLE=""
 else
-  runuser -u "$SERVICE_USER" -- "${INSTALL_DIR}/telegram-checkin" --home "$DATA_DIR" --adapt-cloud >/dev/null 2>&1 || true
+  runuser -u "$SERVICE_USER" -- env "${RUN_ENV[@]}" DISPLAY="" WAYLAND_DISPLAY="" "${INSTALL_DIR}/telegram-checkin" --home "$DATA_DIR" --adapt-cloud "${ADAPT_FLAGS[@]}" >/dev/null 2>&1 || true
 fi
 
 NEED_TOKEN="$WITH_TOKEN"
-case "$GUI_HOST" in
-  127.0.0.1|localhost|::1) ;;
-  *) NEED_TOKEN=1 ;;
-esac
-
 if [[ ! -f "$ENV_FILE" ]]; then
+  case "$GUI_HOST" in
+    127.0.0.1|localhost|::1) ;;
+    *) NEED_TOKEN=1 ;;
+  esac
   if [[ $NEED_TOKEN -eq 1 ]]; then
     GEN_TOKEN="$(python3 -c 'import secrets; print(secrets.token_urlsafe(24))')"
     TOKEN_LINE="CHECKIN_GUI_TOKEN=${GEN_TOKEN}"
@@ -263,14 +366,58 @@ else
   CREATED_ENV=0
   ENV_HOST="$(grep '^CHECKIN_GUI_HOST=' "$ENV_FILE" 2>/dev/null | tail -n 1 | cut -d= -f2- | tr -d "\"' \r" || true)"
   ENV_PORT="$(grep '^CHECKIN_GUI_PORT=' "$ENV_FILE" 2>/dev/null | tail -n 1 | cut -d= -f2- | tr -d "\"' \r" || true)"
-  if [[ -n "$ENV_HOST" ]]; then GUI_HOST="$ENV_HOST"; fi
-  if [[ "$ENV_PORT" =~ ^[0-9]+$ ]]; then GUI_PORT="$ENV_PORT"; fi
+  if [[ $HOST_SET -eq 0 && -n "$ENV_HOST" ]]; then GUI_HOST="$ENV_HOST"; fi
+  if [[ $PORT_SET -eq 0 && "$ENV_PORT" =~ ^[0-9]+$ ]]; then GUI_PORT="$ENV_PORT"; fi
+  case "$GUI_HOST" in
+    127.0.0.1|localhost|::1) ;;
+    *) NEED_TOKEN=1 ;;
+  esac
+  EXISTING_ENV_TOKEN="$(grep '^CHECKIN_GUI_TOKEN=' "$ENV_FILE" 2>/dev/null | tail -n 1 | cut -d= -f2- | tr -d "\"' \r" || true)"
+  GEN_EXTRA_TOKEN=""
+  if [[ $NEED_TOKEN -eq 1 && -z "$EXISTING_ENV_TOKEN" ]]; then
+    GEN_EXTRA_TOKEN="$(python3 -c 'import secrets; print(secrets.token_urlsafe(24))')"
+    CREATED_ENV=1
+  fi
+  python3 - "$ENV_FILE" "$HOST_SET" "$GUI_HOST" "$PORT_SET" "$GUI_PORT" "$HOME_SET" "$DATA_DIR" "$GEN_EXTRA_TOKEN" <<'PY'
+import sys
+from pathlib import Path
+env_p = Path(sys.argv[1])
+host_set, host_v, port_set, port_v, home_set, home_v, new_tok = sys.argv[2:]
+lines = env_p.read_text(encoding='utf-8').splitlines()
+updates = {'PLAYWRIGHT_BROWSERS_PATH': f'{home_v}/data/browsers'}
+if host_set == '1':
+    updates['CHECKIN_GUI_HOST'] = host_v
+if port_set == '1':
+    updates['CHECKIN_GUI_PORT'] = port_v
+if home_set == '1':
+    updates['CHECKIN_HOME'] = home_v
+if new_tok:
+    updates['CHECKIN_GUI_TOKEN'] = new_tok
+out, seen = [], set()
+for line in lines:
+    stripped = line.strip()
+    matched = None
+    for k in updates:
+        if stripped.startswith(k + '=') or (k == 'CHECKIN_GUI_TOKEN' and stripped.startswith('# CHECKIN_GUI_TOKEN=')):
+            matched = k
+            break
+    if matched:
+        if matched not in seen:
+            out.append(f'{matched}={updates[matched]}')
+            seen.add(matched)
+    else:
+        out.append(line)
+for k, v in updates.items():
+    if k not in seen:
+        out.append(f'{k}={v}')
+env_p.write_text('\n'.join(out) + '\n', encoding='utf-8')
+PY
 fi
 
 echo "==> 正在执行环境、无头浏览器与 Telegram 网络连通性自检 (--doctor --browser --network)..."
-if ! runuser -u "$SERVICE_USER" -- "${INSTALL_DIR}/telegram-checkin" --home "$DATA_DIR" --doctor --browser --network; then
+if ! runuser -u "$SERVICE_USER" -- env "${RUN_ENV[@]}" "${INSTALL_DIR}/telegram-checkin" --home "$DATA_DIR" --doctor --browser --network; then
   echo "==> [警告] 网络或环境自检存在未通过项（若服务器需代理访问 Telegram，启动后可在网页控制台设置 web_proxy）"
-  runuser -u "$SERVICE_USER" -- "${INSTALL_DIR}/telegram-checkin" --home "$DATA_DIR" --doctor --browser
+  runuser -u "$SERVICE_USER" -- env "${RUN_ENV[@]}" "${INSTALL_DIR}/telegram-checkin" --home "$DATA_DIR" --doctor --browser
 fi
 
 UNIT_FILE="/etc/systemd/system/${SERVICE_NAME}.service"
@@ -283,11 +430,12 @@ After=network-online.target
 [Service]
 Type=simple
 User=${SERVICE_USER}
-Group=${SERVICE_USER}
+Group=${SERVICE_GROUP}
 WorkingDirectory=${INSTALL_DIR}
 Environment=PYTHONUNBUFFERED=1
 Environment=PYTHONUTF8=1
 Environment=CHECKIN_NO_BROWSER=1
+Environment=CHECKIN_MANAGED_BY=systemd
 Environment=CHECKIN_HOME=${DATA_DIR}
 Environment=PLAYWRIGHT_BROWSERS_PATH=${DATA_DIR}/data/browsers
 EnvironmentFile=-${ENV_FILE}
@@ -305,15 +453,26 @@ EOF
 
 systemctl daemon-reload
 systemctl enable "$SERVICE_NAME"
-TOKEN_VAL="$(grep '^CHECKIN_GUI_TOKEN=' "$ENV_FILE" 2>/dev/null | cut -d= -f2- || true)"
+TOKEN_VAL="$(grep '^CHECKIN_GUI_TOKEN=' "$ENV_FILE" 2>/dev/null | tail -n 1 | cut -d= -f2- | tr -d "\"' \r" || true)"
+if [[ -z "$TOKEN_VAL" && -f "${DATA_DIR}/config.yaml" ]]; then
+  TOKEN_VAL="$(python3 -c 'import sys, yaml; d = yaml.safe_load(open(sys.argv[1], encoding="utf-8")) or {}; print(str(d.get("gui_token") or "").strip())' "${DATA_DIR}/config.yaml" 2>/dev/null || true)"
+fi
 HEALTH_MSG="未自动启动 (--no-start)"
 if [[ $AUTO_START -eq 1 ]]; then
   systemctl restart "$SERVICE_NAME"
-  PROBE_ADDR="127.0.0.1"
-  if [[ "$GUI_HOST" == "::1" ]]; then PROBE_ADDR="[::1]"; fi
+  case "$GUI_HOST" in
+    0.0.0.0|127.0.0.1|localhost|"") PROBE_ADDR="127.0.0.1" ;;
+    ::|::1|"[::]"|"[::1]") PROBE_ADDR="[::1]" ;;
+    *:*) PROBE_ADDR="[${GUI_HOST}]" ;;
+    *) PROBE_ADDR="$GUI_HOST" ;;
+  esac
+  CURL_AUTH=()
+  if [[ -n "$TOKEN_VAL" ]]; then
+    CURL_AUTH=(-H "X-Token: ${TOKEN_VAL}")
+  fi
   HEALTH_MSG="等待服务端口响应超时，请用 journalctl 查看日志"
   for _ in $(seq 1 20); do
-    if STATUS_JSON="$(curl -fsS -m 2 ${TOKEN_VAL:+-H "X-Token: ${TOKEN_VAL}"} "http://${PROBE_ADDR}:${GUI_PORT}/api/status" 2>/dev/null)"; then
+    if STATUS_JSON="$(curl -fsS -m 2 "${CURL_AUTH[@]}" "http://${PROBE_ADDR}:${GUI_PORT}/api/status" 2>/dev/null)"; then
       HEALTH_MSG="$(printf '%s' "$STATUS_JSON" | python3 -c '
 import json, sys
 d = json.load(sys.stdin)
@@ -328,6 +487,10 @@ print(f"HTTP 握手成功 · 账号 {logged}/{len(accs)} 已就绪 · 定时计�
     sleep 0.5
   done
 fi
+
+# 部署与验收全部成功后清除旧目录备份
+ROLLED_BAK=0
+rm -rf "${INSTALL_DIR}.bak" 2>/dev/null || true
 
 echo ""
 echo "=========================================================="
@@ -351,7 +514,10 @@ case "$GUI_HOST" in
     echo "  ssh -L ${GUI_PORT}:127.0.0.1:${GUI_PORT} <用户>@<服务器IP>"
     ;;
   *)
-    echo "访问方式: 已监听非回环地址，请配合 HTTPS 反向代理及访问令牌使用"
+    echo "访问方式: 已监听非回环地址，请确保防火墙/安全组已放行 ${GUI_PORT} 端口，并建议配合 HTTPS 反向代理及访问令牌使用"
+    if command -v ufw >/dev/null 2>&1 && ufw status 2>/dev/null | grep -qi 'Status: active'; then
+      echo "  检测到 ufw 已开启，若需直连放行可执行: sudo ufw allow ${GUI_PORT}/tcp"
+    fi
     ;;
 esac
 echo "管理命令:"

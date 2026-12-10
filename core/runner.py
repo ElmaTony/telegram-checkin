@@ -72,6 +72,8 @@ def share_result_to_members(state, name, today, system, members, winner_chat):
     winner = state.get('_last', {}).get(name, {}).get(str(winner_chat), {})
     winner_name = winner.get('name') or next((g.get('title') for g in members if str(g['chat']) == str(winner_chat)), None) or str(winner_chat)
     for group in members:
+        if group.get('enabled') is False:
+            continue
         chat = str(group.get('chat'))
         previous = state.get('_last', {}).get(name, {}).get(chat, {})
         if chat == str(winner_chat) or (state.get(name, {}).get(chat) == today and previous.get('confirm') == 'success'):
@@ -99,12 +101,18 @@ def _result(group, actions, engine=None, error=None, cfg=None):
     replies = [text for action in actions for text in action.get('replies', [])]
     evidence = [item for action in actions for item in action.get('evidence', [])]
     actual_error = str(error) if error else merged.get('error')
-    sent = any(action.get('sent') for action in actions)
+    if any(action.get('sent') is True for action in actions):
+        sent = True
+    elif any(action.get('sent') is None for action in actions):
+        sent = None
+    else:
+        sent = False
     warning = '；'.join(action['warning'] for action in actions if action.get('warning'))
     draft_warning = '；'.join(action['draft_warning'] for action in actions if action.get('draft_warning')) or getattr(engine,'last_draft_warning',None) or ''
     sources = {item.get('source') for item in evidence}
     source = next((kind for kind in ('button_popup', 'reply_to_sent', 'mention_self', 'private_chat') if kind in sources), 'unknown')
     waiting = '已点击按钮，尚未取得可关联的反馈' if any(action.get('button_only') for action in actions) else '已发送，尚未捕获与本轮消息关联的签到反馈'
+    fallback_text = waiting if sent is True else ('发送结果待核对，请先检查 Telegram，不要直接重发' if sent is None else '')
     return {'chat': str(group['chat']), 'name': group.get('title') or str(group['chat']),
             'ok': merged['ok'] and not error, 'confirm': confirm,
             'clicked': merged['clicked'], 'with_image': merged['with_image'],
@@ -112,14 +120,14 @@ def _result(group, actions, engine=None, error=None, cfg=None):
             'draft_warning': draft_warning,
             'source': source, 'replies': trusted, 'raw_replies': replies, 'evidence': evidence,
             'actions': _jsonable(actions),
-            'result_text': '' if actual_error else pick_result_reply(group, cfg or {}, trusted, confirm) or warning or (waiting if sent else ''),
+            'result_text': '' if actual_error else pick_result_reply(group, cfg or {}, trusted, confirm) or warning or fallback_text,
             'expected_peer': getattr(engine, '_expected_peer', None),
             'actual_peer': getattr(engine, '_last_actual_peer', None)}
 
 
 def _store(state, name, group, result, today, history=True):
     # An unconfirmed send is remembered to prevent accidental duplicate sends.
-    mark_date = today if result['confirm'] == 'success' or result.get('sent') else None
+    mark_date = today if result['confirm'] in ('success', 'unconfirmed') or result.get('sent') is not False else None
     record_last(state, name, result['chat'], result, mark_date=mark_date, today=today)
     if history:
         append_history(name, result)
@@ -169,6 +177,10 @@ async def _send_group_actions(engine, state, name, group, cfg, lo, hi, today=Non
             if engine.last_draft_warning:
                 cancelled_result['draft_warning'] = '；'.join(filter(None, (cancelled_result.get('draft_warning'), engine.last_draft_warning)))
             _store(state, name, group, cancelled_result, today)
+        elif engine.last_draft_warning:
+            cancelled_result = _result(group, [], engine, '用户取消任务，原草稿未完全恢复，请人工核对', cfg=cfg)
+            cancelled_result['draft_warning'] = engine.last_draft_warning
+            _store(state, name, group, cancelled_result, today)
         raise
     if engine.last_draft_warning and outcome[1]:
         outcome[1][-1]['draft_warning'] = engine.last_draft_warning
@@ -181,8 +193,13 @@ async def _wait_until(deadline):
         await asyncio.sleep(remaining)
 
 
+def _group_reply_wait(group, cfg):
+    raw = (group or {}).get('reply_wait_seconds')
+    return float(raw if raw is not None else (cfg or {}).get('reply_wait_seconds', 6))
+
+
 async def _watch_feedback(engine, boundary, group, cfg, *, sent_mids, started_at=None, min_wait=0.0, max_wait=None, **extra):
-    configured_wait = float(cfg.get('reply_wait_seconds', 6))
+    configured_wait = _group_reply_wait(group, cfg)
     wait_seconds = max(configured_wait, min_wait) if configured_wait >= 1.0 else configured_wait
     if max_wait is not None:
         wait_seconds = min(wait_seconds, float(max_wait))
@@ -290,6 +307,7 @@ async def _execute_group_actions(engine, state, name, group, cfg, lo, hi, today=
             outgoing_mids = sorted(engine.last_sent_mids - before)
             action['sent_mids'] = list(outgoing_mids)
             engine._active_mids = set(outgoing_mids)
+            clicked_button_mids = set()
             if method == 'command_button':
                 checkpoint(known_sent=True)
                 _progress(name, '点击按钮', group, action=index, sent_at=group_sent_at)
@@ -297,6 +315,8 @@ async def _execute_group_actions(engine, state, name, group, cfg, lo, hi, today=
                     if not await engine.click_button(button):
                         raise RuntimeError(f'未找到本轮消息对应的按钮「{button}」；已发送口令，请勿直接重发')
                     action['clicked'] = True
+                    if getattr(engine, '_last_button_mid', None):
+                        clicked_button_mids.add(str(engine._last_button_mid))
                 if getattr(engine, '_last_button_mid', None):
                     action['button_mid'] = engine._last_button_mid
                 if getattr(engine, '_last_button_initial_text', None) is not None:
@@ -326,7 +346,7 @@ async def _execute_group_actions(engine, state, name, group, cfg, lo, hi, today=
                     action['trusted_replies'] = list(engine.last_replied)
                     action['evidence'] = list(engine.last_evidence)
                 else:
-                    popup = await engine.read_button_popup(float(cfg.get('reply_wait_seconds', 6)))
+                    popup = await engine.read_button_popup(_group_reply_wait(group, cfg))
                     if popup:
                         action.update(replies=[popup], trusted_replies=[popup], evidence=[
                             {'source': 'button_popup', 't': popup, 'mid': action['button_mid'], 'ts': time.time()}
@@ -352,11 +372,13 @@ async def _execute_group_actions(engine, state, name, group, cfg, lo, hi, today=
                     started_at=getattr(engine, 'send_started_monotonic', None),
                     min_wait=8.0 if method in ('command_button', 'image_text', 'image_only') else 0.0, **watch_extra,
                 )
-                allowed_after = [m for m in getattr(engine, 'last_allowed_mids', action['sent_mids']) if m in set(outgoing_mids) or m not in {action.get('button_mid')}]
+                excl_mids = clicked_button_mids | ({str(action.get('button_mid'))} if action.get('button_mid') else set())
+                allowed_after = [m for m in getattr(engine, 'last_allowed_mids', action['sent_mids']) if m in set(outgoing_mids) or m not in excl_mids]
                 action['sent_mids'] = allowed_after if outgoing_mids else action['sent_mids']
                 action['trusted_replies'] = list(engine.last_replied)
                 action['evidence'] = list(engine.last_evidence)
             action['confirm'] = _judge_action(group, cfg, action)
+            _reconcile_action_warning(action)
         except asyncio.CancelledError:
             action['error'] = '用户取消任务；如已发出，请先核对反馈，不要重复发送'
             unsettled = dispatch_prepared or action['sent'] or any(a.get('sent') for a in actions)
@@ -398,7 +420,7 @@ async def _execute_group_actions(engine, state, name, group, cfg, lo, hi, today=
                     if action.get('buttons_complete') is not False or button_only:
                         fallback_started = getattr(engine, 'send_started_monotonic', None)
                         if fallback_started is not None:
-                            min_window = max(0.0, float(cfg.get('reply_wait_seconds', 6)) - 2.0)
+                            min_window = max(0.0, _group_reply_wait(group, cfg) - 2.0)
                             fallback_started = max(fallback_started, time.monotonic() - min_window)
                         action['replies'] = await _watch_feedback(engine, boundary, group, cfg, sent_mids=action['sent_mids'], started_at=fallback_started, **watch_extra)
                         action['sent_mids'] = getattr(engine, 'last_allowed_mids', action['sent_mids'])
@@ -477,7 +499,9 @@ async def _recheck(engine, group, result, cfg):
             boundary = action.get('boundary') or {}
             if boundary.get('peer'):
                 await engine.collect_feedback_history(boundary)
-                reply_target_mids = [str(action['button_mid'])] if action.get('button_mid') else []
+                is_group_peer = str(boundary.get('peer', '')).startswith('-')
+                # 群聊中公共固定按钮不能作为个人 sent_mids，否则群友回复该消息会被误归属到本账号
+                reply_target_mids = [] if is_group_peer else ([str(action['button_mid'])] if action.get('button_mid') else [])
                 watch_extra = _button_watch_extra(engine, action)
                 replies = await _watch_feedback(engine, boundary, group, cfg, sent_mids=reply_target_mids, max_wait=1.5, **watch_extra)
                 _merge_recheck_feedback(action, engine, replies)
@@ -508,6 +532,8 @@ async def _recheck(engine, group, result, cfg):
                 action['id_recovery'] = recovered
                 has_server_mid = any('.' not in str(m) for m in action['sent_mids'])
         if not has_server_mid and not str((action.get('boundary') or {}).get('peer', '')).isdigit():
+            if action.get('trusted_replies'):
+                _finalize_recheck_action(action, group, cfg)
             continue
         outgoing_mids = list(action['sent_mids'])
         reply_target_mids = sorted(set(outgoing_mids) | ({str(action['button_mid'])} if action.get('clicked') and action.get('button_mid') else set()))
@@ -548,6 +574,7 @@ def _sync_completed_systems(members, state, name, today):
         if system:
             by_system.setdefault(system, []).append(group)
     for system, sys_members in by_system.items():
+        active_members = [g for g in sys_members if g.get('enabled') is not False]
         winner_chat = next(
             (
                 str(group['chat']) for group in sys_members
@@ -558,8 +585,8 @@ def _sync_completed_systems(members, state, name, today):
             ),
             None,
         )
-        if winner_chat is not None and any(done_acc.get(str(group['chat'])) != today for group in sys_members):
-            share_result_to_members(state, name, today, system, sys_members, winner_chat)
+        if winner_chat is not None and any(done_acc.get(str(group['chat'])) != today for group in active_members):
+            share_result_to_members(state, name, today, system, active_members, winner_chat)
 
 
 async def _web_account_worker(account, cfg, state, today, lo, hi, wait_seconds, chats, recheck=False):
@@ -570,7 +597,9 @@ async def _web_account_worker(account, cfg, state, today, lo, hi, wait_seconds, 
     selected = [
         group for group in members
         if (str(group['chat']) in chats if chats is not None else (
-            state.get(name, {}).get(str(group['chat'])) != today and group.get('share_group') not in blocked
+            (recheck or group.get('enabled') is not False)
+            and state.get(name, {}).get(str(group['chat'])) != today
+            and group.get('share_group') not in blocked
         ))
     ]
     if not selected:
@@ -596,11 +625,11 @@ async def _web_account_worker(account, cfg, state, today, lo, hi, wait_seconds, 
             async with launch_sem:
                 _progress(name, '启动浏览器')
                 await engine.launch()
-                await engine.ensure_login()
         else:
             _progress(name, '启动浏览器')
             await engine.launch()
-            await engine.ensure_login()
+        _progress(name, '校验登录状态')
+        await engine.ensure_login()
         if recheck:
             for group in selected:
                 previous = state.get('_last', {}).get(name, {}).get(str(group['chat']), {})
@@ -625,7 +654,12 @@ async def _web_account_worker(account, cfg, state, today, lo, hi, wait_seconds, 
                     for field in ('expected_peer', 'actual_peer', 'draft_warning'):
                         if previous.get(field) and not result.get(field):
                             result[field] = previous[field]
-                    result.update(error=f'补查未完成：{error}', recheck_error=f'补查未完成：{error}', stage='recheck_failed')
+                    recheck_err = f'补查未完成：{error}'
+                    if previous.get('error'):
+                        result['error'] = previous['error']
+                        result.update(recheck_error=recheck_err, stage='recheck_failed')
+                    else:
+                        result.update(error=recheck_err, recheck_error=recheck_err, stage='recheck_failed')
                 results[result['chat']] = (group, result)
                 _store(state, name, group, result, today)
                 if result['confirm'] == 'success' and group.get('share_group'):
@@ -682,31 +716,41 @@ async def _web_account_worker(account, cfg, state, today, lo, hi, wait_seconds, 
                         skipped = _result(group, [], None, frozen_error, cfg=cfg)
                         results[skipped['chat']] = (group, skipped)
                         _store(state, name, group, skipped, today)
-            for group, result in pending:
-                chat_id = str(group['chat'])
-                latest_prev = state.get('_last', {}).get(name, {}).get(chat_id, {})
-                if state.get(name, {}).get(chat_id) == today and latest_prev.get('confirm') == 'success':
-                    results[chat_id] = (group, latest_prev)
-                    continue
-                _progress(name, '补查反馈', group)
-                try:
-                    updated = await _recheck(engine, group, result, cfg)
-                    if result.get('draft_warning') and not updated.get('draft_warning'):
-                        updated['draft_warning'] = result['draft_warning']
-                    results[updated['chat']] = (group, updated)
-                    _store(state, name, group, updated, today)
-                    if updated['confirm'] == 'success' and group.get('share_group'):
-                        shared = share_result_to_members(state, name, today, group['share_group'], [g for g in members if g.get('share_group') == group['share_group']], updated['chat'])
-                        for chat, shared_result in shared.items():
-                            if chat in results:
-                                results[chat] = (results[chat][0], shared_result)
-                except asyncio.CancelledError:
-                    append_history(name, result)
-                    raise
-                except Exception as error:
-                    result['recheck_error'] = str(error)
-                    record_last(state, name, result['chat'], result, today=today)
-                    append_history(name, result)
+            flushed_pending = set()
+            try:
+                for p_idx, (group, result) in enumerate(pending):
+                    chat_id = str(group['chat'])
+                    latest_prev = state.get('_last', {}).get(name, {}).get(chat_id, {})
+                    if state.get(name, {}).get(chat_id) == today and latest_prev.get('confirm') == 'success':
+                        results[chat_id] = (group, latest_prev)
+                        flushed_pending.add(p_idx)
+                        continue
+                    _progress(name, '补查反馈', group)
+                    try:
+                        updated = await _recheck(engine, group, result, cfg)
+                        if result.get('draft_warning') and not updated.get('draft_warning'):
+                            updated['draft_warning'] = result['draft_warning']
+                        results[updated['chat']] = (group, updated)
+                        _store(state, name, group, updated, today)
+                        flushed_pending.add(p_idx)
+                        if updated['confirm'] == 'success' and group.get('share_group'):
+                            shared = share_result_to_members(state, name, today, group['share_group'], [g for g in members if g.get('share_group') == group['share_group']], updated['chat'])
+                            for chat, shared_result in shared.items():
+                                if chat in results:
+                                    results[chat] = (results[chat][0], shared_result)
+                    except asyncio.CancelledError:
+                        append_history(name, result)
+                        flushed_pending.add(p_idx)
+                        raise
+                    except Exception as error:
+                        result['recheck_error'] = str(error)
+                        record_last(state, name, result['chat'], result, today=today, cfg=cfg)
+                        append_history(name, result)
+                        flushed_pending.add(p_idx)
+            finally:
+                for p_idx, (_, res_item) in enumerate(pending):
+                    if p_idx not in flushed_pending:
+                        append_history(name, res_item)
 
     try:
         if worker_sem is not None:
@@ -724,7 +768,17 @@ async def _web_account_worker(account, cfg, state, today, lo, hi, wait_seconds, 
     except Exception as error:
         # Startup, login and unexpected worker failures are visible for every affected target.
         for group in selected:
-            if str(group['chat']) not in results:
+            chat_id = str(group['chat'])
+            if chat_id not in results:
+                if recheck:
+                    previous = state.get('_last', {}).get(name, {}).get(chat_id, {})
+                    if isinstance(previous, dict) and previous.get('date') == today and previous.get('actions'):
+                        preserved = copy.deepcopy(previous)
+                        preserved['recheck_error'] = f'补查启动失败：{error}'
+                        preserved['stage'] = 'recheck_failed'
+                        results[chat_id] = (group, preserved)
+                        record_last(state, name, chat_id, preserved, today=today, cfg=cfg)
+                        continue
                 result = _result(group, [], engine, error, cfg=cfg)
                 results[result['chat']] = (group, result)
                 _store(state, name, group, result, today)
@@ -737,8 +791,8 @@ async def _web_account_worker(account, cfg, state, today, lo, hi, wait_seconds, 
     return {name: retry} if retry else {}
 
 
-async def run_web_round(cfg, state, only=None, chats=None, chats_by_account=None, recheck=False, accounts=None):
-    lock = FileLock(BASE_DIR / 'data' / 'locks' / 'round.lock').acquire()
+async def run_web_round(cfg, state, only=None, chats=None, chats_by_account=None, recheck=False, accounts=None, today=None, lock_held=False):
+    lock = None if lock_held else FileLock(BASE_DIR / 'data' / 'locks' / 'round.lock').acquire()
     zone_token = set_timezone(cfg)
     sem_token = None
     worker_token = None
@@ -747,7 +801,7 @@ async def run_web_round(cfg, state, only=None, chats=None, chats_by_account=None
         state.clear()
         state.update(load_state())
         prune_state(cfg, state)
-        today = f'{local_now():%Y-%m-%d}'
+        today = today or f'{local_now():%Y-%m-%d}'
         lo, hi = delay_range(cfg.get('group_delay_seconds'), (1, 3))
         wait = float(cfg.get('reply_wait_seconds', 6))
         CAPTURE.update(items=[], window=wait)
@@ -758,6 +812,8 @@ async def run_web_round(cfg, state, only=None, chats=None, chats_by_account=None
         max_workers = max(1, min(10, int(cfg.get('messager_max_concurrency') or 3)))
         worker_token = _WORKER_SEM.set(asyncio.Semaphore(max_workers))
         for account in cfg.get('accounts', []):
+            if not only and not chats_by_account and account.get('enabled') is False:
+                continue
             if only and account['name'] != only:
                 continue
             if accounts and account['name'] not in accounts:
@@ -770,7 +826,9 @@ async def run_web_round(cfg, state, only=None, chats=None, chats_by_account=None
             blocked = set() if (selected is not None or recheck) else _blocked_systems(account.get('groups', []), state, account['name'], today)
             todo = any(
                 (str(g['chat']) in selected if selected is not None else (
-                    state.get(account['name'], {}).get(str(g['chat'])) != today and g.get('share_group') not in blocked
+                    (recheck or g.get('enabled') is not False)
+                    and state.get(account['name'], {}).get(str(g['chat'])) != today
+                    and g.get('share_group') not in blocked
                 ))
                 for g in account.get('groups', [])
             )
@@ -807,7 +865,8 @@ async def run_web_round(cfg, state, only=None, chats=None, chats_by_account=None
         try:
             save_capture()
         finally:
-            lock.release()
+            if lock is not None:
+                lock.release()
             reset_timezone(zone_token)
             if sem_token is not None:
                 _LAUNCH_SEM.reset(sem_token)
@@ -852,6 +911,8 @@ async def _probe_account(account, cfg, chats=None):
         if not result['login']:
             raise RuntimeError('未登录，需要扫码')
         for group in account.get('groups', []):
+            if chats is None and group.get('enabled') is False:
+                continue
             if chats is not None and str(group['chat']) not in chats:
                 continue
             _progress(name, '只读体检', group)
@@ -913,11 +974,14 @@ async def run_probe_round(cfg, only=None, chats=None):
         sem_token = _LAUNCH_SEM.set(asyncio.Semaphore(1))
         max_workers = max(1, min(10, int(cfg.get('messager_max_concurrency') or 3)))
         worker_token = _WORKER_SEM.set(asyncio.Semaphore(max_workers))
-        candidates = [a for a in cfg.get('accounts', []) if not only or a['name'] == only]
+        candidates = [
+            a for a in cfg.get('accounts', [])
+            if (a['name'] == only if only else (chats is not None or a.get('enabled') is not False))
+        ]
         if chats is not None:
             targets = [a for a in candidates if any(str(g['chat']) in chats for g in a.get('groups', []))]
         else:
-            with_groups = [a for a in candidates if a.get('groups')]
+            with_groups = [a for a in candidates if any(g.get('enabled') is not False for g in a.get('groups', []))]
             targets = candidates if only else (with_groups or candidates)
         accounts = await asyncio.gather(*[_probe_account(a, cfg, chats) for a in targets])
         total = sum(len(a['chats']) for a in accounts)

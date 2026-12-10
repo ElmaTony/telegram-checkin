@@ -2648,5 +2648,37 @@ class EngineDOMTests(_SharedChromiumTestCase):
             async with self.engine.preserve_draft():
                 pass
 
+    async def test_v168_uncertain_click_send_and_reply_preview_delete_guard(self):
+        # 1) Timeout/exception after dispatching click returns 'uncertain' instead of triggering fallback Enter
+        self.engine._expected_peer = '-100888'
+        await self.page.set_content('''
+          <div class="chat active">
+            <div class="topbar"><div class="chat-info"><span class="peer-title" data-peer-id="-100888">ClickTest</span></div></div>
+            <div class="bubbles"><div class="bubbles-inner"><div class="bubble is-out" data-mid="10" data-peer-id="-100888" data-timestamp="100"><div class="bubble-content"><span class="message">old</span></div></div></div></div>
+            <div class="chat-input">
+              <div contenteditable="true" class="input-message-input" data-peer-id="-100888"></div>
+              <button type="button" class="btn-send send" style="width:32px;height:32px;display:inline-block">Send</button>
+            </div>
+          </div>
+        ''')
+        with patch.object(ElementHandle, 'click', side_effect=RuntimeError('click dispatch timed out')):
+            click_res = await self.engine._click_send_button()
+        self.assertEqual(click_res, 'uncertain')
+
+        # 2) Other user's message replying to someone else does not count as self-message deletion target in _track_sent_mid
+        self.engine._mids_chat = '-100888'
+        await self.page.set_content('''
+          <div class="chat active">
+            <div class="bubbles"><div class="bubbles-inner">
+              <div class="bubble is-out" data-mid="100" data-peer-id="-100888" data-timestamp="1000"><div class="bubble-content"><span class="message">签到</span></div></div>
+              <div class="bubble is-in" data-mid="101" data-peer-id="-100888" data-timestamp="1001"><div class="bubble-content"><div class="reply" data-mid="99">Other</div><span class="message">bot reply to 99</span></div></div>
+            </div></div>
+          </div>
+        ''')
+        self.engine.last_sent_mids = set()
+        await self.engine._track_sent_mid(99)
+        self.assertIn('100', self.engine.last_sent_mids)
+        self.assertNotIn('99', self.engine.last_sent_mids)
+
 
 if __name__=='__main__': unittest.main()

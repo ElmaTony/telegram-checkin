@@ -48,8 +48,14 @@ def _is_loopback_host(host):
 def _tcp_listening(host, port, timeout=0.25, *, use_cache=True):
     if not host or not port:
         return False
-    probe_host = "127.0.0.1" if str(host).strip().lower().strip("[]") in {"localhost", "0.0.0.0"} else str(host).strip().strip("[]")
-    key = (probe_host, int(port))
+    raw_clean = str(host).strip().lower().strip("[]")
+    if raw_clean == "localhost":
+        targets = ["127.0.0.1", "::1"]
+    elif raw_clean == "0.0.0.0":
+        targets = ["127.0.0.1"]
+    else:
+        targets = [str(host).strip().strip("[]")]
+    key = (",".join(targets), int(port))
     now_m = time.monotonic()
     if use_cache:
         with _PROBE_CACHE_LOCK:
@@ -57,11 +63,13 @@ def _tcp_listening(host, port, timeout=0.25, *, use_cache=True):
             if cached and (now_m - cached[0]) < _PROBE_TTL_SECONDS:
                 return cached[1]
     ok = False
-    try:
-        with socket.create_connection((probe_host, int(port)), timeout=timeout):
-            ok = True
-    except OSError:
-        ok = False
+    for probe_host in targets:
+        try:
+            with socket.create_connection((probe_host, int(port)), timeout=timeout):
+                ok = True
+                break
+        except OSError:
+            continue
     if use_cache:
         with _PROBE_CACHE_LOCK:
             _PROBE_CACHE[key] = (now_m, ok)
@@ -176,7 +184,7 @@ def _proxy_is_reachable(proxy_url, *, timeout=0.25):
     port = parsed.port
     if port is None:
         scheme = (parsed.scheme or "http").lower()
-        port = 1080 if scheme.startswith("socks") else (443 if scheme == "https" else 8080)
+        port = 1080 if scheme.startswith("socks") else (443 if scheme == "https" else 80)
     if _is_loopback_host(host):
         return _tcp_listening(host, port, timeout=timeout)
     return True
@@ -279,12 +287,18 @@ def resolve_update_proxy_candidates(cfg=None):
     explicit_upd = str(au.get("proxy") or "").strip()
     if explicit_upd.lower() in ("direct", "none"):
         return [(None, "直连")]
+    explicit_web = str(cfg_dict.get("web_proxy") or "").strip()
+    if not explicit_upd and explicit_web.lower() in ("direct", "none"):
+        return [(None, "直连")]
 
     candidates = []
     seen = set()
 
     def _add(url):
         if not url:
+            return
+        scheme = urllib.parse.urlsplit(url).scheme.lower()
+        if scheme not in ("http", "https", "socks5", "socks5h", "socks"):
             return
         if url not in seen and _proxy_is_reachable(url):
             seen.add(url)
@@ -294,7 +308,6 @@ def resolve_update_proxy_candidates(cfg=None):
         for u in _normalize_candidate_urls(explicit_upd, prefer_socks5=True):
             _add(u)
 
-    explicit_web = str(cfg_dict.get("web_proxy") or "").strip()
     if explicit_web and explicit_web.lower() not in ("direct", "none"):
         for u in _normalize_candidate_urls(explicit_web, prefer_socks5=True):
             _add(u)
@@ -330,7 +343,8 @@ def _socks5_connect(proxy_url, dest_host, dest_port, timeout):
 
     sock = socket.create_connection((p_host, p_port), timeout=timeout)
     try:
-        sock.settimeout(timeout)
+        if timeout is not None and timeout is not socket._GLOBAL_DEFAULT_TIMEOUT:
+            sock.settimeout(timeout)
         methods = [0x00]
         if username is not None:
             methods.append(0x02)
@@ -422,7 +436,12 @@ def _make_socks5_opener(proxy_url):
         def https_open(self, req):
             return self.do_open(_SocksHTTPSConnection, req, context=self._context)
 
-    return urllib.request.build_opener(_SocksHTTPHandler(), _SocksHTTPSHandler(), urllib.request.HTTPRedirectHandler())
+    return urllib.request.build_opener(
+        urllib.request.ProxyHandler({}),
+        _SocksHTTPHandler(),
+        _SocksHTTPSHandler(),
+        urllib.request.HTTPRedirectHandler(),
+    )
 
 
 class _ExplicitProxyHandler(urllib.request.ProxyHandler):
@@ -463,23 +482,47 @@ def build_opener_for_proxy(proxy_url):
     raise ValueError(f"暂不支持的代理协议：{scheme}")
 
 
+def _is_github_rate_limit_http(url, http_err):
+    if http_err.code == 429:
+        return True
+    if http_err.code == 403 and "api.github.com" in str(url).lower():
+        try:
+            rem = http_err.headers.get("X-RateLimit-Remaining") if http_err.headers else None
+            if rem is not None and str(rem).strip() == "0":
+                return True
+        except Exception:
+            pass
+        return True
+    return False
+
+
+def _sanitize_err_text(err):
+    txt = str(err)
+    return txt.replace("@", "[at]") if "://" in txt and "@" in txt else txt
+
+
 def open_url_with_proxy(url, *, cfg=None, candidates=None, timeout=20, headers=None):
     """Open URL trying candidate proxies in priority order (without masking HTTP errors)."""
     cand_list = list(candidates) if candidates is not None else resolve_update_proxy_candidates(cfg)
     req_headers = dict(headers or {})
     last_err = None
-    for proxy_url, label in cand_list:
+    attempt_errors = []
+    for idx, (proxy_url, label) in enumerate(cand_list):
         try:
             opener = build_opener_for_proxy(proxy_url)
         except Exception as err:
             last_err = err
+            attempt_errors.append(f"{label}: {_sanitize_err_text(err)}")
             continue
         req = urllib.request.Request(url, headers=req_headers)
         try:
             resp = opener.open(req, timeout=timeout)
             return resp, label, proxy_url
         except urllib.error.HTTPError as http_err:
-            if proxy_url is not None and http_err.code in (407, 502, 503, 504):
+            if (proxy_url is not None and http_err.code in (407, 502, 503, 504)) or (
+                idx + 1 < len(cand_list) and _is_github_rate_limit_http(url, http_err)
+            ):
+                attempt_errors.append(f"{label}: HTTP {http_err.code}")
                 try:
                     http_err.close()
                 except Exception:
@@ -489,7 +532,11 @@ def open_url_with_proxy(url, *, cfg=None, candidates=None, timeout=20, headers=N
             raise
         except (urllib.error.URLError, TimeoutError, OSError, ssl.SSLError, http.client.HTTPException) as err:
             last_err = err
+            attempt_errors.append(f"{label}: {_sanitize_err_text(err)}")
             continue
     if last_err is not None:
+        if len(attempt_errors) > 1 and not isinstance(last_err, urllib.error.HTTPError):
+            summary = "；".join(attempt_errors)
+            raise OSError(f"{last_err}（已尝试通道：{summary}）") from last_err
         raise last_err
     raise OSError("没有可用的网络连接通道")

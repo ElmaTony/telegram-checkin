@@ -58,7 +58,19 @@ def main(binary):
                     except OSError:time.sleep(.2)
                 else:raise RuntimeError('Compiled GUI did not start')
                 assert not status['accounts'] and not status['busy']
-                for path in ('/','/static/app.js','/static/workbench.js','/static/messager.js','/static/app.css'):
+                assert status.get('version') == expected, status
+                assert status.get('boot_id'), status
+                assert isinstance(status.get('update_status'), dict), status
+                for path in (
+                    '/',
+                    '/static/app.js',
+                    '/static/core.js',
+                    '/static/views.js',
+                    '/static/automation.js',
+                    '/static/workbench.js',
+                    '/static/messager.js',
+                    '/static/app.css',
+                ):
                     with urllib.request.urlopen(base+path,timeout=5) as response:assert response.status==200
             finally:
                 if process.poll() is None:

@@ -24,7 +24,21 @@ BASE_DIR = data_home().resolve()
 
 
 def visible_browser_available():
-    return sys.platform != 'linux' or bool(os.environ.get('DISPLAY', '').strip() or os.environ.get('WAYLAND_DISPLAY', '').strip())
+    if os.environ.get('CHECKIN_BACKGROUND_DAEMON', '').strip() == '1' or os.environ.get('CHECKIN_CLOUD_HEADLESS', '').strip() == '1':
+        return False
+    if sys.platform == 'linux':
+        return bool(os.environ.get('DISPLAY', '').strip() or os.environ.get('WAYLAND_DISPLAY', '').strip())
+    if sys.platform == 'win32':
+        try:
+            import ctypes
+            pid = ctypes.windll.kernel32.GetCurrentProcessId()
+            session_id = ctypes.c_ulong()
+            if ctypes.windll.kernel32.ProcessIdToSessionId(pid, ctypes.byref(session_id)):
+                if session_id.value == 0:
+                    return False
+        except Exception:
+            pass
+    return True
 
 
 def account_lock_path(base_dir, safe_account_name):
