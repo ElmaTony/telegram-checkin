@@ -2214,7 +2214,8 @@ class V169StabilityAndProxyTests(unittest.TestCase):
         self.assertEqual(bad['mode'], 'explicit_proxy')
         self.assertIn('格式无效', bad['error'])
 
-        dead = proxy.verify_telegram_connectivity({'web_proxy': 'http://127.0.0.1:59997'})
+        with patch.object(proxy, '_proxy_is_reachable', return_value=False):
+            dead = proxy.verify_telegram_connectivity({'web_proxy': 'http://127.0.0.1:59997'})
         self.assertFalse(dead['ok'])
         self.assertEqual(dead['mode'], 'explicit_proxy')
         self.assertIn('端口未监听', dead['error'])
@@ -2236,12 +2237,13 @@ class V169StabilityAndProxyTests(unittest.TestCase):
         self.assertTrue(ready['github']['ok'])
 
         with (
-            patch.object(proxy, 'get_system_proxy_urls', return_value=['http://127.0.0.1:7897']),
+            patch.object(proxy, '_proxy_is_reachable', return_value=True),
+            patch.object(proxy, 'get_system_proxy_urls', return_value=['http://127.0.0.1:59992']),
             patch.object(proxy, '_probe_common_ports', return_value=[]),
         ):
             upd_cands = proxy.resolve_update_proxy_candidates({'web_proxy': 'direct'})
         self.assertEqual(upd_cands[0], (None, '直连'))
-        self.assertIn('http://127.0.0.1:7897', [u for u, _ in upd_cands])
+        self.assertIn('http://127.0.0.1:59992', [u for u, _ in upd_cands])
 
         class FakeEngine:
             pass
