@@ -55,7 +55,6 @@ _COMMON_LITE_ARGS = (
 )
 _HEADLESS_RENDER_ARGS = (
     '--disable-gpu',
-    '--disable-software-rasterizer',
     '--disable-dev-shm-usage',
 )
 
@@ -993,9 +992,9 @@ def adapt_config_for_host(cfg_path, *, target_platform=None, headless_env=None, 
     proxy = str(raw.get('web_proxy') or '').strip()
     is_loopback, host, port = _is_loopback_proxy(proxy)
     if is_loopback and not _port_listening(host, port):
-        raw['web_proxy'] = 'direct'
+        raw.pop('web_proxy', None)
         changed = True
-        adaptations.append(f'检测到旧本地回环代理端口 {port} 在当前主机未监听，已自动将 web_proxy 切换为直连 (direct)')
+        adaptations.append(f'检测到旧本地回环代理端口 {port} 在当前主机未监听，已清除固定配置并恢复自动代理探测')
 
     if is_headless_host:
         if not raw.get('web_headless'):
@@ -1026,9 +1025,15 @@ def adapt_config_for_host(cfg_path, *, target_platform=None, headless_env=None, 
         adaptations.append('已自动启用无头云主机浏览器轻量省资源模式')
 
     img_fixed = 0
+    acc_proxy_fixed = 0
     for acc in (raw.get('accounts') or []):
         if not isinstance(acc, dict):
             continue
+        acc_proxy = str(acc.get('web_proxy') or '').strip()
+        acc_loopback, acc_host, acc_port = _is_loopback_proxy(acc_proxy)
+        if acc_loopback and not _port_listening(acc_host, acc_port):
+            acc.pop('web_proxy', None)
+            acc_proxy_fixed += 1
         for grp in (acc.get('groups') or []):
             if not isinstance(grp, dict):
                 continue
@@ -1046,6 +1051,9 @@ def adapt_config_for_host(cfg_path, *, target_platform=None, headless_env=None, 
                     if norm != act['image']:
                         act['image'] = norm
                         img_fixed += 1
+    if acc_proxy_fixed:
+        changed = True
+        adaptations.append(f'已清除 {acc_proxy_fixed} 个账号下未监听的旧本地回环代理配置，恢复自动代理探测')
     if img_fixed:
         changed = True
         adaptations.append(f'已将 {img_fixed} 处签到图片相对路径中的反斜杠统一转换为跨平台兼容格式')

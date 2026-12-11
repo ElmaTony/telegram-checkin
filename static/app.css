@@ -3183,6 +3183,22 @@ dialog > p, dialog form > p { margin-bottom: 18px; }
   padding-top: 6px;
   border-top: 1px dashed var(--line);
 }
+.proxy-check-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px 12px;
+  margin-top: 12px;
+}
+.proxy-check-box {
+  margin-top: 10px;
+  padding: 10px 12px;
+  border: 1px solid var(--line);
+  border-radius: var(--r-md);
+  background: var(--panel);
+  display: grid;
+  gap: 6px;
+}
 .token-remember {
   margin-top: 10px;
 }

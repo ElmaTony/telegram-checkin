@@ -90,6 +90,15 @@ async def main():
                     'resources': {'disk_free_gb': 18.5, 'memory_available_mb': 1420, 'memory_total_mb': 2048, 'service_manager': 'systemd', 'app_writable': True},
                     'cloud_readiness': {'accounts_total': 1, 'accounts_logged_in': 1, 'staged_sessions': 1, 'max_concurrency': 2, 'browser_kernel_mode': 'headless_shell', 'advisories': ['建议开启每日自动补查']},
                 })
+            if path == '/api/network/check':
+                net_req = request.post_data_json or {}
+                posts.append({'path': path, 'data': net_req})
+                return await route.fulfill(json={
+                    'ok': True,
+                    'error': '',
+                    'telegram': {'ok': True, 'via': f"代理 {net_req.get('web_proxy') or '127.0.0.1:7897'}", 'latency_ms': 42},
+                    'github': {'ok': True, 'via': '直连', 'latency_ms': 88},
+                })
             data = request.post_data_json
             posts.append({'path': path, 'data': data})
             if path == '/api/checkin_now':
@@ -196,11 +205,19 @@ async def main():
         await page.locator('#modal').get_by_role('button', name='完成', exact=True).click()
         await page.locator('.account-card p').filter(has_text='上次已登录').wait_for()
 
+        # 2b) Global settings proxy test in Accounts view
+        await page.locator('.global-settings summary').click()
+        await page.locator('[data-global="web_proxy"]').fill('http://127.0.0.1:7897')
+        await page.get_by_role('button', name='测试代理连通性', exact=True).click()
+        await page.locator('#proxy-check-result').filter(has_text='42 ms').wait_for()
+
         # 3) Cloud diagnose & one-click bundle import in Automation view
         await page.locator('#nav-automation').click()
         await page.get_by_role('button', name='环境与网络自检', exact=True).click()
         await page.locator('.cloud-diagnose-box').filter(has_text='Telegram 连通性').wait_for()
         await page.locator('.cloud-diagnose-box').filter(has_text='待注入离线会话').wait_for()
+        await page.get_by_role('button', name='测通 Telegram / GitHub 代理', exact=True).click()
+        await page.locator('.proxy-check-box').filter(has_text='GitHub 更新通道').wait_for()
         assert await page.locator('#cloud-export-include-history').is_checked()
         bundle_bytes_path = output / 'dummy-cloud-bundle.zip'
         with ZipFile(bundle_bytes_path, 'w') as zf:
@@ -232,6 +249,18 @@ async def main():
         await page.locator('#update-live-box').get_by_role('button', name='取消下载', exact=True).click()
         await page.locator('#update-live-box .update-error-box').filter(has_text='上一次网络中断提示').wait_for()
         assert await page.locator('#update-live-box').get_by_role('button', name='立即重启启用 v9.9.9', exact=True).is_visible()
+        status['update_status'] = {
+            'current_version': '1.6.2', 'latest_version': '9.9.9', 'update_available': True,
+            'restart_required': False, 'last_swap_result': 'failed', 'last_error': '文件被占用无法替换',
+            'asset_name': 'telegram-checkin-v9.9.9-windows-x64.zip',
+            'asset_url': 'https://example.invalid/pkg.zip',
+            'sha256_url': 'https://example.invalid/pkg.zip.sha256',
+            'app_writable': True, 'progress': {},
+        }
+        await page.locator('#nav-overview').click()
+        await page.locator('#nav-automation').click()
+        await page.locator('#update-live-box .update-error-box').filter(has_text='已回滚保留原版本').wait_for()
+        assert await page.locator('#update-live-box').get_by_role('button', name='重新安装并重启（v9.9.9）', exact=True).is_visible()
         del status['update_status']
 
         # 4) Token authentication remember + topbar lock button

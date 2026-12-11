@@ -13,7 +13,7 @@ const state={page:'overview',status:null,selected:null,checkedOverview:new Set()
  automationExtra:null,lowResourceMode:true,autoUpdate:null,messagerMaxConcurrency:3,automationAdvOpen:false,automationHasExtApi:false,automationExtDirty:false,automationExtBaseline:null,updateStatus:null,updateLiveSig:'',checkingUpdate:false,applyingUpdate:false,exportingCloud:false,cloudExportIncludeMessager:false,cloudExportIncludeHistory:true,
  messager:null,messagerDraft:null,messagerTopics:null,messagerTopicsLoading:false,messagerTopicsError:'',messagerTopicReq:null,messagerPrevActive:false,messagerPrevSig:'',messagerProbe:null,messagerProbeReq:0,
  pendingMessagerPresetId:null,pendingStartPresetId:null,
- openPicker:null,tzQuery:'',tzShowAll:false,lastStartedJobId:null,qrLogin:null,cloudDiagnose:null,cloudDiagnosing:false,importingCloud:false,effectiveLowResourceMode:true,bootId:'',reconnectingUntil:0,reconnectingDeadline:0,reconnectingStartErr:'',reconnectingTargetVer:''};
+ openPicker:null,tzQuery:'',tzShowAll:false,lastStartedJobId:null,qrLogin:null,cloudDiagnose:null,cloudDiagnosing:false,testingProxy:false,proxyCheckResult:null,importingCloud:false,effectiveLowResourceMode:true,bootId:'',reconnectingUntil:0,reconnectingDeadline:0,reconnectingStartErr:'',reconnectingTargetVer:''};
 const reqSeq={status:0,history:0,stats:0,logs:0,nav:0,messager:0};
 let composing=false;
 let messagerFetching=false;
@@ -2104,6 +2104,20 @@ async function onAction(el){
   }
   return;
  }
+ if(el.dataset.action==='test-proxy'||el.dataset.action==='test-proxy-cloud'){
+  const fromDraft=el.dataset.action==='test-proxy';
+  const payload=fromDraft?{web_proxy:state.draft?.web_proxy??'',web_proxy_host:state.draft?.web_proxy_host??'',include_github:true}:{include_github:true};
+  state.testingProxy=true;render();
+  try{
+   const res=await api('/api/network/check',payload,{allowSoftFail:true});
+   state.proxyCheckResult=res;
+   notify(res.ok?'代理通道畅通，可正常连接 Telegram 与 GitHub':(res.error||'代理连通性检测未通过'),!res.ok);
+  }finally{
+   state.testingProxy=false;
+   if(state.page==='accounts'||state.page==='automation')render();
+  }
+  return;
+ }
  if(el.dataset.action==='import-cloud-bundle'){
   if(state.dirty||state.automationDirty||isMessagerDirty()){
    throw new Error('当前页面存在未保存草稿，请先保存或放弃修改后再导入云端迁移包');
@@ -2543,7 +2557,7 @@ async function onAction(el){
  if(action==='import-config')document.querySelector('#config-file').click();
 }
 
-const inFlightActions=new Set(['save-config','save-automation','reload-automation','confirm-run','confirm-probe','recheck-all','recheck-selected-chats','recheck-from-plan','confirm-delete','confirm-clear-session','confirm-delete-messager-preset','cancel','login','retry-qr-login','switch-window-login','history-prev','history-next','save-messager-preset','messager-save-new-preset','messager-preset-cancel-reserve','duplicate-messager-preset','toggle-messager-daily','toggle-messager-checkin','run-messager-preset','run-checkin-messager','confirm-start-messager','continue-messager','pause-messager','resume-messager','stop-messager','cleanup-messager-deletes','clear-messager-deletes','messager-probe-target','check-update','cancel-update','apply-update','restart-service','export-cloud-bundle','cloud-diagnose','import-cloud-bundle']);
+const inFlightActions=new Set(['save-config','save-automation','reload-automation','confirm-run','confirm-probe','recheck-all','recheck-selected-chats','recheck-from-plan','confirm-delete','confirm-clear-session','confirm-delete-messager-preset','cancel','login','retry-qr-login','switch-window-login','history-prev','history-next','save-messager-preset','messager-save-new-preset','messager-preset-cancel-reserve','duplicate-messager-preset','toggle-messager-daily','toggle-messager-checkin','run-messager-preset','run-checkin-messager','confirm-start-messager','continue-messager','pause-messager','resume-messager','stop-messager','cleanup-messager-deletes','clear-messager-deletes','messager-probe-target','check-update','cancel-update','apply-update','restart-service','export-cloud-bundle','cloud-diagnose','test-proxy','test-proxy-cloud','import-cloud-bundle']);
 document.addEventListener('pointerdown',()=>{isPointerDown=true;},true);
 const endPointer=()=>{isPointerDown=false;flushDeferredUiUpdates();};
 document.addEventListener('pointerup',endPointer,true);

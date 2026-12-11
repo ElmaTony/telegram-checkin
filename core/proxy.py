@@ -31,6 +31,30 @@ _PROBE_CACHE = {}  # (host, port) -> (ts, ok)
 _PROBE_TTL_SECONDS = 5.0
 
 
+class ProxyConnectivityError(RuntimeError):
+    """Raised when pre-flight proxy or network connectivity fails before launching a browser."""
+
+    def __init__(self, message, *, detail=None):
+        super().__init__(message)
+        self.sent = False
+        self.uncertain = False
+        self.detail = dict(detail or {})
+
+
+def is_real_web_engine(engine, cfg=None):
+    """Return True only when engine is an unmocked WebEngine instance and preflight is not disabled."""
+    if isinstance(cfg, dict) and cfg.get("_skip_proxy_preflight"):
+        return False
+    if engine is None:
+        return False
+    cls = type(engine)
+    return (
+        cls.__module__ == "web_engine"
+        and cls.__name__ == "WebEngine"
+        and hasattr(engine, "preflight_network")
+    )
+
+
 def _format_host(host):
     clean = str(host or "").strip()
     if clean.startswith("[") and clean.endswith("]"):
@@ -76,7 +100,7 @@ def _tcp_listening(host, port, timeout=0.25, *, use_cache=True):
     return ok
 
 
-def _probe_common_ports(host="127.0.0.1", *, timeout=0.25):
+def _probe_common_ports(host="127.0.0.1", *, timeout=0.25, use_cache=True):
     clean_host = str(host or "127.0.0.1").strip() or "127.0.0.1"
     unique_ports = []
     seen_ports = set()
@@ -87,7 +111,7 @@ def _probe_common_ports(host="127.0.0.1", *, timeout=0.25):
 
     results = {}
     with ThreadPoolExecutor(max_workers=min(8, max(1, len(unique_ports)))) as pool:
-        futs = {port: pool.submit(_tcp_listening, clean_host, port, timeout) for port in unique_ports}
+        futs = {port: pool.submit(_tcp_listening, clean_host, port, timeout, use_cache=use_cache) for port in unique_ports}
         for port, fut in futs.items():
             try:
                 results[port] = bool(fut.result())
@@ -176,7 +200,7 @@ def format_proxy_url(proxy_dict):
     return urllib.parse.urlunsplit((parsed.scheme.lower(), netloc, parsed.path, parsed.query, ""))
 
 
-def _proxy_is_reachable(proxy_url, *, timeout=0.25):
+def _proxy_is_reachable(proxy_url, *, timeout=0.25, use_cache=True):
     parsed = urllib.parse.urlsplit(proxy_url)
     host = parsed.hostname
     if not host:
@@ -186,7 +210,7 @@ def _proxy_is_reachable(proxy_url, *, timeout=0.25):
         scheme = (parsed.scheme or "http").lower()
         port = 1080 if scheme.startswith("socks") else (443 if scheme == "https" else 80)
     if _is_loopback_host(host):
-        return _tcp_listening(host, port, timeout=timeout)
+        return _tcp_listening(host, port, timeout=timeout, use_cache=use_cache)
     return True
 
 
@@ -210,7 +234,7 @@ def _normalize_candidate_urls(raw_url, *, prefer_socks5=False):
     return out
 
 
-def get_system_proxy_urls():
+def get_system_proxy_urls(*, use_cache=True):
     """Return ordered, reachable proxy URLs from OS settings and environment variables."""
     env_keys = (
         "HTTPS_PROXY", "https_proxy",
@@ -250,7 +274,7 @@ def get_system_proxy_urls():
     seen = set()
     for raw_val, pref_s5 in raw_candidates:
         for cand in _normalize_candidate_urls(raw_val, prefer_socks5=pref_s5):
-            if cand not in seen and _proxy_is_reachable(cand):
+            if cand not in seen and _proxy_is_reachable(cand, use_cache=use_cache):
                 seen.add(cand)
                 ordered.append(cand)
     return ordered
@@ -288,8 +312,7 @@ def resolve_update_proxy_candidates(cfg=None):
     if explicit_upd.lower() in ("direct", "none"):
         return [(None, "直连")]
     explicit_web = str(cfg_dict.get("web_proxy") or "").strip()
-    if not explicit_upd and explicit_web.lower() in ("direct", "none"):
-        return [(None, "直连")]
+    web_is_direct = not explicit_upd and explicit_web.lower() in ("direct", "none")
 
     candidates = []
     seen = set()
@@ -320,6 +343,8 @@ def resolve_update_proxy_candidates(cfg=None):
         _add(local_url)
 
     result = [(u, _proxy_label(u)) for u in candidates]
+    if web_is_direct:
+        return [(None, "直连"), *result]
     result.append((None, "直连"))
     return result
 
@@ -540,3 +565,230 @@ def open_url_with_proxy(url, *, cfg=None, candidates=None, timeout=20, headers=N
             raise OSError(f"{last_err}（已尝试通道：{summary}）") from last_err
         raise last_err
     raise OSError("没有可用的网络连接通道")
+
+
+def resolve_telegram_proxy_candidates(cfg=None, *, account=None, fresh=True):
+    """Resolve ordered Telegram connectivity probe candidates for explicit proxy, explicit direct, or auto mode."""
+    cfg_dict = cfg if isinstance(cfg, dict) else {}
+    acc_dict = account if isinstance(account, dict) else {}
+    acc_raw = str(acc_dict.get("web_proxy") or "").strip()
+    global_raw = str(cfg_dict.get("web_proxy") or "").strip()
+    explicit = acc_raw if acc_raw else global_raw
+    use_cache = not fresh
+
+    if explicit.lower() in ("direct", "none"):
+        return "explicit_direct", [{"url": None, "label": "直连", "proxy": None, "tcp_ok": True}]
+
+    if explicit:
+        parsed = _build_proxy_dict(explicit)
+        if not parsed:
+            return "explicit_proxy", [{
+                "url": explicit,
+                "label": f"代理 {explicit}",
+                "proxy": None,
+                "tcp_ok": False,
+                "invalid": True,
+            }]
+        norm_urls = _normalize_candidate_urls(explicit, prefer_socks5=True)
+        if not norm_urls:
+            fallback_url = format_proxy_url(parsed)
+            norm_urls = [fallback_url] if fallback_url else []
+        entries = []
+        seen = set()
+        for url in norm_urls:
+            if not url or url in seen:
+                continue
+            seen.add(url)
+            p_dict = _build_proxy_dict(url)
+            if not p_dict:
+                continue
+            entries.append({
+                "url": url,
+                "label": _proxy_label(url),
+                "proxy": to_playwright_proxy(p_dict),
+                "tcp_ok": _proxy_is_reachable(url, use_cache=use_cache),
+            })
+        return "explicit_proxy", entries
+
+    entries = []
+    seen = set()
+
+    def _add_auto(url):
+        if not url or url in seen:
+            return
+        p_dict = _build_proxy_dict(url)
+        if not p_dict:
+            return
+        seen.add(url)
+        entries.append({
+            "url": url,
+            "label": _proxy_label(url),
+            "proxy": to_playwright_proxy(p_dict),
+            "tcp_ok": True,
+        })
+
+    for sys_url in get_system_proxy_urls(use_cache=use_cache):
+        _add_auto(sys_url)
+
+    host = str(cfg_dict.get("web_proxy_host") or "127.0.0.1").strip() or "127.0.0.1"
+    for local_url in _probe_common_ports(host, use_cache=use_cache):
+        _add_auto(local_url)
+
+    entries.append({"url": None, "label": "直连", "proxy": None, "tcp_ok": True})
+    return "auto", entries
+
+
+def _probe_http_endpoint(url, proxy_url=None, *, timeout=8.0):
+    t0 = time.monotonic()
+    req = urllib.request.Request(
+        url,
+        headers={"User-Agent": "Mozilla/5.0 telegram-checkin-preflight"},
+        method="GET",
+    )
+    try:
+        opener = build_opener_for_proxy(proxy_url)
+        with opener.open(req, timeout=timeout) as resp:
+            status = getattr(resp, "status", 200) or 200
+            ms = int(round((time.monotonic() - t0) * 1000))
+            return True, ms, f"HTTP {status}"
+    except urllib.error.HTTPError as http_err:
+        ms = int(round((time.monotonic() - t0) * 1000))
+        code = int(getattr(http_err, "code", 0) or 0)
+        try:
+            http_err.close()
+        except Exception:
+            pass
+        if 200 <= code < 500 and code != 407:
+            return True, ms, f"HTTP {code}"
+        return False, ms, f"HTTP {code}"
+    except Exception as err:
+        ms = int(round((time.monotonic() - t0) * 1000))
+        return False, ms, _sanitize_err_text(err)
+
+
+def verify_telegram_connectivity(
+    cfg=None,
+    *,
+    account=None,
+    timeout=8.0,
+    retries=1,
+    url="https://web.telegram.org/k/",
+):
+    """Verify at least one configured/active proxy (or direct path) actually reaches Telegram Web."""
+    mode, candidates = resolve_telegram_proxy_candidates(cfg, account=account, fresh=True)
+    if mode == "explicit_proxy":
+        if not candidates or candidates[0].get("invalid"):
+            bad_lbl = candidates[0]["label"] if candidates else "未配置"
+            return {
+                "ok": False,
+                "mode": mode,
+                "proxy": None,
+                "proxy_url": "",
+                "via": bad_lbl,
+                "latency_ms": None,
+                "error": f"网络代理预检未通过：{bad_lbl} 格式无效，请检查 web_proxy 配置（本次未打开浏览器，未发送）",
+                "attempts": [],
+            }
+        if not any(c.get("tcp_ok") for c in candidates):
+            lbl = candidates[0]["label"]
+            return {
+                "ok": False,
+                "mode": mode,
+                "proxy": None,
+                "proxy_url": candidates[0]["url"] or "",
+                "via": lbl,
+                "latency_ms": None,
+                "error": f"网络代理预检未通过：配置的 {lbl} 端口未监听，请先开启 VPN/代理客户端后再试（本次未打开浏览器，未发送）",
+                "attempts": [f"{lbl}: 端口未监听"],
+            }
+
+    attempts = []
+    last_err = ""
+    total_tries = max(1, int(retries) + 1)
+    for attempt in range(total_tries):
+        if attempt > 0:
+            time.sleep(0.4)
+        for cand in candidates:
+            lbl = cand["label"]
+            if not cand.get("tcp_ok", True):
+                attempts.append(f"{lbl}: 端口未监听")
+                last_err = "端口未监听"
+                continue
+            ok, ms, detail = _probe_http_endpoint(url, cand["url"], timeout=timeout)
+            if ok:
+                return {
+                    "ok": True,
+                    "mode": mode,
+                    "proxy": cand["proxy"],
+                    "proxy_url": cand["url"] or "",
+                    "via": lbl,
+                    "latency_ms": ms,
+                    "error": "",
+                    "attempts": [*attempts, f"{lbl}: {detail} ({ms} ms)"],
+                }
+            last_err = detail
+            attempts.append(f"{lbl}: {detail}")
+
+    if mode == "explicit_proxy":
+        err_msg = (
+            f"网络代理预检未通过：经配置的 {candidates[0]['label']} 无法连通 Telegram Web（{last_err}），"
+            "请检查 VPN 节点连接或切换可用节点后再试（本次未打开浏览器，未发送）"
+        )
+    elif mode == "explicit_direct":
+        err_msg = (
+            f"网络预检未通过：当前配置为直连（direct），但无法访问 web.telegram.org（{last_err}）；"
+            "如需使用 VPN 代理，请在设置中清空 web_proxy（自动探测）或填写代理地址（本次未打开浏览器，未发送）"
+        )
+    else:
+        has_proxy = any(c["url"] is not None for c in candidates)
+        if not has_proxy:
+            err_msg = (
+                f"网络代理预检未通过：未检测到运行中的系统或本地代理端口，且直连 web.telegram.org 失败（{last_err}）；"
+                "请先开启 VPN 代理或配置代理地址后再试（本次未打开浏览器，未发送）"
+            )
+        else:
+            summary = "；".join(dict.fromkeys(attempts[-4:]))
+            err_msg = (
+                f"网络代理预检未通过：已尝试通道均无法连通 Telegram Web（{summary}），"
+                "请检查 VPN 代理节点连接后再试（本次未打开浏览器，未发送）"
+            )
+    return {
+        "ok": False,
+        "mode": mode,
+        "proxy": None,
+        "proxy_url": "",
+        "via": "",
+        "latency_ms": None,
+        "error": err_msg,
+        "attempts": attempts,
+    }
+
+
+def check_network_readiness(cfg=None, *, account=None, include_github=True, timeout=8.0):
+    """Run read-only connectivity check against Telegram Web and optionally GitHub."""
+    tg = verify_telegram_connectivity(cfg, account=account, timeout=timeout, retries=1)
+    gh = None
+    if include_github:
+        gh_attempts = []
+        gh_last_err = ""
+        gh_ok = False
+        gh_via = ""
+        gh_ms = None
+        for p_url, p_lbl in resolve_update_proxy_candidates(cfg):
+            ok, ms, detail = _probe_http_endpoint("https://github.com/", p_url, timeout=timeout)
+            if ok:
+                gh_ok = True
+                gh_via = p_lbl
+                gh_ms = ms
+                gh_attempts.append(f"{p_lbl}: {detail} ({ms} ms)")
+                break
+            gh_last_err = detail
+            gh_attempts.append(f"{p_lbl}: {detail}")
+        gh = {
+            "ok": gh_ok,
+            "via": gh_via,
+            "latency_ms": gh_ms,
+            "error": "" if gh_ok else f"无法访问 GitHub（{gh_last_err or '网络不通'}）",
+            "attempts": gh_attempts,
+        }
+    return {"ok": bool(tg.get("ok")), "error": str(tg.get("error") or ""), "telegram": tg, "github": gh}

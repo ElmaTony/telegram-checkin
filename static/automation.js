@@ -1,4 +1,4 @@
-import {esc,button,field,option,empty,formatTime,icon} from './core.js';
+import {esc,button,field,option,empty,formatTime,icon,proxyCheckResultHtml} from './core.js';
 
 const input=(value,attrs='')=>`<input value="${esc(value)}" ${attrs}>`;
 const labels={queued:'已排队',running:'执行中',completed:'已结束',cancelled:'已取消',failed:'任务异常',interrupted:'进程中断，请核对已发送内容'};
@@ -278,7 +278,11 @@ export function updateLiveCardHtml(state,savedZone){
   fmtEta(prog.eta_seconds)
  ].filter(Boolean).join(' · ');
  const isWarnSwap=upd.last_swap_result==='succeeded_with_warning';
- const errHtml=upd.last_error?`<div class="dialog-error update-error-box${isWarnSwap?' is-warn':''}">${esc(upd.last_error)}</div>`:'';
+ const isFailSwap=upd.last_swap_result==='failed';
+ const rawUpdErr=String(upd.last_error||'');
+ const failExtra=isFailSwap&&!rawUpdErr.includes('logs/updater-swap.log')?'（已回滚保留原版本，建议关闭残留程序后重试，详情见 logs/updater-swap.log）':'';
+ const updErrMsg=isFailSwap?`${rawUpdErr||'上次退出后文件替换未生效'}${failExtra}`:rawUpdErr;
+ const errHtml=updErrMsg?`<div class="dialog-error update-error-box${isWarnSwap?' is-warn':''}">${esc(updErrMsg)}</div>`:'';
  const targetVer=upd.applied_version||upd.latest_version;
  const updSummary=upd.restart_required
   ?(canSelfRestart?`新版本 v${targetVer} 已安装就绪，点击下方「立即重启启用」即可生效`:`新版本 v${targetVer} 已安装就绪，当前运行环境不支持页内远程重启，请手动重启服务进程以启用`)
@@ -295,7 +299,7 @@ export function updateLiveCardHtml(state,savedZone){
  const notesHtml=(cleanNotes&&(updAvail||upd.restart_required))?`<details class="release-notes-preview"><summary>查看 v${esc(upd.latest_version||upd.applied_version)} 更新内容摘要</summary><div class="release-notes-body">${esc(cleanNotes)}</div></details>`:'';
  const primaryActionBtn=upd.restart_required
   ?button('restart-service',isReconnecting?'正在重启重连…':(!canSelfRestart?`请手动重启（v${esc(targetVer)}）`:`立即重启启用 v${esc(targetVer)}`),{kind:'small',primary:canSelfRestart,iconName:'refresh',disabled:Boolean(busy||inProg||!canSelfRestart)})
-  :button('apply-update',inProg?'正在升级…':(updAvail?`一键安装并重启（v${esc(upd.latest_version)}）`:'已是最新版本'),{kind:'small',primary:canInstall,iconName:'play',disabled:Boolean(busy||state.checkingUpdate||inProg||!canInstall)});
+  :button('apply-update',inProg?'正在升级…':(updAvail?(isFailSwap?`重新安装并重启（v${esc(upd.latest_version)}）`:`一键安装并重启（v${esc(upd.latest_version)}）`):'已是最新版本'),{kind:'small',primary:canInstall,iconName:'play',disabled:Boolean(busy||state.checkingUpdate||inProg||!canInstall)});
  const cancelBtn=(inProg&&prog.cancellable&&!isReconnecting)?button('cancel-update',prog.cancelling?'正在取消…':'取消下载',{kind:'small ghost',iconName:'close',disabled:Boolean(prog.cancelling)}):'';
  const releaseLink=(upd.release_url&&/^https?:\/\//i.test(String(upd.release_url).trim())&&(updAvail||upd.restart_required))?`<a class="btn-link small ghost" href="${esc(upd.release_url)}" target="_blank" rel="noreferrer">发行页 ↗</a>`:'';
  return `<p class="cloud-update-summary">${esc(updSummary)}</p>${manualRestartHint}${errHtml}${progressHtml}${notesHtml}<div class="actions section-gap">${button('check-update',state.checkingUpdate?'正在检查…':'检查新版本',{kind:'small',iconName:'refresh',disabled:Boolean(busy||state.checkingUpdate||inProg)})}${primaryActionBtn}${cancelBtn}${releaseLink}</div>`;
@@ -430,11 +434,13 @@ export function automationView(state){
      ${button('import-cloud-bundle',state.importingCloud?'正在导入…':'导入云端迁移数据包',{kind:'small',iconName:'plus',disabled:Boolean(busy||state.importingCloud)})}
      ${button('export-cloud-bundle',state.exportingCloud?'正在导出…':'导出云端迁移数据包',{kind:'small',iconName:'download',disabled:Boolean(busy||state.exportingCloud)})}
      ${button('cloud-diagnose',state.cloudDiagnosing?'正在自检…':'环境与网络自检',{kind:'small ghost',iconName:'shield',disabled:Boolean(busy||state.cloudDiagnosing)})}
+     ${button('test-proxy-cloud',state.testingProxy?'正在测通…':'测通 Telegram / GitHub 代理',{kind:'small ghost',iconName:'globe',disabled:Boolean(busy||state.testingProxy)})}
     </div>
     <div class="cloud-export-checks">
      <label class="check-label"><input id="cloud-export-include-history" type="checkbox" data-cloud-include-history="1" ${state.cloudExportIncludeHistory!==false?'checked':''}>附带历史记录 CSV</label>
      <label class="check-label"><input id="cloud-export-include-messager" type="checkbox" data-cloud-include-messager="1" ${state.cloudExportIncludeMessager?'checked':''}>附带发言预设与语料</label>
     </div>
+    ${proxyCheckResultHtml(state.proxyCheckResult)}
     ${diagHtml}
    </div>
   </div>

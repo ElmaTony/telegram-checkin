@@ -235,7 +235,7 @@ def main():
         except (Exception, SystemExit):
             cfg = {}
         if args.check_update:
-            result = updater.check_for_updates(cfg)
+            result = updater.check_for_updates(cfg, force_refresh=True)
             print(json.dumps({
                 'ok': bool(result.get('ok')),
                 'current_version': result.get('current_version', ''),

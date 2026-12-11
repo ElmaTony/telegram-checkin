@@ -146,3 +146,15 @@ export async function hydrateAuthImages(root){
 export const option = (value,label,selected) => `<option value="${esc(value)}" ${String(value)===String(selected)?'selected':''}>${esc(label)}</option>`;
 export const field = (label,control,hint='') => `<label class="field"><span>${label}</span>${control}${hint?`<small>${hint}</small>`:''}</label>`;
 export const empty = (title,description='') => `<div class="empty-state"><h3>${esc(title)}</h3>${description?`<p>${esc(description)}</p>`:''}</div>`;
+export function proxyCheckResultHtml(res){
+ if(!res)return '';
+ const tg=res.telegram||{},gh=res.github;
+ const tgMeta=[tg.via?`通道：${tg.via}`:'',tg.latency_ms!=null?`${tg.latency_ms} ms`:''].filter(Boolean).join(' · ');
+ const tgDetail=tg.ok?(tgMeta||'连接正常'):(res.error||tg.error||'代理未打通或无法连接 Telegram');
+ const ghMeta=gh?[gh.via?`通道：${gh.via}`:'',gh.latency_ms!=null?`${gh.latency_ms} ms`:''].filter(Boolean).join(' · '):'';
+ const ghDetail=gh?(gh.ok?(ghMeta||'连接正常'):(gh.error||'无法访问 GitHub')):'';
+ return `<div class="proxy-check-box" role="status">
+  <div class="cloud-diag-item"><span class="status-badge ${tg.ok?'success':'failed'}">${tg.ok?'✓ 畅通':'! 未通'}</span><strong>Telegram 网页版</strong><span class="muted">${esc(tgDetail)}</span></div>
+  ${gh?`<div class="cloud-diag-item"><span class="status-badge ${gh.ok?'success':'failed'}">${gh.ok?'✓ 畅通':'! 异常'}</span><strong>GitHub 更新通道</strong><span class="muted">${esc(ghDetail)}</span></div>`:''}
+ </div>`;
+}

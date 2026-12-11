@@ -28,7 +28,7 @@ from playwright.async_api import TimeoutError as PlaywrightTimeoutError, async_p
 from core.config import clean_title, safe_name
 from core.logic import _EXPLICIT_RESULT, button_message_ref
 from core.locks import FileLock
-from core.proxy import COMMON_PROXY_PORTS, _build_proxy_dict, resolve_proxy
+from core.proxy import COMMON_PROXY_PORTS, ProxyConnectivityError, _build_proxy_dict, resolve_proxy, verify_telegram_connectivity
 from core.storage import atomic_write
 from core.paths import BASE_DIR, account_lock_path, configure_browser_path, resolve_image_path, visible_browser_available
 from core.timeutil import timezone_name
@@ -54,7 +54,17 @@ SEL_COMPOSER = [
 SEL_SEND = [".btn-send", "button.send"]
 SEL_BTN_ROW = [".reply-markup-button", ".btn-reply-markup", ".reply-markup .btn-item"]
 SEL_CHAT_LIST = [".sidebar", ".chatlist-container", ".dialog-list"]
-SEL_AUTH = [".auth", ".login-page", "#auth", "#auth-pages", "body.has-auth-pages"]
+SEL_AUTH = [
+    ".auth",
+    ".login-page",
+    "#auth",
+    "#auth-pages [class*='qrContainer']",
+    "#auth-pages .page-signQR",
+    "#auth-pages .page-sign",
+    "#auth-pages .page-password",
+    "#auth-pages .input-field-phone",
+    "#auth-pages input[type='password']",
+]
 SEL_SEARCH = ["input.input-search-input", ".sidebar-search-input",
               "input[placeholder*='搜索']", "input[placeholder*='Search']"]
 
@@ -118,6 +128,8 @@ class WebEngine:
         self._last_button_mid = None
         self._last_button_initial_text = None
         self._last_button_initial_buttons = None
+        self._preflight_proxy = None
+        self._preflight_proxy_set = False
 
     # ---------- 基础 ----------
 
@@ -133,9 +145,12 @@ class WebEngine:
                     self._topic_ids = cache
             except (OSError, ValueError):
                 pass  # A disposable navigation hint; never an authority for sending.
-            acc_proxy = str(self.acc.get("web_proxy") or "").strip() if isinstance(self.acc, dict) else ""
-            proxy_cfg = {**self.cfg, "web_proxy": acc_proxy} if acc_proxy else self.cfg
-            proxy = await asyncio.to_thread(resolve_proxy, proxy_cfg)
+            if self._preflight_proxy_set:
+                proxy = self._preflight_proxy
+            else:
+                acc_proxy = str(self.acc.get("web_proxy") or "").strip() if isinstance(self.acc, dict) else ""
+                proxy_cfg = {**self.cfg, "web_proxy": acc_proxy} if acc_proxy else self.cfg
+                proxy = await asyncio.to_thread(resolve_proxy, proxy_cfg)
             self.pw = await async_playwright().start()
             use_lite = False
             try:
@@ -373,8 +388,69 @@ class WebEngine:
 
     # ---------- 登录 ----------
 
+    _AUTH_STATE_JS = r"""() => {
+        let hasUserAuth = false;
+        try {
+            hasUserAuth = Boolean((window.localStorage && localStorage.getItem('user_auth') || '').trim());
+        } catch {}
+        const visBox = (el, minW = 1, minH = 1) => {
+            if (!el) return false;
+            if (typeof el.checkVisibility === 'function' && !el.checkVisibility()) return false;
+            const r = el.getBoundingClientRect ? el.getBoundingClientRect() : {width: 0, height: 0};
+            return r.width >= minW && r.height >= minH;
+        };
+        const authSelectors = [
+            '.auth',
+            '.login-page',
+            '#auth',
+            '#auth-pages [class*="qrContainer"]',
+            '#auth-pages .page-signQR',
+            '#auth-pages .page-sign',
+            '#auth-pages .page-password',
+            '#auth-pages .input-field-phone',
+            '#auth-pages input[type="password"]',
+        ];
+        const hasRealAuthForm = authSelectors.some(sel =>
+            [...document.querySelectorAll(sel)].some(el => visBox(el, 1, 1))
+        );
+        const chatSelectors = [
+            '.chatlist-chat[data-peer-id]',
+            '.bubbles .bubble[data-mid]',
+            '.sidebar',
+            '.chatlist-container',
+            '.dialog-list',
+        ];
+        const hasChatUi = !hasRealAuthForm && chatSelectors.some(sel =>
+            [...document.querySelectorAll(sel)].some(el => {
+                if (!el) return false;
+                if (typeof el.checkVisibility === 'function' && !el.checkVisibility()) return false;
+                const r = el.getBoundingClientRect ? el.getBoundingClientRect() : {width: 0, height: 0};
+                return r.width > 0 || r.height > 0;
+            })
+        );
+        return {has_user_auth: hasUserAuth, has_chat_ui: hasChatUi, has_real_auth_form: hasRealAuthForm};
+    }"""
+
+    async def _page_auth_state(self):
+        if not self.page or not hasattr(self.page, 'evaluate'):
+            return None
+        try:
+            res = await self.page.evaluate(self._AUTH_STATE_JS)
+        except Exception:
+            return None
+        if isinstance(res, dict) and 'has_real_auth_form' in res and 'has_chat_ui' in res:
+            return {
+                'has_user_auth': bool(res.get('has_user_auth')),
+                'has_chat_ui': bool(res.get('has_chat_ui')),
+                'has_real_auth_form': bool(res.get('has_real_auth_form')),
+            }
+        return None
+
     async def _looks_logged_in_now(self):
-        """登录判定：localStorage 里有 user_auth 或左侧会话栏可见。"""
+        """登录判定：无真实登录表单且主聊天界面可见。"""
+        state = await self._page_auth_state()
+        if state is not None:
+            return bool(state['has_chat_ui'] and not state['has_real_auth_form'])
         for selector in SEL_AUTH:
             if await self._visible([selector]):
                 return False
@@ -400,8 +476,9 @@ class WebEngine:
                                        "请检查网络及已配置的代理；浏览器尚未进入会话，本次未发送。") from error
                 log.warning('[%s] Telegram 连接暂时中断，重试打开网页（%d/2）', self.name, attempt + 1)
                 await asyncio.sleep(.5 * (attempt + 1))
-        deadline = time.monotonic() + 20
+        deadline = time.monotonic() + 25
         auth_hits = 0
+        auth_seen_since = None
         saw_login_form = False
         while time.monotonic() < deadline:
             if await self._looks_logged_in_now():
@@ -423,13 +500,29 @@ class WebEngine:
                 except OSError:
                     pass
                 return True
-            if hasattr(self.page, 'locator') and await self._visible(SEL_AUTH):
+            auth_state = await self._page_auth_state()
+            if auth_state is not None:
+                auth_visible = bool(auth_state['has_real_auth_form'])
+                has_user_auth = bool(auth_state['has_user_auth'])
+            else:
+                auth_visible = bool(hasattr(self.page, 'locator') and await self._visible(SEL_AUTH))
+                has_user_auth = False
+            if auth_visible:
+                now_m = time.monotonic()
+                if auth_seen_since is None:
+                    auth_seen_since = now_m
                 auth_hits += 1
-                if auth_hits >= 2:
+                if has_user_auth:
+                    # 存在本地凭证时可能处于登录态恢复过渡期，须持续观察至少 8 秒才判定登录失效
+                    if (now_m - auth_seen_since) >= 8.0 and auth_hits >= 4:
+                        saw_login_form = True
+                        break
+                elif auth_hits >= 3:
                     saw_login_form = True
                     break
             else:
                 auth_hits = 0
+                auth_seen_since = None
             await asyncio.sleep(.25)
         if not saw_login_form:
             raise RuntimeError(
@@ -446,10 +539,26 @@ class WebEngine:
                 bak_file.unlink(missing_ok=True)
         return False
 
+    async def preflight_network(self):
+        """Verify proxy and Telegram Web connectivity before launching Chromium."""
+        if isinstance(self.cfg, dict) and self.cfg.get("_skip_proxy_preflight"):
+            return None
+        if self._preflight_proxy_set:
+            return self._preflight_proxy
+        pf = await asyncio.to_thread(verify_telegram_connectivity, self.cfg, account=self.acc)
+        if not pf.get("ok"):
+            raise ProxyConnectivityError(pf.get("error") or "网络代理预检未通过", detail=pf)
+        self._preflight_proxy = pf.get("proxy")
+        self._preflight_proxy_set = True
+        log.info("[%s] 网络代理预检通过：%s（%s ms）", self.name, pf.get("via"), pf.get("latency_ms"))
+        return self._preflight_proxy
+
     async def login_interactive(self):
         """打开可见浏览器等用户扫码，登录成功自动检测并保存标记（无需按回车）。"""
         if not visible_browser_available():
             raise RuntimeError('当前服务器没有可视桌面，请通过桌面或 X11 转发完成首次扫码登录')
+        if type(self) is WebEngine:
+            await self.preflight_network()
         self.headless = False
         await self.launch()
         try:
@@ -1551,15 +1660,28 @@ class WebEngine:
             blocked_state = await self.page.evaluate(r"""() => {
                 const chats = [...document.querySelectorAll('.chat.active')].filter(c => c.checkVisibility());
                 const root = chats[chats.length - 1] || document;
-                const vis = el => el && typeof el.checkVisibility === 'function' && el.checkVisibility();
-                if ([...root.querySelectorAll('.chat-input .btn-send.edit, .chat-input button.edit')].some(vis)) {
+                const visBox = el => {
+                    if (!el || typeof el.checkVisibility !== 'function' || !el.checkVisibility()) return null;
+                    const r = el.getBoundingClientRect ? el.getBoundingClientRect() : {width: 0, height: 0};
+                    return (r.width > 0 && r.height > 0) ? r : null;
+                };
+                if ([...root.querySelectorAll('.chat-input .btn-send.edit, .chat-input button.edit')].some(el => visBox(el) !== null)) {
                     return 'edit';
                 }
-                if ([...root.querySelectorAll('.chat-input .reply-wrapper.is-visible, .chat-input .reply-wrapper:not(.hide)')].some(el => {
-                    if (!vis(el)) return false;
-                    return Boolean((el.textContent || '').trim() || el.querySelector('.reply-title, .reply-subtitle'));
-                })) {
-                    return 'reply';
+                const cleanPua = s => String(s || '').replace(/[\uE000-\uF8FF\u200b-\u200f\uFEFF]/g, '').trim();
+                for (const el of root.querySelectorAll('.chat-input .reply-wrapper')) {
+                    if (el.classList && el.classList.contains('hide')) continue;
+                    const box = visBox(el);
+                    if (!box || box.height < 12 || box.width < 20) continue;
+                    const detailNodes = [...el.querySelectorAll('.reply-title, .reply-subtitle, .reply-content')];
+                    if (detailNodes.some(child => visBox(child) !== null && cleanPua(child.innerText || child.textContent))) {
+                        return 'reply';
+                    }
+                    const clone = el.cloneNode(true);
+                    clone.querySelectorAll('.reply-cancel, button.btn-icon, .c-ripple, [aria-hidden="true"]').forEach(n => n.remove());
+                    if (cleanPua(clone.innerText || clone.textContent)) {
+                        return 'reply';
+                    }
                 }
                 return '';
             }""")
@@ -1936,6 +2058,12 @@ class WebEngine:
 
         capture_since = time.time()
         btn_state = await self._click_send_button(on_dispatch=_mark_dispatched)
+        if btn_state == 'not_found' and hasattr(self.page, 'query_selector_all'):
+            for _ in range(5):
+                await asyncio.sleep(0.06)
+                btn_state = await self._click_send_button(on_dispatch=_mark_dispatched)
+                if btn_state != 'not_found':
+                    break
         clicked_btn = btn_state == 'clicked'
         uncertain_btn = btn_state == 'uncertain'
         if btn_state in ('clicked', 'uncertain'):
@@ -4229,6 +4357,9 @@ class HeadlessQrLoginSession:
         self._task = asyncio.current_task()
         self.started_monotonic = time.monotonic()
         try:
+            if self._engine_cls is WebEngine and isinstance(self.engine, WebEngine) and not self.cfg.get('_skip_proxy_preflight'):
+                self.phase = '正在检测网络与 VPN 代理连通性…'
+                await self.engine.preflight_network()
             await self.engine.launch()
             self.phase = '无头浏览器已就绪，正在打开 Telegram Web 登录页…'
             if await self.engine.is_logged_in():

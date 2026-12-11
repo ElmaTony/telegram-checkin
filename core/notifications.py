@@ -234,7 +234,9 @@ def _reason(result, cfg):
             return '已点击按钮；尚无可信的签到反馈。'
         return '已发出；尚无可信的签到反馈。'
     error = str(result.get('error') or ' '.join(str(a.get('error') or '') for a in actions))
-    if any(word in error for word in ('未登录', '登录失效', '扫码', '未能登录')):
+    if any(word in error for word in ('代理', 'VPN', 'Proxy', '无法连接 Telegram')):
+        cause = '网络或代理尚未打通，请先检查 VPN/代理后再运行。'
+    elif any(word in error for word in ('未登录', '登录失效', '扫码', '未能登录')):
         cause = '登录未就绪，请重新扫码。'
     elif any(word in error for word in ('禁言', '被禁', '发言权限')):
         cause = '发言受限，请检查群内权限。'

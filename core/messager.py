@@ -23,6 +23,7 @@ from .config import clean_title, normalize_config, safe_name, validate_config
 from .locks import FileLock
 from .notifications import notify_messager_event
 from .paths import visible_browser_available
+from .proxy import ProxyConnectivityError, is_real_web_engine
 from .storage import atomic_write
 from .timeutil import now as local_now, reset_timezone, set_timezone
 
@@ -4607,6 +4608,8 @@ class MessagerService:
         try:
             zone_token = set_timezone(run_cfg)
             engine = self._engine_factory(account, run_cfg)
+            if is_real_web_engine(engine, run_cfg) and hasattr(engine, 'preflight_network'):
+                await engine.preflight_network()
             await engine.launch()
             if hasattr(engine, 'is_logged_in'):
                 if not await engine.is_logged_in():
@@ -5248,6 +5251,9 @@ class MessagerService:
                         continue
                     engine = self._engine_factory(account, run_cfg)
                     try:
+                        if is_real_web_engine(engine, run_cfg) and hasattr(engine, 'preflight_network'):
+                            self._set_phase('running', f'正在检测网络代理以清理「{grp_items[0].get("title") or chat}」…', next_send_at=None, account=ctrl_acc)
+                            await engine.preflight_network()
                         self._set_phase('running', f'正在核对并安全清理「{grp_items[0].get("title") or chat}」到期消息…', next_send_at=None, account=ctrl_acc)
                         async with self._launch_slot(gate):
                             await engine.launch()
@@ -5653,6 +5659,9 @@ class MessagerService:
 
             try:
                 engine = self._engine_factory(account, run_cfg)
+                if is_real_web_engine(engine, run_cfg) and hasattr(engine, 'preflight_network'):
+                    self._set_phase('running', f'检测网络代理：{task.get("title") or task["chat"]}', account=acc_name)
+                    await engine.preflight_network()
                 self._set_phase('running', f'启动浏览器并进入「{task.get("title") or task["chat"]}」', account=acc_name)
                 async with self._launch_slot(gate):
                     await engine.launch()
@@ -6035,7 +6044,7 @@ class MessagerService:
             except asyncio.CancelledError:
                 _record_draft_warning()
                 raise
-            except (ValueError, RiskHaltError) as err:
+            except (ValueError, RiskHaltError, ProxyConnectivityError) as err:
                 draft_warn = _record_draft_warning()
                 if draft_warn and draft_warn not in str(err):
                     raise RiskHaltError(f'{err}（原草稿告警：{draft_warn}）') from err

@@ -10,6 +10,7 @@ import time
 from contextvars import ContextVar
 
 from .paths import BASE_DIR, resolve_image_path
+from .proxy import is_real_web_engine
 from .config import clean_title
 from .history import append_history
 from .locks import FileLock
@@ -621,6 +622,9 @@ async def _web_account_worker(account, cfg, state, today, lo, hi, wait_seconds, 
             log.exception('[%s] 关闭浏览器失败', name)
 
     async def _run_body():
+        if is_real_web_engine(engine, cfg) and hasattr(engine, 'preflight_network'):
+            _progress(name, '检测网络代理')
+            await engine.preflight_network()
         if launch_sem is not None:
             async with launch_sem:
                 _progress(name, '启动浏览器')
@@ -895,6 +899,11 @@ async def _probe_account(account, cfg, chats=None):
             log.exception('[%s] 关闭校验浏览器会话失败', name)
 
     async def _run_probe():
+        if is_real_web_engine(engine, cfg) and hasattr(engine, 'preflight_network'):
+            _progress(name, '检测网络代理')
+            with _UI_LOCK:
+                PROBE['progress'] = ACTIVITY['act']
+            await engine.preflight_network()
         if launch_sem is not None:
             async with launch_sem:
                 _progress(name, '启动浏览器')

@@ -25,7 +25,7 @@ from zipfile import ZipFile
 
 from core.locks import FileLock
 from core.paths import BASE_DIR, RESOURCE_DIR
-from core.proxy import format_proxy_url, open_url_with_proxy, resolve_proxy, resolve_update_proxy_candidates
+from core.proxy import build_opener_for_proxy, format_proxy_url, open_url_with_proxy, resolve_proxy, resolve_update_proxy_candidates
 from core.storage import atomic_write
 
 log = logging.getLogger("updater")
@@ -440,7 +440,12 @@ def read_update_status(base_dir=None, app_dir=None, *, can_self_restart=None, re
         elif applied_pid != os.getpid() and cur_ver == applied_ver and not deferred_swap:
             restart_req = False
     latest_ver = str(data.get("latest_version") or cur_ver)
-    update_avail = bool(data.get("update_available") and is_newer_version(latest_ver, cur_ver))
+    has_assets = bool(data.get("asset_url") and data.get("sha256_url"))
+    update_avail = bool(
+        is_newer_version(latest_ver, cur_ver)
+        and not (deferred_swap and applied_ver == latest_ver)
+        and (data.get("update_available") or (not restart_req and has_assets))
+    )
     prog = get_update_progress()
     return {
         "current_version": cur_ver,
@@ -562,21 +567,29 @@ def _fetch_latest_via_web_redirect(repo_slug, cfg=None, *, frozen_mode, target):
             no_redir_opener = urllib.request.OpenerDirector()
             for h in handlers:
                 no_redir_opener.add_handler(h)
-            req = urllib.request.Request(web_url, headers=req_headers, method="HEAD")
-            try:
-                with no_redir_opener.open(req, timeout=GITHUB_API_TIMEOUT) as r:
-                    final_url = str(r.geturl() or "")
-                    loc = str(r.headers.get("Location") or "") if getattr(r, "headers", None) else ""
-            except urllib.error.HTTPError as he:
-                loc = str(he.headers.get("Location") or "") if getattr(he, "headers", None) else ""
-                final_url = ""
+            cand = ""
+            for http_method in ("HEAD", "GET"):
+                req = urllib.request.Request(web_url, headers=req_headers, method=http_method)
                 try:
-                    he.close()
-                except Exception:
-                    pass
-                if he.code not in (301, 302, 303, 307, 308):
-                    continue
-            cand = loc or final_url
+                    with no_redir_opener.open(req, timeout=GITHUB_API_TIMEOUT) as r:
+                        final_url = str(r.geturl() or "")
+                        loc = str(r.headers.get("Location") or "") if getattr(r, "headers", None) else ""
+                    cand = loc or final_url
+                except urllib.error.HTTPError as he:
+                    loc = str(he.headers.get("Location") or "") if getattr(he, "headers", None) else ""
+                    code = int(getattr(he, "code", 0) or 0)
+                    try:
+                        he.close()
+                    except Exception:
+                        pass
+                    if code in (301, 302, 303, 307, 308):
+                        cand = loc
+                    elif http_method == "HEAD":
+                        continue
+                    else:
+                        cand = ""
+                if re.search(r"/releases/tag/(v?\d+\.\d+\.\d+)(?:[/?#]|$)", cand):
+                    break
             m = re.search(r"/releases/tag/(v?\d+\.\d+\.\d+)(?:[/?#]|$)", cand)
             if not m:
                 continue
@@ -755,15 +768,23 @@ def _match_release_asset(release, version, *, frozen_mode, target):
     return asset_name, by_name.get(asset_name, ""), by_name.get(sha_name, "")
 
 
-def check_for_updates(cfg=None, *, base_dir=None, app_dir=None, repo=None, frozen_mode=None, target=None, fetch_json=None, refresh_writable=False):
+def check_for_updates(cfg=None, *, base_dir=None, app_dir=None, repo=None, frozen_mode=None, target=None, fetch_json=None, refresh_writable=False, force_refresh=False):
     frozen = is_frozen_install() if frozen_mode is None else bool(frozen_mode)
     tgt = target or current_target()
+    mode_str = "portable" if frozen else "source"
     cur_ver = current_version(app_dir=app_dir)
     prev = read_update_status(base_dir=base_dir, app_dir=app_dir, refresh_writable=refresh_writable)
     repo_slug = _resolve_repo(cfg, repo=repo)
     api_url = f"https://api.github.com/repos/{repo_slug}/releases/latest"
     try:
-        new_etag = str(prev.get("etag") or "")
+        cache_complete = bool(
+            prev.get("latest_version")
+            and prev.get("asset_url")
+            and prev.get("sha256_url")
+            and prev.get("mode") == mode_str
+            and prev.get("target") == tgt
+        )
+        new_etag = "" if (force_refresh or not cache_complete) else str(prev.get("etag") or "")
         if fetch_json is not None:
             release = fetch_json(api_url, cfg)
         else:
@@ -772,26 +793,31 @@ def check_for_updates(cfg=None, *, base_dir=None, app_dir=None, repo=None, froze
                 if isinstance(release, dict) and release.get("_etag"):
                     new_etag = str(release.pop("_etag"))
             except urllib.error.HTTPError as http_err:
-                if http_err.code == 304 and prev.get("latest_version") and prev.get("asset_url"):
+                if http_err.code == 304:
                     try:
                         http_err.close()
                     except Exception:
                         pass
-                    same_ver = str(prev.get("latest_version") or cur_ver)
-                    up_avail = is_newer_version(same_ver, cur_ver)
-                    if prev.get("deferred_swap") and prev.get("applied_version") == same_ver:
-                        up_avail = False
-                    cached_status = {
-                        **prev,
-                        "ok": True,
-                        "current_version": cur_ver,
-                        "update_available": up_avail,
-                        "checked_at": _utc_now_iso(),
-                        "last_error": "",
-                    }
-                    _save_update_status(cached_status, base_dir=base_dir)
-                    return cached_status
-                if http_err.code in (403, 429):
+                    if cache_complete and not force_refresh:
+                        same_ver = str(prev.get("latest_version") or cur_ver)
+                        up_avail = is_newer_version(same_ver, cur_ver)
+                        if prev.get("deferred_swap") and prev.get("applied_version") == same_ver:
+                            up_avail = False
+                        cached_status = {
+                            **prev,
+                            "ok": True,
+                            "current_version": cur_ver,
+                            "update_available": up_avail,
+                            "checked_at": _utc_now_iso(),
+                            "last_error": "",
+                        }
+                        _save_update_status(cached_status, base_dir=base_dir)
+                        return cached_status
+                    new_etag = ""
+                    release = _default_fetch_json(api_url, cfg, etag=None)
+                    if isinstance(release, dict) and release.get("_etag"):
+                        new_etag = str(release.pop("_etag"))
+                elif http_err.code in (403, 429):
                     try:
                         http_err.close()
                     except Exception:
@@ -819,7 +845,7 @@ def check_for_updates(cfg=None, *, base_dir=None, app_dir=None, repo=None, froze
             "current_version": cur_ver,
             "latest_version": latest_ver,
             "update_available": update_avail,
-            "mode": "portable" if frozen else "source",
+            "mode": mode_str,
             "target": tgt,
             "asset_name": asset_name,
             "asset_url": asset_url,
@@ -831,6 +857,8 @@ def check_for_updates(cfg=None, *, base_dir=None, app_dir=None, repo=None, froze
             "checked_at": _utc_now_iso(),
             "last_error": "",
         }
+        if force_refresh:
+            status.update({"failed_version": "", "consecutive_failures": 0, "next_retry_at": ""})
         if update_avail and (not asset_url or not sha_url):
             status["last_error"] = f"新版本 v{latest_ver} 尚未上传当前平台/模式的完整校验包（{asset_name}）"
         _save_update_status(status, base_dir=base_dir)
@@ -1376,13 +1404,35 @@ try {{
     $appDir = [string]$plan.app_dir
     $filesDir = [string]$plan.files_dir
     Add-SwapLog "等待旧进程退出（PID=$parentPid）..."
-    $deadline = [DateTime]::UtcNow.AddSeconds(35)
+    $deadline = [DateTime]::UtcNow.AddSeconds(45)
     while ([DateTime]::UtcNow -lt $deadline) {{
         $alive = Get-Process -Id $parentPid -ErrorAction SilentlyContinue
         if (-not $alive) {{ break }}
         Start-Sleep -Milliseconds 200
     }}
-    Start-Sleep -Milliseconds 350
+    $appPrefix = $appDir.TrimEnd([char[]]@([char]92, [char]47)) + [char]92
+    $waitChildDeadline = [DateTime]::UtcNow.AddSeconds(6)
+    while ([DateTime]::UtcNow -lt $waitChildDeadline) {{
+        $leftover = @(Get-Process -ErrorAction SilentlyContinue | Where-Object {{
+            try {{
+                $_.Id -ne $PID -and $_.Id -ne $parentPid -and $_.Path -and $_.Path.StartsWith($appPrefix, [System.StringComparison]::OrdinalIgnoreCase) -and $_.ProcessName -match '^(telegram-checkin|node|chromium|chrome|msedge|headless_shell)'
+            }} catch {{ $false }}
+        }})
+        if ($leftover.Count -eq 0) {{ break }}
+        Start-Sleep -Milliseconds 250
+    }}
+    $leftover = @(Get-Process -ErrorAction SilentlyContinue | Where-Object {{
+        try {{
+            $_.Id -ne $PID -and $_.Id -ne $parentPid -and $_.Path -and $_.Path.StartsWith($appPrefix, [System.StringComparison]::OrdinalIgnoreCase) -and $_.ProcessName -match '^(telegram-checkin|node|chromium|chrome|msedge|headless_shell)'
+        }} catch {{ $false }}
+    }})
+    foreach ($lp in $leftover) {{
+        try {{
+            Add-SwapLog ("等待超时，清理残留同目录进程：" + $lp.ProcessName + " (PID=" + $lp.Id + ")")
+            Stop-Process -Id $lp.Id -Force -ErrorAction SilentlyContinue
+        }} catch {{}}
+    }}
+    if ($leftover.Count -gt 0) {{ Start-Sleep -Milliseconds 350 }} else {{ Start-Sleep -Milliseconds 250 }}
 
     [System.IO.Directory]::CreateDirectory($backupDir) | Out-Null
     $trashDir = Join-Path $appDir ('.upgrade_trash\\' + [Guid]::NewGuid().ToString('N').Substring(0, 8))
@@ -1435,22 +1485,28 @@ try {{
                 if ([System.IO.File]::Exists($tmpDest)) {{
                     try {{ [System.IO.File]::Delete($tmpDest) }} catch {{}}
                 }}
-                Start-Sleep -Milliseconds ([Math]::Min(1000, 150 + $attempt * 60))
-            }}
-        }}
-        if (-not $replaced -and [System.IO.File]::Exists($dst)) {{
-            try {{
-                [System.IO.Directory]::CreateDirectory($trashDir) | Out-Null
-                $trashed = Join-Path $trashDir ([Guid]::NewGuid().ToString('N').Substring(0, 6) + '_' + [System.IO.Path]::GetFileName($dst))
-                [System.IO.File]::Copy($src, $tmpDest, $true)
-                [System.IO.File]::Move($dst, $trashed)
-                [System.IO.File]::Move($tmpDest, $dst)
-                $replaced = $true
-            }} catch {{
-                $lastEx = $_.Exception
-                if ([System.IO.File]::Exists($tmpDest)) {{
-                    try {{ [System.IO.File]::Delete($tmpDest) }} catch {{}}
+                if ($attempt -ge 2 -and [System.IO.File]::Exists($dst)) {{
+                    $trashedNow = $null
+                    try {{
+                        [System.IO.Directory]::CreateDirectory($trashDir) | Out-Null
+                        $trashedNow = Join-Path $trashDir ([Guid]::NewGuid().ToString('N').Substring(0, 6) + '_' + [System.IO.Path]::GetFileName($dst))
+                        [System.IO.File]::Copy($src, $tmpDest, $true)
+                        [System.IO.File]::SetAttributes($dst, [System.IO.FileAttributes]::Normal)
+                        [System.IO.File]::Move($dst, $trashedNow)
+                        [System.IO.File]::Move($tmpDest, $dst)
+                        $replaced = $true
+                        break
+                    }} catch {{
+                        $lastEx = $_.Exception
+                        if ($trashedNow -and [System.IO.File]::Exists($trashedNow) -and -not [System.IO.File]::Exists($dst)) {{
+                            try {{ [System.IO.File]::Move($trashedNow, $dst) }} catch {{}}
+                        }}
+                        if ([System.IO.File]::Exists($tmpDest)) {{
+                            try {{ [System.IO.File]::Delete($tmpDest) }} catch {{}}
+                        }}
+                    }}
                 }}
+                Start-Sleep -Milliseconds ([Math]::Min(1000, 150 + $attempt * 60))
             }}
         }}
         if (-not $replaced) {{
@@ -1528,6 +1584,17 @@ try {{
         }}
     }}
 
+    if ($plan.target_version -and ($files -contains 'VERSION')) {{
+        $verFile = Join-Path $appDir 'VERSION'
+        if (-not [System.IO.File]::Exists($verFile)) {{
+            throw "更新后缺少 VERSION 文件"
+        }}
+        $actualVer = ([System.IO.File]::ReadAllText($verFile, $Utf8NoBom)).Trim()
+        $expectVer = ([string]$plan.target_version).Trim()
+        if ($actualVer -ne $expectVer) {{
+            throw "VERSION 文件校验不匹配（期望 $expectVer，实际 $actualVer）"
+        }}
+    }}
     $swapOk = $true
     Add-SwapLog "全部更新文件替换完成，写入状态..."
     if ($pipWarn -and $plan.success_status) {{
@@ -1594,27 +1661,49 @@ try {{
     if ($ShouldRelaunch -and $plan -and $plan.relaunch_cmd -and @($plan.relaunch_cmd).Count -ge 1) {{
         try {{
             $cmdArr = @($plan.relaunch_cmd)
-            $psi = New-Object System.Diagnostics.ProcessStartInfo
-            $psi.FileName = [string]$cmdArr[0]
-            if ($cmdArr.Count -gt 1) {{
-                $psi.Arguments = ($cmdArr[1..($cmdArr.Count - 1)] | ForEach-Object {{ Format-WinArg ([string]$_) }}) -join ' '
-            }}
-            $psi.WorkingDirectory = [string]$plan.relaunch_cwd
-            $psi.UseShellExecute = $false
-            $keys = @($psi.EnvironmentVariables.Keys)
-            foreach ($k in $keys) {{
-                if ($k -like '_MEIPASS*' -or $k -like '_PYI_*') {{
-                    $psi.EnvironmentVariables.Remove($k)
+            $reExe = [string]$cmdArr[0]
+            $reArgList = if ($cmdArr.Count -gt 1) {{ @($cmdArr[1..($cmdArr.Count - 1)] | ForEach-Object {{ [string]$_ }}) }} else {{ @() }}
+            $startedProc = $null
+            if ([bool]$plan.show_console) {{
+                $envKeys = @([Environment]::GetEnvironmentVariables().Keys)
+                foreach ($ek in $envKeys) {{
+                    if ($ek -like '_MEIPASS*' -or $ek -like '_PYI_*') {{
+                        [Environment]::SetEnvironmentVariable($ek, $null, 'Process')
+                    }}
                 }}
-            }}
-            $psi.EnvironmentVariables['CHECKIN_RESTART_WAIT'] = '1'
-            $psi.EnvironmentVariables['CHECKIN_NO_BROWSER'] = '1'
-            if (-not [bool]$plan.show_console) {{
+                $env:CHECKIN_RESTART_WAIT = '1'
+                $env:CHECKIN_NO_BROWSER = '1'
+                if ($reArgList.Count -gt 0) {{
+                    $reArgStr = ($reArgList | ForEach-Object {{ Format-WinArg $_ }}) -join ' '
+                    $startedProc = Start-Process -FilePath $reExe -ArgumentList $reArgStr -WorkingDirectory ([string]$plan.relaunch_cwd) -PassThru
+                }} else {{
+                    $startedProc = Start-Process -FilePath $reExe -WorkingDirectory ([string]$plan.relaunch_cwd) -PassThru
+                }}
+            }} else {{
+                $psi = New-Object System.Diagnostics.ProcessStartInfo
+                $psi.FileName = $reExe
+                if ($reArgList.Count -gt 0) {{
+                    $psi.Arguments = ($reArgList | ForEach-Object {{ Format-WinArg $_ }}) -join ' '
+                }}
+                $psi.WorkingDirectory = [string]$plan.relaunch_cwd
+                $psi.UseShellExecute = $false
+                $keys = @($psi.EnvironmentVariables.Keys)
+                foreach ($k in $keys) {{
+                    if ($k -like '_MEIPASS*' -or $k -like '_PYI_*') {{
+                        $psi.EnvironmentVariables.Remove($k)
+                    }}
+                }}
+                $psi.EnvironmentVariables['CHECKIN_RESTART_WAIT'] = '1'
+                $psi.EnvironmentVariables['CHECKIN_NO_BROWSER'] = '1'
                 $psi.CreateNoWindow = $true
+                $startedProc = [System.Diagnostics.Process]::Start($psi)
             }}
-            $startedProc = [System.Diagnostics.Process]::Start($psi)
             if ($startedProc) {{
                 Add-SwapLog ("已拉起接替服务进程（PID=" + $startedProc.Id + "）")
+                Start-Sleep -Milliseconds 1200
+                if ($startedProc.HasExited -and $startedProc.ExitCode -ne 0) {{
+                    Add-SwapLog ("警告：接替服务进程启动后迅速退出（退出码 " + $startedProc.ExitCode + "）")
+                }}
             }}
         }} catch {{
             Add-SwapLog ("拉起接替服务进程失败：" + $_.Exception.Message)
@@ -1648,8 +1737,14 @@ def spawn_deferred_swap_helper(plan_path, *, relaunch=True):
         raise FileNotFoundError(f"找不到更新替换计划：{p_path}")
     ps1_file = Path(tempfile.gettempdir()) / f"tg_upd_helper_{uuid.uuid4().hex[:10]}.ps1"
     ps1_file.write_text(_build_windows_swap_ps1(p_path, relaunch=relaunch), encoding="utf-8-sig")
-    cmd = [
+    ps_candidates = [
+        Path(os.environ.get("SystemRoot", r"C:\Windows")) / "System32" / "WindowsPowerShell" / "v1.0" / "powershell.exe",
+        shutil.which("powershell.exe"),
         "powershell.exe",
+    ]
+    ps_exe = next((str(p) for p in ps_candidates if p and (str(p) == "powershell.exe" or Path(p).is_file())), "powershell.exe")
+    cmd = [
+        ps_exe,
         "-NoProfile",
         "-NonInteractive",
         "-ExecutionPolicy",
@@ -1705,6 +1800,7 @@ def apply_update(
     fetch_json=None,
     download_fn=None,
     pip_runner=None,
+    _from_async=False,
 ):
     frozen = is_frozen_install() if frozen_mode is None else bool(frozen_mode)
     tgt = target or current_target()
@@ -2001,12 +2097,35 @@ def apply_update(
             "next_retry_at": "",
         }
         _save_update_status(new_status, base_dir=bdir)
-        done_txt = (
-            f"已校验 v{latest_ver}，即将退出并自动替换运行文件…"
-            if deferred_swap
-            else f"已安装 v{latest_ver}，即将重启启用新版本"
-        )
-        _set_progress("completed", done_txt, in_progress=False, percent=100, cancellable=False, speed_bps=0, eta_seconds=0, target_version=latest_ver, error="")
+        if deferred_swap and _from_async:
+            _set_progress(
+                "swapping",
+                f"已校验 v{latest_ver}，即将退出并由独立更新器完成文件替换…",
+                in_progress=True,
+                percent=96,
+                cancellable=False,
+                speed_bps=0,
+                eta_seconds=0,
+                target_version=latest_ver,
+                error="",
+            )
+        else:
+            done_txt = (
+                f"已校验 v{latest_ver}，即将退出并自动替换运行文件…"
+                if deferred_swap
+                else f"已安装 v{latest_ver}，即将重启启用新版本"
+            )
+            _set_progress(
+                "completed",
+                done_txt,
+                in_progress=False,
+                percent=100,
+                cancellable=False,
+                speed_bps=0,
+                eta_seconds=0,
+                target_version=latest_ver,
+                error="",
+            )
         return {
             "ok": True,
             "updated": True,
@@ -2106,12 +2225,27 @@ def start_async_update(cfg=None, *, base_dir=None, app_dir=None, on_complete=Non
 
     def _worker():
         try:
-            res = apply_update(cfg, base_dir=base_dir, app_dir=app_dir)
+            res = apply_update(cfg, base_dir=base_dir, app_dir=app_dir, _from_async=callable(on_complete))
             if callable(on_complete):
                 try:
                     on_complete(res)
                 except Exception:
                     log.exception("[自动更新] 执行升级后回调异常")
+                finally:
+                    with _PROGRESS_LOCK:
+                        if _PROGRESS.get("in_progress") and _PROGRESS.get("phase") == "swapping":
+                            ver = str(res.get("applied_version") or _PROGRESS.get("target_version") or "")
+                            _set_progress(
+                                "completed",
+                                f"已校验 v{ver}，请重启启用新版本",
+                                in_progress=False,
+                                percent=100,
+                                cancellable=False,
+                                speed_bps=0,
+                                eta_seconds=0,
+                                target_version=ver,
+                                error="",
+                            )
         except Exception as exc:
             if UPDATER_BUSY_MESSAGE in str(exc):
                 log.info("[自动更新] 已有另一更新流程正在执行，本次异步请求自动合并等待")
@@ -2280,10 +2414,10 @@ class AutoUpdateScheduler:
             failed_ver = str(snap.get("failed_version") or "")
             target_ver = str(snap.get("latest_version") or "")
             if failed_ver and failed_ver == target_ver and fails > 0:
-                if fails >= 3:
-                    return {"ok": True, "updated": False, "skipped": True, "reason": "failure_backoff_cap"}
                 retry_dt = _parse_iso(snap.get("next_retry_at"))
                 if retry_dt is not None and retry_dt > datetime.now(timezone.utc):
+                    return {"ok": True, "updated": False, "skipped": True, "reason": "failure_backoff"}
+                if retry_dt is None and fails >= 3:
                     return {"ok": True, "updated": False, "skipped": True, "reason": "failure_backoff"}
             try:
                 res = await asyncio.to_thread(

@@ -92,7 +92,7 @@ class CloudMigrationTests(unittest.TestCase):
             self.assertEqual(imp['sessions_with_auth'], 1)
             imported_cfg = yaml.safe_load((dst / 'config.yaml').read_text(encoding='utf-8'))
             self.assertNotIn('web_browser_channel', imported_cfg)
-            self.assertEqual(imported_cfg.get('web_proxy'), 'direct')
+            self.assertNotIn('web_proxy', imported_cfg)
             imported_msg = json.loads((dst / 'data' / 'messager.json').read_text(encoding='utf-8'))
             self.assertEqual(imported_msg['tasks'][0]['messages'], ['定制语料一行'])
             session_file = dst / 'data' / 'web_profiles' / 'Alpha.session.json'
@@ -872,8 +872,10 @@ class CloudExperienceEnhancementsTests(unittest.TestCase):
                 self.assertEqual(exported_mstate['runs']['AcctTwo']['task']['messages'], ['待续发保留句子'])
 
             # Host adaptation works on Windows cloud hosts too (dead loopback proxy, low RAM cap, headless flag)
+            cfg_with_acc_proxy = json.loads(json.dumps(cfg_obj))
+            cfg_with_acc_proxy['accounts'][0]['web_proxy'] = 'http://127.0.0.1:59998'
             win_cloud_cfg = root / 'win_cloud_config.yaml'
-            win_cloud_cfg.write_text(yaml.safe_dump(cfg_obj, allow_unicode=True), encoding='utf-8')
+            win_cloud_cfg.write_text(yaml.safe_dump(cfg_with_acc_proxy, allow_unicode=True), encoding='utf-8')
             adapts = migration.adapt_config_for_host(
                 win_cloud_cfg,
                 target_platform='win32',
@@ -882,7 +884,8 @@ class CloudExperienceEnhancementsTests(unittest.TestCase):
             )
             self.assertGreaterEqual(len(adapts), 3)
             adapted = yaml.safe_load(win_cloud_cfg.read_text(encoding='utf-8'))
-            self.assertEqual(adapted.get('web_proxy'), 'direct')
+            self.assertNotIn('web_proxy', adapted)
+            self.assertNotIn('web_proxy', adapted['accounts'][0])
             self.assertTrue(adapted['web_headless'])
             self.assertTrue(adapted['schedule']['headless'])
             self.assertEqual(adapted['messager_max_concurrency'], 1)
@@ -1229,13 +1232,13 @@ class CloudExperienceEnhancementsTests(unittest.TestCase):
         lite_args = migration.build_chromium_launch_args({'low_resource_mode': True}, headless=True)
         for flag in (
             '--disable-gpu',
-            '--disable-software-rasterizer',
             '--autoplay-policy=user-gesture-required',
             '--disable-renderer-backgrounding',
             '--renderer-process-limit=2',
             '--disk-cache-size=33554432',
         ):
             self.assertIn(flag, lite_args)
+        self.assertNotIn('--disable-software-rasterizer', lite_args)
 
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -1824,6 +1827,7 @@ class ProxyAndDeferredSwapTests(unittest.TestCase):
                 self.assertTrue(res['deferred_swap'])
                 self.assertTrue(res['swap_plan_path'])
                 self.assertTrue(Path(res['swap_plan_path']).is_file())
+                self.assertFalse(updater.get_update_progress()['in_progress'])
                 snap = updater.read_update_status(base_dir=base_dir, app_dir=app_dir)
                 self.assertEqual(snap['swap_plan_path'], res['swap_plan_path'])
             else:
@@ -2016,8 +2020,9 @@ class ProxyAndDeferredSwapTests(unittest.TestCase):
         import base64
         import web_engine
 
-        self.assertIn('#auth-pages', web_engine.SEL_AUTH)
-        self.assertIn('body.has-auth-pages', web_engine.SEL_AUTH)
+        self.assertNotIn('#auth-pages', web_engine.SEL_AUTH)
+        self.assertNotIn('body.has-auth-pages', web_engine.SEL_AUTH)
+        self.assertTrue(any('#auth-pages ' in sel for sel in web_engine.SEL_AUTH))
 
         sample_png = base64.b64decode(
             'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII='
@@ -2198,6 +2203,274 @@ class ProxyAndDeferredSwapTests(unittest.TestCase):
         for dep_name in ('install-cloud.sh', 'telegram-checkin.service', 'telegram-checkin-portable.service'):
             raw = (root_repo / 'deploy' / dep_name).read_bytes()
             self.assertNotIn(b'\r', raw, f'{dep_name} contains CRLF')
+
+
+class V169StabilityAndProxyTests(unittest.TestCase):
+    def test_proxy_connectivity_preflight_and_network_readiness(self):
+        from core import proxy
+
+        bad = proxy.verify_telegram_connectivity({'web_proxy': 'bad://'})
+        self.assertFalse(bad['ok'])
+        self.assertEqual(bad['mode'], 'explicit_proxy')
+        self.assertIn('格式无效', bad['error'])
+
+        dead = proxy.verify_telegram_connectivity({'web_proxy': 'http://127.0.0.1:59997'})
+        self.assertFalse(dead['ok'])
+        self.assertEqual(dead['mode'], 'explicit_proxy')
+        self.assertIn('端口未监听', dead['error'])
+
+        with patch.object(proxy, '_probe_http_endpoint', return_value=(False, 50, '连接超时')):
+            dir_fail = proxy.verify_telegram_connectivity({'web_proxy': 'direct'}, retries=0)
+        self.assertFalse(dir_fail['ok'])
+        self.assertEqual(dir_fail['mode'], 'explicit_direct')
+        self.assertIn('直连', dir_fail['error'])
+
+        with (
+            patch.object(proxy, '_proxy_is_reachable', return_value=True),
+            patch.object(proxy, '_probe_http_endpoint', return_value=(True, 35, 'HTTP 200')),
+        ):
+            ready = proxy.check_network_readiness({'web_proxy': 'http://127.0.0.1:7897'}, include_github=True)
+        self.assertTrue(ready['ok'])
+        self.assertEqual(ready['error'], '')
+        self.assertTrue(ready['telegram']['ok'])
+        self.assertTrue(ready['github']['ok'])
+
+        with (
+            patch.object(proxy, 'get_system_proxy_urls', return_value=['http://127.0.0.1:7897']),
+            patch.object(proxy, '_probe_common_ports', return_value=[]),
+        ):
+            upd_cands = proxy.resolve_update_proxy_candidates({'web_proxy': 'direct'})
+        self.assertEqual(upd_cands[0], (None, '直连'))
+        self.assertIn('http://127.0.0.1:7897', [u for u, _ in upd_cands])
+
+        class FakeEngine:
+            pass
+
+        self.assertFalse(proxy.is_real_web_engine(FakeEngine()))
+        self.assertTrue(proxy.is_real_web_engine(web_engine.WebEngine({'name': 'Fixture'}, {})))
+
+    def test_gui_network_check_update_force_refresh_waitress_and_loop_resume(self):
+        import gui
+        from core import messager
+
+        class _FakeChan:
+            def __init__(self):
+                self.closed = False
+
+            def close(self):
+                self.closed = True
+
+        class _FakeTrigger:
+            def __init__(self):
+                self.pulled = 0
+
+            def pull_trigger(self):
+                self.pulled += 1
+
+        class _FakeServer:
+            def __init__(self):
+                self.closed = False
+                self.ch = _FakeChan()
+                self._map = {0: self, 1: self.ch}
+                self.trigger = _FakeTrigger()
+
+            def close(self):
+                self.closed = True
+
+        srv = _FakeServer()
+        gui._close_waitress_server(srv)
+        self.assertTrue(srv.closed)
+        self.assertTrue(srv.ch.closed)
+        self.assertEqual(srv.trigger.pulled, 1)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cfg_path = root / 'config.yaml'
+            cfg_path.write_text(yaml.safe_dump({'accounts': [{'name': 'Alpha', 'groups': [{'chat': '-101', 'message': '签到'}]}]}, allow_unicode=True), encoding='utf-8')
+            client = gui.app.test_client()
+            imsg = messager.MessagerService(gui.read_cfg, lambda: False, base_dir=root, recover_on_init=False)
+            with (
+                patch.object(gui, 'BASE_DIR', root),
+                patch.object(gui, 'CONFIG_PATH', cfg_path),
+                patch.object(gui, 'MESSAGER', imsg),
+                patch('core.config.CONFIG_PATH', cfg_path),
+                patch.dict(gui.BOT, {'busy': False, 'scanning': False}),
+                patch.object(gui, '_UPDATE_RESTART_CALLBACK', None),
+            ):
+                with patch.object(gui, 'check_network_readiness', return_value={'ok': True, 'error': '', 'telegram': {'ok': True, 'via': '代理 127.0.0.1:7897', 'latency_ms': 25}, 'github': {'ok': True, 'via': '直连', 'latency_ms': 60}}) as mock_chk:
+                    net_resp = client.post('/api/network/check', json={'web_proxy': 'http://127.0.0.1:7897', 'web_proxy_host': '127.0.0.1'})
+                self.assertEqual(net_resp.status_code, 200)
+                self.assertEqual(mock_chk.call_args.args[0]['web_proxy'], 'http://127.0.0.1:7897')
+
+                with patch.object(updater, 'check_for_updates', return_value={'ok': True, 'current_version': '1.6.9', 'latest_version': '1.6.9', 'update_available': False}) as mock_upd:
+                    chk_resp = client.post('/api/update/check', json={})
+                self.assertEqual(chk_resp.status_code, 200)
+                self.assertTrue(mock_upd.call_args.kwargs.get('force_refresh'))
+
+                with patch.object(updater, 'apply_update', return_value={
+                    'ok': True, 'updated': True, 'applied_version': '1.7.0',
+                    'restart_required': True, 'deferred_swap': True, 'swap_plan_path': str(root / 'plan.json'),
+                }):
+                    updater._set_progress('swapping', 'swapping...', in_progress=True, percent=96, target_version='1.7.0')
+                    app_resp = client.post('/api/update/apply', json={'async': False, 'auto_restart': False})
+                self.assertEqual(app_resp.status_code, 200)
+                prog = updater.get_update_progress()
+                self.assertEqual(prog['phase'], 'completed')
+                self.assertFalse(prog['in_progress'])
+                updater._set_progress('idle', '', in_progress=False, percent=0, error='')
+
+            # Verify call_soon runs only once loop is running (resolving startup continue_unfinished error)
+            not_ready_loop = asyncio.new_event_loop()
+            try:
+                with self.assertRaisesRegex(RuntimeError, '后台事件循环尚未就绪'):
+                    imsg.continue_unfinished({'accounts': []}, not_ready_loop)
+                checked_running = []
+                def _on_soon():
+                    checked_running.append(not_ready_loop.is_running())
+                    not_ready_loop.stop()
+                not_ready_loop.call_soon(_on_soon)
+                not_ready_loop.run_forever()
+                self.assertEqual(checked_running, [True])
+            finally:
+                not_ready_loop.close()
+
+    def test_updater_304_guard_web_redirect_ps1_and_backoff_recovery(self):
+        import urllib.error
+        from http.client import HTTPMessage
+
+        self.assertTrue(callable(updater.build_opener_for_proxy))
+
+        class _RedirectOpener:
+            def __init__(self):
+                self.handlers = []
+                self.methods = []
+
+            def add_handler(self, h):
+                self.handlers.append(h)
+
+            def open(self, req, timeout=15):
+                self.methods.append(req.get_method())
+                hdrs = HTTPMessage()
+                if req.get_method() == 'HEAD':
+                    raise urllib.error.HTTPError(req.full_url, 405, 'Method Not Allowed', hdrs, None)
+                hdrs['Location'] = 'https://github.com/demo-org/demo-repo/releases/tag/v1.7.0'
+                raise urllib.error.HTTPError(req.full_url, 302, 'Found', hdrs, None)
+
+        fake_opener = _RedirectOpener()
+        with (
+            patch.object(updater, 'resolve_update_proxy_candidates', return_value=[(None, '直连')]),
+            patch.object(updater.urllib.request, 'build_opener', return_value=fake_opener),
+            patch.object(updater.urllib.request, 'OpenerDirector', return_value=fake_opener),
+        ):
+            web_rel = updater._fetch_latest_via_web_redirect('demo-org/demo-repo', {}, frozen_mode=True, target='windows-x64')
+        self.assertIsNotNone(web_rel)
+        self.assertEqual(web_rel['tag_name'], 'v1.7.0')
+        self.assertEqual(fake_opener.methods, ['HEAD', 'GET'])
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            app_dir = root / 'app'
+            app_dir.mkdir()
+            (app_dir / 'VERSION').write_text('1.6.8\n', encoding='utf-8')
+            # Stale invalid swap_plan_path + valid cached release should still recover update_available=True
+            updater._save_update_status({
+                'current_version': '1.6.8',
+                'latest_version': '1.7.0',
+                'update_available': False,
+                'applied_version': '1.7.0',
+                'restart_required': True,
+                'deferred_swap': True,
+                'swap_plan_path': str(root / 'missing-plan.json'),
+                'asset_url': 'https://example.invalid/a.zip',
+                'sha256_url': 'https://example.invalid/a.zip.sha256',
+                'mode': 'portable',
+                'target': 'windows-x64',
+                'etag': '"old-etag"',
+                'failed_version': '1.7.0',
+                'consecutive_failures': 4,
+                'next_retry_at': '2099-01-01T00:00:00+00:00',
+            }, base_dir=root)
+            recovered = updater.read_update_status(base_dir=root, app_dir=app_dir)
+            self.assertTrue(recovered['update_available'])
+            self.assertFalse(recovered['deferred_swap'])
+
+            seen_etags = []
+            full_rel = {
+                'tag_name': 'v1.7.0',
+                'draft': False,
+                'prerelease': False,
+                'assets': [
+                    {'name': 'telegram-checkin-v1.7.0-windows-x64.zip', 'browser_download_url': 'https://example.invalid/pkg.zip'},
+                    {'name': 'telegram-checkin-v1.7.0-windows-x64.zip.sha256', 'browser_download_url': 'https://example.invalid/pkg.zip.sha256'},
+                ],
+                '_etag': '"new-etag"',
+            }
+            def fake_default_fetch(url, cfg=None, *, etag=None):
+                seen_etags.append(etag)
+                return dict(full_rel)
+
+            with patch.object(updater, '_default_fetch_json', side_effect=fake_default_fetch):
+                refreshed = updater.check_for_updates(
+                    {}, base_dir=root, app_dir=app_dir, frozen_mode=True, target='windows-x64', force_refresh=True,
+                )
+            self.assertEqual(seen_etags, [None])
+            self.assertEqual(refreshed['consecutive_failures'], 0)
+            self.assertEqual(refreshed['next_retry_at'], '')
+
+            # If mode/target changed since last 304 cache, 304 must re-fetch full release without etag
+            fetch_calls = []
+            def fake_304_then_full(url, cfg=None, *, etag=None):
+                fetch_calls.append(etag)
+                if len(fetch_calls) == 1:
+                    raise urllib.error.HTTPError(url, 304, 'Not Modified', HTTPMessage(), None)
+                return dict(full_rel)
+
+            with patch.object(updater, '_default_fetch_json', side_effect=fake_304_then_full):
+                recheck_304 = updater.check_for_updates(
+                    {}, base_dir=root, app_dir=app_dir, frozen_mode=False, target='linux-x64', force_refresh=False,
+                )
+            self.assertTrue(recheck_304['ok'])
+            self.assertEqual(recheck_304['mode'], 'source')
+
+            # Backoff cap >= 3 failures must retry once next_retry_at is in the past
+            updater._save_update_status({
+                'current_version': '1.6.8',
+                'latest_version': '1.7.0',
+                'update_available': True,
+                'asset_url': 'https://example.invalid/a.zip',
+                'sha256_url': 'https://example.invalid/a.zip.sha256',
+                'checked_at': updater._utc_now_iso(),
+                'restart_required': False,
+                'failed_version': '1.7.0',
+                'consecutive_failures': 5,
+                'next_retry_at': '2020-01-01T00:00:00+00:00',
+            }, base_dir=root)
+            applied_calls = []
+            sched = updater.AutoUpdateScheduler(
+                lambda: {'auto_update': {'enabled': True, 'check_interval_hours': 24, 'apply_automatically': True}},
+                lambda: False,
+                base_dir=root,
+                app_dir=app_dir,
+                check_fn=lambda *a, **kw: {},
+                apply_fn=lambda *a, **kw: applied_calls.append(True) or {'ok': True, 'updated': True, 'applied_version': '1.7.0', 'restart_required': False},
+            )
+            tick_res = asyncio.run(sched.tick(force_check=False))
+            self.assertTrue(tick_res['updated'])
+            self.assertEqual(len(applied_calls), 1)
+
+            ps_plan = updater._stage_deferred_swap(
+                {'VERSION': app_dir / 'VERSION'},
+                'MANIFEST.json',
+                bdir=root,
+                adir=app_dir,
+                cur_ver='1.6.8',
+                latest_ver='1.7.0',
+                info={'mode': 'portable', 'target': 'windows-x64'},
+                frozen=True,
+            )
+            ps1_txt = updater._build_windows_swap_ps1(ps_plan, relaunch=True)
+            for snippet in ('AddSeconds(45)', 'StartsWith($appPrefix', '$trashedNow', 'Start-Process', 'VERSION 文件校验不匹配'):
+                self.assertIn(snippet, ps1_txt)
 
 
 if __name__ == '__main__':

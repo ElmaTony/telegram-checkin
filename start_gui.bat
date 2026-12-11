@@ -10,5 +10,5 @@ if exist ".venv\Scripts\python.exe" (
   python app.py %*
 )
 set "EXIT_CODE=%ERRORLEVEL%"
-if not "%EXIT_CODE%"=="75" if not "%CHECKIN_NO_BROWSER%"=="1" pause
+if not "%EXIT_CODE%"=="0" if not "%EXIT_CODE%"=="75" if not "%CHECKIN_NO_BROWSER%"=="1" pause
 exit /b %EXIT_CODE%

@@ -2680,5 +2680,63 @@ class EngineDOMTests(_SharedChromiumTestCase):
         self.assertIn('100', self.engine.last_sent_mids)
         self.assertNotIn('99', self.engine.last_sent_mids)
 
+    async def test_v169_auth_transition_and_collapsed_reply_wrapper_regression(self):
+        # 1) Body having leftover `has-auth-pages` during login hydration must not misclassify user as logged out
+        with tempfile.TemporaryDirectory() as tmp:
+            pdir = Path(tmp) / 'profiles' / 'AuthHydrate'
+            pdir.mkdir(parents=True)
+            self.engine.profile = pdir
+            marker = self.engine.marker()
+            marker.write_text('ok', encoding='utf-8')
+            auth_html = '''<!doctype html><html><body class="has-auth-pages">
+              <div class="sidebar">
+                <div class="chatlist-chat" data-peer-id="1001"><span>Saved Messages</span></div>
+              </div>
+              <div id="auth-pages"></div>
+            </body></html>'''
+            async def _serve_tg(route):
+                await route.fulfill(status=200, content_type='text/html; charset=utf-8', body=auth_html)
+            await self.page.route('https://web.telegram.org/**', _serve_tg)
+            try:
+                await self.page.goto('https://web.telegram.org/k/')
+                await self.page.evaluate("""() => {
+                    localStorage.setItem('user_auth', '{"dcID":5,"id":123456}');
+                }""")
+                with patch.object(self.page, 'goto', AsyncMock(return_value=None)):
+                    self.assertTrue(await self.engine.is_logged_in())
+                self.assertTrue(marker.exists())
+            finally:
+                await self.page.unroute('https://web.telegram.org/**')
+
+        # 2) Collapsed zero-height .reply-wrapper containing only PUA close icon (\ue956) must not block draft preservation
+        self.engine._expected_peer = '-100888'
+        self.engine._expected_topic = None
+        self.engine._expected_topic_id = None
+        await self.page.set_content('''
+          <div class="chat active">
+            <div class="topbar"><div class="chat-info"><span class="peer-title" data-peer-id="-100888">CollapsedReply</span></div></div>
+            <div class="chat-input">
+              <div class="reply-wrapper rows-wrapper-row" style="height:0;overflow:hidden;display:flex">
+                <button type="button" class="btn-icon reply-cancel">&#xe956;</button>
+              </div>
+              <div contenteditable="true" class="input-message-input" data-peer-id="-100888"></div>
+              <button type="button" class="btn-send send" style="width:32px;height:32px;display:inline-block">Send</button>
+            </div>
+          </div>
+        ''')
+        async with self.engine.preserve_draft():
+            pass
+
+        # Real visible reply banner with visible text still blocks sending cleanly
+        await self.page.evaluate("""() => {
+            const rw = document.querySelector('.reply-wrapper');
+            rw.style.height = '44px';
+            rw.style.overflow = 'visible';
+            rw.innerHTML = '<span class="reply-title">Alice</span><button type="button" class="btn-icon reply-cancel">&#xe956;</button>';
+        }""")
+        with self.assertRaisesRegex(RuntimeError, '未发送的回复引用'):
+            async with self.engine.preserve_draft():
+                pass
+
 
 if __name__=='__main__': unittest.main()

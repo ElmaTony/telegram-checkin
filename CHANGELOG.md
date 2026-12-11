@@ -1,5 +1,19 @@
 # 更新记录
 
+## 1.6.9 — 2026-12-11
+
+- **修复上版本更新后的登录态误判与无法签到/发信回归**（`web_engine.py`）：
+  - **消除已登录过渡态误判扫码**：从 `SEL_AUTH` 移除 Telegram Web K 已登录加载过渡期仍短暂携带的 `body.has-auth-pages` 与裸 `#auth-pages`，引入 `_AUTH_STATE_JS` 结合 `localStorage.user_auth` 持续校验，仅在真实可见的扫码／手机登录表单出现时判定未登录，防止误删 `.loggedin` 登录标记。
+  - **消除空聊天框折叠回复条阻断发送**：`preserve_draft()` 校验 `.reply-wrapper` 物理尺寸（`height >= 12 && width >= 20`）并剥离 `.reply-cancel`、图标按钮与 PUA 字符（如 `\ue956`），根除 Web K 空聊天框常驻零高度折叠 `.reply-wrapper` 误判为 `blocked_state='reply'` 导致打开浏览器后无法签到和发送消息的问题；同步加固 `send_text()` 首次点击返回 `not_found` 时的短等待。
+- **新增任务前 VPN/代理连通性预检与控制台一键测通**（`core/proxy.py`、`web_engine.py`、`core/runner.py`、`core/messager.py`、`core/notifications.py`、`gui.py`、`core/migration.py`、`static/*`）：
+  - 新增 `verify_telegram_connectivity()`、`check_network_readiness()` 与 `ProxyConnectivityError`：在签到、体检、会话扫描、扫码登录及群聊发言（发送、预检、自动清理）启动浏览器前先探测代理端口与 Telegram Web 连通性，未打通即零发送安全拦截并提示明确原因（同步接入 Server酱异常归纳）；验证通过后复用到浏览器启动，避免二次探测竞态。
+  - 控制台新增 `POST /api/network/check` 接口，「账号与规则 -> 全局设置」（支持未保存草稿直测）与「定时与通知 -> 云端运维」新增一键测通按钮，实时展示 Telegram 与 GitHub 通道及延迟；`adapt_config_for_host()` 将未监听的全局及账号级本地回环代理改为清除以恢复自动探测，更新代理候选在 `web_proxy='direct'` 时仍附带活跃本地代理选项。
+- **彻底修复云端自动检查更新与 Windows 覆盖安装替换**（`core/updater.py`、`gui.py`、`app.py`、`start_*.bat`、`static/automation.js`）：
+  - 补导 `_fetch_latest_via_web_redirect()` 缺失的 `build_opener_for_proxy` 并支持 `HEAD` 失败自动回退 `GET`；`check_for_updates()` 支持手动 `force_refresh=True`、严检缓存 `mode/target/sha256_url` 防止 HTTP 304 死循环并清零失败退避；`read_update_status()` 在失效暂存计划清理后自愈 `update_available`；`start_async_update` 与 `apply_update(_from_async=...)` 消除前端竞态同时避免同步调用锁死 `AutoUpdateScheduler`；取消连续失败 3 次永久放弃上限，改为封顶 24 小时退避后自动重试。
+  - 强化 Windows 退出后无锁替换与平滑重启：`gui.py` `_close_waitress_server()` 触发 `server.trigger.pull_trigger()`，`run()` 退出前调用 `server.task_dispatcher.shutdown()` 与 `logging.shutdown()` 彻底释放端口与句柄；`spawn_deferred_swap_helper()` 优先绝对路径 `powershell.exe`；`_build_windows_swap_ps1()` 延长等待退出至 45 秒、安全清理同安装目录前缀残留应用/Playwright 进程（兼容无权限系统进程）、替换循环内同步启用同卷 `.upgrade_trash` 移走兜底、写状态前校验 `VERSION` 与目标版本一致、按 `show_console` 用 `Start-Process` 保留可见控制台并检测接替进程秒退，同时修正 `start_gui.bat`/`start_checkin.bat` 退出码 `0` 不卡在 `pause`；前端升级卡片在 `last_swap_result === 'failed'` 时显示回滚提示与重装按钮。
+- **检修其他隐性 BUG**（`gui.py`、`core/migration.py`）：
+  - 修复服务启动时在 `BOT['loop'].run_forever()` 运行前同步调用 `MESSAGER.continue_unfinished()` 必报 `[断点自动恢复] 后台事件循环尚未就绪` 的缺陷，改为通过 `BOT['loop'].call_soon()` 在事件循环就绪后立即接续；从 `_HEADLESS_RENDER_ARGS` 移除诱发无头 Chromium `Target crashed` 的 `--disable-software-rasterizer`。
+
 ## 1.6.8 — 2026-12-10
 
 - **新增群聊发言任务预约「每日最晚停止时间（`stop_time`）」与顶层状态同步**（`core/messager.py`、`gui.py`、`static/messager.js`、`static/workbench.js`、`static/app.js`）：

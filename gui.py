@@ -36,6 +36,7 @@ from core.config import CONFIG_PATH, load_config, normalize_config, safe_name, s
 from core.history import HISTORY_DIR
 from core.locks import FileLock, disable_windows_quick_edit
 from core.log import LOG_PATH, setup_logging
+from core.proxy import check_network_readiness, is_real_web_engine
 from core.logic import (group_actions, infer_method, judge_replies, feedback_hint, recheck_eligible, _kw_hit,
                         _result_keyword_hit, DEFAULT_SUCCESS_KW, DEFAULT_FAIL_KW)
 from core.runner import ACTIVITY, _UI_LOCK, _blocked_systems, run_probe_round, run_web_round, ui_snapshot
@@ -1275,6 +1276,8 @@ def _scan(account_name, folder='', refresh=False, folders_only=False, topic_chat
             await MESSAGER.wait_account_idle_slot(account_name, timeout=90.0)
             if not messager._try_lock_free(BASE_DIR / 'data' / 'locks' / 'round.lock'):
                 raise RuntimeError('当前正在执行签到或体检任务，请等待完成后再读取会话列表')
+            if is_real_web_engine(engine, cfg) and hasattr(engine, 'preflight_network'):
+                await engine.preflight_network()
             await engine.launch()
             if topic_chat is not None:
                 result = await engine.list_topics(topic_chat, title, folder or None)
@@ -1874,7 +1877,7 @@ _UPDATE_RESTART_CALLBACK = None
 def api_update_check():
     body()
     cfg = read_cfg()
-    res = updater.check_for_updates(cfg, base_dir=BASE_DIR, refresh_writable=True)
+    res = updater.check_for_updates(cfg, base_dir=BASE_DIR, refresh_writable=True, force_refresh=True)
     res['can_self_restart'] = bool(_UPDATE_RESTART_CALLBACK)
     return jsonify(**res)
 
@@ -1916,11 +1919,22 @@ def api_update_apply():
                 )
                 updater._set_progress('restarting', msg_txt, in_progress=True, percent=100, cancellable=False, target_version=ver)
                 _schedule_graceful_restart(cb, res, 1.2, ver)
+            elif res.get('updated') and res.get('restart_required'):
+                ver = res.get('applied_version', '')
+                updater._set_progress(
+                    'completed',
+                    f'v{ver} 已准备就绪，请手动重启服务生效',
+                    in_progress=False,
+                    percent=100,
+                    cancellable=False,
+                    target_version=ver,
+                )
 
         started = updater.start_async_update(cfg, base_dir=BASE_DIR, on_complete=_after_async)
         return jsonify(**started), 202
     res = updater.apply_update(cfg, base_dir=BASE_DIR)
     cb = _UPDATE_RESTART_CALLBACK
+    did_restart = False
     if res.get('updated') and res.get('restart_required') and auto_restart and callable(cb):
         with _lock:
             _refresh_login()
@@ -1929,6 +1943,17 @@ def api_update_apply():
             ver = res.get('applied_version', '')
             if updater.is_systemd_managed() or auto_restart or res.get('deferred_swap'):
                 _schedule_graceful_restart(cb, res, 1.5, ver)
+                did_restart = True
+    if not did_restart and res.get('updated') and res.get('restart_required') and res.get('deferred_swap'):
+        ver = res.get('applied_version', '')
+        updater._set_progress(
+            'completed',
+            f'v{ver} 已准备就绪，请手动重启服务生效',
+            in_progress=False,
+            percent=100,
+            cancellable=False,
+            target_version=ver,
+        )
     return jsonify(**res)
 
 
@@ -2067,6 +2092,27 @@ def api_cloud_diagnose():
     return jsonify(**report)
 
 
+@app.post('/api/network/check')
+def api_network_check():
+    data = body()
+    with _lock:
+        _refresh_login()
+        try:
+            cfg = copy.deepcopy(read_cfg())
+        except ValueError:
+            cfg = {}
+    if isinstance(data, dict):
+        if 'web_proxy' in data:
+            cfg['web_proxy'] = str(data.get('web_proxy') or '').strip()
+        if 'web_proxy_host' in data:
+            cfg['web_proxy_host'] = str(data.get('web_proxy_host') or '').strip()
+    acc_name = str(data.get('account') or '').strip() if isinstance(data, dict) else ''
+    account = next((a for a in (cfg.get('accounts') or []) if a.get('name') == acc_name), None) if acc_name else None
+    include_github = bool(data.get('include_github', True)) if isinstance(data, dict) else True
+    res = check_network_readiness(cfg, account=account, include_github=include_github)
+    return jsonify(**res)
+
+
 @app.post('/api/messager/probe')
 def api_messager_probe():
     data = body()
@@ -2188,6 +2234,12 @@ def _close_waitress_server(server):
                 ch.close()
             except Exception:
                 pass
+    trigger = getattr(server, 'trigger', None)
+    if trigger is not None and hasattr(trigger, 'pull_trigger'):
+        try:
+            trigger.pull_trigger()
+        except Exception:
+            pass
 
 
 def _optimal_server_threads():
@@ -2345,7 +2397,10 @@ def run():
         except (Exception, SystemExit):
             boot_cfg = {}
         boot_sch = boot_cfg.get('schedule') if isinstance(boot_cfg.get('schedule'), dict) else {}
-        if boot_sch.get('auto_resume_messager', True):
+
+        def _resume_interrupted_messager():
+            if not boot_sch.get('auto_resume_messager', True):
+                return
             vis_ok = visible_browser_available()
             for run_item in MESSAGER.summary(boot_cfg).get('runs') or []:
                 if run_item.get('status') == 'interrupted' and run_item.get('can_continue'):
@@ -2362,6 +2417,7 @@ def run():
                         log.info('[断点自动恢复] 已自动接续中断的群聊发言任务（账号：%s）', acc_name or '默认')
                     except Exception as resume_err:
                         log.warning('[断点自动恢复] 自动接续失败（账号：%s）：%s', acc_name or '默认', resume_err)
+
         def _gui_sched_visible_ok():
             try:
                 cur_c = read_cfg()
@@ -2375,6 +2431,7 @@ def run():
             BOT['loop'].create_task(auto_updater.run()),
             BOT['loop'].create_task(bot_loop()),
         ])
+        BOT['loop'].call_soon(_resume_interrupted_messager)
         BOT['loop'].run_forever()
     threading.Thread(target=background, daemon=True).start()
     log.info('控制台地址：%s', url)
@@ -2423,6 +2480,12 @@ def run():
                 BOT['loop'].call_soon_threadsafe(BOT['loop'].stop)
             except Exception:
                 pass
+            td = getattr(server, 'task_dispatcher', None)
+            if td is not None and hasattr(td, 'shutdown'):
+                try:
+                    td.shutdown()
+                except Exception:
+                    pass
             gui_lock.release()
         if restart_plan['spawn_needed'] or restart_plan['swap_plan_path']:
             try:
@@ -2443,6 +2506,10 @@ def run():
                     log.info('[自动更新] 已在全部锁释放后拉起新版本服务进程（v%s，PID=%s）', restart_plan['version'], new_pid)
             except Exception:
                 log.exception('[自动更新] 拉起接替进程失败，请手动重启控制台以启用 v%s', restart_plan['version'])
+        try:
+            logging.shutdown()
+        except Exception:
+            pass
 
 
 if __name__ == '__main__':
