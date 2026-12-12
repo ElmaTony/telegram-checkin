@@ -1728,6 +1728,21 @@ if (-not $swapOk) {{ exit 1 }}
 """
 
 
+def _refresh_swap_plan_parent_pid(plan_path, parent_pid=None):
+    """Refresh parent_pid in swap-plan.json so restarted processes do not hold stale PIDs."""
+    p_path = Path(plan_path).resolve()
+    try:
+        plan_obj = json.loads(p_path.read_text(encoding="utf-8"))
+        if isinstance(plan_obj, dict):
+            target_pid = int(parent_pid) if parent_pid else os.getpid()
+            plan_obj["parent_pid"] = target_pid
+            atomic_write(p_path, json.dumps(plan_obj, ensure_ascii=False, indent=2))
+            return target_pid
+    except (OSError, ValueError, TypeError):
+        pass
+    return None
+
+
 def spawn_deferred_swap_helper(plan_path, *, relaunch=True, parent_pid=None):
     """Spawn a detached OS helper outside app_dir that swaps files once this process exits."""
     if os.name != "nt":
@@ -1736,13 +1751,7 @@ def spawn_deferred_swap_helper(plan_path, *, relaunch=True, parent_pid=None):
     if not p_path.is_file():
         raise FileNotFoundError(f"找不到更新替换计划：{p_path}")
     # 若更新包暂存后进程曾重启，写回当前即将退出的真实 PID，避免替换脚本跳过 Wait-Process 提前抢锁覆盖
-    try:
-        plan_obj = json.loads(p_path.read_text(encoding="utf-8"))
-        if isinstance(plan_obj, dict):
-            plan_obj["parent_pid"] = int(parent_pid) if parent_pid else os.getpid()
-            atomic_write(p_path, json.dumps(plan_obj, ensure_ascii=False, indent=2))
-    except (OSError, ValueError, TypeError):
-        pass
+    _refresh_swap_plan_parent_pid(p_path, parent_pid=parent_pid)
     ps1_file = Path(tempfile.gettempdir()) / f"tg_upd_helper_{uuid.uuid4().hex[:10]}.ps1"
     ps1_file.write_text(_build_windows_swap_ps1(p_path, relaunch=relaunch), encoding="utf-8-sig")
     ps_candidates = [

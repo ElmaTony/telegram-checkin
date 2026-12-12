@@ -2611,29 +2611,35 @@ class V1610CloudProxyAndAuthTests(unittest.TestCase):
                 opts_new_shell = migration.resolve_chromium_launch_options(_PwFull, headless=True)
             self.assertEqual(opts_new_shell, {'executable_path': str(shell_new)})
 
-            # 3) updater.spawn_deferred_swap_helper refreshes stale parent_pid to current os.getpid()
+            # 3) updater._refresh_swap_plan_parent_pid & spawn_deferred_swap_helper refresh stale parent_pid cleanly
             plan_path = root / 'swap-plan.json'
-            plan_path.write_text(json.dumps({
+            plan_payload = {
                 'parent_pid': 99999999,
                 'app_dir': str(root),
                 'base_dir': str(root),
                 'files': [],
                 'target_version': '1.6.10',
-            }), encoding='utf-8')
-            fake_proc = type('FakeProc', (), {'pid': 43210})()
-            with (
-                patch.object(updater.os, 'name', 'nt'),
-                patch.object(updater.subprocess, 'Popen', return_value=fake_proc) as mock_popen,
-            ):
-                helper_pid = updater.spawn_deferred_swap_helper(plan_path, relaunch=False)
-            self.assertEqual(helper_pid, 43210)
-            self.assertEqual(mock_popen.call_count, 1)
-            refreshed = json.loads(plan_path.read_text(encoding='utf-8'))
-            self.assertEqual(refreshed['parent_pid'], os.getpid())
-            # Clean temp ps1 created by helper
-            ps1_args = [a for a in mock_popen.call_args.args[0] if str(a).endswith('.ps1')]
-            for p_arg in ps1_args:
-                Path(p_arg).unlink(missing_ok=True)
+            }
+            plan_path.write_text(json.dumps(plan_payload), encoding='utf-8')
+            self.assertEqual(updater._refresh_swap_plan_parent_pid(plan_path), os.getpid())
+            self.assertEqual(json.loads(plan_path.read_text(encoding='utf-8'))['parent_pid'], os.getpid())
+            self.assertEqual(updater._refresh_swap_plan_parent_pid(plan_path, parent_pid=12345), 12345)
+            self.assertEqual(json.loads(plan_path.read_text(encoding='utf-8'))['parent_pid'], 12345)
+
+            plan_path.write_text(json.dumps(plan_payload), encoding='utf-8')
+            if os.name == 'nt':
+                fake_proc = type('FakeProc', (), {'pid': 43210})()
+                with patch.object(updater.subprocess, 'Popen', return_value=fake_proc) as mock_popen:
+                    helper_pid = updater.spawn_deferred_swap_helper(plan_path, relaunch=False)
+                self.assertEqual(helper_pid, 43210)
+                self.assertEqual(mock_popen.call_count, 1)
+                self.assertEqual(json.loads(plan_path.read_text(encoding='utf-8'))['parent_pid'], os.getpid())
+                for p_arg in mock_popen.call_args.args[0]:
+                    if str(p_arg).endswith('.ps1'):
+                        Path(p_arg).unlink(missing_ok=True)
+            else:
+                with self.assertRaisesRegex(RuntimeError, 'Windows'):
+                    updater.spawn_deferred_swap_helper(plan_path, relaunch=False)
 
         # 4) diagnostics.diagnose(network=True) delegates to verify_telegram_connectivity
         with patch.object(
