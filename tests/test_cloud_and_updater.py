@@ -2871,7 +2871,10 @@ class SecurityAndNetworkRegressionTests(unittest.TestCase):
             bak1.write_text('archive-1\n', encoding='utf-8')
             handler = log_mod._SafeRotatingFileHandler(log_file, maxBytes=5, backupCount=3, encoding='utf-8')
             try:
-                with patch.object(os, 'replace', side_effect=PermissionError('locked')):
+                with (
+                    patch.object(os, 'replace', side_effect=PermissionError('locked')),
+                    patch.object(os, 'rename', side_effect=PermissionError('locked')),
+                ):
                     handler.doRollover()
                 self.assertGreater(handler._last_rollover_fail, 0.0)
                 self.assertTrue(bak1.is_file())
