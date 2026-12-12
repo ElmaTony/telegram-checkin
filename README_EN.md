@@ -11,7 +11,7 @@
   <p>No <code>api_id</code> or <code>api_hash</code> required · Built for desktop and 24/7 unattended low-spec Windows &amp; Linux cloud servers</p>
 
   <p>
-    <a href="#installation--quick-start"><strong>Download v1.6.10</strong></a> ·
+    <a href="#installation--quick-start"><strong>Download v1.7.0</strong></a> ·
     <a href="#core-capabilities">Capabilities</a> ·
     <a href="#unattended-cloud-pipeline">Cloud Pipeline</a> ·
     <a href="#screenshots">Screenshots</a> ·
@@ -31,7 +31,7 @@
 
   <img src="docs/assets/workbench.png" width="880" alt="Telegram Checkin workbench interface">
 
-  <p><sub>All screenshots use anonymous fixture data · Built-in Telegram Sky light &amp; night themes</sub></p>
+  <p><sub>All screenshots use anonymous fixture data · Built-in Graphite light &amp; night themes</sub></p>
 </div>
 
 ---

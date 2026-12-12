@@ -11,7 +11,7 @@
   <p>无需申请 <code>api_id</code> / <code>api_hash</code> · 支持桌面端与低配 Windows / Linux 云服务器 7×24 小时无人值守常驻</p>
 
   <p>
-    <a href="#安装与启动"><strong>下载 v1.6.10</strong></a> ·
+    <a href="#安装与启动"><strong>下载 v1.7.0</strong></a> ·
     <a href="#核心能力">核心能力</a> ·
     <a href="#云端全链路流程">云端全链路</a> ·
     <a href="#界面预览">界面预览</a> ·
@@ -31,7 +31,7 @@
 
   <img src="docs/assets/workbench.png" width="880" alt="Telegram Checkin 签到工作台界面">
 
-  <p><sub>图示均为匿名示例数据 · 内置 Telegram Sky 日间与夜间双主题</sub></p>
+  <p><sub>图示均为匿名示例数据 · 内置 Graphite 石墨日间与夜间双主题</sub></p>
 </div>
 
 ---

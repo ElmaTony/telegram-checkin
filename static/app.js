@@ -3204,6 +3204,10 @@ function effectiveTheme(theme){
  return matchMedia('(prefers-color-scheme: dark)').matches?'dark':'light';
 }
 function applyTheme(theme){
+ // Every token flips at once on a theme switch; pause transitions so controls never show half-blended colours.
+ const root=document.documentElement;
+ root.classList.add('theme-switching');
+ requestAnimationFrame(()=>requestAnimationFrame(()=>root.classList.remove('theme-switching')));
  if(theme==='system')delete document.documentElement.dataset.theme;
  else document.documentElement.dataset.theme=theme;
  const eff=effectiveTheme(theme);
