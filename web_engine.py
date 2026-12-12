@@ -28,10 +28,37 @@ from playwright.async_api import TimeoutError as PlaywrightTimeoutError, async_p
 from core.config import clean_title, safe_name
 from core.logic import _EXPLICIT_RESULT, button_message_ref
 from core.locks import FileLock
+from core.migration import has_telegram_auth_storage
 from core.proxy import COMMON_PROXY_PORTS, ProxyConnectivityError, _build_proxy_dict, resolve_proxy, verify_telegram_connectivity
 from core.storage import atomic_write
 from core.paths import BASE_DIR, account_lock_path, configure_browser_path, resolve_image_path, visible_browser_available
 from core.timeutil import timezone_name
+
+
+class LoginRequiredError(RuntimeError):
+    """Raised when Telegram Web confirms the session is genuinely logged out and needs QR login."""
+
+
+_HAS_TELEGRAM_AUTH_JS = r"""(store) => {
+    if (!store) return false;
+    const get = k => typeof store.getItem === 'function' ? store.getItem(k) : store[k];
+    if (String(get('user_auth') || '').trim()) return true;
+    for (let i = 1; i <= 4; i++) {
+        const raw = String(get('account' + i) || '').trim();
+        if (!raw) continue;
+        try {
+            const obj = JSON.parse(raw);
+            if (obj && typeof obj === 'object' && (
+                obj.userId || obj.dcId || obj.auth_key ||
+                obj.dc1_auth_key || obj.dc2_auth_key || obj.dc3_auth_key || obj.dc4_auth_key || obj.dc5_auth_key
+            )) return true;
+        } catch {}
+    }
+    for (let dc = 1; dc <= 5; dc++) {
+        if (String(get('dc' + dc + '_auth_key') || '').trim()) return true;
+    }
+    return Boolean(String(get('auth_key_fingerprint') || '').trim());
+}"""
 
 _ALLOWED_IMAGE_EXTS = {'.png', '.jpg', '.jpeg', '.webp', '.gif', '.bmp', '.avif'}
 
@@ -290,21 +317,22 @@ class WebEngine:
             route_installed = True
             await self.page.goto(BASE_URL, wait_until="domcontentloaded", timeout=15000)
             injected = await self.page.evaluate(
-                """(entries) => {
-                    const hasFreshAuth = Boolean(entries && typeof entries.user_auth === 'string' && entries.user_auth.trim());
-                    if (!hasFreshAuth && window.localStorage.getItem('user_auth')) {
+                f"""(entries) => {{
+                    const hasTelegramAuth = {_HAS_TELEGRAM_AUTH_JS};
+                    const hasFreshAuth = hasTelegramAuth(entries);
+                    if (!hasFreshAuth && hasTelegramAuth(window.localStorage)) {{
                         return false;
-                    }
-                    if (hasFreshAuth) {
+                    }}
+                    if (hasFreshAuth) {{
                         window.localStorage.clear();
-                    }
-                    for (const [k, v] of Object.entries(entries || {})) {
-                        if (typeof k === 'string' && typeof v === 'string') {
+                    }}
+                    for (const [k, v] of Object.entries(entries || {{}})) {{
+                        if (typeof k === 'string' && typeof v === 'string') {{
                             window.localStorage.setItem(k, v);
-                        }
-                    }
+                        }}
+                    }}
                     return true;
-                }""",
+                }}""",
                 storage,
             )
             await asyncio.sleep(0.3)
@@ -312,7 +340,7 @@ class WebEngine:
                 await self.page.goto("about:blank", wait_until="domcontentloaded", timeout=5000)
             except Exception:
                 pass
-            if injected and storage.get("user_auth"):
+            if injected and has_telegram_auth_storage(storage):
                 try:
                     self.marker().write_text("ok", encoding="utf-8")
                 except OSError:
@@ -388,17 +416,42 @@ class WebEngine:
 
     # ---------- 登录 ----------
 
-    _AUTH_STATE_JS = r"""() => {
+    _AUTH_STATE_JS = f"""() => {{
+        const hasTelegramAuth = {_HAS_TELEGRAM_AUTH_JS};
         let hasUserAuth = false;
-        try {
-            hasUserAuth = Boolean((window.localStorage && localStorage.getItem('user_auth') || '').trim());
-        } catch {}
-        const visBox = (el, minW = 1, minH = 1) => {
+        try {{
+            hasUserAuth = hasTelegramAuth(window.localStorage);
+        }} catch {{}}
+        const vw = window.innerWidth || document.documentElement?.clientWidth || 1280;
+        const vh = window.innerHeight || document.documentElement?.clientHeight || 800;
+        const styleHidden = (el) => {{
+            let cur = el;
+            while (cur && cur.nodeType === 1) {{
+                const cs = window.getComputedStyle ? window.getComputedStyle(cur) : null;
+                if (cs) {{
+                    if (cs.display === 'none' || cs.visibility === 'hidden' || cs.visibility === 'collapse') return true;
+                    const op = parseFloat(cs.opacity);
+                    if (!Number.isNaN(op) && op <= 0.05) return true;
+                }}
+                if (cur === document.body) break;
+                cur = cur.parentElement;
+            }}
+            return false;
+        }};
+        const visBox = (el, minW = 2, minH = 2) => {{
             if (!el) return false;
-            if (typeof el.checkVisibility === 'function' && !el.checkVisibility()) return false;
-            const r = el.getBoundingClientRect ? el.getBoundingClientRect() : {width: 0, height: 0};
-            return r.width >= minW && r.height >= minH;
-        };
+            if (typeof el.checkVisibility === 'function') {{
+                try {{
+                    if (!el.checkVisibility({{checkOpacity: true, checkVisibilityCSS: true}})) return false;
+                }} catch {{
+                    if (!el.checkVisibility()) return false;
+                }}
+            }}
+            if (styleHidden(el)) return false;
+            const r = el.getBoundingClientRect ? el.getBoundingClientRect() : {{width: 0, height: 0, left: 0, right: 0, top: 0, bottom: 0}};
+            if (r.width < minW || r.height < minH) return false;
+            return r.bottom > 0 && r.top < vh && r.right > 0 && r.left < vw;
+        }};
         const authSelectors = [
             '.auth',
             '.login-page',
@@ -410,26 +463,35 @@ class WebEngine:
             '#auth-pages .input-field-phone',
             '#auth-pages input[type="password"]',
         ];
-        const hasRealAuthForm = authSelectors.some(sel =>
-            [...document.querySelectorAll(sel)].some(el => visBox(el, 1, 1))
+        const realAuthFormVisible = authSelectors.some(sel =>
+            [...document.querySelectorAll(sel)].some(el => visBox(el, 2, 2))
         );
-        const chatSelectors = [
+        const realChatSelectors = [
             '.chatlist-chat[data-peer-id]',
             '.bubbles .bubble[data-mid]',
+            '#column-left .input-search-input',
+            '#column-left ul.chatlist',
+        ];
+        const hasRealChatContent = realChatSelectors.some(sel =>
+            [...document.querySelectorAll(sel)].some(el => !el.closest('#auth-pages, .auth, .login-page, #auth') && visBox(el, 1, 1))
+        );
+        const shellSelectors = [
             '.sidebar',
             '.chatlist-container',
             '.dialog-list',
         ];
-        const hasChatUi = !hasRealAuthForm && chatSelectors.some(sel =>
-            [...document.querySelectorAll(sel)].some(el => {
-                if (!el) return false;
-                if (typeof el.checkVisibility === 'function' && !el.checkVisibility()) return false;
-                const r = el.getBoundingClientRect ? el.getBoundingClientRect() : {width: 0, height: 0};
-                return r.width > 0 || r.height > 0;
-            })
+        const hasChatShell = shellSelectors.some(sel =>
+            [...document.querySelectorAll(sel)].some(el => !el.closest('#auth-pages, .auth, .login-page, #auth') && visBox(el, 1, 1))
         );
-        return {has_user_auth: hasUserAuth, has_chat_ui: hasChatUi, has_real_auth_form: hasRealAuthForm};
-    }"""
+        const hasRealAuthForm = !hasRealChatContent && realAuthFormVisible;
+        const hasChatUi = hasRealChatContent || (!hasRealAuthForm && hasChatShell);
+        return {{
+            has_user_auth: hasUserAuth,
+            has_chat_ui: hasChatUi,
+            has_real_auth_form: hasRealAuthForm,
+            has_real_chat_content: hasRealChatContent,
+        }};
+    }}"""
 
     async def _page_auth_state(self):
         if not self.page or not hasattr(self.page, 'evaluate'):
@@ -468,19 +530,57 @@ class WebEngine:
                 await self.page.goto(BASE_URL, wait_until="domcontentloaded", timeout=15000)
                 break
             except Exception as error:
-                transient = any(code in str(error) for code in (
+                err_txt = str(error)
+                if any(code in err_txt for code in (
+                    'ERR_PROXY_CONNECTION_FAILED', 'ERR_TUNNEL_CONNECTION_FAILED', 'ERR_SOCKS_CONNECTION_FAILED',
+                )):
+                    raise RuntimeError(
+                        f"代理连接失败，无法打开 web.telegram.org：{error}\n"
+                        "请检查本地 VPN/代理节点连接及隧道支持；浏览器尚未进入会话，本次未发送。"
+                    ) from error
+                transient = any(code in err_txt for code in (
                     'ERR_CONNECTION_CLOSED', 'ERR_CONNECTION_RESET', 'ERR_TIMED_OUT',
-                    'ERR_NETWORK_CHANGED', 'Timeout'))
+                    'ERR_NETWORK_CHANGED', 'ERR_SSL_PROTOCOL_ERROR', 'ERR_EMPTY_RESPONSE',
+                    'ERR_HTTP2_PROTOCOL_ERROR', 'ERR_CONNECTION_ABORTED', 'Timeout',
+                ))
                 if not transient or attempt == 2:
                     raise RuntimeError(f"打不开 web.telegram.org：{error}\n"
                                        "请检查网络及已配置的代理；浏览器尚未进入会话，本次未发送。") from error
                 log.warning('[%s] Telegram 连接暂时中断，重试打开网页（%d/2）', self.name, attempt + 1)
                 await asyncio.sleep(.5 * (attempt + 1))
-        deadline = time.monotonic() + 25
+
+        async def _redirect_to_k_if_drifted():
+            cur_url = str(getattr(self.page, 'url', '') or '')
+            low_url = cur_url.lower()
+            if 'web.telegram.org/' in low_url and not low_url.startswith(BASE_URL):
+                if '/a/' in low_url or low_url.rstrip('/').endswith('/a') or '/z/' in low_url or low_url.rstrip('/').endswith('/z'):
+                    log.info('[%s] 检测到网页版跳转至非 K 版路径（%s），自动切回 Web K', self.name, cur_url)
+                    if hasattr(self.page, 'evaluate'):
+                        try:
+                            await self.page.evaluate("() => { try { localStorage.setItem('kz_version', 'K'); } catch {} }")
+                        except Exception:
+                            pass
+                    try:
+                        await self.page.goto(BASE_URL, wait_until="domcontentloaded", timeout=15000)
+                    except Exception:
+                        pass
+                    return True
+            return False
+
+        corrected_web_version = await _redirect_to_k_if_drifted()
+        deadline = time.monotonic() + 35
         auth_hits = 0
         auth_seen_since = None
         saw_login_form = False
+        reloaded_for_auth = False
+        last_has_user_auth = False
         while time.monotonic() < deadline:
+            if not corrected_web_version:
+                if await _redirect_to_k_if_drifted():
+                    corrected_web_version = True
+                    auth_hits = 0
+                    auth_seen_since = None
+                    continue
             if await self._looks_logged_in_now():
                 if hasattr(self.page, 'wait_for_function'):
                     try:
@@ -507,17 +607,34 @@ class WebEngine:
             else:
                 auth_visible = bool(hasattr(self.page, 'locator') and await self._visible(SEL_AUTH))
                 has_user_auth = False
+            last_has_user_auth = has_user_auth
             if auth_visible:
                 now_m = time.monotonic()
                 if auth_seen_since is None:
                     auth_seen_since = now_m
                 auth_hits += 1
                 if has_user_auth:
-                    # 存在本地凭证时可能处于登录态恢复过渡期，须持续观察至少 8 秒才判定登录失效
-                    if (now_m - auth_seen_since) >= 8.0 and auth_hits >= 4:
-                        saw_login_form = True
-                        break
-                elif auth_hits >= 3:
+                    # 存在本地凭证时可能处于版本升级或会话恢复过渡期：先自动重载复核一次，再也绝不盲删标记
+                    if (now_m - auth_seen_since) >= 10.0 and auth_hits >= 4:
+                        if not reloaded_for_auth:
+                            reloaded_for_auth = True
+                            log.warning('[%s] 检测到本地登录凭证仍存在但页面停留在登录页，正在刷新页面复核', self.name)
+                            try:
+                                if hasattr(self.page, 'reload'):
+                                    await self.page.reload(wait_until="domcontentloaded", timeout=15000)
+                                else:
+                                    await self.page.goto(BASE_URL, wait_until="domcontentloaded", timeout=15000)
+                            except Exception as reload_err:
+                                log.debug('[%s] 刷新复核网页异常（继续观察状态）：%s', self.name, reload_err)
+                            auth_hits = 0
+                            auth_seen_since = None
+                            deadline = max(deadline, time.monotonic() + 15.0)
+                            continue
+                        raise RuntimeError(
+                            "本地 Telegram 登录凭证仍存在，但网页版未能完成会话同步（可能是代理未转发 WebSocket、页面版本刚切换或网络缓慢）；"
+                            "已保留既有登录态，本次未发送，请检查代理节点或稍后重试"
+                        )
+                elif auth_hits >= 4:
                     saw_login_form = True
                     break
             else:
@@ -525,6 +642,11 @@ class WebEngine:
                 auth_seen_since = None
             await asyncio.sleep(.25)
         if not saw_login_form:
+            if last_has_user_auth:
+                raise RuntimeError(
+                    "本地 Telegram 登录凭证仍存在，但网页版会话同步超时；"
+                    "已保留既有登录态，本次未发送，请检查代理节点或稍后重试"
+                )
             raise RuntimeError(
                 "Telegram 网页版加载超时，未能确认登录态；请检查网络或代理（已保留既有登录标记，本次未发送）"
             )
@@ -550,7 +672,10 @@ class WebEngine:
             raise ProxyConnectivityError(pf.get("error") or "网络代理预检未通过", detail=pf)
         self._preflight_proxy = pf.get("proxy")
         self._preflight_proxy_set = True
-        log.info("[%s] 网络代理预检通过：%s（%s ms）", self.name, pf.get("via"), pf.get("latency_ms"))
+        if pf.get("fallback_from_direct"):
+            log.warning("[%s] %s；建议在设置中清空 web_proxy 恢复自动代理探测", self.name, pf.get("via"))
+        else:
+            log.info("[%s] 网络代理预检通过：%s（%s ms）", self.name, pf.get("via"), pf.get("latency_ms"))
         return self._preflight_proxy
 
     async def login_interactive(self):
@@ -576,7 +701,7 @@ class WebEngine:
                     if await self._looks_logged_in_now():
                         try:
                             await self.page.wait_for_function(
-                                "() => Boolean(document.querySelector('.chatlist-chat[data-peer-id]') && localStorage.getItem('user_auth'))",
+                                f"() => {{ const hasTelegramAuth = {_HAS_TELEGRAM_AUTH_JS}; return Boolean(document.querySelector('.chatlist-chat[data-peer-id]') && hasTelegramAuth(window.localStorage)); }}",
                                 timeout=3000,
                             )
                         except Exception:
@@ -598,7 +723,7 @@ class WebEngine:
             return True
         if not await self.is_logged_in():
             self.marker().unlink(missing_ok=True)
-            raise RuntimeError("网页版未登录（运行 python web_engine.py login 账号名 扫码）")
+            raise LoginRequiredError("网页版未登录（运行 python web_engine.py login 账号名 扫码）")
         self._login_verified = True
         if self._self_peer is None and hasattr(self.page, 'locator'):
             try:
@@ -4125,7 +4250,7 @@ class HeadlessQrLoginSession:
         if page and hasattr(page, 'wait_for_function'):
             try:
                 await page.wait_for_function(
-                    "() => Boolean(document.querySelector('.chatlist-chat[data-peer-id]') && localStorage.getItem('user_auth'))",
+                    f"() => {{ const hasTelegramAuth = {_HAS_TELEGRAM_AUTH_JS}; return Boolean(document.querySelector('.chatlist-chat[data-peer-id]') && hasTelegramAuth(window.localStorage)); }}",
                     timeout=3500,
                 )
             except Exception:

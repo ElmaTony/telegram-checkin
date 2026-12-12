@@ -9,13 +9,10 @@ import subprocess
 import sys
 import tempfile
 import time
-import urllib.error
-import urllib.parse
-import urllib.request
 from pathlib import Path
 
 from .paths import BASE_DIR, RESOURCE_DIR, configure_browser_path, resolve_image_path, visible_browser_available
-from .proxy import build_opener_for_proxy, format_proxy_url, resolve_proxy
+from .proxy import verify_telegram_connectivity
 
 
 def _memory_snapshot_mb():
@@ -144,7 +141,7 @@ def _cloud_readiness_snapshot(cfg, resources):
     proxy_raw = str(cfg_dict.get('web_proxy') or '').strip()
     is_loop, host, port = _is_loopback_proxy(proxy_raw)
     if is_loop and not _port_listening(host, port):
-        advisories.append(f'当前配置了本地回环代理 ({proxy_raw}) 但端口 {port} 未监听，可执行 --adapt-cloud 或在全局设置中改为 direct')
+        advisories.append(f'当前配置了本地回环代理 ({proxy_raw}) 但端口 {port} 未监听，可执行 --adapt-cloud 或在全局设置中清空代理以恢复自动探测')
     mem_total = resources.get('memory_total_mb')
     swap_total = resources.get('swap_total_mb')
     if isinstance(mem_total, int) and mem_total <= 2600 and max_conc > 2:
@@ -195,32 +192,6 @@ def _cloud_readiness_snapshot(cfg, resources):
     }
 
 
-def _check_telegram_http(proxy_dict=None, timeout=8):
-    url = 'https://web.telegram.org/k/'
-    req = urllib.request.Request(url, headers={'User-Agent': 'Mozilla/5.0 telegram-checkin-doctor'}, method='GET')
-    proxy_url = format_proxy_url(proxy_dict) if (proxy_dict and proxy_dict.get('server')) else None
-    if proxy_url:
-        scheme = urllib.parse.urlsplit(proxy_url).scheme.lower()
-        if scheme not in ('http', 'https', 'socks5', 'socks5h', 'socks'):
-            return None, 'socks_proxy_requires_browser'
-        opener = build_opener_for_proxy(proxy_url)
-    else:
-        opener = build_opener_for_proxy(None)
-    t0 = time.monotonic()
-    try:
-        with opener.open(req, timeout=timeout) as resp:
-            status = getattr(resp, 'status', 200)
-            ms = int(round((time.monotonic() - t0) * 1000))
-            return True, f'连接正常（HTTP {status}，耗时 {ms} ms）'
-    except urllib.error.HTTPError as err:
-        ms = int(round((time.monotonic() - t0) * 1000))
-        if 200 <= err.code < 500:
-            return True, f'连接正常（HTTP {err.code}，耗时 {ms} ms）'
-        return False, f'连接返回 HTTP {err.code}'
-    except Exception as err:
-        return False, f'无法连接 web.telegram.org（{err}）'
-
-
 async def diagnose(browser=False, network=False, cfg=None):
     configure_browser_path()
     checks = []
@@ -247,16 +218,8 @@ async def diagnose(browser=False, network=False, cfg=None):
     except Exception:
         add('timezone', False, f'时区数据不可用：{tz_name}')
 
-    proxy_dict = None
-    if network:
-        try:
-            proxy_dict = resolve_proxy(cfg if isinstance(cfg, dict) else {})
-        except Exception:
-            proxy_dict = None
-
     channel = str((cfg or {}).get('web_browser_channel') or '').strip().lower() if isinstance(cfg, dict) else ''
     net_checked = False
-    net_done = False
     try:
         from playwright.async_api import async_playwright
         from .migration import detect_installed_browsers, resolve_chromium_launch_options
@@ -286,21 +249,6 @@ async def diagnose(browser=False, network=False, cfg=None):
                     page = await instance.new_page()
                     await page.set_content('<title>local-check</title><p>ready</p>')
                     add('browser_launch', await page.title() == 'local-check', '无界面浏览器可运行')
-                    if network and proxy_dict and urllib.parse.urlsplit(str(proxy_dict.get('server') or '')).scheme not in ('', 'http', 'https'):
-                        t0 = time.monotonic()
-                        ctx = await instance.new_context(proxy=proxy_dict)
-                        try:
-                            npage = await ctx.new_page()
-                            resp = await npage.goto('https://web.telegram.org/k/', wait_until='domcontentloaded', timeout=10000)
-                            ms = int(round((time.monotonic() - t0) * 1000))
-                            code = resp.status if resp else 200
-                            add('telegram_network', True, f'经代理连通（HTTP {code}，耗时 {ms} ms）')
-                        except Exception as err:
-                            add('telegram_network', False, f'经代理连接 web.telegram.org 失败：{err}')
-                        finally:
-                            await ctx.close()
-                        net_done = True
-                        net_checked = True
                 finally:
                     await instance.close()
     except Exception as err:
@@ -310,13 +258,17 @@ async def diagnose(browser=False, network=False, cfg=None):
         base_tip = '浏览器或驱动不可运行，请检查安装和 Linux 系统依赖'
         add('browser_launch' if browser else 'playwright_driver', False, f'{base_tip}（{short_err}）' if short_err else base_tip)
 
-    if network and not net_done:
-        ok_net, detail_net = await asyncio.to_thread(_check_telegram_http, proxy_dict)
-        if ok_net is None:
-            add('telegram_network', False, '使用 SOCKS 代理时请配合 --browser 进行网络检测')
+    if network:
+        net_res = await asyncio.to_thread(
+            verify_telegram_connectivity,
+            cfg if isinstance(cfg, dict) else {},
+        )
+        if net_res.get('ok'):
+            via_txt = str(net_res.get('via') or '').strip()
+            ms_txt = f"，耗时 {net_res['latency_ms']} ms" if net_res.get('latency_ms') is not None else ''
+            add('telegram_network', True, f'{via_txt or "连接正常"}{ms_txt}')
         else:
-            proxy_note = f"（代理 {proxy_dict['server']}）" if (proxy_dict and proxy_dict.get('server')) else '（直连）'
-            add('telegram_network', ok_net, f'{detail_net} {proxy_note}')
+            add('telegram_network', False, str(net_res.get('error') or '无法连接 web.telegram.org'))
         net_checked = True
 
     try:

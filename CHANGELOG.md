@@ -1,5 +1,18 @@
 # 更新记录
 
+## 1.6.10 — 2026-12-12
+
+- **彻底修复云端 Windows 开启 VPN/代理仍提示未开启的预检误报**（`core/proxy.py`、`core/migration.py`、`gui.py`、`static/core.js`、`static/app.js`）：
+  - **多维度 Windows 代理发现与容错解析**：新增 `_parse_windows_proxy_server()` 容忍尾分号、多协议与空白（`https=` 正确映射为 HTTP CONNECT、`socks=` 映射为 `socks5://`），新增 `_read_local_pac_proxies()`（严格限制本机回环或本地 `file://` PAC）、`_parse_winhttp_settings_blob()` 与 `_read_windows_registry_proxies()`，覆盖 `HKCU`、开机自启 `SYSTEM` 服务场景下的已加载桌面用户 `HKEY_USERS` 配置单元、`WinHttpSettings` 及 `ProxyEnable=0` 下正在监听的历史回环代理低优候选；扩展 `COMMON_PROXY_PORTS` 至常见 VPN/代理默认端口并使用高并发亚秒级探测，同步放宽可达性 TCP 超时并兼容 `localhost` 双栈回环、清洗代理 URL 尾斜杠。
+  - **双栈直连防黑洞、回环协议纠偏与旧 `direct` 兼容回退**：直连连接器新增 `_connect_dual_stack()` 分段分配 IPv4/IPv6 超时以防 TUN 模式下的 IPv6 黑洞吞掉整轮超时；本机回环 `http://` 探测遇协议不匹配时自动对同主机端口补试 `socks5://`；兼容旧版 `--adapt-cloud` 遗留的 `web_proxy: direct` 配置——裸直连不通但检测到活跃本地代理打通时自动兜底放行（`fallback_from_direct=True`）并在控制台展示温馨提示；显式指定具体 `web_proxy` 时严守多账号出口隔离红线绝不静默绕过，仅在端口未监听时附带系统活跃代理只读诊断提示；修改网页版代理输入框即时清除前端旧自检结果。
+- **彻底修复登录态未失效却提示需要扫码登录（含切换版本/重启场景）**（`web_engine.py`、`core/migration.py`）：
+  - **修复 `_AUTH_STATE_JS` 透明度/不可见/离屏幽灵登录框误判**：`visBox()` 显式传入 `{checkOpacity: true, checkVisibilityCSS: true}` 并结合祖先链 `display/visibility/opacity` 与视口交集校验，当视口内已存在真实可见的主聊天区或搜索栏时优先判定已登录，彻底屏蔽残留渐变或滑出视口的 `#auth-pages` 遮罩误判。
+  - **跨版本凭证统一识别、自动切回 Web K 与重载复核保标记**：抽离 `has_telegram_auth_storage()` 与 `_HAS_TELEGRAM_AUTH_JS`，全面兼容 Telegram Web K 多账号与新版键（`user_auth`、`account1..4`、`dc1..5_auth_key`、`auth_key_fingerprint`）；`is_logged_in()` 自动纠正落入 `/a/` 或 `/z/` 的路径并写回 `kz_version='K'` 切回 Web K，等待总超时放宽至 35 秒，有本地凭证但停在登录骨架达 10 秒时自动执行一次 `reload()` 复核，且复核后只要本地凭证仍存在就**绝不删除 `.loggedin` 标记**（改抛会话同步超时错误而非扫码失效）；`resolve_chromium_launch_options()` 在完整 Chromium 与 `headless_shell` 共存且无版本降级时优先统一使用完整内核，避免有头扫码与无头运行双内核交替读写同一 Profile 破坏登录态。
+- **修复全面检修发现的潜伏缺陷**（`core/messager.py`、`core/diagnostics.py`、`core/updater.py`）：
+  - 新增 `LoginRequiredError` 并在 `MessagerService._send_batch()` 中直接拦截终止，避免真正未登录时陷入 8 次瞬时重连死循环，同时保留本地凭证仍在但同步超时时的自动重连自愈能力。
+  - 统一 `core/diagnostics.diagnose(network=True)` 复用 `verify_telegram_connectivity()`，使 `--doctor --network` 与控制台一键测通、任务前预检口径完全一致。
+  - 修复 `core/updater.spawn_deferred_swap_helper()` 在更新包暂存后若进程曾重启再点击重启启用时未刷新 `swap-plan.json` 内 `parent_pid` 的竞态缺陷，确保等待当前正在退出的进程释放锁后再覆盖替换。
+
 ## 1.6.9 — 2026-12-11
 
 - **修复上版本更新后的登录态误判与无法签到/发信回归**（`web_engine.py`）：

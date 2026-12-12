@@ -5211,7 +5211,7 @@ class MessagerService:
         return deleted, handled
 
     async def _run_delete_pass(self, cfg, *, show_browser=False, due_before=None, force_all=False, run_id=None, respect_stop=True, slot_account=None, allowed_accounts=None):
-        from web_engine import AccountFrozenError, ChatRestrictedError, TopicSelectionError
+        from web_engine import AccountFrozenError, ChatRestrictedError, LoginRequiredError, TopicSelectionError
         items = self._matching_pending_deletes(
             None,
             due_before=None if force_all else (due_before if due_before is not None else self._wall_ts()),
@@ -5587,7 +5587,7 @@ class MessagerService:
 
     async def _send_batch(self, task, deck, sent_so_far, window_end_ts, *, seg_sent=0, seg_total=None, global_total=None, run_id=None, hard_stop_ts=None, hard_stop_time=''):
         """Send up to batch_size messages in one browser session while atomically protecting any draft."""
-        from web_engine import AccountFrozenError, ChatRestrictedError, TopicSelectionError
+        from web_engine import AccountFrozenError, ChatRestrictedError, LoginRequiredError, TopicSelectionError
         cfg = self._safe_cfg()
         acc_name = task['account']
         ctx = self._ctx_for(acc_name)
@@ -6044,7 +6044,7 @@ class MessagerService:
             except asyncio.CancelledError:
                 _record_draft_warning()
                 raise
-            except (ValueError, RiskHaltError, ProxyConnectivityError) as err:
+            except (ValueError, RiskHaltError, ProxyConnectivityError, LoginRequiredError) as err:
                 draft_warn = _record_draft_warning()
                 if draft_warn and draft_warn not in str(err):
                     raise RiskHaltError(f'{err}（原草稿告警：{draft_warn}）') from err

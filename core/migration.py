@@ -401,16 +401,56 @@ def _extract_browser_root_and_rev(exe_path):
     return (p.parents[2] if len(p.parents) > 2 else p.parent), None
 
 
+def has_telegram_auth_storage(storage):
+    """Return True when Telegram Web K localStorage holds valid session credentials (legacy or multi-account)."""
+    if not isinstance(storage, dict):
+        return False
+    if str(storage.get('user_auth') or '').strip():
+        return True
+    for idx in range(1, 5):
+        raw_acc = str(storage.get(f'account{idx}') or '').strip()
+        if not raw_acc:
+            continue
+        try:
+            parsed = json.loads(raw_acc)
+        except ValueError:
+            parsed = None
+        if isinstance(parsed, dict) and (
+            parsed.get('userId')
+            or parsed.get('dcId')
+            or parsed.get('auth_key')
+            or any(parsed.get(f'dc{dc}_auth_key') for dc in range(1, 6))
+        ):
+            return True
+    if any(str(storage.get(f'dc{dc}_auth_key') or '').strip() for dc in range(1, 6)):
+        return True
+    return bool(str(storage.get('auth_key_fingerprint') or '').strip())
+
+
+def _prefer_full_chromium_over_shell(info):
+    """Prefer full Chromium when present at equal or newer revision to avoid dual-kernel profile corruption."""
+    full = info.get('full_chromium')
+    shell = info.get('headless_shell')
+    if not full:
+        return False
+    if not shell:
+        return True
+    _, full_rev = _extract_browser_root_and_rev(full)
+    _, shell_rev = _extract_browser_root_and_rev(shell)
+    return shell_rev is None or (full_rev is not None and full_rev >= shell_rev)
+
+
 def resolve_chromium_launch_options(pw, *, headless=True, channel=None, base_dir=None):
-    """Resolve Playwright launch kwargs so single-kernel installs (only full or only headless-shell) work seamlessly."""
+    """Resolve Playwright launch kwargs so single-kernel and matched-revision installs stay consistent."""
     if channel:
         return {'channel': str(channel).strip()}
     default_exe = getattr(getattr(pw, 'chromium', None), 'executable_path', '')
     default_exists = bool(isinstance(default_exe, str) and default_exe and Path(default_exe).is_file())
     info = detect_installed_browsers(base_dir=base_dir)
     if headless:
-        # Playwright 1.49+ defaults headless=True to chromium_headless_shell; if only full chromium is bundled
-        # or only an outdated headless_shell revision remains, pass executable_path explicitly.
+        # 完整 Chromium 已安装且版本不低于 headless_shell 时，无头与有头统一使用同一完整内核，避免双内核交替写 Profile 导致登录态丢失
+        if _prefer_full_chromium_over_shell(info):
+            return {'executable_path': info['full_chromium']}
         if info['headless_shell']:
             shell_root, shell_rev = _extract_browser_root_and_rev(info['headless_shell'])
             if default_exists:
@@ -456,10 +496,16 @@ def _launch_attempts(pw, channel=None, base_dir=None):
     if channel:
         _add(ch=str(channel).strip())
     info = detect_installed_browsers(base_dir=base_dir)
-    if info['headless_shell']:
-        _add(exe=info['headless_shell'])
-    if info['full_chromium']:
-        _add(exe=info['full_chromium'])
+    if _prefer_full_chromium_over_shell(info):
+        if info['full_chromium']:
+            _add(exe=info['full_chromium'])
+        if info['headless_shell']:
+            _add(exe=info['headless_shell'])
+    else:
+        if info['headless_shell']:
+            _add(exe=info['headless_shell'])
+        if info['full_chromium']:
+            _add(exe=info['full_chromium'])
     default_exe = getattr(pw.chromium, 'executable_path', '')
     if default_exe and Path(default_exe).is_file():
         _add(exe=default_exe)
@@ -626,7 +672,7 @@ async def _export_single_account_session(sname, profiles_root, root, channel, se
                     raise
     if not storage:
         storage = _read_staged_storage()
-    has_auth = bool(storage.get('user_auth'))
+    has_auth = has_telegram_auth_storage(storage)
     topics_data = None
     topics_path = pdir / 'checkin-topics.json'
     if topics_path.is_file() and not topics_path.is_symlink():
@@ -879,7 +925,7 @@ def inspect_cloud_bundle(bundle_path):
             session_names.append(sname)
             try:
                 sess = json.loads(data.decode('utf-8'))
-                if sess.get('has_user_auth') or (isinstance(sess.get('local_storage'), dict) and sess['local_storage'].get('user_auth')):
+                if sess.get('has_user_auth') or has_telegram_auth_storage(sess.get('local_storage')):
                     auth_names.append(sname)
             except ValueError:
                 pass
@@ -1166,7 +1212,7 @@ def import_cloud_bundle(bundle_path, *, base_dir=None, cloud_adapt=True, force_h
             account_names.append(sname)
             with FileLock(account_lock_path(root, sname)):
                 storage = sess.get('local_storage') or {}
-                has_fresh_auth = bool(sess.get('has_user_auth') or (isinstance(storage, dict) and storage.get('user_auth')))
+                has_fresh_auth = bool(sess.get('has_user_auth') or has_telegram_auth_storage(storage))
                 preserved_topics = None
                 preserved_drafts = {}
                 if has_fresh_auth and pdir.is_dir() and not pdir.is_symlink():
@@ -1492,7 +1538,7 @@ def _windows_cloud_scripts(version):
         '二、快速上线步骤\r\n'
         '1. 先在旧本机退出 Telegram Checkin 控制台与定时任务，避免双端同时调度同一账号。\r\n'
         '2. 桌面首次启动可双击 Start-GUI.bat：\r\n'
-        '   - 自动检测云端未监听的旧本机回环代理并切换为 direct 直连，按云服务器内存自动收敛安全并发数；\r\n'
+        '   - 自动清除云端未监听的旧本机回环代理并恢复自动代理探测（兼容系统代理、PAC、TUN 模式及常见本地端口），按云服务器内存自动收敛安全并发数；\r\n'
         '   - 若包内未内置浏览器内核，仅在缺失时按需下载精简版单内核 Chromium（省去约 120 MB 冗余 headless_shell）；\r\n'
         '   - 自动在 http://127.0.0.1:8577 打开控制台并托管每日定时计划。\r\n'
         '3. 后台常驻运行：可运行 Run-Headless-Service.bat 纯无头常驻（自动强制开启无头模式、禁弹窗，引导日志写入 user_data\\logs\\bootstrap.log）。\r\n'

@@ -2738,5 +2738,132 @@ class EngineDOMTests(_SharedChromiumTestCase):
             async with self.engine.preserve_draft():
                 pass
 
+    async def test_v1610_hidden_auth_overlays_and_multiaccount_storage_regression(self):
+        auth_route = '''<!doctype html><html><body class="has-auth-pages">
+          <div class="sidebar">
+            <div class="chatlist-chat" data-peer-id="2002"><span>Pinned Chat</span></div>
+          </div>
+          <div id="auth-pages">
+            <div class="page-signQR" style="opacity:0;width:240px;height:240px;"><canvas width="180" height="180"></canvas></div>
+            <div class="page-sign" style="visibility:hidden;width:240px;height:120px;"><div class="input-field-phone"></div></div>
+            <div class="page-password" style="position:fixed;left:-2000px;top:0;width:240px;height:120px;"><input type="password" value="x"></div>
+          </div>
+        </body></html>'''
+
+        async def _serve(route):
+            await route.fulfill(status=200, content_type='text/html; charset=utf-8', body=auth_route)
+
+        await self.page.route('https://web.telegram.org/**', _serve)
+        try:
+            await self.page.goto('https://web.telegram.org/k/')
+            await self.page.evaluate("""() => {
+                localStorage.clear();
+                localStorage.setItem('account1', JSON.stringify({userId: 9001, dcId: 5}));
+            }""")
+            state = await self.engine._page_auth_state()
+            self.assertIsNotNone(state)
+            self.assertTrue(state['has_user_auth'])
+            self.assertFalse(state['has_real_auth_form'])
+            self.assertTrue(state['has_chat_ui'])
+            self.assertTrue(await self.engine._looks_logged_in_now())
+        finally:
+            await self.page.unroute('https://web.telegram.org/**')
+
+
+class AuthStateAndReloadTests(unittest.IsolatedAsyncioTestCase):
+    async def test_reload_recovery_preserves_marker_and_redirects_web_a_and_ensure_login_raises(self):
+        import web_engine
+
+        with tempfile.TemporaryDirectory() as tmp:
+            with patch.object(web_engine, 'PROFILES_DIR', Path(tmp)):
+                # 1) When local credentials stay intact through skeleton auth page, auto-reload recovers chat UI cleanly
+                eng = WebEngine({'name': 'ReloadOk'}, {})
+                eng.profile.mkdir(parents=True, exist_ok=True)
+                eng.marker().write_text('ok', encoding='utf-8')
+                reloaded = [False]
+                clock = [0.0]
+
+                async def _reload(**kw):
+                    reloaded[0] = True
+
+                async def _auth_state():
+                    return {'has_user_auth': True, 'has_chat_ui': False, 'has_real_auth_form': True}
+
+                async def _looks():
+                    return reloaded[0]
+
+                async def _fast_sleep(_sec):
+                    clock[0] += 3.0
+
+                eng.page = SimpleNamespace(url='https://web.telegram.org/k/', goto=AsyncMock(return_value=None), reload=AsyncMock(side_effect=_reload))
+                eng._page_auth_state = _auth_state
+                eng._looks_logged_in_now = _looks
+                with (
+                    patch('web_engine.time.monotonic', side_effect=lambda: clock[0]),
+                    patch('web_engine.asyncio.sleep', side_effect=_fast_sleep),
+                ):
+                    self.assertTrue(await eng.is_logged_in())
+                self.assertTrue(reloaded[0])
+                self.assertTrue(eng.marker().is_file())
+
+                # 2) If local credentials remain valid after reload, NEVER unlink .loggedin or raise LoginRequiredError
+                eng2 = WebEngine({'name': 'KeepMarker'}, {})
+                eng2.profile.mkdir(parents=True, exist_ok=True)
+                eng2.marker().write_text('ok', encoding='utf-8')
+                clock2 = [0.0]
+
+                async def _fast_sleep2(_sec):
+                    clock2[0] += 3.0
+
+                eng2.page = SimpleNamespace(url='https://web.telegram.org/k/', goto=AsyncMock(return_value=None), reload=AsyncMock(return_value=None))
+                eng2._page_auth_state = _auth_state
+                eng2._looks_logged_in_now = AsyncMock(return_value=False)
+                with (
+                    patch('web_engine.time.monotonic', side_effect=lambda: clock2[0]),
+                    patch('web_engine.asyncio.sleep', side_effect=_fast_sleep2),
+                    self.assertRaises(RuntimeError) as ctx_err,
+                ):
+                    await eng2.is_logged_in()
+                self.assertNotIsInstance(ctx_err.exception, web_engine.LoginRequiredError)
+                self.assertIn('本地 Telegram 登录凭证仍存在', str(ctx_err.exception))
+                self.assertTrue(eng2.marker().is_file())
+
+                # 3) URL drifted to web.telegram.org/a/ automatically sets kz_version='K' and returns to BASE_URL
+                eng3 = WebEngine({'name': 'DriftWebA'}, {})
+                eng3.profile.mkdir(parents=True, exist_ok=True)
+                eval_calls = []
+
+                async def _fake_eval(script):
+                    eval_calls.append(script)
+
+                async def _fake_goto(url, **kw):
+                    if eng3.page.goto.await_count >= 2:
+                        eng3.page.url = web_engine.BASE_URL
+
+                eng3.page = SimpleNamespace(
+                    url='https://web.telegram.org/a/',
+                    goto=AsyncMock(side_effect=_fake_goto),
+                    evaluate=AsyncMock(side_effect=_fake_eval),
+                )
+                eng3._looks_logged_in_now = AsyncMock(return_value=True)
+                with patch('web_engine.asyncio.sleep', AsyncMock()):
+                    self.assertTrue(await eng3.is_logged_in())
+                self.assertEqual(eng3.page.goto.await_count, 2)
+                self.assertTrue(any('kz_version' in s for s in eval_calls))
+
+                # 4) Confirmed logged out causes ensure_login() to raise LoginRequiredError
+                eng4 = WebEngine({'name': 'LoggedOut'}, {})
+                eng4.profile.mkdir(parents=True, exist_ok=True)
+                eng4.marker().write_text('ok', encoding='utf-8')
+                eng4.page = SimpleNamespace(url='https://web.telegram.org/k/', goto=AsyncMock(return_value=None))
+                eng4._looks_logged_in_now = AsyncMock(return_value=False)
+                eng4._page_auth_state = AsyncMock(return_value={'has_user_auth': False, 'has_chat_ui': False, 'has_real_auth_form': True})
+                with (
+                    patch('web_engine.asyncio.sleep', AsyncMock()),
+                    self.assertRaises(web_engine.LoginRequiredError),
+                ):
+                    await eng4.ensure_login()
+                self.assertFalse(eng4.marker().exists())
+
 
 if __name__=='__main__': unittest.main()

@@ -11,7 +11,7 @@
   <p>No <code>api_id</code> or <code>api_hash</code> required · Built for desktop and 24/7 unattended low-spec Windows &amp; Linux cloud servers</p>
 
   <p>
-    <a href="#installation--quick-start"><strong>Download v1.6.9</strong></a> ·
+    <a href="#installation--quick-start"><strong>Download v1.6.10</strong></a> ·
     <a href="#core-capabilities">Capabilities</a> ·
     <a href="#unattended-cloud-pipeline">Cloud Pipeline</a> ·
     <a href="#screenshots">Screenshots</a> ·
@@ -46,7 +46,7 @@
 | **Lossless Cloud Draft Protection** | Automatically backs up and cuts existing composer drafts before acting, then restores them to the exact account, chat, and forum topic upon success, failure, or cancellation; preserves a local backup with an explicit warning if safe restoration cannot be verified. |
 | **6-Stage Unattended Cloud Pipeline** | Timezone-independent daily scheduler orchestrating **cooperative Messager lock-yield → main check-in round → safe cooldown retry strictly for 0-sent transient timeouts → delayed read-only recheck → WeChat (ServerChan) summary push → automatic Messager resume & linked dispatch**, backed by self-healing scheduler lock takeover. |
 | **Parallel Anti-Flood Group Messager** | True per-account parallel messaging with decoupled whole-scheme reservations (`once` / `daily` / `weekly` weekdays, plus an optional **daily cutoff stop time** that halts cleanly without compressing intervals while still finishing scheduled auto-deletes), timed sub-window minimum count guarantees (`min_count`), punctual check-in linking, paragraph splitting & cross-run deduplication (zero built-in sentences in public source), official rate-limit circuit breakers, and multi-lock verified delayed auto-deletion. |
-| **Low-Spec Cloud Optimization & Safe Auto-Update** | Built-in **Low-Resource Browser Mode** for 1–2 GB Windows/Linux cloud VMs (disables hardware GPU cleanly without crashing headless rendering, blocks auto-playing media/sticker decoding, prevents Windows RDP occlusion throttling, and caps renderer processes and caches) plus zero-I/O mtime-cached polling; performs **pre-launch Telegram proxy/VPN connectivity preflight** before every browser task (with one-click Telegram & GitHub proxy testing in UI); proxy-first update acceleration (HTTP/HTTPS/SOCKS5) with live speed/ETA, `.sha256` & manifest verification, stale ETag 304 self-healing, and a hardened detached Windows swapper with leftover-process cleanup and automatic rollback. |
+| **Low-Spec Cloud Optimization & Safe Auto-Update** | Built-in **Low-Resource Browser Mode** for 1–2 GB Windows/Linux cloud VMs (disables hardware GPU cleanly without crashing headless rendering, blocks auto-playing media/sticker decoding, prevents Windows RDP occlusion throttling, and caps renderer processes and caches) plus zero-I/O mtime-cached polling; performs **pre-launch Telegram proxy/VPN connectivity preflight** before every browser task (supporting multi-user Windows registry/PAC/WinHTTP proxies, dual-stack TUN connections, local loopback port scanning, and one-click Telegram & GitHub proxy testing in UI) with unified single-kernel resolution across headed and headless runs; proxy-first update acceleration (HTTP/HTTPS/SOCKS5) with live speed/ETA, `.sha256` & manifest verification, stale ETag 304 self-healing, and a hardened detached Windows swapper with leftover-process cleanup and automatic rollback. |
 
 ---
 

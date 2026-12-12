@@ -2773,7 +2773,7 @@ document.addEventListener('input',event=>{
  if(el.dataset.global){
   const key=el.dataset.global;
   if(key.endsWith('_keywords')){const list=words(el.value);if(list.length)state.draft[key]=list;else delete state.draft[key];}
-  else if(key==='web_proxy'||key==='web_proxy_host'||key==='web_browser_channel'){const v=el.value.trim();if(v)state.draft[key]=v;else delete state.draft[key];}
+  else if(key==='web_proxy'||key==='web_proxy_host'||key==='web_browser_channel'){const v=el.value.trim();if(v)state.draft[key]=v;else delete state.draft[key];if(key!=='web_browser_channel'){state.proxyCheckResult=null;const resEl=document.querySelector('#proxy-check-result');if(resEl)resEl.innerHTML='';}}
   else if(key==='reply_wait_seconds'){const v=el.value.trim();if(v==='')delete state.draft.reply_wait_seconds;else state.draft[key]=Number(v);}
   else if(key==='reply_mode'){if(el.value==='reply_only'&&!state.cfg?.reply_mode)delete state.draft.reply_mode;else state.draft.reply_mode=el.value;}
   else state.draft[key]=el.type==='checkbox'?el.checked:el.type==='number'?(el.value.trim()===''?null:Number(el.value)):el.value;

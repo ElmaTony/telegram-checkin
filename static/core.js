@@ -153,8 +153,10 @@ export function proxyCheckResultHtml(res){
  const tgDetail=tg.ok?(tgMeta||'连接正常'):(res.error||tg.error||'代理未打通或无法连接 Telegram');
  const ghMeta=gh?[gh.via?`通道：${gh.via}`:'',gh.latency_ms!=null?`${gh.latency_ms} ms`:''].filter(Boolean).join(' · '):'';
  const ghDetail=gh?(gh.ok?(ghMeta||'连接正常'):(gh.error||'无法访问 GitHub')):'';
+ const fallbackHint=(tg.ok&&(res.fallback_from_direct||tg.fallback_from_direct))?'<div class="small-note">提示：当前配置为 direct 但裸直连不通，已自动回退到本机活跃代理；建议清空网页版代理字段以启用自动探测。</div>':'';
  return `<div class="proxy-check-box" role="status">
   <div class="cloud-diag-item"><span class="status-badge ${tg.ok?'success':'failed'}">${tg.ok?'✓ 畅通':'! 未通'}</span><strong>Telegram 网页版</strong><span class="muted">${esc(tgDetail)}</span></div>
   ${gh?`<div class="cloud-diag-item"><span class="status-badge ${gh.ok?'success':'failed'}">${gh.ok?'✓ 畅通':'! 异常'}</span><strong>GitHub 更新通道</strong><span class="muted">${esc(ghDetail)}</span></div>`:''}
+  ${fallbackHint}
  </div>`;
 }

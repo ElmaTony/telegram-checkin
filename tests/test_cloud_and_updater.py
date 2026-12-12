@@ -2475,5 +2475,178 @@ class V169StabilityAndProxyTests(unittest.TestCase):
                 self.assertIn(snippet, ps1_txt)
 
 
+class V1610CloudProxyAndAuthTests(unittest.TestCase):
+    def test_windows_proxy_server_pac_winhttp_and_multiuser_registry(self):
+        import struct
+        from core import proxy
+
+        self.assertEqual(
+            proxy._parse_windows_proxy_server(' http=127.0.0.1:7890 ; https=127.0.0.1:7890 ; socks=127.0.0.1:7891 ; '),
+            [('http://127.0.0.1:7890', False), ('socks5://127.0.0.1:7891', True)],
+        )
+        self.assertEqual(
+            proxy._parse_windows_proxy_server('127.0.0.1:7897/;'),
+            [('http://127.0.0.1:7897', False)],
+        )
+
+        # Reject remote PAC URLs; only parse local file:// or loopback PAC
+        self.assertEqual(proxy._read_local_pac_proxies('https://example.invalid/proxy.pac'), [])
+        with tempfile.TemporaryDirectory() as tmp:
+            pac_file = Path(tmp) / 'local.pac'
+            pac_file.write_text(
+                'function FindProxyForURL(u, h) { return "PROXY 127.0.0.1:7897; SOCKS5 127.0.0.1:10808; DIRECT"; }',
+                encoding='utf-8',
+            )
+            pac_cands = proxy._read_local_pac_proxies(pac_file.as_uri())
+        self.assertEqual(pac_cands, [('http://127.0.0.1:7897', False), ('socks5://127.0.0.1:10808', True)])
+
+        # Binary WinHttpSettings parsing with manual proxy flag (0x02)
+        proxy_bytes = b'127.0.0.1:8118'
+        blob = struct.pack('<IIII', 40, 1, 0x02, len(proxy_bytes)) + proxy_bytes
+        self.assertEqual(proxy._parse_winhttp_settings_blob(blob), [('http://127.0.0.1:8118', False)])
+
+        # Multi-user registry + stale loopback candidates flow into get_system_proxy_urls in priority order
+        with (
+            patch.dict(os.environ, {}, clear=True),
+            patch.object(proxy, '_read_windows_registry_proxies', return_value=(
+                [('http://127.0.0.1:7892', False)],
+                [('http://127.0.0.1:7897', False)],
+            )),
+            patch.object(proxy.urllib.request, 'getproxies', return_value={}),
+            patch.object(proxy, '_proxy_is_reachable', return_value=True),
+        ):
+            sys_urls = proxy.get_system_proxy_urls(use_cache=False)
+        self.assertEqual(sys_urls, ['http://127.0.0.1:7892', 'http://127.0.0.1:7897'])
+
+    def test_verify_connectivity_direct_fallback_loopback_socks5_and_explicit_isolation(self):
+        from core import proxy
+
+        # 1) Legacy web_proxy: direct succeeds via active local proxy when bare direct fails
+        seen_urls = []
+        def fake_probe_fb(target_url, proxy_url=None, *, timeout=10.0):
+            seen_urls.append(proxy_url)
+            if proxy_url is None:
+                return False, 120, '连接超时'
+            return True, 28, 'HTTP 200'
+
+        with (
+            patch.object(proxy, '_collect_auto_proxy_entries', return_value=[{
+                'url': 'http://127.0.0.1:7897',
+                'label': '代理 HTTP 127.0.0.1:7897',
+                'proxy': {'server': 'http://127.0.0.1:7897'},
+                'tcp_ok': True,
+            }]),
+            patch.object(proxy, '_probe_http_endpoint', side_effect=fake_probe_fb),
+        ):
+            fb = proxy.verify_telegram_connectivity({'web_proxy': 'direct'}, retries=0)
+        self.assertTrue(fb['ok'])
+        self.assertEqual(fb['mode'], 'explicit_direct_fallback')
+        self.assertTrue(fb['fallback_from_direct'])
+        self.assertEqual(fb['proxy'], {'server': 'http://127.0.0.1:7897'})
+        self.assertEqual(seen_urls, [None, 'http://127.0.0.1:7897'])
+
+        # 2) Bare host:port loopback returning BadStatusLine retries same port as socks5:// automatically
+        def fake_probe_s5(target_url, proxy_url=None, *, timeout=10.0):
+            if proxy_url == 'http://127.0.0.1:10808':
+                return False, 8, 'RemoteDisconnected: Remote end closed connection without response'
+            if proxy_url == 'socks5://127.0.0.1:10808':
+                return True, 35, 'HTTP 200'
+            return False, 50, '连接超时'
+
+        with (
+            patch.object(proxy, '_proxy_is_reachable', return_value=True),
+            patch.object(proxy, '_probe_http_endpoint', side_effect=fake_probe_s5),
+        ):
+            s5_res = proxy.verify_telegram_connectivity({'web_proxy': '127.0.0.1:10808'}, retries=0)
+        self.assertTrue(s5_res['ok'])
+        self.assertEqual(s5_res['proxy'], {'server': 'socks5://127.0.0.1:10808'})
+
+        # 3) Explicit dead proxy NEVER silently falls back, and surfaces active system proxy hint if present
+        def fake_reach(url, *, timeout=0.8, use_cache=True):
+            return url == 'http://127.0.0.1:7897'
+
+        with (
+            patch.object(proxy, '_proxy_is_reachable', side_effect=fake_reach),
+            patch.object(proxy, 'get_system_proxy_urls', return_value=['http://127.0.0.1:7897']),
+        ):
+            dead = proxy.verify_telegram_connectivity({'web_proxy': 'http://127.0.0.1:59996'}, retries=0)
+        self.assertFalse(dead['ok'])
+        self.assertEqual(dead['mode'], 'explicit_proxy')
+        self.assertEqual(dead['detected_proxy'], 'http://127.0.0.1:7897')
+        self.assertIn('http://127.0.0.1:7897', dead['error'])
+
+    def test_single_kernel_consistency_multiaccount_storage_diagnostics_and_swap_pid(self):
+        from core import diagnostics, migration, updater
+
+        # 1) Multi-account & dc*_auth_key recognition
+        self.assertTrue(migration.has_telegram_auth_storage({'account1': json.dumps({'userId': 123, 'dcId': 5})}))
+        self.assertTrue(migration.has_telegram_auth_storage({'dc2_auth_key': 'abcd'}))
+        self.assertTrue(migration.has_telegram_auth_storage({'auth_key_fingerprint': 'xyz'}))
+        self.assertFalse(migration.has_telegram_auth_storage({'k_build': '1234', 'account1': '{}'}))
+
+        # 2) Matched-revision dual install prefers full Chromium in headless=True to keep single-kernel profiles consistent
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cache = root / 'browsers'
+            full_exe = cache / 'chromium-1248' / 'chrome-win64' / 'chrome.exe'
+            shell_old = cache / 'chromium_headless_shell-1243' / 'chrome-headless-shell-win64' / 'chrome-headless-shell.exe'
+            full_exe.parent.mkdir(parents=True)
+            shell_old.parent.mkdir(parents=True)
+            full_exe.write_bytes(b'MZ')
+            shell_old.write_bytes(b'MZ')
+
+            class _PwFull:
+                class chromium:
+                    executable_path = str(full_exe)
+
+            with patch.object(migration, '_browser_cache_candidates', return_value=[cache]):
+                opts_full = migration.resolve_chromium_launch_options(_PwFull, headless=True)
+            self.assertEqual(opts_full, {'executable_path': str(full_exe)})
+
+            # When headless_shell is strictly newer than full_chromium, allow headless_shell
+            shell_new = cache / 'chromium_headless_shell-1300' / 'chrome-headless-shell-win64' / 'chrome-headless-shell.exe'
+            shell_new.parent.mkdir(parents=True)
+            shell_new.write_bytes(b'MZ')
+            with patch.object(migration, '_browser_cache_candidates', return_value=[cache]):
+                opts_new_shell = migration.resolve_chromium_launch_options(_PwFull, headless=True)
+            self.assertEqual(opts_new_shell, {'executable_path': str(shell_new)})
+
+            # 3) updater.spawn_deferred_swap_helper refreshes stale parent_pid to current os.getpid()
+            plan_path = root / 'swap-plan.json'
+            plan_path.write_text(json.dumps({
+                'parent_pid': 99999999,
+                'app_dir': str(root),
+                'base_dir': str(root),
+                'files': [],
+                'target_version': '1.6.10',
+            }), encoding='utf-8')
+            fake_proc = type('FakeProc', (), {'pid': 43210})()
+            with (
+                patch.object(updater.os, 'name', 'nt'),
+                patch.object(updater.subprocess, 'Popen', return_value=fake_proc) as mock_popen,
+            ):
+                helper_pid = updater.spawn_deferred_swap_helper(plan_path, relaunch=False)
+            self.assertEqual(helper_pid, 43210)
+            self.assertEqual(mock_popen.call_count, 1)
+            refreshed = json.loads(plan_path.read_text(encoding='utf-8'))
+            self.assertEqual(refreshed['parent_pid'], os.getpid())
+            # Clean temp ps1 created by helper
+            ps1_args = [a for a in mock_popen.call_args.args[0] if str(a).endswith('.ps1')]
+            for p_arg in ps1_args:
+                Path(p_arg).unlink(missing_ok=True)
+
+        # 4) diagnostics.diagnose(network=True) delegates to verify_telegram_connectivity
+        with patch.object(
+            diagnostics,
+            'verify_telegram_connectivity',
+            return_value={'ok': True, 'via': '代理 HTTP 127.0.0.1:7897', 'latency_ms': 42, 'error': ''},
+        ) as mock_diag_net:
+            diag_res = asyncio.run(diagnostics.diagnose(browser=False, network=True, cfg={}))
+        self.assertEqual(mock_diag_net.call_count, 1)
+        net_row = next(c for c in diag_res['checks'] if c['name'] == 'telegram_network')
+        self.assertTrue(net_row['ok'])
+        self.assertIn('42 ms', net_row['detail'])
+
+
 if __name__ == '__main__':
     unittest.main()

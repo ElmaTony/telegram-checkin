@@ -2630,6 +2630,47 @@ class MessagerApiAndRunnerTests(unittest.TestCase):
 
         asyncio.run(_run_cutoff())
 
+    def test_login_required_error_halts_without_transient_retries(self):
+        import web_engine
+
+        calls = {'launch': 0, 'ensure_login': 0}
+
+        class LoggedOutEngine(FakeEngine):
+            async def launch(self):
+                calls['launch'] += 1
+                await super().launch()
+
+            async def ensure_login(self):
+                calls['ensure_login'] += 1
+                raise web_engine.LoginRequiredError('网页版未登录（测试夹具）')
+
+        async def fast_sleep(_):
+            await asyncio.sleep(0)
+
+        async def _run():
+            script = {'calls': [], 'sent': [], 'events': []}
+            svc = messager.MessagerService(
+                lambda: self.cfg, lambda: False,
+                base_dir=self.root / 'login_req',
+                engine_factory=lambda acc, cfg: LoggedOutEngine(script),
+                sleep_fn=fast_sleep, post_send_settle=0.0, pre_send_settle=(0.0, 0.0),
+            )
+            task = _valid_task(id='lr-1', account='TesterA', chat='-100101', total_count=2, batch_size=2)
+            svc.save_tasks([task], self.cfg)
+            loop = asyncio.get_running_loop()
+            svc.start(task, self.cfg, loop, visible_ok=False)
+            for _ in range(150):
+                if not svc.active:
+                    break
+                await asyncio.sleep(0.01)
+            snap = svc.summary(self.cfg)
+            self.assertEqual(snap['status'], 'failed')
+            self.assertIn('未登录', snap['stop_reason'])
+            self.assertEqual(calls['launch'], 1)
+            self.assertEqual(calls['ensure_login'], 1)
+
+        asyncio.run(_run())
+
 
 if __name__ == '__main__':
     unittest.main()
