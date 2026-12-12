@@ -80,7 +80,11 @@ def checked_target(root, path):
 
 
 def _handle_remove_readonly(func, path, exc):
-    os.chmod(path, stat.S_IWRITE)
+    add_mode = stat.S_IWRITE | stat.S_IREAD | (stat.S_IEXEC if os.path.isdir(path) else 0)
+    try:
+        os.chmod(path, os.stat(path).st_mode | add_mode)
+    except OSError:
+        os.chmod(path, add_mode)
     func(path)
 
 
@@ -113,12 +117,12 @@ def main():
         if args.apply:
             raise RuntimeError('当前有签到或清理任务正在运行，请等待结束后再执行清理')
     try:
-        upd_lock.acquire()
-    except RuntimeError:
-        upd_lock = None
-        if args.apply:
-            raise RuntimeError('当前正在执行自动更新，请等待更新完成后再执行清理')
-    try:
+        try:
+            upd_lock.acquire()
+        except RuntimeError:
+            upd_lock = None
+            if args.apply:
+                raise RuntimeError('当前正在执行自动更新，请等待更新完成后再执行清理')
         items = candidates()
         print(json.dumps({'apply': args.apply, 'items': [{'path':str(p.relative_to(ROOT)), 'reason':reason} for p,reason in items]}, ensure_ascii=False, indent=2))
         if args.apply:

@@ -995,6 +995,23 @@ def _detect_host_memory_mb():
     return total_mb
 
 
+def resolve_max_concurrency(cfg=None, *, memory_total_mb=None):
+    """Respect explicit messager_max_concurrency or auto-scale default (1/2/3) by host RAM."""
+    if isinstance(cfg, dict):
+        raw = cfg.get('messager_max_concurrency')
+        if isinstance(raw, int) and not isinstance(raw, bool):
+            return max(1, min(10, raw))
+        if isinstance(raw, str) and raw.strip().isdigit():
+            return max(1, min(10, int(raw.strip())))
+    mem_mb = _detect_host_memory_mb() if memory_total_mb is None else memory_total_mb
+    if isinstance(mem_mb, int) and mem_mb > 0:
+        if mem_mb <= 2600:
+            return 1
+        if mem_mb <= 4096:
+            return 2
+    return 3
+
+
 def adapt_config_for_host(cfg_path, *, target_platform=None, headless_env=None, memory_total_mb=None, force_headless=False):
     """Idempotently adapt browser channel, dead loopback proxies, headless flags, low-RAM limits and image slashes."""
     adaptations = []

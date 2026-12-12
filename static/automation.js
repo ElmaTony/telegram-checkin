@@ -353,6 +353,7 @@ export function automationView(state){
   <div class="cloud-diag-list">${(diag.checks||[]).map(c=>`<div class="cloud-diag-item"><span class="status-badge ${c.ok?'success':'failed'}">${c.ok?'✓ 通过':'! 异常'}</span><strong>${esc({web_resources:'网页资源',data_writable:'数据目录',timezone:'时区数据',chromium_installed:'Chromium 内核',browser_launch:'无头浏览器',playwright_driver:'浏览器驱动',telegram_network:'Telegram 连通性'}[c.name]||c.name)}</strong><span class="muted">${esc(c.detail||'')}</span></div>`).join('')}</div>
   ${diag.resources?`<div class="cloud-diag-resources"><span>磁盘余量：${diag.resources.disk_free_gb!=null?esc(diag.resources.disk_free_gb)+' GB':'未知'}</span><span>可用内存：${diag.resources.memory_available_mb!=null?`${esc(diag.resources.memory_available_mb)} / ${esc(diag.resources.memory_total_mb)} MB`:'未探测'}</span><span>运行方式：${diag.resources.service_manager==='systemd'?'systemd 服务托管':'独立进程'}</span><span>程序目录可写：${diag.resources.app_writable?'是':'否'}</span>${cr?`<span>轻量模式：${cr.low_resource_mode?'已开启':'关闭'}</span><span>账号登录态：${Number(cr.accounts_logged_in||0)} / ${Number(cr.accounts_total||0)}${cr.staged_sessions?`（含 ${Number(cr.staged_sessions)} 个待注入离线会话）`:''}</span>`:''}</div>`:''}
   ${Array.isArray(cr?.advisories)&&cr.advisories.length?`<div class="plan-list" style="margin-top:8px">${cr.advisories.map(tip=>`<p class="small-note">• ${esc(tip)}</p>`).join('')}</div>`:''}
+  ${(state.draft?.skip_proxy_preflight??state.cfg?.skip_proxy_preflight)?'<div class="proxy-tls-note" role="note">已开启「跳过执行前网络代理预检」：执行签到与扫码登录将跳过系统预检并直接由 Chromium 连接。</div>':''}
  </div>`:'';
  const pipelineSteps=[
   ['准点调度 / 发言避让',s.enabled?`每天 ${s.time}`:'手动触发',s.enabled],
@@ -429,7 +430,7 @@ export function automationView(state){
    </div>
    <div class="runtime-card cloud-ops-status">
     <div class="eyebrow">云端迁移包与环境自检</div>
-    <p class="small-note" style="margin-top:4px">跨主机一键导入/导出离线账号会话（免重扫二维码），或检测浏览器内核与 Telegram 网络连通性。</p>
+    <p class="small-note" style="margin-top:4px">跨主机一键导入/导出离线账号会话（免重扫二维码），或检测浏览器内核与 Telegram 网络连通性；如云主机需跳过预检可在「账号与规则 → 全局设置」勾选跳过。</p>
     <div class="actions section-gap">
      ${button('import-cloud-bundle',state.importingCloud?'正在导入…':'导入云端迁移数据包',{kind:'small',iconName:'plus',disabled:Boolean(busy||state.importingCloud)})}
      ${button('export-cloud-bundle',state.exportingCloud?'正在导出…':'导出云端迁移数据包',{kind:'small',iconName:'download',disabled:Boolean(busy||state.exportingCloud)})}
@@ -440,7 +441,7 @@ export function automationView(state){
      <label class="check-label"><input id="cloud-export-include-history" type="checkbox" data-cloud-include-history="1" ${state.cloudExportIncludeHistory!==false?'checked':''}>附带历史记录 CSV</label>
      <label class="check-label"><input id="cloud-export-include-messager" type="checkbox" data-cloud-include-messager="1" ${state.cloudExportIncludeMessager?'checked':''}>附带发言预设与语料</label>
     </div>
-    ${proxyCheckResultHtml(state.proxyCheckResult)}
+    ${proxyCheckResultHtml(state.cloudProxyCheckResult)}
     ${diagHtml}
    </div>
   </div>

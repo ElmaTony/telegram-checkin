@@ -266,7 +266,9 @@ async def diagnose(browser=False, network=False, cfg=None):
         if net_res.get('ok'):
             via_txt = str(net_res.get('via') or '').strip()
             ms_txt = f"，耗时 {net_res['latency_ms']} ms" if net_res.get('latency_ms') is not None else ''
-            add('telegram_network', True, f'{via_txt or "连接正常"}{ms_txt}')
+            tls_warn = str(net_res.get('tls_warning') or '').strip()
+            warn_txt = f"（{tls_warn}）" if tls_warn else ''
+            add('telegram_network', True, f'{via_txt or "连接正常"}{ms_txt}{warn_txt}')
         else:
             add('telegram_network', False, str(net_res.get('error') or '无法连接 web.telegram.org'))
         net_checked = True

@@ -1,5 +1,18 @@
 # 更新记录
 
+## 1.7.1 — 2026-12-13
+
+- **彻底修复云端 Windows 代理预检报 `SSL: CERTIFICATE_VERIFY_FAILED` 错杀正常节点**（`core/proxy.py`、`core/notifications.py`、`core/diagnostics.py`、`web_engine.py`、`requirements.txt`、`requirements.lock.txt`、`telegram-checkin.spec`、`tools/smoke_portable.py`）：
+  - 引入 `certifi` CA 证书捆绑并随五平台独立运行包与打包烟雾检查分发（确保内含 `cacert.pem`）；`build_ssl_context()` 融合系统证书库与 `certifi` 证书链，统一覆盖 Telegram 预检、Server酱通知（含直连/异常清理）与更新探测通道，消除精简版 Windows Server 缺失 GoDaddy G2 等根证书引发的校验失败。
+  - `_probe_candidate_with_protocol_retry()` 对 `socks4://` 可达端口明确放行由浏览器校验，对仅本机 Python 证书校验失败的节点自动执行只读二段复核（仅当严格网络可通且仅因 Python 根证书差异失败时放行并生成 `tls_warning` 交由 Chromium 内置根证书独立校验，不错误回退 SOCKS5）；非法显式代理不再触发 30 端口无效扫描。
+  - 新增全局设置 **`skip_proxy_preflight`**（工作台「账号与规则 → 全局设置」可一键勾选），允许用户显式跳过任务前网络预检直接交由浏览器连接。
+- **全面检修核心引擎、多账号并发、后端、更新器与日志工具链**（`web_engine.py`、`core/runner.py`、`core/logic.py`、`checkin.py`、`core/messager.py`、`core/migration.py`、`core/config.py`、`gui.py`、`core/updater.py`、`core/locks.py`、`app.py`、`core/log.py`、`tools/privacy_check.py`、`tools/maintenance.py`）：
+  - **异步取消、登录态与防重发加固**：浏览器 `close()` / `send_image()` / `HeadlessQrLoginSession.run()` `finally` 全链路启用 `asyncio.shield` 防止二次取消中断清理与泄漏；`is_logged_in()` 超时后二次核验 `_page_auth_state()` 阻止空壳 DOM 误判并保住 `.loggedin` 标记；`send_text()` 按钮点击后严禁再按 `Enter` 重发，并结合 `_composer_residue_info()` 将 Telegram `<img alt>` 表情转回字符防止草稿残留误判；`delete_own_message()` 对跳转历史切片未达到目标范围的场景拒绝误判 `already_gone`。
+  - **并发、跨午夜与 DST 精度**：新增 `resolve_max_concurrency()` 按宿主机物理内存自动收敛并发上限（≤2.6 GB → 1、≤4 GB → 2、其余 → 3）；`button_only` 点击异常仍补全 `button_mid` 与只读补查资格，当场捕获成功反馈自动置完结；`checkin.py` 与 `bot_loop()` 透传 `today` 防跨午夜漂移并统一纳入可取消任务作用域；`core/messager.py` 以 `_elapsed_sec()` 修复跨夏令时计时偏移、加入 `mtime` 配置缓存并在停机时同步清锁。
+  - **后端安全、热更新、日志与隐私**：收紧非本机监听 Fail-Closed 令牌兜底、`.bak` 状态回退、`auto_update` 白名单、非列表 `groups` 校验、IPv6 监听格式化、失效 `swap_plan_path` 重启拦截及 `--update` CLI 运行态互斥检查；更新器 403/429 降级清空 `etag` 并合并保留并发已安装字段，无 `PySocks` 时安全规避传给 `pip` 的 `socks*` 代理并脱敏日志；修复 64 位 Windows `ctypes` 句柄声明与日志轮转占锁冷却保护，扩充隐私扫描及维护清理锁异常防护。
+- **修复前端逻辑与 Graphite 样式对比度回归**（`static/core.js`、`static/views.js`、`static/automation.js`、`static/app.js`、`static/app.css`）：
+  - 拆分草稿与云端测通状态及请求序号并分级提示 `tls_warning` / 通道失败；保留 `auto_update.proxy`；修复初始化时序、纯文字空消息漏检、未完成批量勾选停用会话、删号残留账号筛选、扫码弹窗失效状态/2FA 更新/轮询退避、批量加群先全检再写入、定时预览实时同步、日志筛查保焦点与 `Escape` 清词顺序；修复 4 处 CSS 级联倒置、 warning 横幅边框、链接按钮样式、触屏选择器触发器高度、`<meta name="theme-color">` 同步及 `--faint`/主按钮徽标 WCAG AA 对比度。
+
 ## 1.7.0 — 2026-12-12
 
 - **重新设计并重构 Web 工作台界面与主题**（`static/app.css`、`gui.html`、`static/app.js`）：

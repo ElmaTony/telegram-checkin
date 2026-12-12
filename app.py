@@ -246,6 +246,16 @@ def main():
                 'last_error': result.get('last_error', ''),
             }, ensure_ascii=False, indent=2))
             return 0 if result.get('ok') else 1
+        for lock_name, msg in (
+            ('gui.lock', '控制台服务正在运行；请在工作台内点击更新，或先退出控制台后再执行 --update'),
+            ('round.lock', '当前有签到或体检任务正在运行，请等待结束后再执行 --update'),
+        ):
+            probe_lock = FileLock(BASE_DIR / 'data' / 'locks' / lock_name)
+            if probe_lock.try_acquire():
+                probe_lock.release()
+            else:
+                print(json.dumps({'ok': False, 'updated': False, 'error': msg}, ensure_ascii=False, indent=2))
+                return 1
         result = updater.apply_update(cfg)
         print(json.dumps({
             'ok': bool(result.get('ok')),

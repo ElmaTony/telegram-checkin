@@ -117,6 +117,9 @@ def _cached_gui_token():
     if read_cfg is not _ORIGINAL_READ_CFG:
         return str(read_cfg().get('gui_token') or '').strip()
     if not CONFIG_PATH.exists():
+        listen_host = str(_RUNTIME_LISTEN.get('host') or '').strip().lower().strip('[]')
+        if listen_host and listen_host not in ('127.0.0.1', 'localhost', '::1') and _RUNTIME_LISTEN.get('token'):
+            raise ValueError('配置文件暂时缺失，沿用已启用访问令牌')
         return ''
     try:
         st = CONFIG_PATH.stat()
@@ -124,8 +127,8 @@ def _cached_gui_token():
         with _CACHE_LOCK:
             if _CFG_CACHE['sig'] == sig and isinstance(_CFG_CACHE['data'], dict):
                 return str(_CFG_CACHE['data'].get('gui_token') or '').strip()
-    except OSError:
-        return ''
+    except OSError as error:
+        raise ValueError(f'配置暂时不可读：{error}') from error
     return str(read_cfg().get('gui_token') or '').strip()
 
 
@@ -135,6 +138,8 @@ def _fast_load_state():
     spath = _state_mod.STATE_PATH
     try:
         if not spath.exists():
+            if spath.with_suffix('.json.bak').exists():
+                return load_state()
             return {}
         st = spath.stat()
         sig = (str(spath), st.st_mtime_ns, st.st_size)
@@ -337,28 +342,36 @@ async def bot_loop():
             if scheduled:
                 scheduler.complete(job_id, 'running', cfg=cfg)
             # Manual tasks explicitly choose a visible browser; never inherit an audit's mode.
-            cfg['web_headless'] = not BOT['job']['show_browser']
+            job_show_browser = bool(BOT['job'].get('show_browser', True))
+            cfg['web_headless'] = not job_show_browser
             BOT['cfg_error'] = None
             async def _run_operation():
                 await MESSAGER.wait_until_idle_slot(timeout=90.0)
                 if mode == 'probe':
                     return await run_probe_round(cfg, only, chats)
-                return await run_web_round(cfg, load_state(), only, chats, chats_by_account=chats_by_account, recheck=mode == 'recheck', accounts=scheduled_accounts)
+                round_res = await run_web_round(
+                    cfg, load_state(), only, chats,
+                    chats_by_account=chats_by_account,
+                    recheck=mode == 'recheck',
+                    accounts=scheduled_accounts,
+                    today=round_date,
+                )
+                if mode == 'checkin' and scheduled and round_res and not BOT.get('cancel_requested') and not BOT.get('stopping'):
+                    from checkin import maybe_auto_recheck, maybe_auto_retry_unsent
+                    _, round_res = await maybe_auto_retry_unsent(
+                        run_web_round, cfg, round_res, today=round_date, accounts=scheduled_accounts
+                    )
+                    if round_res and not BOT.get('cancel_requested') and not BOT.get('stopping'):
+                        _, round_res = await maybe_auto_recheck(
+                            run_web_round, cfg, round_res, today=round_date, accounts=scheduled_accounts
+                        )
+                return round_res
             task = asyncio.create_task(_run_operation())
             with _lock:
                 BOT['task'] = task
                 if BOT['cancel_requested']:
                     task.cancel()
             result = await task
-            if mode == 'checkin' and scheduled and result and not BOT.get('cancel_requested') and not BOT.get('stopping'):
-                from checkin import maybe_auto_recheck, maybe_auto_retry_unsent
-                _, result = await maybe_auto_retry_unsent(
-                    run_web_round, cfg, result, today=round_date, accounts=scheduled_accounts
-                )
-                if result and not BOT.get('cancel_requested') and not BOT.get('stopping'):
-                    _, result = await maybe_auto_recheck(
-                        run_web_round, cfg, result, today=round_date, accounts=scheduled_accounts
-                    )
             notify_accounts = list(chats_by_account.keys()) if chats_by_account else scheduled_accounts
             if mode != 'probe':
                 with _lock:
@@ -379,7 +392,7 @@ async def bot_loop():
                         BOT['loop'],
                         accounts=linked_accounts,
                         visible_ok=visible_browser_available(),
-                        show_browser=False if (scheduled and not BOT['job'].get('show_browser', True)) else None,
+                        show_browser=False if (scheduled and not job_show_browser) else None,
                         triggered_by_checkin=True,
                     )
                     if enqueue_res.get('queued'):
@@ -681,7 +694,9 @@ def api_automation_save():
         cfg.update(schedule=new_sch, notifications=new_noti)
         if isinstance(data.get('auto_update'), dict):
             cur_au = dict(cfg.get('auto_update') or {}) if isinstance(cfg.get('auto_update'), dict) else {}
-            cur_au.update(data['auto_update'])
+            for au_key in ('enabled', 'check_interval_hours', 'apply_automatically', 'proxy'):
+                if au_key in data['auto_update']:
+                    cur_au[au_key] = data['auto_update'][au_key]
             cfg['auto_update'] = cur_au
         if 'messager_max_concurrency' in data and data['messager_max_concurrency'] is not None:
             cfg['messager_max_concurrency'] = data['messager_max_concurrency']
@@ -864,7 +879,7 @@ def api_config_save():
         _verify_revision(data, current)
         if 'gui_token' not in cfg and 'gui_token' in current:
             cfg['gui_token'] = current['gui_token']
-        listen_host = _RUNTIME_LISTEN.get('host')
+        listen_host = str(_RUNTIME_LISTEN.get('host') or '').strip().lower().strip('[]')
         if (listen_host and listen_host not in ('127.0.0.1', 'localhost', '::1')
                 and not os.environ.get('CHECKIN_GUI_TOKEN', '').strip()
                 and not str(cfg.get('gui_token') or '').strip()):
@@ -880,7 +895,7 @@ def api_config_save():
                 cfg['schedule']['accounts'] = filtered
                 if (cfg['schedule'].get('enabled') is True and current['schedule'].get('enabled') is True
                         and ((had_selected and not filtered) or not any(
-                            a.get('enabled') is not False and any((not isinstance(g, dict) or g.get('enabled') is not False) for g in (a.get('groups') or []))
+                            a.get('enabled') is not False and isinstance(a.get('groups'), list) and any((not isinstance(g, dict) or g.get('enabled') is not False) for g in a['groups'])
                             for a in cfg['accounts'] if isinstance(a, dict) and (not filtered or a.get('name') in filtered)
                         ))):
                     cfg['schedule']['enabled'] = False
@@ -1539,8 +1554,8 @@ def _history_rows(collect_accounts=False, date_from=None, date_to=None):
                     if f_to and item['time'][:10] > f_to:
                         continue
                     rows.append(item)
-        except csv.Error:
-            log.warning('部分执行记录文件包含损坏行，已跳过：%s', path.name)
+        except (csv.Error, OSError):
+            log.warning('部分执行记录文件损坏或当前被占用，已跳过：%s', path.name)
     ordered = sorted(rows, key=lambda row: row['time'], reverse=True)
     return (ordered, sorted(accounts)) if collect_accounts else ordered
 
@@ -1975,6 +1990,16 @@ def api_update_restart():
     cb = _UPDATE_RESTART_CALLBACK
     if not callable(cb):
         raise RuntimeError('当前嵌入运行环境不支持远程自重启，请在服务器终端手动重启进程')
+    raw_status_path = updater.update_status_path(BASE_DIR)
+    if raw_status_path.is_file():
+        try:
+            raw_snap = json.loads(raw_status_path.read_text(encoding='utf-8-sig'))
+            if isinstance(raw_snap, dict):
+                raw_plan = str(raw_snap.get('swap_plan_path') or '').strip()
+                if raw_plan and not Path(raw_plan).is_file():
+                    raise RuntimeError('更新暂存替换计划已缺失或过期，请先重新点击「立即更新」下载安装包')
+        except (OSError, ValueError):
+            pass
     snap = updater.read_update_status(base_dir=BASE_DIR)
     swap_plan = str(snap.get('swap_plan_path') or '').strip()
     if swap_plan and not Path(swap_plan).is_file():
@@ -2180,7 +2205,7 @@ def api_messager_clear_deletes():
 
 def _gui_listen():
     cfg = read_cfg()
-    return str(os.environ.get('CHECKIN_GUI_HOST') or cfg.get('gui_host') or HOST), int(os.environ.get('CHECKIN_GUI_PORT') or cfg.get('gui_port') or 8577), str(os.environ.get('CHECKIN_GUI_TOKEN') or cfg.get('gui_token') or '').strip()
+    return str(os.environ.get('CHECKIN_GUI_HOST') or cfg.get('gui_host') or HOST).strip(), int(os.environ.get('CHECKIN_GUI_PORT') or cfg.get('gui_port') or 8577), str(os.environ.get('CHECKIN_GUI_TOKEN') or cfg.get('gui_token') or '').strip()
 
 
 def _current_token():
@@ -2317,12 +2342,14 @@ def run():
     updater.cleanup_upgrade_trash(base_dir=BASE_DIR)
     logging.getLogger('werkzeug').setLevel(logging.ERROR)
     host, port, token = _gui_listen()
-    if host not in ('127.0.0.1', 'localhost', '::1') and not token:
+    host_norm = host.lower().strip('[]')
+    if host_norm not in ('127.0.0.1', 'localhost', '::1') and not token:
         raise ValueError('监听非本机地址前必须设置 CHECKIN_GUI_TOKEN 或 gui_token')
     _RUNTIME_LISTEN.update(host=host, token=token)
     with _lock:
         _RESTART_STATE.update(closing=False, pending=False)
-    url = f'http://{host}:{port}'
+    url_host = f'[{host_norm}]' if ':' in host_norm else host
+    url = f'http://{url_host}:{port}'
     from waitress import create_server
     restart_wait = os.environ.pop('CHECKIN_RESTART_WAIT', '').strip() == '1'
     gui_lock = FileLock(BASE_DIR / 'data' / 'locks' / 'gui.lock', busy_message='控制台服务已在运行')
@@ -2438,7 +2465,11 @@ def run():
     if os.environ.get('CHECKIN_NO_BROWSER') != '1':
         threading.Timer(1, lambda: webbrowser.open(url)).start()
     try:
-        server.run()
+        try:
+            server.run()
+        except OSError:
+            if not _RESTART_STATE.get('closing'):
+                raise
     finally:
         _RESTART_STATE['closing'] = True
         _close_waitress_server(server)

@@ -153,10 +153,16 @@ export function proxyCheckResultHtml(res){
  const tgDetail=tg.ok?(tgMeta||'连接正常'):(res.error||tg.error||'代理未打通或无法连接 Telegram');
  const ghMeta=gh?[gh.via?`通道：${gh.via}`:'',gh.latency_ms!=null?`${gh.latency_ms} ms`:''].filter(Boolean).join(' · '):'';
  const ghDetail=gh?(gh.ok?(ghMeta||'连接正常'):(gh.error||'无法访问 GitHub')):'';
+ const tlsWarn=String(res.tls_warning||tg.tls_warning||'').trim();
+ const ghFailed=Boolean(gh&&!gh.ok);
+ const hasWarn=Boolean(tg.ok&&(tlsWarn||res.fallback_from_direct||tg.fallback_from_direct||ghFailed));
+ const boxCls='proxy-check-box'+(!tg.ok?' is-error':hasWarn?' is-warn':'');
+ const tlsWarnHtml=(tg.ok&&tlsWarn)?`<div class="proxy-tls-note" role="note">证书复核提示：${esc(tlsWarn)}</div>`:'';
+ const detectedHtml=(!tg.ok&&res.detected_proxy)?`<div class="small-note">检测到本机活跃代理 <code>${esc(res.detected_proxy)}</code>，可清空网页版代理字段启用自动探测，或在全局设置勾选「跳过执行前网络代理预检」。</div>`:'';
  const fallbackHint=(tg.ok&&(res.fallback_from_direct||tg.fallback_from_direct))?'<div class="small-note">提示：当前配置为 direct 但裸直连不通，已自动回退到本机活跃代理；建议清空网页版代理字段以启用自动探测。</div>':'';
- return `<div class="proxy-check-box" role="status">
+ return `<div class="${boxCls}" role="${tg.ok?'status':'alert'}">
   <div class="cloud-diag-item"><span class="status-badge ${tg.ok?'success':'failed'}">${tg.ok?'✓ 畅通':'! 未通'}</span><strong>Telegram 网页版</strong><span class="muted">${esc(tgDetail)}</span></div>
   ${gh?`<div class="cloud-diag-item"><span class="status-badge ${gh.ok?'success':'failed'}">${gh.ok?'✓ 畅通':'! 异常'}</span><strong>GitHub 更新通道</strong><span class="muted">${esc(ghDetail)}</span></div>`:''}
-  ${fallbackHint}
+  ${tlsWarnHtml}${fallbackHint}${detectedHtml}
  </div>`;
 }

@@ -49,6 +49,12 @@ async def main():
    if path in ('/api/checkin_now','/api/probe','/api/recheck'):
     busy=True;status.update(busy=True,job={'id':'job','mode':{'/api/checkin_now':'checkin','/api/probe':'probe','/api/recheck':'recheck'}[path],'status':'running'});return await route.fulfill(status=202,json={'ok':True,'job_id':'job'})
    if path=='/api/cancel':busy=False;status.update(busy=False,job={'id':'job','mode':'checkin','status':'cancelled'});return await route.fulfill(json={'ok':True})
+   if path=='/api/delete_account':
+    del_acc=data.get('account','')
+    cfg['accounts']=[a for a in cfg['accounts'] if a['name']!=del_acc]
+    status['accounts']=[a for a in status['accounts'] if a['name']!=del_acc]
+    revision='del-'+str(len(posts))
+    return await route.fulfill(json={'ok':True,'revision':revision,'warnings':[]})
    if path=='/api/judge':return await route.fulfill(json={'ok':True,'confirm':'success','hits':{'success_keywords':['签到成功'],'fail_keywords':[]}})
    return await route.fulfill(json={'ok':True})
   if path=='/api/config':return await route.fulfill(json={**cfg,'_revision':revision})
@@ -302,6 +308,33 @@ async def main():
   batch_sub=[p for p in posts if p['path']=='/api/checkin_now'][-1]['body']
   assert batch_sub.get('chats_by_account')=={'主账号':['-101','-102']},batch_sub
   await page.get_by_role('button',name='取消任务',exact=True).first.click()
+  # v1.7.1 UI regressions: normalizeActions text check, disabled chat skipped by select-unfinished, delete_account clears accountFilter
+  await page.get_by_role('button',name='账号与规则',exact=True).click()
+  await page.get_by_role('button',name='添加群',exact=True).click()
+  await page.locator('[data-editor="chat"]').fill('@demobot')
+  await page.locator('[data-action-field="message"][data-index="0"]').fill('   ')
+  await page.get_by_role('button',name='保存到草稿',exact=True).click()
+  await page.locator('#editor-error').filter(has_text='文字签到必须配置发送文字').wait_for()
+  await page.get_by_role('button',name='取消',exact=True).click()
+  await page.locator('#modal').wait_for(state='hidden')
+  # Mark an enabled-false chat in status, wait for status sync, and ensure select-unfinished-chats skips it
+  status['accounts'][1]['groups'][0]['enabled']=False
+  await page.get_by_role('button',name='签到工作台',exact=True).click()
+  await page.get_by_role('button',name='全部会话',exact=True).click()
+  async with page.expect_response('**/api/status'):pass
+  if await page.locator('#overview-bulk-bar').is_visible():
+   await page.get_by_role('button',name='清空选择',exact=True).click()
+  await page.locator('#select-unfinished-chats').click()
+  assert '已选 3 个群聊' in await page.locator('#overview-bulk-bar').inner_text()
+  # Deleting filtered account clears stale accountFilter
+  await page.get_by_role('combobox',name='筛选账号',exact=True).select_option('备用账号')
+  await page.get_by_role('button',name='账号与规则',exact=True).click()
+  await page.get_by_role('button',name='管理会话：备用账号').click()
+  await page.get_by_role('button',name='删除账号与会话',exact=True).click()
+  await page.locator('#modal [data-action="confirm-delete"]').click()
+  await page.locator('#modal').wait_for(state='hidden')
+  await page.get_by_role('button',name='签到工作台',exact=True).click()
+  assert await page.get_by_role('combobox',name='筛选账号',exact=True).input_value()==''
   await browser.close()
  assert not errors,errors
  result={'passed':True,'js_errors':errors,'tested':['filters','search','filtered_inspector','progress_without_repaint','live_row_stage','single_chat_probe','row_feedback_recheck','evidence_expansion_preserved','completion_summary','scalar_delay','draft_preservation','group_field_roundtrip','multilevel_buttons','random_messages','quoted_chat_title','account_card_checkin','filtered_account_checkin','config_single_chat','successful_chat_recheck_send','processed_account_no_send','busy_execution_buttons','run_preview','cancel','history_filter','stats','logs','responsive_1024_736_390_320','theme_persistence','mobile_inspector_return'],'writes_intercepted':len(posts)}

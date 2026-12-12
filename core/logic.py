@@ -226,7 +226,7 @@ def recheck_eligible(result, today=None):
             continue
         cutoff = boundary.get('cutoff')
         if action.get('button_only'):
-            if action.get('clicked') is True and (
+            if (action.get('clicked') is True or (action.get('sent') is True and bool(action.get('button_mid')))) and (
                 action.get('button_mid')
                 or action.get('trusted_replies')
                 or (isinstance(cutoff, (int, float)) and math.isfinite(cutoff) and cutoff > 0)

@@ -19,6 +19,7 @@ def main(binary):
     binary=Path(binary).resolve()
     for name in ('telegram-checkin.service','telegram-checkin-portable.service','telegram-checkin.env.example','install-cloud.sh'):
         assert (binary.parent/'deploy'/name).is_file(), 'Missing deployment template: '+name
+    assert any(binary.parent.rglob('cacert.pem')), 'Missing bundled certifi cacert.pem'
     expected=(ROOT/'VERSION').read_text(encoding='utf-8').strip()
     from core import updater
     tgt = updater.current_target()
@@ -69,6 +70,7 @@ def main(binary):
                     '/static/automation.js',
                     '/static/workbench.js',
                     '/static/messager.js',
+                    '/static/corpus.js',
                     '/static/app.css',
                 ):
                     with urllib.request.urlopen(base+path,timeout=5) as response:assert response.status==200

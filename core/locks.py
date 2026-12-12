@@ -26,6 +26,15 @@ if os.name == "nt":
     _UnlockFileEx = _kernel32.UnlockFileEx
     _UnlockFileEx.argtypes = [wintypes.HANDLE, wintypes.DWORD, wintypes.DWORD, wintypes.DWORD, ctypes.POINTER(_OVERLAPPED)]
     _UnlockFileEx.restype = wintypes.BOOL
+    _GetStdHandle = _kernel32.GetStdHandle
+    _GetStdHandle.argtypes = [wintypes.DWORD]
+    _GetStdHandle.restype = wintypes.HANDLE
+    _GetConsoleMode = _kernel32.GetConsoleMode
+    _GetConsoleMode.argtypes = [wintypes.HANDLE, ctypes.POINTER(wintypes.DWORD)]
+    _GetConsoleMode.restype = wintypes.BOOL
+    _SetConsoleMode = _kernel32.SetConsoleMode
+    _SetConsoleMode.argtypes = [wintypes.HANDLE, wintypes.DWORD]
+    _SetConsoleMode.restype = wintypes.BOOL
 
 
 DEFAULT_BUSY_MESSAGE = "账号或任务正在被其他进程使用，请等待结束"
@@ -36,15 +45,15 @@ def disable_windows_quick_edit():
     if os.name != "nt" or os.environ.get("CHECKIN_KEEP_QUICKEDIT", "").strip() == "1":
         return False
     try:
-        std_in = _kernel32.GetStdHandle(-10)  # STD_INPUT_HANDLE
+        std_in = _GetStdHandle(wintypes.DWORD(-10))  # STD_INPUT_HANDLE
         if not std_in or std_in == wintypes.HANDLE(-1).value:
             return False
         mode = wintypes.DWORD()
-        if not _kernel32.GetConsoleMode(std_in, ctypes.byref(mode)):
+        if not _GetConsoleMode(std_in, ctypes.byref(mode)):
             return False
         # Clear ENABLE_QUICK_EDIT_MODE (0x0040), set ENABLE_EXTENDED_FLAGS (0x0080)
         new_mode = (mode.value & ~0x0040) | 0x0080
-        return bool(_kernel32.SetConsoleMode(std_in, wintypes.DWORD(new_mode)))
+        return bool(_SetConsoleMode(std_in, wintypes.DWORD(new_mode)))
     except Exception:
         return False
 

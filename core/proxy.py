@@ -66,7 +66,7 @@ class ProxyConnectivityError(RuntimeError):
 
 def is_real_web_engine(engine, cfg=None):
     """Return True only when engine is an unmocked WebEngine instance and preflight is not disabled."""
-    if isinstance(cfg, dict) and cfg.get("_skip_proxy_preflight"):
+    if isinstance(cfg, dict) and (cfg.get("_skip_proxy_preflight") or cfg.get("skip_proxy_preflight")):
         return False
     if engine is None:
         return False
@@ -76,6 +76,21 @@ def is_real_web_engine(engine, cfg=None):
         and cls.__name__ == "WebEngine"
         and hasattr(engine, "preflight_network")
     )
+
+
+def build_ssl_context(*, verify=True):
+    """Build a TLS context merging OS trust store with certifi CA bundle when verify=True."""
+    if not verify:
+        return ssl._create_unverified_context()
+    ctx = ssl.create_default_context()
+    try:
+        import certifi
+        cafile = certifi.where()
+        if cafile and os.path.isfile(cafile):
+            ctx.load_verify_locations(cafile=cafile)
+    except Exception:
+        pass
+    return ctx
 
 
 def _format_host(host):
@@ -319,7 +334,10 @@ def _read_local_pac_proxies(pac_url, *, timeout=1.5, max_bytes=262144):
                     content = fh.read(max_bytes).decode("utf-8", errors="ignore")
         elif scheme in ("http", "https") and _is_loopback_host(parsed.hostname):
             req = urllib.request.Request(raw, headers={"User-Agent": "telegram-checkin-pac-reader"})
-            opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+            opener = urllib.request.build_opener(
+                urllib.request.ProxyHandler({}),
+                urllib.request.HTTPSHandler(context=build_ssl_context()),
+            )
             with opener.open(req, timeout=timeout) as resp:
                 content = resp.read(max_bytes).decode("utf-8", errors="ignore")
         else:
@@ -667,7 +685,9 @@ def _recv_exact(sock, n):
     return bytes(buf)
 
 
-def _make_socks5_opener(proxy_url):
+def _make_socks5_opener(proxy_url, *, ssl_context=None):
+    ctx = ssl_context or build_ssl_context()
+
     class _SocksHTTPConnection(http.client.HTTPConnection):
         def connect(self):
             self.sock = _socks5_connect(proxy_url, self.host, self.port, self.timeout)
@@ -675,9 +695,9 @@ def _make_socks5_opener(proxy_url):
     class _SocksHTTPSConnection(http.client.HTTPSConnection):
         def connect(self):
             raw_sock = _socks5_connect(proxy_url, self.host, self.port, self.timeout)
-            ctx = getattr(self, "_context", None) or ssl.create_default_context()
+            use_ctx = getattr(self, "_context", None) or ctx
             try:
-                self.sock = ctx.wrap_socket(raw_sock, server_hostname=self.host.strip("[]"))
+                self.sock = use_ctx.wrap_socket(raw_sock, server_hostname=self.host.strip("[]"))
             except BaseException:
                 try:
                     raw_sock.close()
@@ -696,7 +716,7 @@ def _make_socks5_opener(proxy_url):
     return urllib.request.build_opener(
         urllib.request.ProxyHandler({}),
         _SocksHTTPHandler(),
-        _SocksHTTPSHandler(),
+        _SocksHTTPSHandler(context=ctx),
         urllib.request.HTTPRedirectHandler(),
     )
 
@@ -770,7 +790,9 @@ def _connect_dual_stack(host, port, timeout):
     return socket.create_connection((clean_host, int(port)), timeout=float(timeout))
 
 
-def _make_direct_opener():
+def _make_direct_opener(*, ssl_context=None):
+    ctx = ssl_context or build_ssl_context()
+
     class _DirectHTTPConnection(http.client.HTTPConnection):
         def connect(self):
             if getattr(self, "_tunnel_host", None) or getattr(self, "source_address", None):
@@ -782,9 +804,9 @@ def _make_direct_opener():
             if getattr(self, "_tunnel_host", None) or getattr(self, "source_address", None):
                 return super().connect()
             raw_sock = _connect_dual_stack(self.host, self.port, self.timeout)
-            ctx = getattr(self, "_context", None) or ssl.create_default_context()
+            use_ctx = getattr(self, "_context", None) or ctx
             try:
-                self.sock = ctx.wrap_socket(raw_sock, server_hostname=self.host.strip("[]"))
+                self.sock = use_ctx.wrap_socket(raw_sock, server_hostname=self.host.strip("[]"))
             except BaseException:
                 try:
                     raw_sock.close()
@@ -803,22 +825,24 @@ def _make_direct_opener():
     return urllib.request.build_opener(
         urllib.request.ProxyHandler({}),
         _DirectHTTPHandler(),
-        _DirectHTTPSHandler(),
+        _DirectHTTPSHandler(context=ctx),
         urllib.request.HTTPRedirectHandler(),
     )
 
 
-def build_opener_for_proxy(proxy_url):
+def build_opener_for_proxy(proxy_url, *, ssl_context=None):
     """Build a urllib opener for the given proxy URL (HTTP/HTTPS/SOCKS5/SOCKS5h), or direct opener when None."""
     if not proxy_url:
-        return _make_direct_opener()
+        return _make_direct_opener(ssl_context=ssl_context)
     parsed = urllib.parse.urlsplit(proxy_url)
     scheme = parsed.scheme.lower()
     if scheme in ("socks5", "socks5h", "socks"):
-        return _make_socks5_opener(proxy_url)
+        return _make_socks5_opener(proxy_url, ssl_context=ssl_context)
     if scheme in ("http", "https"):
+        ctx = ssl_context or build_ssl_context()
         return urllib.request.build_opener(
             _ExplicitProxyHandler({"http": proxy_url, "https": proxy_url}),
+            urllib.request.HTTPSHandler(context=ctx),
             urllib.request.HTTPRedirectHandler(),
         )
     raise ValueError(f"暂不支持的代理协议：{scheme}")
@@ -959,7 +983,7 @@ def resolve_telegram_proxy_candidates(cfg=None, *, account=None, fresh=True):
     return "auto", entries
 
 
-def _probe_http_endpoint(url, proxy_url=None, *, timeout=8.0):
+def _probe_http_endpoint_with_context(url, proxy_url=None, *, timeout=8.0, ssl_context=None):
     t0 = time.monotonic()
     req = urllib.request.Request(
         url,
@@ -967,7 +991,7 @@ def _probe_http_endpoint(url, proxy_url=None, *, timeout=8.0):
         method="GET",
     )
     try:
-        opener = build_opener_for_proxy(proxy_url)
+        opener = build_opener_for_proxy(proxy_url, ssl_context=ssl_context) if ssl_context is not None else build_opener_for_proxy(proxy_url)
         with opener.open(req, timeout=timeout) as resp:
             status = getattr(resp, "status", 200) or 200
             ms = int(round((time.monotonic() - t0) * 1000))
@@ -987,8 +1011,38 @@ def _probe_http_endpoint(url, proxy_url=None, *, timeout=8.0):
         return False, ms, _sanitize_err_text(err)
 
 
+def _probe_http_endpoint(url, proxy_url=None, *, timeout=8.0):
+    return _probe_http_endpoint_with_context(url, proxy_url, timeout=timeout)
+
+
+def _probe_http_endpoint_unverified(url, proxy_url=None, *, timeout=8.0):
+    return _probe_http_endpoint_with_context(
+        url,
+        proxy_url,
+        timeout=timeout,
+        ssl_context=build_ssl_context(verify=False),
+    )
+
+
+def _is_tls_cert_verify_error(detail):
+    low = str(detail or "").lower()
+    return any(
+        sig in low
+        for sig in (
+            "certificate_verify_failed",
+            "self-signed certificate",
+            "self signed certificate",
+            "unable to get local issuer",
+            "certificate has expired",
+            "sslcertverificationerror",
+        )
+    )
+
+
 def _should_retry_loopback_socks5(proxy_url, err_detail):
     if not proxy_url:
+        return False
+    if _is_tls_cert_verify_error(err_detail):
         return False
     try:
         parsed = urllib.parse.urlsplit(proxy_url)
@@ -1009,10 +1063,29 @@ def _should_retry_loopback_socks5(proxy_url, err_detail):
 def _probe_candidate_with_protocol_retry(url, cand, *, timeout):
     lbl = cand["label"]
     cand_url = cand.get("url")
+    if cand_url:
+        try:
+            scheme = urllib.parse.urlsplit(cand_url).scheme.lower()
+        except ValueError:
+            scheme = ""
+        if scheme == "socks4" and cand.get("tcp_ok", True):
+            note = "SOCKS4 端口可达（由浏览器校验）"
+            return True, 0, note, cand, [f"{lbl}: {note}"], ""
+
     ok, ms, detail = _probe_http_endpoint(url, cand_url, timeout=timeout)
     if ok:
-        return True, ms, detail, cand, [f"{lbl}: {detail} ({ms} ms)"]
+        return True, ms, detail, cand, [f"{lbl}: {detail} ({ms} ms)"], ""
     records = [f"{lbl}: {detail}"]
+
+    if _is_tls_cert_verify_error(detail):
+        ok_unv, ms_unv, detail_unv = _probe_http_endpoint_unverified(url, cand_url, timeout=timeout)
+        if ok_unv:
+            tls_warn = f"代理通道可达，本机 Python 证书校验存在差异（{detail}），将由 Chromium 内置根证书库独立校验"
+            records.append(f"{lbl}: TLS 证书二段复核通过 ({ms_unv} ms)")
+            return True, ms_unv, detail_unv, cand, records, tls_warn
+        records.append(f"{lbl}: TLS 二段复核仍未通过 ({detail_unv})")
+        return False, ms, detail, cand, records, ""
+
     if _should_retry_loopback_socks5(cand_url, detail):
         parsed = urllib.parse.urlsplit(cand_url)
         s5_url = urllib.parse.urlunsplit(("socks5", parsed.netloc, parsed.path, parsed.query, ""))
@@ -1027,10 +1100,17 @@ def _probe_candidate_with_protocol_retry(url, cand, *, timeout):
             ok2, ms2, detail2 = _probe_http_endpoint(url, s5_url, timeout=timeout)
             if ok2:
                 records.append(f"{s5_cand['label']}: {detail2} ({ms2} ms)")
-                return True, ms2, detail2, s5_cand, records
+                return True, ms2, detail2, s5_cand, records, ""
             records.append(f"{s5_cand['label']}: {detail2}")
-            return False, ms2, detail2, s5_cand, records
-    return False, ms, detail, cand, records
+            if _is_tls_cert_verify_error(detail2):
+                ok2_unv, ms2_unv, detail2_unv = _probe_http_endpoint_unverified(url, s5_url, timeout=timeout)
+                if ok2_unv:
+                    tls_warn = f"代理通道可达，本机 Python 证书校验存在差异（{detail2}），将由 Chromium 内置根证书库独立校验"
+                    records.append(f"{s5_cand['label']}: TLS 证书二段复核通过 ({ms2_unv} ms)")
+                    return True, ms2_unv, detail2_unv, s5_cand, records, tls_warn
+            # 保留原始 HTTP 代理错误与候选项，避免被 SOCKS5 连接失败覆盖根因
+            return False, ms, detail, cand, records, ""
+    return False, ms, detail, cand, records, ""
 
 
 def verify_telegram_connectivity(
@@ -1055,6 +1135,7 @@ def verify_telegram_connectivity(
                 "proxy_url": "",
                 "via": bad_lbl,
                 "latency_ms": None,
+                "tls_warning": "",
                 "error": f"网络代理预检未通过：{bad_lbl} 格式无效，请检查 web_proxy 配置（本次未打开浏览器，未发送）",
                 "attempts": [],
             }
@@ -1073,6 +1154,7 @@ def verify_telegram_connectivity(
                 "proxy_url": dead_url,
                 "via": lbl,
                 "latency_ms": None,
+                "tls_warning": "",
                 "error": f"网络代理预检未通过：配置的 {lbl} 端口未监听，请先开启 VPN/代理客户端后再试{hint}（本次未打开浏览器，未发送）",
                 "attempts": [f"{lbl}: 端口未监听"],
             }
@@ -1089,7 +1171,7 @@ def verify_telegram_connectivity(
                 attempts.append(f"{lbl}: 端口未监听")
                 last_err = "端口未监听"
                 continue
-            ok, ms, detail, used_cand, recs = _probe_candidate_with_protocol_retry(url, cand, timeout=timeout)
+            ok, ms, detail, used_cand, recs, tls_warn = _probe_candidate_with_protocol_retry(url, cand, timeout=timeout)
             attempts.extend(recs)
             if ok:
                 return {
@@ -1100,6 +1182,7 @@ def verify_telegram_connectivity(
                     "proxy_url": used_cand["url"] or "",
                     "via": used_cand["label"],
                     "latency_ms": ms,
+                    "tls_warning": tls_warn,
                     "error": "",
                     "attempts": attempts,
                 }
@@ -1109,7 +1192,7 @@ def verify_telegram_connectivity(
     if mode == "explicit_direct":
         fallback_entries = _collect_auto_proxy_entries(cfg_dict, use_cache=False)
         for fb_cand in fallback_entries:
-            ok, ms, detail, used_cand, recs = _probe_candidate_with_protocol_retry(url, fb_cand, timeout=timeout)
+            ok, ms, detail, used_cand, recs, tls_warn = _probe_candidate_with_protocol_retry(url, fb_cand, timeout=timeout)
             attempts.extend(recs)
             if ok:
                 return {
@@ -1120,6 +1203,7 @@ def verify_telegram_connectivity(
                     "proxy_url": used_cand["url"] or "",
                     "via": f"本地代理自动兜底 {used_cand['label']}（配置原为 direct 但直连不通）",
                     "latency_ms": ms,
+                    "tls_warning": tls_warn,
                     "error": "",
                     "attempts": attempts,
                 }
@@ -1155,6 +1239,7 @@ def verify_telegram_connectivity(
         "proxy_url": "",
         "via": "",
         "latency_ms": None,
+        "tls_warning": "",
         "error": err_msg,
         "attempts": attempts,
     }
@@ -1192,6 +1277,7 @@ def check_network_readiness(cfg=None, *, account=None, include_github=True, time
         "mode": tg.get("mode") or "",
         "fallback_from_direct": bool(tg.get("fallback_from_direct")),
         "detected_proxy": tg.get("detected_proxy") or "",
+        "tls_warning": str(tg.get("tls_warning") or ""),
         "error": str(tg.get("error") or ""),
         "telegram": tg,
         "github": gh,

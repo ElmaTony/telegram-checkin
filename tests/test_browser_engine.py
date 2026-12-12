@@ -2866,4 +2866,176 @@ class AuthStateAndReloadTests(unittest.IsolatedAsyncioTestCase):
                 self.assertFalse(eng4.marker().exists())
 
 
+class v171EngineDomAndRunnerRegressionTests(_SharedChromiumTestCase):
+    async def asyncSetUp(self):
+        await self.page.set_content('''<div class="chat-info"><span class="peer-title" data-peer-id="-101">Target</span></div>
+            <div contenteditable="true" class="input-message-input" data-peer-id="-101"></div>''')
+        self.engine = WebEngine({'name': 'Fixture'}, {})
+        self.engine.page = self.page
+
+    async def asyncTearDown(self):
+        pass
+
+    async def test_composer_residue_converts_emoji_img_alt(self):
+        composer = self.page.locator('.input-message-input')
+        await composer.evaluate('el => { el.innerHTML = \'<img alt="👍"> ok\'; }')
+        raw, plain, non_emoji, total = await self.engine._composer_residue_info(composer)
+        self.assertIn('👍', plain)
+        self.assertEqual(non_emoji, 0)
+        self.assertEqual(total, 1)
+
+
+class v171EngineAndRunnerRegressionTests(unittest.IsolatedAsyncioTestCase):
+    async def test_is_logged_in_rejects_empty_shell_without_credentials_after_timeout(self):
+        import web_engine
+
+        eng = WebEngine({'name': 'EmptyShell'}, {})
+        eng.page = SimpleNamespace(
+            url=web_engine.BASE_URL,
+            goto=AsyncMock(return_value=None),
+            wait_for_function=AsyncMock(side_effect=RuntimeError('Timeout')),
+        )
+        eng._looks_logged_in_now = AsyncMock(return_value=True)
+        eng._page_auth_state = AsyncMock(return_value={
+            'has_user_auth': False,
+            'has_real_auth_form': False,
+            'has_chat_ui': True,
+            'has_real_chat_content': False,
+        })
+        clock = [0.0]
+
+        async def _fast_sleep(_sec):
+            clock[0] += 10.0
+
+        with (
+            patch('web_engine.time.monotonic', side_effect=lambda: clock[0]),
+            patch('web_engine.asyncio.sleep', side_effect=_fast_sleep),
+            self.assertRaisesRegex(RuntimeError, '未能确认登录态'),
+        ):
+            await eng.is_logged_in()
+
+    async def test_send_text_clicked_button_never_presses_enter(self):
+        eng = WebEngine({'name': 'NoDoubleEnter'}, {})
+        composer = SimpleNamespace(focus=AsyncMock(), press=AsyncMock(), inner_text=AsyncMock(return_value='签到'))
+        press_mock = AsyncMock()
+        eng.page = SimpleNamespace(keyboard=SimpleNamespace(press=press_mock, type=AsyncMock()), url='https://web.telegram.org/k/')
+        eng._assert_media_clear = AsyncMock(return_value=None)
+        eng.assert_destination = AsyncMock(return_value=None)
+        eng._assert_pre_send_unrestricted = AsyncMock(return_value=None)
+        eng._focus_composer = AsyncMock(return_value=composer)
+        eng._last_out_mid = AsyncMock(return_value=10)
+        eng._arm_popup_capture = AsyncMock(return_value=None)
+        eng._track_sent_mid = AsyncMock(return_value=None)
+        comp_texts = [''] + ['签到'] * 80
+        eng._composer_text = AsyncMock(side_effect=lambda: comp_texts.pop(0) if comp_texts else '签到')
+        eng._has_new_outgoing_since = AsyncMock(return_value=False)
+        eng._raise_if_unsent_restricted = AsyncMock(return_value=None)
+        eng._dismiss_transient_overlays = AsyncMock(return_value=None)
+        eng.latest_peer_time = AsyncMock(return_value=100.0)
+        eng._click_send_button = AsyncMock(side_effect=lambda on_dispatch=None: (on_dispatch(), 'clicked')[1])
+
+        with patch('web_engine.asyncio.sleep', AsyncMock()), self.assertRaises(RuntimeError) as ctx:
+            await eng.send_text('签到')
+        self.assertTrue(getattr(ctx.exception, 'sent', False))
+        self.assertTrue(getattr(ctx.exception, 'uncertain', False))
+        press_mock.assert_not_awaited()
+
+    async def test_delete_own_message_aborts_when_jumped_slice_still_ahead_of_target(self):
+        eng = WebEngine({'name': 'DelBounds'}, {})
+        eng.opened_chat_info = AsyncMock(return_value={'peer': '-100123'})
+        eng.assert_destination = AsyncMock(return_value=None)
+        eng._has_active_popup = AsyncMock(return_value=False)
+        eng.page = SimpleNamespace(evaluate=AsyncMock(return_value={'found': False, 'chatReady': True, 'minMid': 900, 'maxMid': 950}))
+        clock = [0.0]
+
+        async def _fast_sleep(_sec):
+            clock[0] += 5.0
+
+        with patch('web_engine.time.monotonic', side_effect=lambda: clock[0]), patch('web_engine.asyncio.sleep', side_effect=_fast_sleep):
+            res = await eng.delete_own_message('850', 'hello', allow_hash_jump=True)
+        self.assertEqual(res['status'], 'error')
+        self.assertFalse(res['ok'])
+
+    async def test_runner_button_only_error_evidence_concurrency_and_checkin_today(self):
+        import checkin
+        from core import logic, migration, runner
+
+        # 1) resolve_max_concurrency memory tiers & explicit override
+        self.assertEqual(migration.resolve_max_concurrency({}, memory_total_mb=1500), 1)
+        self.assertEqual(migration.resolve_max_concurrency({}, memory_total_mb=3500), 2)
+        self.assertEqual(migration.resolve_max_concurrency({}, memory_total_mb=8192), 3)
+        self.assertEqual(migration.resolve_max_concurrency({'messager_max_concurrency': 4}, memory_total_mb=1500), 4)
+
+        # 2) recheck_eligible accepts button_only with button_mid
+        self.assertTrue(logic.recheck_eligible({
+            'confirm': 'unconfirmed',
+            'sent': True,
+            'actions': [{'method': 'button_only', 'button_only': True, 'sent': True, 'button_mid': '77', 'boundary': {'peer': '-101', 'cutoff': 100.0}}],
+        }))
+        self.assertFalse(logic.recheck_eligible({
+            'confirm': 'unconfirmed',
+            'sent': False,
+            'actions': [{'method': 'button_only', 'button_only': True, 'sent': False, 'button_mid': '', 'boundary': {'peer': '-101', 'cutoff': 100.0}}],
+        }))
+
+        # 3) _execute_group_actions preserves button_mid & sets clicked=True when feedback hits success
+        eng = SimpleNamespace(
+            last_sent_mids=set(),
+            last_replied=[],
+            last_evidence=[],
+            last_allowed_mids=[],
+            _last_button_mid='77',
+            _last_button_initial_text='点击领取',
+            _last_button_initial_buttons=['签到'],
+            _next_send_at=0.0,
+            send_started_monotonic=None,
+            send_started_at='12:00:00',
+            opened_chat_info=AsyncMock(return_value={'title': 'BotGroup'}),
+            snapshot_incoming=AsyncMock(return_value={}),
+            click_existing_button=AsyncMock(side_effect=lambda *a, **kw: (_ for _ in ()).throw(self._uncertain_err())),
+        )
+
+        async def _watch(boundary, wait_seconds, mode, **kw):
+            eng.last_replied = ['签到成功']
+            eng.last_evidence = []
+            eng.last_allowed_mids = []
+            return ['签到成功']
+
+        eng.watch_new_incoming = _watch
+        group = {'chat': '-101', 'title': 'BotGroup', 'method': 'button_only', 'click_button': '签到'}
+        st = {}
+        with patch.object(runner, 'record_last'), patch.object(runner, 'record_title'):
+            _, acts, err, _ = await runner._execute_group_actions(eng, st, 'Acc', group, {'accounts': []}, 0, 0, today='2026-12-13')
+        self.assertIsNone(err)
+        self.assertEqual(acts[0]['button_mid'], '77')
+        self.assertTrue(acts[0]['clicked'])
+        self.assertTrue(acts[0]['buttons_complete'])
+        self.assertEqual(acts[0]['confirm'], 'success')
+
+        # 4) checkin._round_accepts_today passes today when accepted and omits for legacy signature
+        seen_today = []
+
+        async def _with_today(cfg, st_obj, *, today=None, **kw):
+            seen_today.append(today)
+            return {}
+
+        async def _without_today(cfg, st_obj, only=None, chats_by_account=None, accounts=None, recheck=False):
+            seen_today.append('legacy')
+            return {}
+
+        self.assertTrue(checkin._round_accepts_today(_with_today))
+        self.assertFalse(checkin._round_accepts_today(_without_today))
+        with patch.object(checkin, 'load_state', return_value={}), patch.object(checkin, 'collect_unsent_retry_targets', return_value={'A': ['-101']}):
+            await checkin.maybe_auto_retry_unsent(_with_today, {'schedule': {'auto_retry_delay_seconds': 0}}, {'A': ['-101']}, today='2026-12-13')
+            await checkin.maybe_auto_retry_unsent(_without_today, {'schedule': {'auto_retry_delay_seconds': 0}}, {'A': ['-101']}, today='2026-12-13')
+        self.assertEqual(seen_today, ['2026-12-13', 'legacy'])
+
+    @staticmethod
+    def _uncertain_err():
+        err = RuntimeError('button state uncertain')
+        err.sent = True
+        err.uncertain = True
+        return err
+
+
 if __name__=='__main__': unittest.main()

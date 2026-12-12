@@ -2,6 +2,7 @@
 
 import asyncio
 import hashlib
+import importlib.util
 import json
 import logging
 import os
@@ -560,7 +561,7 @@ def _fetch_latest_via_web_redirect(repo_slug, cfg=None, *, frozen_mode, target):
     req_headers = {"User-Agent": f"telegram-checkin/{current_version()}"}
     for proxy_url, _lbl in resolve_update_proxy_candidates(cfg):
         try:
-            opener = build_opener_for_proxy(proxy_url) if proxy_url else urllib.request.build_opener(urllib.request.ProxyHandler({}))
+            opener = build_opener_for_proxy(proxy_url)
             # Temporarily suppress auto-redirect using custom opener handler order
             handlers = [h for h in opener.handlers if not isinstance(h, urllib.request.HTTPRedirectHandler)]
             handlers.append(_NoRedirectHandler())
@@ -664,6 +665,10 @@ def _default_download(url, dest_path, cfg=None, *, on_progress=None, cancel_even
                 )
             except urllib.error.HTTPError as http_err:
                 if cand[0] is not None and http_err.code in (407, 502, 503, 504):
+                    try:
+                        http_err.close()
+                    except Exception:
+                        pass
                     last_err = http_err
                     continue
                 raise
@@ -727,6 +732,10 @@ def _default_download(url, dest_path, cfg=None, *, on_progress=None, cancel_even
                 raise
             except urllib.error.HTTPError as http_err:
                 if cand[0] is not None and http_err.code in (407, 502, 503, 504):
+                    try:
+                        http_err.close()
+                    except Exception:
+                        pass
                     last_err = http_err
                     continue
                 raise
@@ -766,6 +775,60 @@ def _match_release_asset(release, version, *, frozen_mode, target):
         asset_name = zip_name if (zip_name in by_name or tgz_name not in by_name) else tgz_name
     sha_name = asset_name + ".sha256"
     return asset_name, by_name.get(asset_name, ""), by_name.get(sha_name, "")
+
+
+def _merge_runtime_applied_fields(base_status, *, base_dir=None, app_dir=None, latest_ver="", prev=None):
+    """Preserve concurrently applied/deferred-swap fields written while check_for_updates was on the network."""
+    fresh = read_update_status(base_dir=base_dir, app_dir=app_dir, refresh_writable=False)
+    prev_dict = prev or {}
+    merged = dict(base_status)
+    applied_ver = str(fresh.get("applied_version") or "")
+    changed_applied = bool(
+        applied_ver
+        and (
+            applied_ver != str(prev_dict.get("applied_version") or "")
+            or fresh.get("applied_at") != prev_dict.get("applied_at")
+            or bool(fresh.get("restart_required"))
+            or bool(fresh.get("deferred_swap"))
+        )
+    )
+    if changed_applied:
+        for k in (
+            "applied_version",
+            "applied_at",
+            "applied_pid",
+            "restart_required",
+            "deferred_swap",
+            "swap_plan_path",
+            "last_swap_result",
+            "last_swap_from",
+            "last_swap_to",
+            "last_swap_at",
+            "last_swap_error",
+        ):
+            merged[k] = fresh.get(k)
+        if fresh.get("deferred_swap") and applied_ver and applied_ver == latest_ver:
+            merged["update_available"] = False
+    return merged
+
+
+def _resolve_pip_proxy_url(chosen_proxy, cfg=None):
+    """Avoid passing socks* URLs to pip when PySocks is absent; pick HTTP/HTTPS candidate or direct instead."""
+    raw = str(chosen_proxy or "").strip()
+    if raw:
+        sch = urllib.parse.urlsplit(raw).scheme.lower()
+        if sch in ("http", "https"):
+            return raw
+        if sch.startswith("socks") and importlib.util.find_spec("socks") is not None:
+            return raw
+    for cand_url, _lbl in resolve_update_proxy_candidates(cfg):
+        if cand_url and urllib.parse.urlsplit(cand_url).scheme.lower() in ("http", "https"):
+            return cand_url
+    return ""
+
+
+def _sanitize_pip_text(text):
+    return re.sub(r"([a-zA-Z0-9]+://)[^@\s]+@", r"\1***@", str(text or ""))
 
 
 def check_for_updates(cfg=None, *, base_dir=None, app_dir=None, repo=None, frozen_mode=None, target=None, fetch_json=None, refresh_writable=False, force_refresh=False):
@@ -811,6 +874,9 @@ def check_for_updates(cfg=None, *, base_dir=None, app_dir=None, repo=None, froze
                             "checked_at": _utc_now_iso(),
                             "last_error": "",
                         }
+                        cached_status = _merge_runtime_applied_fields(
+                            cached_status, base_dir=base_dir, app_dir=app_dir, latest_ver=same_ver, prev=prev
+                        )
                         _save_update_status(cached_status, base_dir=base_dir)
                         return cached_status
                     new_etag = ""
@@ -825,6 +891,7 @@ def check_for_updates(cfg=None, *, base_dir=None, app_dir=None, repo=None, froze
                     release = _fetch_latest_via_web_redirect(repo_slug, cfg, frozen_mode=frozen, target=tgt)
                     if release is None:
                         raise
+                    new_etag = ""
                 else:
                     raise
         if not isinstance(release, dict):
@@ -861,6 +928,9 @@ def check_for_updates(cfg=None, *, base_dir=None, app_dir=None, repo=None, froze
             status.update({"failed_version": "", "consecutive_failures": 0, "next_retry_at": ""})
         if update_avail and (not asset_url or not sha_url):
             status["last_error"] = f"新版本 v{latest_ver} 尚未上传当前平台/模式的完整校验包（{asset_name}）"
+        status = _merge_runtime_applied_fields(
+            status, base_dir=base_dir, app_dir=app_dir, latest_ver=latest_ver, prev=prev
+        )
         _save_update_status(status, base_dir=base_dir)
         return status
     except Exception as exc:
@@ -872,6 +942,9 @@ def check_for_updates(cfg=None, *, base_dir=None, app_dir=None, repo=None, froze
             "checked_at": _utc_now_iso(),
             "last_error": str(exc),
         }
+        err_status = _merge_runtime_applied_fields(
+            err_status, base_dir=base_dir, app_dir=app_dir, latest_ver=str(prev.get("latest_version") or ""), prev=prev
+        )
         _save_update_status(err_status, base_dir=base_dir)
         return err_status
 
@@ -2025,6 +2098,7 @@ def apply_update(
                     cancellable=False,
                     target_version=latest_ver,
                 )
+                pip_proxy = _resolve_pip_proxy_url(chosen_proxy, cfg=cfg) if req_changed else chosen_proxy
                 swap_plan_path = str(
                     _stage_deferred_swap(
                         verified_files,
@@ -2036,7 +2110,7 @@ def apply_update(
                         info=info,
                         frozen=frozen,
                         req_changed=req_changed,
-                        proxy_url=chosen_proxy,
+                        proxy_url=pip_proxy,
                     )
                 )
                 deferred_swap = True
@@ -2044,14 +2118,15 @@ def apply_update(
                 _set_progress("dependencies", "正在同步更新 Python 依赖库…", in_progress=True, percent=95, cancellable=False, target_version=latest_ver)
                 cmd = [sys.executable, "-m", "pip", "install", "--no-input", "--disable-pip-version-check", "-r", str(adir / "requirements.lock.txt")]
                 pip_env = dict(os.environ)
-                if chosen_proxy:
-                    psch = urllib.parse.urlsplit(chosen_proxy).scheme.lower()
+                pip_proxy = _resolve_pip_proxy_url(chosen_proxy, cfg=cfg)
+                if pip_proxy:
+                    psch = urllib.parse.urlsplit(pip_proxy).scheme.lower()
                     if psch in ("http", "https"):
-                        pip_env["HTTP_PROXY"] = chosen_proxy
-                        pip_env["HTTPS_PROXY"] = chosen_proxy
+                        pip_env["HTTP_PROXY"] = pip_proxy
+                        pip_env["HTTPS_PROXY"] = pip_proxy
                     elif psch.startswith("socks"):
-                        pip_env["ALL_PROXY"] = chosen_proxy
-                        pip_env["HTTPS_PROXY"] = chosen_proxy
+                        pip_env["ALL_PROXY"] = pip_proxy
+                        pip_env["HTTPS_PROXY"] = pip_proxy
                 try:
                     if pip_runner is not None:
                         pip_runner(cmd)
@@ -2070,8 +2145,8 @@ def apply_update(
                     out_tail = ""
                     raw_out = getattr(pip_exc, "output", None)
                     if isinstance(raw_out, str) and raw_out.strip():
-                        out_tail = " · " + raw_out.strip().splitlines()[-1][:160]
-                    warning = f"代码已升级，但依赖同步失败（{pip_exc}{out_tail}），请手动执行 pip install -r requirements.lock.txt"
+                        out_tail = " · " + _sanitize_pip_text(raw_out.strip().splitlines()[-1][:160])
+                    warning = f"代码已升级，但依赖同步失败（{_sanitize_pip_text(pip_exc)}{out_tail}），请手动执行 pip install -r requirements.lock.txt"
                     log.warning("[自动更新] %s", warning)
         except UpdateCancelledError as c_err:
             _set_progress("cancelled", str(c_err), in_progress=False, cancellable=False, cancelling=False, speed_bps=0, eta_seconds=None, error="")
@@ -2163,10 +2238,16 @@ def _has_visible_windows_console():
         return False
     try:
         import ctypes
-        hwnd = ctypes.windll.kernel32.GetConsoleWindow()
+        from ctypes import wintypes
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        user32 = ctypes.WinDLL("user32", use_last_error=True)
+        kernel32.GetConsoleWindow.restype = wintypes.HWND
+        user32.IsWindowVisible.argtypes = [wintypes.HWND]
+        user32.IsWindowVisible.restype = wintypes.BOOL
+        hwnd = kernel32.GetConsoleWindow()
         if not hwnd:
             return False
-        return bool(ctypes.windll.user32.IsWindowVisible(hwnd))
+        return bool(user32.IsWindowVisible(hwnd))
     except Exception:
         return False
 

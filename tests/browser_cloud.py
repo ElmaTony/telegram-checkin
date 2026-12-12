@@ -93,12 +93,21 @@ async def main():
             if path == '/api/network/check':
                 net_req = request.post_data_json or {}
                 posts.append({'path': path, 'data': net_req})
+                wp = str(net_req.get('web_proxy') or '')
+                tls_warn = '代理通道可达，本机 Python 证书校验存在差异，已由 Chromium 独立校验' if wp == 'http://127.0.0.1:7898' else ''
                 return await route.fulfill(json={
                     'ok': True,
+                    'tls_warning': tls_warn,
                     'error': '',
-                    'telegram': {'ok': True, 'via': f"代理 {net_req.get('web_proxy') or '127.0.0.1:7897'}", 'latency_ms': 42},
+                    'telegram': {'ok': True, 'via': f"代理 {wp or '127.0.0.1:7897'}", 'latency_ms': 42, 'tls_warning': tls_warn},
                     'github': {'ok': True, 'via': '直连', 'latency_ms': 88},
                 })
+            if path == '/api/config':
+                body_cfg = (request.post_data_json or {}).get('cfg') or {}
+                posts.append({'path': path, 'data': body_cfg})
+                cfg.clear()
+                cfg.update(body_cfg)
+                return await route.fulfill(json={'ok': True, 'revision': 'rev2'})
             data = request.post_data_json
             posts.append({'path': path, 'data': data})
             if path == '/api/checkin_now':
@@ -205,19 +214,48 @@ async def main():
         await page.locator('#modal').get_by_role('button', name='完成', exact=True).click()
         await page.locator('.account-card p').filter(has_text='上次已登录').wait_for()
 
-        # 2b) Global settings proxy test in Accounts view
-        await page.locator('.global-settings summary').click()
-        await page.locator('[data-global="web_proxy"]').fill('http://127.0.0.1:7897')
+        # 2b) Global settings proxy test, tls_warning banner & skip_proxy_preflight in Accounts view
+        if not await page.locator('[data-global="web_proxy"]').is_visible():
+            await page.locator('.global-settings summary').click()
+        await page.locator('[data-global="skip_proxy_preflight"]').check()
+        async with page.expect_response(lambda r: urlparse(r.url).path == '/api/config' and r.request.method == 'POST'):
+            await page.get_by_role('button', name='保存所有配置', exact=True).click()
+        await page.locator('.save-bar:not(.is-dirty)').wait_for()
+        assert cfg.get('skip_proxy_preflight') is True
+        if not await page.locator('[data-global="web_proxy"]').is_visible():
+            await page.locator('.global-settings summary').click()
+        await page.locator('[data-global="web_proxy"]').fill('http://127.0.0.1:7898')
         await page.get_by_role('button', name='测试代理连通性', exact=True).click()
         await page.locator('#proxy-check-result').filter(has_text='42 ms').wait_for()
+        await page.locator('#proxy-check-result .proxy-tls-note').filter(has_text='Chromium 独立校验').wait_for()
 
-        # 3) Cloud diagnose & one-click bundle import in Automation view
+        # 3) Cloud diagnose, isolated proxy check, Escape tz-search & bundle import in Automation view
         await page.locator('#nav-automation').click()
         await page.get_by_role('button', name='环境与网络自检', exact=True).click()
         await page.locator('.cloud-diagnose-box').filter(has_text='Telegram 连通性').wait_for()
         await page.locator('.cloud-diagnose-box').filter(has_text='待注入离线会话').wait_for()
         await page.get_by_role('button', name='测通 Telegram / GitHub 代理', exact=True).click()
         await page.locator('.proxy-check-box').filter(has_text='GitHub 更新通道').wait_for()
+        # Changing draft web_proxy clears draft proxy result without wiping cloud proxy result
+        await page.locator('#nav-accounts').click()
+        if not await page.locator('[data-global="web_proxy"]').is_visible():
+            await page.locator('.global-settings summary').click()
+        await page.locator('[data-global="web_proxy"]').fill('http://127.0.0.1:7897')
+        assert await page.locator('#proxy-check-result .proxy-check-box').count() == 0
+        await page.get_by_role('button', name='放弃草稿', exact=True).first.click()
+        await page.locator('#modal').get_by_role('button', name='放弃草稿并载入', exact=True).click()
+        await page.locator('#modal').wait_for(state='hidden')
+        await page.locator('.save-bar:not(.is-dirty)').wait_for()
+        await page.locator('#nav-automation').click()
+        await page.locator('.proxy-check-box').filter(has_text='GitHub 更新通道').wait_for()
+        # Escape on #tz-search first clears query while keeping popover open, second Escape closes popover
+        await page.locator('[data-action="toggle-tz-picker"]').click()
+        await page.locator('#tz-search').fill('Tokyo')
+        await page.locator('#tz-search').press('Escape')
+        assert await page.locator('#tz-search').input_value() == ''
+        assert await page.locator('.tz-popover').is_visible()
+        await page.locator('#tz-search').press('Escape')
+        assert await page.locator('.tz-popover').count() == 0
         assert await page.locator('#cloud-export-include-history').is_checked()
         bundle_bytes_path = output / 'dummy-cloud-bundle.zip'
         with ZipFile(bundle_bytes_path, 'w') as zf:

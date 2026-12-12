@@ -30,6 +30,7 @@
 
 import argparse
 import asyncio
+import inspect
 import json
 import logging
 import os
@@ -345,6 +346,14 @@ def _merge_unresolved_retry_map(cfg, fresh_state, today, prev_retry_map, sub_ret
     return merged_retry
 
 
+def _round_accepts_today(fn):
+    try:
+        sig = inspect.signature(fn)
+    except (TypeError, ValueError):
+        return False
+    return 'today' in sig.parameters or any(p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values())
+
+
 async def maybe_auto_retry_unsent(run_round_fn, cfg, retry_map, *, today, accounts=None, only=None, sleep_fn=asyncio.sleep):
     """每日定时签到后若存在确凿未发出（sent=False）且属于瞬时超时/网络抖动的失败项，冷却后安全自动补试一轮。"""
     schedule = cfg.get('schedule') if isinstance(cfg.get('schedule'), dict) else {}
@@ -365,6 +374,7 @@ async def maybe_auto_retry_unsent(run_round_fn, cfg, retry_map, *, today, accoun
     if not targets:
         return state, retry_map
     try:
+        extra_kw = {'today': today} if _round_accepts_today(run_round_fn) else {}
         sub_retry = await run_round_fn(
             cfg,
             state,
@@ -372,6 +382,7 @@ async def maybe_auto_retry_unsent(run_round_fn, cfg, retry_map, *, today, accoun
             chats_by_account=targets,
             accounts=accounts,
             recheck=False,
+            **extra_kw,
         )
         fresh_state = load_state()
         merged_retry = _merge_unresolved_retry_map(
@@ -411,6 +422,7 @@ async def maybe_auto_recheck(run_round_fn, cfg, retry_map, *, today, accounts=No
     if not targets:
         return state, retry_map
     try:
+        extra_kw = {'today': today} if _round_accepts_today(run_round_fn) else {}
         next_retry = await run_round_fn(
             cfg,
             state,
@@ -418,6 +430,7 @@ async def maybe_auto_recheck(run_round_fn, cfg, retry_map, *, today, accounts=No
             chats_by_account=targets,
             accounts=accounts,
             recheck=True,
+            **extra_kw,
         )
         fresh_state = load_state()
         merged_retry = _merge_unresolved_retry_map(

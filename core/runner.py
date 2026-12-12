@@ -16,6 +16,7 @@ from .history import append_history
 from .locks import FileLock
 from .logic import (click_steps, delay_range, group_actions, infer_method,
                     judge_replies, merge_action_results, pick, pick_result_reply, status_of, recheck_eligible)
+from .migration import resolve_max_concurrency
 from .state import load_state, prune_state, record_last, record_title
 from .storage import atomic_write
 from .timeutil import now as local_now, set_timezone, reset_timezone
@@ -401,6 +402,13 @@ async def _execute_group_actions(engine, state, name, group, cfg, lo, hi, today=
                 engine._next_send_at = (getattr(engine, 'send_started_monotonic', None) or time.monotonic()) + random.uniform(lo, hi)
             if getattr(error, 'uncertain', False):
                 action.update(ok=True, confirm='unconfirmed', warning=str(error))
+                if button_only:
+                    if not action.get('button_mid') and getattr(engine, '_last_button_mid', None):
+                        action['button_mid'] = engine._last_button_mid
+                    if action.get('button_initial_text') is None and getattr(engine, '_last_button_initial_text', None) is not None:
+                        action['button_initial_text'] = engine._last_button_initial_text
+                    if action.get('button_initial_buttons') is None and getattr(engine, '_last_button_initial_buttons', None) is not None:
+                        action['button_initial_buttons'] = list(engine._last_button_initial_buttons)
                 if action.get('buttons_complete') is False and not button_only:
                     action['warning'] += '；必需按钮尚未完成，请核对原消息，不要重新发送口令'
                 group_sent_at = group_sent_at or getattr(engine, 'send_started_at', None)
@@ -414,10 +422,10 @@ async def _execute_group_actions(engine, state, name, group, cfg, lo, hi, today=
                         watch_extra = {
                             'check_popup': True,
                             'watch_button_mid': action.get('button_mid'),
-                            'button_initial_text': getattr(engine, '_last_button_initial_text', None),
+                            'button_initial_text': action.get('button_initial_text'),
                         }
                         if 'button_initial_buttons' in watch_sig:
-                            watch_extra['button_initial_buttons'] = getattr(engine, '_last_button_initial_buttons', None)
+                            watch_extra['button_initial_buttons'] = action.get('button_initial_buttons')
                     if action.get('buttons_complete') is not False or button_only:
                         fallback_started = getattr(engine, 'send_started_monotonic', None)
                         if fallback_started is not None:
@@ -427,6 +435,9 @@ async def _execute_group_actions(engine, state, name, group, cfg, lo, hi, today=
                         action['sent_mids'] = getattr(engine, 'last_allowed_mids', action['sent_mids'])
                         action['trusted_replies'] = list(engine.last_replied)
                         action['evidence'] = list(engine.last_evidence)
+                        if button_only and judge_replies(group, cfg, action['replies'], action['trusted_replies']) == 'success':
+                            action['clicked'] = True
+                            action['buttons_complete'] = True
                         action['confirm'] = _judge_action(group, cfg, action)
                     _reconcile_action_warning(action)
                 except asyncio.CancelledError:
@@ -493,7 +504,7 @@ async def _recheck(engine, group, result, cfg):
         engine._automation_text = None
         reviewable_failure = action.get('confirm') == 'failed' and action.get('ok') and not action.get('error')
         if action.get('button_only'):
-            if not action.get('clicked'):
+            if not (action.get('clicked') or (action.get('sent') is True and bool(action.get('button_mid')))):
                 continue
             if action.get('confirm') != 'unconfirmed' and not reviewable_failure:
                 continue
@@ -813,7 +824,7 @@ async def run_web_round(cfg, state, only=None, chats=None, chats_by_account=None
             ACTIVITY.update(act='', accounts={})
         delay_lo, delay_hi = delay_range(cfg.get('account_delay_seconds'), (0, 0))
         sem_token = _LAUNCH_SEM.set(asyncio.Semaphore(1))
-        max_workers = max(1, min(10, int(cfg.get('messager_max_concurrency') or 3)))
+        max_workers = resolve_max_concurrency(cfg)
         worker_token = _WORKER_SEM.set(asyncio.Semaphore(max_workers))
         for account in cfg.get('accounts', []):
             if not only and not chats_by_account and account.get('enabled') is False:
@@ -859,14 +870,19 @@ async def run_web_round(cfg, state, only=None, chats=None, chats_by_account=None
             raise first_error
         return retries
     finally:
-        for task in tasks:
-            if not task.done():
-                task.cancel()
-        if tasks:
-            await asyncio.gather(*tasks, return_exceptions=True)
-        with _UI_LOCK:
-            ACTIVITY['act'] = ''
         try:
+            for task in tasks:
+                if not task.done():
+                    task.cancel()
+            if any(not task.done() for task in tasks):
+                cancel_gather = asyncio.gather(*tasks, return_exceptions=True)
+                while not cancel_gather.done():
+                    try:
+                        await asyncio.shield(cancel_gather)
+                    except asyncio.CancelledError:
+                        pass
+            with _UI_LOCK:
+                ACTIVITY['act'] = ''
             save_capture()
         finally:
             if lock is not None:
@@ -976,12 +992,13 @@ async def run_probe_round(cfg, only=None, chats=None):
     zone_token = set_timezone(cfg)
     sem_token = None
     worker_token = None
+    tasks = []
     with _UI_LOCK:
         ACTIVITY.update(act='', accounts={})
         PROBE.update(running=True, progress='准备体检', result=None, started=f'{local_now():%Y-%m-%d %H:%M:%S}')
     try:
         sem_token = _LAUNCH_SEM.set(asyncio.Semaphore(1))
-        max_workers = max(1, min(10, int(cfg.get('messager_max_concurrency') or 3)))
+        max_workers = resolve_max_concurrency(cfg)
         worker_token = _WORKER_SEM.set(asyncio.Semaphore(max_workers))
         candidates = [
             a for a in cfg.get('accounts', [])
@@ -992,7 +1009,8 @@ async def run_probe_round(cfg, only=None, chats=None):
         else:
             with_groups = [a for a in candidates if any(g.get('enabled') is not False for g in a.get('groups', []))]
             targets = candidates if only else (with_groups or candidates)
-        accounts = await asyncio.gather(*[_probe_account(a, cfg, chats) for a in targets])
+        tasks = [asyncio.create_task(_probe_account(a, cfg, chats)) for a in targets]
+        accounts = await asyncio.gather(*tasks)
         total = sum(len(a['chats']) for a in accounts)
         ok = sum(chat['ok'] for a in accounts for chat in a['chats'])
         res = {'time': PROBE['started'], 'accounts': accounts, 'summary': {'total': total, 'ok': ok, 'bad': total-ok, 'account_errors': sum(bool(a['error']) for a in accounts)}}
@@ -1000,12 +1018,24 @@ async def run_probe_round(cfg, only=None, chats=None):
             PROBE['result'] = res
             return PROBE['result']
     finally:
-        with _UI_LOCK:
-            PROBE.update(running=False, progress='')
-            ACTIVITY['act'] = ''
-        lock.release()
-        reset_timezone(zone_token)
-        if sem_token is not None:
-            _LAUNCH_SEM.reset(sem_token)
-        if worker_token is not None:
-            _WORKER_SEM.reset(worker_token)
+        try:
+            for task in tasks:
+                if not task.done():
+                    task.cancel()
+            if any(not task.done() for task in tasks):
+                cancel_gather = asyncio.gather(*tasks, return_exceptions=True)
+                while not cancel_gather.done():
+                    try:
+                        await asyncio.shield(cancel_gather)
+                    except asyncio.CancelledError:
+                        pass
+            with _UI_LOCK:
+                PROBE.update(running=False, progress='')
+                ACTIVITY['act'] = ''
+        finally:
+            lock.release()
+            reset_timezone(zone_token)
+            if sem_token is not None:
+                _LAUNCH_SEM.reset(sem_token)
+            if worker_token is not None:
+                _WORKER_SEM.reset(worker_token)

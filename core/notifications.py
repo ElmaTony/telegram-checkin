@@ -17,8 +17,10 @@ import urllib.request
 from . import BASE_DIR
 from .storage import atomic_write
 from .logic import judge_replies
-from .proxy import build_opener_for_proxy, format_proxy_url, resolve_proxy
+from .proxy import _build_proxy_dict, _make_direct_opener, build_opener_for_proxy, build_ssl_context, format_proxy_url, resolve_proxy
 from .timeutil import now
+
+_ORIG_BUILD_OPENER = urllib.request.build_opener
 
 SECRETS_PATH = BASE_DIR / 'data' / 'secrets.json'
 STATUS_PATH = BASE_DIR / 'data' / 'notification-status.json'
@@ -105,11 +107,18 @@ def _is_pre_http_handshake_error(error, *, has_http_proxy=False):
         return True
     if isinstance(cause, (TimeoutError, socket.timeout)) and 'handshake' in str(cause).lower():
         return True
-    if has_http_proxy and isinstance(error, urllib.error.URLError) and isinstance(
-        cause, (TimeoutError, socket.timeout, ConnectionRefusedError, ConnectionResetError, socket.gaierror)
+    if has_http_proxy and isinstance(error, (urllib.error.URLError, http.client.HTTPException)) and (
+        isinstance(error, http.client.HTTPException)
+        or isinstance(cause, (TimeoutError, socket.timeout, ConnectionRefusedError, ConnectionResetError, socket.gaierror, OSError))
     ):
         return True
     return False
+
+
+def _open_direct_notif(req, *, timeout=10):
+    if urllib.request.build_opener is not _ORIG_BUILD_OPENER:
+        return urllib.request.build_opener(urllib.request.ProxyHandler({})).open(req, timeout=timeout)
+    return _make_direct_opener().open(req, timeout=timeout)
 
 
 def _post(key, title, description, *, short='', cfg=None):
@@ -126,45 +135,50 @@ def _post(key, title, description, *, short='', cfg=None):
     try:
         cm = None
         if explicit_proxy.lower() in ('direct', 'none'):
-            cm = urllib.request.build_opener(urllib.request.ProxyHandler({})).open(req, timeout=10)
+            cm = _open_direct_notif(req, timeout=10)
         elif explicit_proxy:
-            pdict = resolve_proxy({'web_proxy': explicit_proxy})
+            pdict = resolve_proxy({'web_proxy': explicit_proxy}) if _build_proxy_dict(explicit_proxy) is not None else None
             purl = format_proxy_url(pdict) if pdict else ''
             if purl:
                 try:
                     cm = build_opener_for_proxy(purl).open(req, timeout=10)
                 except urllib.error.HTTPError as http_exc:
+                    try:
+                        http_exc.close()
+                    except Exception:
+                        pass
                     if http_exc.code in (407, 502, 503, 504):
-                        cm = urllib.request.build_opener(urllib.request.ProxyHandler({})).open(req, timeout=10)
+                        cm = _open_direct_notif(req, timeout=10)
                     else:
                         raise
                 except (ssl.SSLError, TimeoutError, socket.timeout, urllib.error.URLError, http.client.HTTPException, OSError):
-                    cm = urllib.request.build_opener(urllib.request.ProxyHandler({})).open(req, timeout=10)
+                    cm = _open_direct_notif(req, timeout=10)
+            else:
+                return {'ok': False, 'error': '推送网络请求失败（代理地址格式无效），请检查代理设置'}
         if cm is None:
             proxies = urllib.request.getproxies()
             has_http_proxy = any(str(proxies.get(k, '')).lower().startswith(('http://', 'https://')) for k in ('https', 'http'))
             has_socks_only = any(str(v).lower().startswith('socks') for v in proxies.values()) and not has_http_proxy
             if has_socks_only:
-                opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
                 try:
-                    cm = opener.open(req, timeout=10)
-                except (ssl.SSLError, TimeoutError, socket.timeout, urllib.error.URLError) as err:
+                    cm = _open_direct_notif(req, timeout=10)
+                except (ssl.SSLError, TimeoutError, socket.timeout, urllib.error.URLError, http.client.HTTPException, OSError) as err:
                     if _is_pre_http_handshake_error(err):
                         time.sleep(0.4)
-                        cm = opener.open(req, timeout=10)
+                        cm = _open_direct_notif(req, timeout=10)
                     else:
                         raise
             else:
+                ssl_ctx = build_ssl_context()
                 try:
-                    cm = urllib.request.urlopen(req, timeout=10)
-                except (ssl.SSLError, TimeoutError, socket.timeout, urllib.error.URLError) as err:
+                    cm = urllib.request.urlopen(req, timeout=10, context=ssl_ctx)
+                except (ssl.SSLError, TimeoutError, socket.timeout, urllib.error.URLError, http.client.HTTPException, OSError) as err:
                     if _is_pre_http_handshake_error(err, has_http_proxy=has_http_proxy):
                         if has_http_proxy:
-                            opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
-                            cm = opener.open(req, timeout=10)
+                            cm = _open_direct_notif(req, timeout=10)
                         else:
                             time.sleep(0.4)
-                            cm = urllib.request.urlopen(req, timeout=10)
+                            cm = urllib.request.urlopen(req, timeout=10, context=ssl_ctx)
                     else:
                         raise
         with cm as response:
@@ -174,6 +188,10 @@ def _post(key, title, description, *, short='', cfg=None):
             return {'ok': False, 'error': f'Server酱未接受推送（code={code if isinstance(code, int) else "未知"}），请检查通道及额度'}
         return {'ok': True, 'error': '', 'message': 'Server酱已接受，微信送达请以接收端为准'}
     except urllib.error.HTTPError as error:
+        try:
+            error.close()
+        except Exception:
+            pass
         return {'ok': False, 'error': f'Server酱 HTTP {error.code}，请检查密钥、额度和服务状态'}
     except (OSError, ValueError, urllib.error.URLError, http.client.HTTPException) as error:
         # Exception strings may contain a request URL, which contains the secret.

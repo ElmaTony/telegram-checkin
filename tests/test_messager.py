@@ -2671,6 +2671,64 @@ class MessagerApiAndRunnerTests(unittest.TestCase):
 
         asyncio.run(_run())
 
+    def test_elapsed_sec_dst_safe_cfg_cache_and_attach_loop_stop(self):
+        import yaml
+
+        # 1) _elapsed_sec measures true elapsed physical seconds across spring-forward DST gap
+        ny = ZoneInfo('America/New_York')
+        t0 = datetime(2026, 3, 8, 1, 59, 0, tzinfo=ny)
+        t1 = datetime(2026, 3, 8, 3, 1, 0, tzinfo=ny)
+        self.assertAlmostEqual(messager._elapsed_sec(t1, t0), 120.0, places=3)
+
+        # 2) _safe_cfg uses mtime/size cache when config file is unchanged and reloads on change
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cfg_file = root / 'config.yaml'
+            cfg_file.write_text(yaml.safe_dump(CFG_BASE, allow_unicode=True), encoding='utf-8')
+            load_calls = []
+            orig_yaml_load = config.yaml.safe_load
+
+            def _counting_load(*a, **kw):
+                load_calls.append(1)
+                return orig_yaml_load(*a, **kw)
+
+            svc = messager.MessagerService(config.read_config, lambda: False, base_dir=root, recover_on_init=False)
+            with patch.object(config, 'CONFIG_PATH', cfg_file), patch.object(config.yaml, 'safe_load', side_effect=_counting_load):
+                c1 = svc._safe_cfg()
+                c2 = svc._safe_cfg()
+                self.assertEqual(len(load_calls), 1)
+                self.assertEqual(len(c1['accounts']), 2)
+                c1['accounts'].append({'name': 'Mutated'})
+                self.assertEqual(len(svc._safe_cfg()['accounts']), 2)
+                # Touch/modify config triggers cache refresh
+                cfg_file.write_text(yaml.safe_dump({**CFG_BASE, 'web_headless': True}, allow_unicode=True), encoding='utf-8')
+                c3 = svc._safe_cfg()
+                self.assertEqual(len(load_calls), 2)
+                self.assertTrue(c3.get('web_headless'))
+
+            # 3) _attach_loop cleans up lock state synchronously when stop_requested was set before attach callback runs
+            svc._state['runs']['TesterA'] = {
+                'run_id': 'r-stop',
+                'status': 'running',
+                'account': 'TesterA',
+                'chat': '-100101',
+                'total_count': 2,
+                'sent_count': 0,
+            }
+            ctx = svc._ctx_for('TesterA')
+            ctx['stop_requested'] = True
+            created_coros = []
+            fake_loop = type('FakeLoop', (), {
+                'call_soon_threadsafe': staticmethod(lambda fn: fn()),
+                'create_task': staticmethod(lambda c: created_coros.append(c)),
+            })()
+            svc._loop = fake_loop
+            with patch.object(svc, '_finish_locked', wraps=svc._finish_locked) as mock_finish:
+                svc._attach_loop('TesterA', 'r-stop', _valid_task(), {'min': 0, 'max': 0}, CFG_BASE)
+            self.assertEqual(created_coros, [])
+            self.assertEqual(mock_finish.call_count, 1)
+            self.assertEqual(mock_finish.call_args.args[0], 'stopped')
+
 
 if __name__ == '__main__':
     unittest.main()

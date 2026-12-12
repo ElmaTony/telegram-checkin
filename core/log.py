@@ -3,6 +3,7 @@ import logging
 from logging.handlers import RotatingFileHandler
 import os
 import sys
+import time
 
 from . import BASE_DIR
 
@@ -10,13 +11,62 @@ LOG_PATH = BASE_DIR / "logs" / "checkin.log"
 
 
 class _SafeRotatingFileHandler(RotatingFileHandler):
-    """Windows 下并发进程持有日志句柄时允许跳过单次轮转，避免阻断后续日志输出。"""
+    """Windows 下并发进程持有日志句柄时冷却跳过轮转，防止删光历史备份并避免轮转风暴。"""
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self._last_rollover_fail = 0.0
+
+    def shouldRollover(self, record):
+        if self._last_rollover_fail and (time.monotonic() - self._last_rollover_fail) < 60.0:
+            return False
+        return super().shouldRollover(record)
 
     def doRollover(self):
+        if os.name != "nt":
+            try:
+                super().doRollover()
+                self._last_rollover_fail = 0.0
+            except (PermissionError, OSError):
+                self._last_rollover_fail = time.monotonic()
+            return
+        if self.stream:
+            self.stream.close()
+            self.stream = None
+        tmp_name = f"{self.baseFilename}.rotating.{os.getpid()}"
+        moved_tmp = False
         try:
-            super().doRollover()
+            if os.path.exists(self.baseFilename):
+                os.replace(self.baseFilename, tmp_name)
+                moved_tmp = True
+            if self.backupCount > 0:
+                for i in range(self.backupCount - 1, 0, -1):
+                    sfn = self.rotation_filename(f"{self.baseFilename}.{i}")
+                    dfn = self.rotation_filename(f"{self.baseFilename}.{i + 1}")
+                    if os.path.exists(sfn):
+                        if os.path.exists(dfn):
+                            os.remove(dfn)
+                        os.rename(sfn, dfn)
+                dfn = self.rotation_filename(f"{self.baseFilename}.1")
+                if os.path.exists(dfn):
+                    os.remove(dfn)
+                if moved_tmp:
+                    self.rotate(tmp_name, dfn)
+                    moved_tmp = False
+            elif moved_tmp:
+                os.remove(tmp_name)
+                moved_tmp = False
+            self._last_rollover_fail = 0.0
         except (PermissionError, OSError):
-            pass
+            self._last_rollover_fail = time.monotonic()
+            if moved_tmp and os.path.exists(tmp_name) and not os.path.exists(self.baseFilename):
+                try:
+                    os.replace(tmp_name, self.baseFilename)
+                except OSError:
+                    pass
+        finally:
+            if not self.delay and self.stream is None:
+                self.stream = self._open()
 
 
 def setup_logging():

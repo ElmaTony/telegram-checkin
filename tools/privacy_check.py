@@ -44,17 +44,28 @@ def private_values(root=ROOT):
     values=set()
     if (root/'config.yaml').is_file():
         cfg=yaml.safe_load((root/'config.yaml').read_text(encoding='utf-8')) or {}
-        proxy_raw=cfg.get('web_proxy')
-        if isinstance(proxy_raw, str) and proxy_raw.strip():
-            proxy_str=proxy_raw.strip()
-            parsed=urlsplit(proxy_str if '://' in proxy_str else f'http://{proxy_str}')
-            host=(parsed.hostname or '').strip().lower()
-            if (host and host not in ('127.0.0.1','localhost','::1')) or parsed.username or parsed.password:
-                values.add(proxy_str)
+        def _add_proxy(proxy_raw):
+            if isinstance(proxy_raw, str) and proxy_raw.strip():
+                proxy_str=proxy_raw.strip()
+                parsed=urlsplit(proxy_str if '://' in proxy_str else f'http://{proxy_str}')
+                host=(parsed.hostname or '').strip().lower()
+                if (host and host not in ('127.0.0.1','localhost','::1')) or parsed.username or parsed.password:
+                    values.add(proxy_str)
+        _add_proxy(cfg.get('web_proxy'))
+        gui_tok=cfg.get('gui_token')
+        if isinstance(gui_tok, str) and gui_tok.strip():
+            values.add(gui_tok.strip())
+        au_cfg=cfg.get('auto_update')
+        if isinstance(au_cfg, dict):
+            _add_proxy(au_cfg.get('proxy'))
         for account in cfg.get('accounts',[]):
+            if not isinstance(account, dict):
+                continue
             values.add(str(account.get('name','')))
+            _add_proxy(account.get('web_proxy'))
             for group in account.get('groups',[]):
-                values.update(str(group.get(key,'')) for key in ('chat','title','topic','folder','share_group'))
+                if isinstance(group, dict):
+                    values.update(str(group.get(key,'')) for key in ('chat','title','topic','folder','share_group'))
     if (root/'data/secrets.json').is_file():
         try:
             secrets=json.loads((root/'data/secrets.json').read_text(encoding='utf-8'))
@@ -72,6 +83,10 @@ def private_values(root=ROOT):
         if isinstance(payload,dict):
             if isinstance(payload.get('tasks'),list):tasks.extend(payload['tasks'])
             if isinstance(payload.get('task'),dict):tasks.append(payload['task'])
+            if isinstance(payload.get('runs'),dict):
+                for rec in payload['runs'].values():
+                    if isinstance(rec,dict) and isinstance(rec.get('task'),dict):
+                        tasks.append(rec['task'])
         builtin_titles={'群聊方案','晚间水群方案','当前活动发言','当前活动任务','群聊发言方案'}
         for task in tasks:
             if not isinstance(task,dict):continue
@@ -117,7 +132,7 @@ def check(root=ROOT, history=False, additional_private_values=()):
         if findings(data,name,values):issues.append(name+': tracked file contains private identifier or key')
     objects=0
     if history:
-        rows=subprocess.check_output(['git','rev-list','--objects','HEAD','--branches','--tags'],cwd=root,text=True).splitlines()
+        rows=subprocess.check_output(['git','rev-list','--objects','HEAD','--branches','--tags'],cwd=root,text=True,encoding='utf-8',errors='replace').splitlines()
         with subprocess.Popen(['git','cat-file','--batch'],cwd=root,stdin=subprocess.PIPE,stdout=subprocess.PIPE) as process:
             for row in rows:
                 parts=row.split(' ',1);name=parts[1] if len(parts)>1 else ''

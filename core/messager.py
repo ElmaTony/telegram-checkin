@@ -21,6 +21,7 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 from . import BASE_DIR as CORE_BASE_DIR
 from .config import clean_title, normalize_config, safe_name, validate_config
 from .locks import FileLock
+from .migration import resolve_max_concurrency
 from .notifications import notify_messager_event
 from .paths import visible_browser_available
 from .proxy import ProxyConnectivityError, is_real_web_engine
@@ -926,6 +927,13 @@ def _parse_hhmm(value, label):
     return value.strip()
 
 
+def _elapsed_sec(later_dt, earlier_dt):
+    """Compute physical elapsed seconds across DST boundaries."""
+    if later_dt.tzinfo is not None and earlier_dt.tzinfo is not None:
+        return later_dt.timestamp() - earlier_dt.timestamp()
+    return (later_dt - earlier_dt).total_seconds()
+
+
 def compute_window_bounds(start_hhmm, end_hhmm, now_dt=None, *, roll_if_ended=False):
     """Return static window seconds and optional timezone-aware active [start, end] datetimes."""
     sh, sm = map(int, start_hhmm.split(':'))
@@ -1356,7 +1364,7 @@ def validate_messager_task(raw, cfg=None, *, now_dt=None, for_start=False, requi
                 ) from err
             ended_errors.append(str(err))
             continue
-        effective_sec = (active_end - active_start).total_seconds()
+        effective_sec = _elapsed_sec(active_end, active_start)
         if effective_sec < 5:
             msg = f"当前时间段（{win_label}）剩余时间不足以开始发送"
             if w_min > 0:
@@ -1858,6 +1866,7 @@ class MessagerService:
         self._state = load_runtime_state(base_dir=base_dir, recover=recover_on_init)
         self._primary_account = str(self._state.get('primary_account') or '')
         self._state_mtime_ns = self._read_state_mtime_ns()
+        self._cfg_cache = None
         self.scheduler_active = False
         self.scheduler_error = ''
 
@@ -1894,8 +1903,7 @@ class MessagerService:
 
     def _max_concurrency(self, cfg=None):
         eff = cfg if isinstance(cfg, dict) else self._safe_cfg()
-        val = _safe_int(eff.get('messager_max_concurrency'), DEFAULT_MAX_CONCURRENCY)
-        return max(1, min(MAX_CONCURRENCY, val))
+        return resolve_max_concurrency(eff)
 
     def _read_state_mtime_ns(self):
         try:
@@ -3212,6 +3220,9 @@ class MessagerService:
                 if slot.get('run_id') != run_id:
                     return
                 ctx = self._ctx_for(account)
+                if ctx['stop_requested']:
+                    self._finish_locked('stopped', '已手动停止群聊发言任务', cfg=cfg, account=account)
+                    return
                 t = self._loop.create_task(
                     self._run_loop(
                         account, run_id, task, bounds,
@@ -3221,8 +3232,6 @@ class MessagerService:
                     )
                 )
                 ctx['task'] = t
-                if ctx['stop_requested']:
-                    t.cancel()
 
         try:
             if running_loop is self._loop:
@@ -3318,7 +3327,7 @@ class MessagerService:
         is_sched = bool(scheduled_anchor or triggered_by_reservation or triggered_by_checkin) if scheduled_run is None else bool(scheduled_run)
         with self._lock:
             if hard_stop_dt is not None:
-                if (hard_stop_dt - now_dt).total_seconds() < 5:
+                if _elapsed_sec(hard_stop_dt, now_dt) < 5:
                     raise ValueError(f'已到达设定的每日最晚停止时间（{hard_stop_time}），不再启动本次预约发言')
                 bounds['hard_stop_dt'] = hard_stop_dt
                 bounds['hard_stop_time'] = hard_stop_time
@@ -4305,10 +4314,10 @@ class MessagerService:
                     continue
                 target_here = min(int(win['count']), rem_quota)
                 win_min = max(0, _safe_int(win.get('min_count'), 0))
-                eff_sec = (win_end - now_dt).total_seconds()
+                eff_sec = _elapsed_sec(win_end, now_dt)
                 eff_min = float(task['interval_min_seconds'])
                 if target_here > 1 and (target_here - 1) * eff_min > eff_sec and eff_sec >= max(5.0, eff_min):
-                    if smode == 'once' or (now_dt - win_start).total_seconds() <= 90.0:
+                    if smode == 'once' or _elapsed_sec(now_dt, win_start) <= 90.0:
                         clamped = max(1, int(eff_sec // eff_min) + 1)
                         if win_min <= 0 or clamped >= win_min:
                             target_here = min(target_here, clamped)
@@ -4973,6 +4982,21 @@ class MessagerService:
 
     def _safe_cfg(self):
         try:
+            from . import config as _cfg_mod
+            if self._read_cfg is _cfg_mod.read_config:
+                cpath = _cfg_mod.CONFIG_PATH
+                if cpath.is_file():
+                    st = cpath.stat()
+                    sig = (str(cpath), st.st_mtime_ns, st.st_size)
+                    cached = self._cfg_cache
+                    if cached and cached[0] == sig:
+                        return copy.deepcopy(cached[1])
+                    cfg = self._read_cfg()
+                    if isinstance(cfg, dict):
+                        normalize_config(cfg)
+                        self._cfg_cache = (sig, copy.deepcopy(cfg))
+                    return cfg
+                self._cfg_cache = None
             cfg = self._read_cfg()
             if isinstance(cfg, dict):
                 normalize_config(cfg)
@@ -5021,7 +5045,7 @@ class MessagerService:
                         if ctx['pause_requested'] and acc != CLEANUP_SLOT:
                             paused_abort = True
                             break
-                    if self._is_checkin_busy():
+                    if self._is_checkin_busy() or self._buffer_wait(self._safe_cfg(), account=acc) > 0:
                         break
                     if not announced_queue and acc and acc != CLEANUP_SLOT:
                         announced_queue = True
@@ -5035,7 +5059,13 @@ class MessagerService:
                         await asyncio.wait_for(gate['cond'].wait(), timeout=0.4)
                     except asyncio.TimeoutError:
                         max_conc = self._max_concurrency(self._safe_cfg() or cfg)
-                if not paused_abort and gate['active'] < max_conc and not self._is_checkin_busy() and _try_lock_free(round_lock_path):
+                if (
+                    not paused_abort
+                    and gate['active'] < max_conc
+                    and not self._is_checkin_busy()
+                    and self._buffer_wait(self._safe_cfg(), account=acc) <= 0
+                    and _try_lock_free(round_lock_path)
+                ):
                     gate['active'] += 1
                     acquired = True
             if paused_abort or acquired:
@@ -5044,9 +5074,19 @@ class MessagerService:
             yield gate
         finally:
             if acquired:
-                async with gate['cond']:
-                    gate['active'] = max(0, gate['active'] - 1)
-                    gate['cond'].notify_all()
+                async def _release_slot():
+                    async with gate['cond']:
+                        gate['active'] = max(0, gate['active'] - 1)
+                        gate['cond'].notify_all()
+                rel_task = asyncio.create_task(_release_slot())
+                cancelled = False
+                while not rel_task.done():
+                    try:
+                        await asyncio.shield(rel_task)
+                    except asyncio.CancelledError:
+                        cancelled = True
+                if cancelled:
+                    raise asyncio.CancelledError()
 
     @asynccontextmanager
     async def _launch_slot(self, gate):
@@ -5058,9 +5098,19 @@ class MessagerService:
         try:
             yield
         finally:
-            async with gate['cond']:
-                gate['launching'] = False
-                gate['cond'].notify_all()
+            async def _release_launch():
+                async with gate['cond']:
+                    gate['launching'] = False
+                    gate['cond'].notify_all()
+            rel_task = asyncio.create_task(_release_launch())
+            cancelled = False
+            while not rel_task.done():
+                try:
+                    await asyncio.shield(rel_task)
+                except asyncio.CancelledError:
+                    cancelled = True
+            if cancelled:
+                raise asyncio.CancelledError()
 
     def _matching_pending_deletes(self, target_spec=None, *, due_before=None, run_id=None, exclude_ids=None, allowed_accounts=None):
         with self._lock:
@@ -5478,10 +5528,14 @@ class MessagerService:
                 cslot = (self._state.get('runs') or {}).get(CLEANUP_SLOT) or {}
                 if cslot.get('run_id') != run_id:
                     return
+                if ctx['stop_requested']:
+                    if preserve_unfinished:
+                        _finish_cleanup(prev_status, f'已手动停止清理待删消息 · 原发言进度 {prev_sent} / {prev_total} 条可继续', prev_risk_error)
+                    else:
+                        _finish_cleanup('stopped', '已手动停止清理待删消息')
+                    return
                 t = loop.create_task(_cleanup_job())
                 ctx['task'] = t
-                if ctx['stop_requested']:
-                    t.cancel()
 
         try:
             running_loop = asyncio.get_running_loop()

@@ -78,7 +78,7 @@ def validate_config(cfg):
     if any(name not in {a.get('name') for a in accounts if isinstance(a, dict) and isinstance(a.get('name'), str)} for name in selected):
         return '定时账号不存在，请重新选择'
     if schedule.get('enabled') and not any(
-        a.get('enabled') is not False and any((not isinstance(g, dict) or g.get('enabled') is not False) for g in (a.get('groups') or []))
+        a.get('enabled') is not False and isinstance(a.get('groups'), list) and any((not isinstance(g, dict) or g.get('enabled') is not False) for g in a['groups'])
         for a in accounts if isinstance(a, dict) and (not selected or a.get('name') in selected)
     ):
         return '启用定时签到前请配置至少一个已启用的账号和签到会话'
@@ -87,6 +87,15 @@ def validate_config(cfg):
             return f'notifications.{key} 必须是布尔值'
     if any(key in notifications for key in ('sendkey', 'send_key', 'key')):
         return 'SendKey 请在定时与通知页单独保存，或使用 SERVERCHAN_SENDKEY 环境变量'
+    def _validate_proxy_text(raw_value, field_label):
+        if not isinstance(raw_value, str):
+            return f'{field_label} 必须是字符串'
+        val = raw_value.strip()
+        if val and val.lower() not in ('direct', 'none'):
+            from core.proxy import _build_proxy_dict
+            if _build_proxy_dict(val) is None:
+                return f'{field_label} 格式无效，请填写 http(s):// 或 socks5:// 代理地址'
+        return None
     if 'auto_update' in cfg:
         upd = cfg['auto_update']
         if not isinstance(upd, dict):
@@ -98,21 +107,24 @@ def validate_config(cfg):
             hrs = upd['check_interval_hours']
             if isinstance(hrs, bool) or not isinstance(hrs, int) or not 1 <= hrs <= 168:
                 return 'auto_update.check_interval_hours 必须是 1–168 的整数'
-        if 'proxy' in upd and not isinstance(upd['proxy'], str):
-            return 'auto_update.proxy 必须是字符串'
+        if 'proxy' in upd:
+            proxy_err = _validate_proxy_text(upd['proxy'], 'auto_update.proxy')
+            if proxy_err:
+                return proxy_err
+        if 'repo' in upd:
+            repo_val = upd['repo']
+            if not isinstance(repo_val, str) or (
+                repo_val.strip()
+                and (
+                    '..' in repo_val
+                    or not re.fullmatch(r'[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+', repo_val.strip())
+                )
+            ):
+                return 'auto_update.repo 格式无效，应为 owner/repo'
     if 'messager_max_concurrency' in cfg:
         conc = cfg['messager_max_concurrency']
         if isinstance(conc, bool) or not isinstance(conc, int) or not 1 <= conc <= 10:
             return 'messager_max_concurrency 必须是 1–10 的整数'
-    def _validate_proxy_text(raw_value, field_label):
-        if not isinstance(raw_value, str):
-            return f'{field_label} 必须是字符串'
-        val = raw_value.strip()
-        if val and val.lower() not in ('direct', 'none'):
-            from core.proxy import _build_proxy_dict
-            if _build_proxy_dict(val) is None:
-                return f'{field_label} 格式无效，请填写 http(s):// 或 socks5:// 代理地址'
-        return None
 
     for key in ('web_proxy', 'web_proxy_host', 'gui_host', 'gui_token'):
         if key in cfg and not isinstance(cfg[key], str):
@@ -136,7 +148,7 @@ def validate_config(cfg):
             return f"{key} 必须是字符串数组"
     if cfg.get("reply_mode", "reply_only") not in ("after", "reply_only"):
         return "reply_mode 无效（after / reply_only）"
-    for key in ("web_headless", "reply_second_pass", "low_resource_mode"):
+    for key in ("web_headless", "reply_second_pass", "low_resource_mode", "skip_proxy_preflight"):
         if key in cfg and not isinstance(cfg[key], bool):
             return f"{key} 必须是布尔值"
     if cfg.get('web_browser_channel') not in (None, '', 'chrome', 'msedge'):

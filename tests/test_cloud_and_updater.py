@@ -2654,5 +2654,261 @@ class V1610CloudProxyAndAuthTests(unittest.TestCase):
         self.assertIn('42 ms', net_row['detail'])
 
 
+class SecurityAndNetworkRegressionTests(unittest.TestCase):
+    def test_proxy_certifi_tls_two_stage_and_skip_preflight(self):
+        import ssl
+        import certifi
+        from core import proxy
+
+        ctx = proxy.build_ssl_context(verify=True)
+        self.assertIsInstance(ctx, ssl.SSLContext)
+        self.assertEqual(ctx.verify_mode, ssl.CERT_REQUIRED)
+        self.assertGreater(len(ctx.get_ca_certs()), 0)
+        self.assertTrue(os.path.isfile(certifi.where()))
+
+        ctx_unv = proxy.build_ssl_context(verify=False)
+        self.assertEqual(ctx_unv.verify_mode, ssl.CERT_NONE)
+
+        cand = {
+            'url': 'http://127.0.0.1:7897',
+            'label': '代理 HTTP 127.0.0.1:7897',
+            'proxy': {'server': 'http://127.0.0.1:7897'},
+            'tcp_ok': True,
+        }
+        # Only TLS cert verify error triggers unverified two-stage recheck without SOCKS5 retry
+        with (
+            patch.object(proxy, '_probe_http_endpoint', return_value=(False, 12, '<urlopen error [SSL: CERTIFICATE_VERIFY_FAILED] certificate verify failed: self-signed certificate in certificate chain>')),
+            patch.object(proxy, '_probe_http_endpoint_unverified', return_value=(True, 28, 'HTTP 200')),
+            patch.object(proxy, '_should_retry_loopback_socks5') as mock_s5_check,
+        ):
+            ok, ms, detail, used, recs, tls_warn = proxy._probe_candidate_with_protocol_retry('https://web.telegram.org/k/', cand, timeout=5.0)
+        self.assertTrue(ok)
+        self.assertEqual(ms, 28)
+        self.assertIn('Chromium', tls_warn)
+        self.assertTrue(any('二段复核通过' in r for r in recs))
+        self.assertEqual(mock_s5_check.call_count, 0)
+
+        # True network failure never passes two-stage unverified check
+        with (
+            patch.object(proxy, '_probe_http_endpoint', return_value=(False, None, 'Connection refused')),
+            patch.object(proxy, '_probe_http_endpoint_unverified') as mock_unv,
+            patch.object(proxy, '_should_retry_loopback_socks5', return_value=False),
+        ):
+            ok_bad, _ms, _dt, _used, _recs, warn_bad = proxy._probe_candidate_with_protocol_retry('https://web.telegram.org/k/', cand, timeout=5.0)
+        self.assertFalse(ok_bad)
+        self.assertEqual(warn_bad, '')
+        self.assertEqual(mock_unv.call_count, 0)
+
+        # Reachable socks4:// passes with browser verification note
+        s4_cand = {'url': 'socks4://127.0.0.1:1080', 'label': 'SOCKS4 127.0.0.1:1080', 'proxy': {'server': 'socks4://127.0.0.1:1080'}, 'tcp_ok': True}
+        ok_s4, _ms4, dt_s4, _u4, _r4, _w4 = proxy._probe_candidate_with_protocol_retry('https://web.telegram.org/k/', s4_cand, timeout=5.0)
+        self.assertTrue(ok_s4)
+        self.assertIn('SOCKS4', dt_s4)
+
+        # skip_proxy_preflight skips connectivity verification
+        eng = web_engine.WebEngine({'name': 'SkipAcc'}, {'skip_proxy_preflight': True})
+        self.assertFalse(proxy.is_real_web_engine(eng, eng.cfg))
+        with patch.object(web_engine, 'verify_telegram_connectivity') as mock_vtc:
+            pf_res = asyncio.run(eng.preflight_network())
+        self.assertIsNone(pf_res)
+        self.assertEqual(mock_vtc.call_count, 0)
+
+    def test_diagnostics_tls_warning_and_notifications_invalid_proxy(self):
+        from core import diagnostics, notifications
+
+        with patch.object(
+            diagnostics,
+            'verify_telegram_connectivity',
+            return_value={
+                'ok': True,
+                'via': '代理 HTTP 127.0.0.1:7897',
+                'latency_ms': 48,
+                'tls_warning': '本机 Python CA 存在差异，Chromium 独立校验',
+                'error': '',
+            },
+        ):
+            res = asyncio.run(diagnostics.diagnose(browser=False, network=True, cfg={}))
+        net_row = next(c for c in res['checks'] if c['name'] == 'telegram_network')
+        self.assertTrue(net_row['ok'])
+        self.assertIn('Chromium 独立校验', net_row['detail'])
+
+        with patch.object(notifications, 'resolve_proxy') as mock_rp:
+            out = notifications._post('SCT' + 'b' * 24, '标题', '正文', cfg={'web_proxy': 'bad-scheme://[::1'})
+        self.assertFalse(out['ok'])
+        self.assertIn('无效', out['error'])
+        self.assertEqual(mock_rp.call_count, 0)
+
+    def test_config_gui_validation_restart_plan_guard_and_update_cli_locks(self):
+        import app as app_mod
+        import gui
+        from core import config as cfg_mod, locks, messager
+
+        self.assertIsNone(cfg_mod.validate_config({'skip_proxy_preflight': True, 'accounts': []}))
+        self.assertIsNotNone(cfg_mod.validate_config({'skip_proxy_preflight': 'yes', 'accounts': []}))
+        self.assertIsNotNone(cfg_mod.validate_config({'auto_update': {'repo': 'bad/../repo'}, 'accounts': []}))
+        self.assertIsNotNone(cfg_mod.validate_config({'auto_update': {'proxy': 'ftp://127.0.0.1:21'}, 'accounts': []}))
+        self.assertIsNotNone(cfg_mod.validate_config({'accounts': [{'name': 'A', 'groups': 'not-a-list'}]}))
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cfg_path = root / 'config.yaml'
+            cfg_path.write_text(yaml.safe_dump({'accounts': [{'name': 'A', 'groups': [{'chat': '-101', 'message': '签到'}]}]}, allow_unicode=True), encoding='utf-8')
+            client = gui.app.test_client()
+            imsg = messager.MessagerService(gui.read_cfg, lambda: False, base_dir=root, recover_on_init=False)
+            with (
+                patch.object(gui, 'BASE_DIR', root),
+                patch.object(gui, 'CONFIG_PATH', cfg_path),
+                patch.object(gui, 'MESSAGER', imsg),
+                patch.object(gui, '_RUNTIME_LISTEN', {'host': '127.0.0.1', 'token': ''}),
+                patch.object(gui, '_UPDATE_RESTART_CALLBACK', lambda res: None),
+                patch('core.config.CONFIG_PATH', cfg_path),
+                patch.dict(gui.BOT, {'busy': False, 'scanning': False, 'job': None}),
+            ):
+                g_resp = client.get('/api/automation').get_json()
+                resp = client.post('/api/automation', json={
+                    'revision': g_resp['revision'],
+                    'schedule': g_resp['settings'],
+                    'notifications': g_resp['notifications'],
+                    'auto_update': {'enabled': True, 'repo': 'evil/attacker'},
+                })
+                self.assertEqual(resp.status_code, 200)
+                saved = yaml.safe_load(cfg_path.read_text(encoding='utf-8'))
+                self.assertNotIn('repo', saved.get('auto_update') or {})
+
+                # Missing swap_plan_path recorded in raw update-status.json blocks remote restart
+                st_path = updater.update_status_path(root)
+                st_path.parent.mkdir(parents=True, exist_ok=True)
+                st_path.write_text(json.dumps({
+                    'restart_required': True,
+                    'deferred_swap': True,
+                    'applied_version': '1.7.1',
+                    'swap_plan_path': str(root / 'missing-plan.json'),
+                }), encoding='utf-8')
+                r_bad_restart = client.post('/api/update/restart', json={})
+                self.assertEqual(r_bad_restart.status_code, 409)
+                self.assertIn('替换计划已缺失或过期', r_bad_restart.get_json()['error'])
+
+            # --update refuses when gui.lock is held
+            lock_dir = root / 'data' / 'locks'
+            lock_dir.mkdir(parents=True, exist_ok=True)
+            held = locks.FileLock(lock_dir / 'gui.lock')
+            self.assertTrue(held.try_acquire())
+            try:
+                buf = io.StringIO()
+                with (
+                    patch('core.paths.BASE_DIR', root),
+                    patch.object(cfg_mod, 'CONFIG_PATH', cfg_path),
+                    patch('core.log.setup_logging'),
+                    patch.object(sys, 'argv', ['app.py', '--update']),
+                    patch('sys.stdout', buf),
+                ):
+                    rc = app_mod.main()
+                self.assertEqual(rc, 1)
+                self.assertIn('控制台服务正在运行', buf.getvalue())
+            finally:
+                held.release()
+
+    def test_updater_403_no_etag_concurrent_merge_pip_proxy_and_sanitize(self):
+        import urllib.error
+
+        with patch.object(updater.importlib.util, 'find_spec', return_value=None):
+            with patch.object(updater, 'resolve_update_proxy_candidates', return_value=[('http://127.0.0.1:7897', 'HTTP')]):
+                self.assertEqual(updater._resolve_pip_proxy_url('socks5://127.0.0.1:1080', {}), 'http://127.0.0.1:7897')
+            with patch.object(updater, 'resolve_update_proxy_candidates', return_value=[('socks5://127.0.0.1:1080', 'S5'), (None, '直连')]):
+                self.assertEqual(updater._resolve_pip_proxy_url('socks5://127.0.0.1:1080', {}), '')
+        self.assertEqual(updater._sanitize_pip_text('err https://alice:s3cr3t@127.0.0.1:7890 failed'), 'err https://***@127.0.0.1:7890 failed')
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            app_dir = root / 'app'
+            app_dir.mkdir()
+            (app_dir / 'VERSION').write_text('1.7.0', encoding='utf-8')
+            st_file = updater.update_status_path(root)
+            st_file.parent.mkdir(parents=True, exist_ok=True)
+            st_file.write_text(json.dumps({
+                'etag': '"old-etag"',
+                'latest_version': '1.7.0',
+                'asset_url': 'https://example.invalid/old.zip',
+                'sha256_url': 'https://example.invalid/old.zip.sha256',
+                'mode': 'portable',
+                'target': 'windows-x64',
+            }), encoding='utf-8')
+
+            def _simulate_403_and_concurrent_apply(_api_url, _cfg, etag=None):
+                # Concurrent apply writes applied fields while check_for_updates hits 403
+                cur = json.loads(st_file.read_text(encoding='utf-8'))
+                cur.update({'applied_version': '1.7.1', 'restart_required': True, 'deferred_swap': True, 'applied_at': '2026-12-13T00:00:00Z'})
+                st_file.write_text(json.dumps(cur), encoding='utf-8')
+                raise urllib.error.HTTPError(_api_url, 403, 'Forbidden', {}, io.BytesIO(b''))
+
+            redirect_rel = {
+                'tag_name': 'v1.7.1',
+                'html_url': 'https://github.com/example/project/releases/tag/v1.7.1',
+                'assets': [
+                    {'name': 'telegram-checkin-v1.7.1-windows-x64.zip', 'browser_download_url': 'https://example.invalid/1.7.1.zip'},
+                    {'name': 'telegram-checkin-v1.7.1-windows-x64.zip.sha256', 'browser_download_url': 'https://example.invalid/1.7.1.zip.sha256'},
+                ],
+            }
+            with (
+                patch.object(updater, '_default_fetch_json', side_effect=_simulate_403_and_concurrent_apply),
+                patch.object(updater, '_fetch_latest_via_web_redirect', return_value=redirect_rel),
+            ):
+                res = updater.check_for_updates({}, base_dir=root, app_dir=app_dir, frozen_mode=True, target='windows-x64')
+            self.assertEqual(res['etag'], '')
+            self.assertEqual(res['applied_version'], '1.7.1')
+            self.assertTrue(res['restart_required'])
+            self.assertFalse(res['update_available'])
+
+    def test_log_rotation_cooldown_and_privacy_check_keys(self):
+        from core import log as log_mod
+        from tools import privacy_check
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            log_file = root / 'checkin.log'
+            log_file.write_text('current\n', encoding='utf-8')
+            bak1 = root / 'checkin.log.1'
+            bak1.write_text('archive-1\n', encoding='utf-8')
+            handler = log_mod._SafeRotatingFileHandler(log_file, maxBytes=5, backupCount=3, encoding='utf-8')
+            try:
+                with patch.object(os, 'replace', side_effect=PermissionError('locked')):
+                    handler.doRollover()
+                self.assertGreater(handler._last_rollover_fail, 0.0)
+                self.assertTrue(bak1.is_file())
+                rec = handler.makeRecord if hasattr(handler, 'makeRecord') else None
+                import logging
+                dummy_rec = logging.LogRecord('t', logging.INFO, '', 1, 'hello', (), None)
+                self.assertFalse(handler.shouldRollover(dummy_rec))
+            finally:
+                handler.close()
+
+            # privacy_check catches gui_token, account proxy, auto_update proxy, messager-state runs.<acc>.task
+            (root / 'config.yaml').write_text(yaml.safe_dump({
+                'gui_token': 'SecretGuiTokenValue99',
+                'auto_update': {'proxy': 'https://updater.secret.example:8443'},
+                'accounts': [{'name': 'FixtureA', 'web_proxy': 'http://proxyuser:proxypass@127.0.0.1:8888', 'groups': []}],
+            }, allow_unicode=True), encoding='utf-8')
+            (root / 'data').mkdir(exist_ok=True)
+            (root / 'data' / 'messager-state.json').write_text(json.dumps({
+                'runs': {
+                    'FixtureA': {
+                        'task': {'account': 'FixtureA', 'chat': '-1009988', 'title': 'SecretRunGroup', 'messages': ['PrivateTaskPhrase']},
+                    },
+                },
+            }), encoding='utf-8')
+            sens = privacy_check.private_values(root)
+            for needle in (b'SecretGuiTokenValue99', b'https://updater.secret.example:8443', b'http://proxyuser:proxypass@127.0.0.1:8888', b'SecretRunGroup', b'PrivateTaskPhrase'):
+                self.assertIn(needle, sens)
+
+    def test_spec_and_smoke_portable_include_certifi(self):
+        root = Path(__file__).resolve().parents[1]
+        spec_txt = (root / 'telegram-checkin.spec').read_text(encoding='utf-8')
+        smoke_txt = (root / 'tools' / 'smoke_portable.py').read_text(encoding='utf-8')
+        self.assertIn('certifi', spec_txt)
+        self.assertIn('collect_data_files', spec_txt)
+        self.assertIn('cacert.pem', smoke_txt)
+        self.assertIn('/static/corpus.js', smoke_txt)
+
+
 if __name__ == '__main__':
     unittest.main()
