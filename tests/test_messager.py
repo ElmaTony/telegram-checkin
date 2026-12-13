@@ -1,6 +1,7 @@
 """Tests for group chat messager batch pacing, daily windows, 30-min check-in separation and risk breakers."""
 import asyncio
 import copy
+import io
 import json
 import random
 import re
@@ -15,7 +16,7 @@ from unittest.mock import patch
 from zoneinfo import ZoneInfo
 
 import gui
-from core import config, history as history_mod, log as log_mod, messager, runner, state
+from core import config, history as history_mod, log as log_mod, messager, migration, runner, state
 from web_engine import AccountFrozenError, ChatRestrictedError
 
 
@@ -81,8 +82,8 @@ class MessagerValidationTests(unittest.TestCase):
             messager.validate_messager_task(_valid_task(messages=['a' * 501]), CFG_BASE)
         with self.assertRaisesRegex(ValueError, '1 到 5000'):
             messager.validate_messager_task(_valid_task(total_count=5001), CFG_BASE)
-        with self.assertRaisesRegex(ValueError, '5000 条'):
-            messager.validate_messager_task(_valid_task(messages=[f'msg-{i}' for i in range(5001)]), CFG_BASE)
+        with self.assertRaisesRegex(ValueError, '50000 条'):
+            messager.validate_messager_task(_valid_task(messages=[f'msg-{i}' for i in range(50001)]), CFG_BASE)
         with self.assertRaisesRegex(ValueError, '话题'):
             messager.validate_messager_task(_valid_task(is_forum=True, topic='', topic_id=''), CFG_BASE)
         with self.assertRaisesRegex(ValueError, '批间休息最短时长'):
@@ -918,7 +919,8 @@ class MessagerServiceTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(pause_script['sent']), 2)
 
     async def test_pause_requested_while_sending_and_corpus_pool_capacity(self):
-        self.assertEqual(messager.MAX_MESSAGES_POOL, 5000)
+        self.assertEqual(messager.MAX_MESSAGES_POOL, 50000)
+        self.assertEqual(messager.MAX_CORPUS_FILE_LINES, 100000)
         self.assertEqual(messager.MAX_RECENT_TEXTS, 3000)
 
         deck = messager.MessageDeck(['句一测试内容', '句一测试内容', '句二测试内容'], order='random')
@@ -1268,7 +1270,9 @@ class MessagerApiAndRunnerTests(unittest.TestCase):
         self.assertEqual(res.get_json()['guardrails']['min_interval_seconds'], 3)
         self.assertEqual(res.get_json()['guardrails']['max_total_count'], 5000)
         self.assertEqual(res.get_json()['guardrails']['max_batch_size'], 500)
-        self.assertEqual(res.get_json()['guardrails']['max_messages_pool'], 5000)
+        self.assertEqual(res.get_json()['guardrails']['max_messages_pool'], 50000)
+        self.assertEqual(res.get_json()['guardrails']['max_corpus_file_lines'], 100000)
+        self.assertEqual(res.get_json()['guardrails']['max_corpus_files'], 100)
         self.assertEqual(res.get_json()['guardrails']['checkin_buffer_minutes'], 30)
 
         # Reject < 3s via API
@@ -2728,6 +2732,417 @@ class MessagerApiAndRunnerTests(unittest.TestCase):
             self.assertEqual(created_coros, [])
             self.assertEqual(mock_finish.call_count, 1)
             self.assertEqual(mock_finish.call_args.args[0], 'stopped')
+
+
+class MessagerV180FeaturesTests(unittest.TestCase):
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory(prefix='messager-v180-')
+        self.root = Path(self._tmp.name)
+        (self.root / 'data' / 'locks').mkdir(parents=True)
+        (self.root / 'data' / 'web_profiles').mkdir(parents=True)
+        (self.root / 'history').mkdir()
+        (self.root / 'logs').mkdir()
+        self.cfg = copy.deepcopy(CFG_BASE)
+        self.loop = asyncio.new_event_loop()
+        self._loop_thread = threading.Thread(target=self.loop.run_forever, daemon=True)
+        self._loop_thread.start()
+        self.svc_script = {'calls': [], 'sent': [], 'events': []}
+
+        async def fast_sleep(_):
+            await asyncio.sleep(0.02)
+
+        self.svc = messager.MessagerService(
+            gui.read_cfg,
+            lambda: bool(gui.BOT['busy'] or gui.BOT['scanning']),
+            base_dir=self.root,
+            engine_factory=lambda acc, cfg: FakeEngine(self.svc_script),
+            sleep_fn=fast_sleep,
+            post_send_settle=0.0,
+            pre_send_settle=(0.0, 0.0),
+        )
+        self.patchers = [
+            patch.object(config, 'BASE_DIR', self.root),
+            patch.object(config, 'CONFIG_PATH', self.root / 'config.yaml'),
+            patch.object(state, 'STATE_PATH', self.root / 'state.json'),
+            patch.object(history_mod, 'HISTORY_DIR', self.root / 'history'),
+            patch.object(log_mod, 'LOG_PATH', self.root / 'logs' / 'checkin.log'),
+            patch.object(gui, 'BASE_DIR', self.root),
+            patch.object(gui, 'CONFIG_PATH', self.root / 'config.yaml'),
+            patch.object(gui, 'HISTORY_DIR', self.root / 'history'),
+            patch.object(gui, 'LOG_PATH', self.root / 'logs' / 'checkin.log'),
+            patch.object(gui, 'MESSAGER', self.svc),
+            patch.object(runner, 'BASE_DIR', self.root),
+            patch('web_engine.PROFILES_DIR', self.root / 'data' / 'web_profiles'),
+        ]
+        for p in self.patchers:
+            p.start()
+        config.save_config(self.cfg)
+        self.orig_loop = gui.BOT.get('loop')
+        gui.BOT['loop'] = self.loop
+        self.client = gui.app.test_client()
+
+    def tearDown(self):
+        asyncio.run_coroutine_threadsafe(self.svc.shutdown(timeout=3), self.loop).result(timeout=5)
+        self.loop.call_soon_threadsafe(self.loop.stop)
+        self._loop_thread.join(timeout=3)
+        self.loop.close()
+        gui.BOT['loop'] = self.orig_loop
+        for p in reversed(self.patchers):
+            p.stop()
+        self._tmp.cleanup()
+
+    def test_paused_adjust_count_pacing_corpus_swap_multi_account_and_routes(self):
+        # Pre-upload an alternate corpus TXT file for runtime hot-swap test
+        res_up = self.client.post(
+            '/api/messager/corpus_files/upload',
+            data={'files': (io.BytesIO('切换后语料甲\n切换后语料乙\n'.encode('utf-8')), 'swap_pack.txt')},
+            content_type='multipart/form-data',
+        )
+        self.assertEqual(res_up.status_code, 200)
+        swap_entry = res_up.get_json()['uploaded'][0]
+        swap_fid = swap_entry['id']
+
+        async def _run():
+            gate = asyncio.Event()
+            sent_by_acc = {'TesterA': [], 'TesterB': []}
+            pause_when_sent = [True]
+
+            class _PausableEngine(FakeEngine):
+                def __init__(self, acc_name):
+                    super().__init__({'calls': [], 'sent': [], 'events': []})
+                    self.acc_name = acc_name
+
+                async def send_text(self, text):
+                    sent_by_acc[self.acc_name].append(text)
+                    await super().send_text(text)
+                    if self.acc_name == 'TesterA' and pause_when_sent[0] and len(sent_by_acc['TesterA']) == 1:
+                        await asyncio.wait_for(gate.wait(), timeout=3.0)
+
+            async def _zero_sleep(_):
+                await asyncio.sleep(0)
+
+            svc = messager.MessagerService(
+                lambda: {**self.cfg, 'messager_max_concurrency': 3},
+                lambda: False,
+                base_dir=self.root / 'adj_svc',
+                engine_factory=lambda acc, cfg: _PausableEngine(acc['name']),
+                sleep_fn=_zero_sleep,
+                post_send_settle=0.0,
+                pre_send_settle=(0.0, 0.0),
+            )
+            # Copy uploaded corpus_txt into adj_svc/data/corpus_txt
+            src_txt = self.root / 'data' / 'corpus_txt'
+            dst_txt = self.root / 'adj_svc' / 'data' / 'corpus_txt'
+            dst_txt.parent.mkdir(parents=True, exist_ok=True)
+            import shutil
+            shutil.copytree(src_txt, dst_txt, dirs_exist_ok=True)
+
+            loop = asyncio.get_running_loop()
+            # Reject adjusting while idle
+            with self.assertRaisesRegex(RuntimeError, '没有可调整'):
+                svc.adjust_paused({'remaining_count': 3}, self.cfg)
+
+            svc.start(
+                _valid_task(
+                    id='adj-a', account='TesterA', chat='-100101',
+                    messages=['初始甲', '初始乙'], order='sequential',
+                    total_count=4, batch_size=2,
+                    interval_min_seconds=5, interval_max_seconds=10,
+                    rest_min_seconds=60, rest_max_seconds=120,
+                    delete_after_enabled=False, delete_after_seconds=60,
+                ),
+                self.cfg, loop, visible_ok=False,
+            )
+            svc.start(
+                _valid_task(
+                    id='adj-b', account='TesterB', chat='-100201',
+                    messages=['B句1', 'B句2'], total_count=5, batch_size=1,
+                ),
+                self.cfg, loop, visible_ok=False,
+            )
+
+            for _ in range(150):
+                if len(sent_by_acc['TesterA']) >= 1 and len(sent_by_acc['TesterB']) >= 1:
+                    break
+                await asyncio.sleep(0.01)
+
+            # Reject when active & unpaused (either running/sending or pause requested mid-send)
+            with self.assertRaisesRegex(RuntimeError, '暂停'):
+                svc.adjust_paused({'remaining_count': 3}, self.cfg, account='TesterA')
+
+            svc.pause(account='TesterA')
+            svc.pause(account='TesterB')
+            gate.set()
+            for _ in range(150):
+                runs = {r['account']: r for r in svc.summary(self.cfg)['runs']}
+                if runs.get('TesterA', {}).get('status') == 'paused' and runs.get('TesterB', {}).get('status') == 'paused':
+                    break
+                await asyncio.sleep(0.01)
+
+            # Multi-account missing account scope rejects unambiguously
+            with self.assertRaisesRegex(ValueError, '指定要调整的账号'):
+                svc.adjust_paused({'remaining_count': 5}, self.cfg)
+
+            # Validation rejects invalid remaining_count / inverted intervals / exceeded cap
+            with self.assertRaisesRegex(ValueError, '至少为 1'):
+                svc.adjust_paused({'remaining_count': 0}, self.cfg, account='TesterA')
+            with self.assertRaisesRegex(ValueError, '5000'):
+                svc.adjust_paused({'remaining_count': 5000}, self.cfg, account='TesterA')
+            with self.assertRaisesRegex(ValueError, '不能小于最短秒数'):
+                svc.adjust_paused({'interval_min_seconds': 20, 'interval_max_seconds': 10}, self.cfg, account='TesterA')
+
+            # Adjust TesterA: increase remaining 3 -> 5 (total 6), tune pacing, swap to swap_fid corpus TXT
+            adj1 = svc.adjust_paused(
+                {
+                    'remaining_count': 5,
+                    'batch_size': 3,
+                    'interval_min_seconds': 3,
+                    'interval_max_seconds': 6,
+                    'rest_min_seconds': 15,
+                    'rest_max_seconds': 30,
+                    'delete_after_enabled': True,
+                    'delete_after_seconds': 45,
+                    'corpus_file': swap_fid,
+                },
+                self.cfg, account='TesterA', visible_ok=False, resume_after=False,
+            )
+            self.assertTrue(adj1['ok'])
+            self.assertEqual(adj1['run']['total_count'], 6)
+            self.assertEqual(adj1['run']['adjustable_remaining'], 5)
+            self.assertEqual(adj1['run']['corpus_file'], swap_fid)
+            self.assertEqual(adj1['run']['batch_size'], 3)
+            self.assertEqual(adj1['run']['interval_min_seconds'], 3)
+            self.assertEqual(adj1['run']['rest_max_seconds'], 30)
+            self.assertTrue(adj1['run']['delete_after_enabled'])
+            self.assertEqual(adj1['run']['delete_after_seconds'], 45)
+            # TesterB remains completely isolated
+            runs_mid = {r['account']: r for r in svc.summary(self.cfg)['runs']}
+            self.assertEqual(runs_mid['TesterB']['total_count'], 5)
+
+            # Decrease remaining 5 -> 2 (total 3) and atomically resume_after=True
+            adj2 = svc.adjust_paused(
+                {'remaining_count': 2},
+                self.cfg, account='TesterA', visible_ok=False, resume_after=True,
+            )
+            self.assertFalse(adj2['run']['status'] == 'paused')
+            svc.stop(account='TesterB')
+            await svc.wait_all_done()
+
+            runs_end = {r['account']: r for r in svc.summary(self.cfg)['runs']}
+            self.assertEqual(runs_end['TesterA']['status'], 'completed')
+            self.assertEqual(runs_end['TesterA']['sent_count'], 3)
+            self.assertEqual(runs_end['TesterA']['total_count'], 3)
+            # Messages sent after swapping corpus TXT must come from swap_pack.txt!
+            self.assertTrue(any(m in {'切换后语料甲', '切换后语料乙'} for m in sent_by_acc['TesterA'][1:]), sent_by_acc['TesterA'])
+
+        asyncio.run(_run())
+
+        # Also exercise HTTP POST /api/messager/adjust route (paused -> adjust & resume=True)
+        pause_gate = threading.Event()
+        with patch.object(self.svc, '_engine_factory', lambda acc, cfg: FakeEngine(self.svc_script)):
+            st = self.client.post('/api/messager/start', json=_valid_task(account='TesterA', total_count=6, batch_size=1))
+            self.assertEqual(st.status_code, 202)
+            for _ in range(300):
+                if self.svc.summary(self.cfg)['sent_count'] >= 1:
+                    break
+                time.sleep(0.01)
+            self.client.post('/api/messager/pause', json={'account': 'TesterA'})
+            for _ in range(300):
+                if self.svc.summary(self.cfg)['status'] == 'paused':
+                    break
+                time.sleep(0.01)
+            adj_http = self.client.post(
+                '/api/messager/adjust',
+                json={'account': 'TesterA', 'remaining_count': 2, 'batch_size': 2, 'resume': True},
+            )
+            self.assertEqual(adj_http.status_code, 200)
+            self.assertTrue(adj_http.get_json()['ok'])
+            for _ in range(400):
+                if not self.svc.active:
+                    break
+                time.sleep(0.01)
+            fin = self.svc.summary(self.cfg)
+            self.assertEqual(fin['status'], 'completed')
+            self.assertEqual(fin['total_count'], fin['sent_count'])
+
+    def test_slot_pruning_ghost_cleanup_and_dismiss_routes(self):
+        # 1) Old completed non-sticky slot is pruned once a new single-account task starts,
+        #    while peer completed after earliest_active_started stays visible alongside active run.
+        with self.svc._lock:
+            self.svc._state['runs'] = {
+                'TesterB': {
+                    'run_id': 'old-b', 'account': 'TesterB', 'chat': '-100201',
+                    'status': 'completed', 'sent_count': 2, 'total_count': 2,
+                    'quota_date': messager.local_now(self.cfg).strftime('%Y-%m-%d'),
+                    'started_at': '2026-12-01T08:00:00+08:00',
+                    'ended_at': '2026-12-01T08:05:00+08:00',
+                    'task': _valid_task(account='TesterB', chat='-100201'),
+                },
+            }
+            self.svc._save_state()
+
+        # Starting TesterA should prune old completed TesterB automatically
+        res_start = self.client.post('/api/messager/start', json=_valid_task(account='TesterA', total_count=4, batch_size=1))
+        self.assertEqual(res_start.status_code, 202)
+        for _ in range(200):
+            if self.svc.summary(self.cfg)['active']:
+                break
+            time.sleep(0.01)
+        self.client.post('/api/messager/pause', json={'account': 'TesterA'})
+        for _ in range(200):
+            if self.svc.summary(self.cfg)['status'] == 'paused':
+                break
+            time.sleep(0.01)
+
+        snap = self.svc.summary(self.cfg)
+        self.assertEqual([r['account'] for r in snap['runs']], ['TesterA'])
+
+        # Reject dismissing active paused slot
+        bad_dis = self.client.post('/api/messager/dismiss', json={'account': 'TesterA'})
+        self.assertGreaterEqual(bad_dis.status_code, 400)
+
+        # Inject a same-wave finished peer slot (ended after TesterA started) and verify both appear & peer can be dismissed
+        with self.svc._lock:
+            ta_start = self.svc._state['runs']['TesterA'].get('started_at') or '2026-12-13T10:00:00+08:00'
+            self.svc._state['runs']['TesterA']['started_at'] = ta_start
+            self.svc._state['runs']['TesterB'] = {
+                'run_id': 'peer-b', 'account': 'TesterB', 'chat': '-100201',
+                'status': 'completed', 'sent_count': 2, 'total_count': 2,
+                'quota_date': messager.local_now(self.cfg).strftime('%Y-%m-%d'),
+                'started_at': ta_start,
+                'ended_at': '9999-12-31T23:59:59+08:00',
+                'task': _valid_task(account='TesterB', chat='-100201'),
+            }
+            self.svc._save_state()
+        snap_both = self.svc.summary(self.cfg)
+        self.assertEqual({r['account'] for r in snap_both['runs']}, {'TesterA', 'TesterB'})
+
+        dis_b = self.client.post('/api/messager/dismiss', json={'account': 'TesterB'})
+        self.assertEqual(dis_b.status_code, 200)
+        self.assertEqual(dis_b.get_json()['dismissed'], 1)
+        self.assertEqual([r['account'] for r in self.svc.summary(self.cfg)['runs']], ['TesterA'])
+
+        # Stop TesterA, wait idle, then dismiss all finished slots
+        self.client.post('/api/messager/stop', json={'account': 'TesterA'})
+        for _ in range(200):
+            if not self.svc.active:
+                break
+            time.sleep(0.01)
+        dis_all = self.client.post('/api/messager/dismiss', json={})
+        self.assertEqual(dis_all.status_code, 200)
+        self.assertEqual(self.svc.summary(self.cfg)['runs'], [])
+        self.assertEqual(self.svc.summary(self.cfg)['status'], 'idle')
+
+    def test_corpus_txt_library_upload_large_pool_preview_rename_delete_run_and_migration(self):
+        # 1) Batch upload UTF-8 BOM + >5000 line TXT AND GB18030 TXT with >500-char line skipped
+        bom_lines = [f'大语料短句编号{i:05d}' for i in range(1, 6006)]
+        bom_bytes = ('\ufeff' + '\n'.join(bom_lines) + '\n').encode('utf-8')
+        gb_lines = ['你好问候语第一句', '这是中文GB18030编码短句', '超' * 510]
+        gb_bytes = '\r\n'.join(gb_lines).encode('gb18030')
+
+        res_up = self.client.post(
+            '/api/messager/corpus_files/upload',
+            data={
+                'files': [
+                    (io.BytesIO(bom_bytes), 'big_pack_6000.txt'),
+                    (io.BytesIO(gb_bytes), 'gb_pack.txt'),
+                ],
+            },
+            content_type='multipart/form-data',
+        )
+        self.assertEqual(res_up.status_code, 200)
+        up_json = res_up.get_json()
+        self.assertEqual(up_json['skipped_too_long'], 1)
+        self.assertEqual(len(up_json['uploaded']), 2)
+        big_entry = next(e for e in up_json['uploaded'] if 'big_pack' in e['name'])
+        gb_entry = next(e for e in up_json['uploaded'] if 'gb_pack' in e['name'])
+        self.assertEqual(big_entry['line_count'], 6005)
+        self.assertEqual(gb_entry['line_count'], 2)
+
+        # 2) Preview endpoint returns first 50 non-empty lines
+        prev_res = self.client.get(f"/api/messager/corpus_files/{big_entry['id']}/preview")
+        self.assertEqual(prev_res.status_code, 200)
+        self.assertEqual(len(prev_res.get_json()['lines']), 50)
+        self.assertEqual(prev_res.get_json()['lines'][0], '大语料短句编号00001')
+
+        # 3) Save preset referencing corpus_file & verify delete protection + rename propagation
+        task_cf = _valid_task(
+            id='cf-preset',
+            name='大语料预设',
+            corpus_file=big_entry['id'],
+            messages=[],
+            total_count=3,
+            batch_size=2,
+            order='sequential',
+        )
+        save_res = self.client.post('/api/messager/tasks', json={'tasks': [task_cf]})
+        self.assertEqual(save_res.status_code, 200)
+        saved_task = save_res.get_json()['tasks'][0]
+        self.assertEqual(saved_task['corpus_file'], big_entry['id'])
+        self.assertEqual(saved_task['corpus_file_count'], 6005)
+        self.assertEqual(saved_task['messages'], [])
+
+        # Delete blocked while referenced by saved preset
+        bad_del = self.client.post('/api/messager/corpus_files/delete', json={'id': big_entry['id']})
+        self.assertEqual(bad_del.status_code, 400)
+        self.assertIn('预设', bad_del.get_json()['error'])
+
+        # Rename propagates to preset and runtime
+        ren_res = self.client.post(
+            '/api/messager/corpus_files/rename',
+            json={'id': big_entry['id'], 'name': '精选六千句语料库'},
+        )
+        self.assertEqual(ren_res.status_code, 200)
+        self.assertEqual(ren_res.get_json()['tasks'][0]['corpus_file_name'], '精选六千句语料库')
+
+        # Unreferenced gb_pack can be deleted cleanly
+        ok_del = self.client.post('/api/messager/corpus_files/delete', json={'id': gb_entry['id']})
+        self.assertEqual(ok_del.status_code, 200)
+        self.assertEqual(len(ok_del.get_json()['corpus_files']), 1)
+
+        # 4) Run preset backed by corpus_file -> stop -> continue_unfinished cleanly
+        st_res = self.client.post('/api/messager/start', json={'preset_id': 'cf-preset'})
+        self.assertEqual(st_res.status_code, 202)
+        for _ in range(300):
+            if self.svc.summary(self.cfg)['sent_count'] >= 1:
+                break
+            time.sleep(0.01)
+        self.client.post('/api/messager/stop', json={'account': 'TesterA'})
+        for _ in range(300):
+            if not self.svc.active:
+                break
+            time.sleep(0.01)
+        stopped_snap = self.svc.summary(self.cfg)
+        self.assertEqual(stopped_snap['status'], 'stopped')
+        if stopped_snap['sent_count'] < 3:
+            self.assertTrue(stopped_snap['can_continue'])
+            cont_res = self.client.post('/api/messager/continue', json={'account': 'TesterA'})
+            self.assertEqual(cont_res.status_code, 202)
+            for _ in range(300):
+                if not self.svc.active:
+                    break
+                time.sleep(0.01)
+        self.assertEqual(self.svc.summary(self.cfg)['sent_count'], 3)
+        self.assertTrue(any(m.startswith('大语料短句编号') for m in self.svc_script['sent']))
+
+        # 5) Cloud migration bundle export + import round-trips corpus_txt directory
+        bundle_zip = self.root / 'bundle.zip'
+        with patch.object(migration, 'BASE_DIR', self.root):
+            asyncio.run(migration.export_cloud_bundle_async(
+                bundle_zip, base_dir=self.root, include_messager=True, include_history=False,
+            ))
+        with tempfile.TemporaryDirectory() as restore_tmp:
+            restore_root = Path(restore_tmp)
+            imp_res = migration.import_cloud_bundle(bundle_zip, base_dir=restore_root)
+            self.assertTrue(imp_res['ok'])
+            restored_files = messager.list_corpus_files(restore_root)
+            self.assertEqual(len(restored_files), 1)
+            self.assertEqual(restored_files[0]['name'], '精选六千句语料库')
+            self.assertEqual(restored_files[0]['line_count'], 6005)
+            self.assertEqual(
+                messager.read_corpus_txt_lines(restored_files[0]['id'], base_dir=restore_root, limit=2),
+                ['大语料短句编号00001', '大语料短句编号00002'],
+            )
 
 
 if __name__ == '__main__':

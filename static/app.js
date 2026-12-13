@@ -1,8 +1,9 @@
 import {api,download,uploadFile,hydrateAuthImages,notify,copy,esc,icon,button,pages,flatten,keyOf,option,range,words,normalizeValue,actionsOf,lines,formatTime,isRunnableTodo,getSavedToken,clearSavedToken,syncLockButton,handleUnauthorized} from './core.js';
 import {accountsView,groupEditor,historyView,statsView,logsView} from './views.js';
 import {automationView,updateLiveCardHtml,scheduleConflictHtml,parseTimeParts,renderTimezoneList,tzOffset,timePopoverHtml,timezonePopoverHtml,findCheckinScheduleConflict} from './automation.js';
-import {messagerView,createMessagerDraft,evaluateMessagerRisk,parseMessagerMessages,cleanMessagerMessages,extractMessagerRuns,findMessagerRunForAccount,isMessagerSlotActive,hasAvailableLocalCorpus,messagerPrecheckHtml,messagerTopicsFieldHtml,messagerRuntimeCardHtml,messagerReservationsBarHtml,messagerPresetsHtml,messagerTargetProbeHtml,messagerWindowsListHtml,messagerWindowsSummaryText,nextWindowSuggestion,resolveCheckinSchedule,suggestMessagerName,generateMessagerCorpus,splitCoherentText,inspectWindowStatusForNow,isMessagerDraftDirty,normalizeSchemeReservation,normalizeWeekdays,formatWeekdaysLabel,estimateMessagerCompletion,formatDuration,WEEKDAY_OPTIONS,MESSAGER_DEFAULT_DELETE_AFTER,MESSAGER_MAX_WINDOWS,MESSAGER_MAX_TOTAL,MESSAGER_MAX_POOL,MESSAGER_MAX_MSG_LEN} from './messager.js';
+import {messagerView,createMessagerDraft,evaluateMessagerRisk,parseMessagerMessages,cleanMessagerMessages,extractMessagerRuns,findMessagerRunForAccount,isMessagerSlotActive,hasAvailableLocalCorpus,messagerPrecheckHtml,messagerTopicsFieldHtml,messagerRuntimeCardHtml,messagerReservationsBarHtml,messagerPresetsHtml,messagerTargetProbeHtml,messagerWindowsListHtml,messagerWindowsSummaryText,nextWindowSuggestion,resolveCheckinSchedule,suggestMessagerName,generateMessagerCorpus,splitCoherentText,inspectWindowStatusForNow,isMessagerDraftDirty,normalizeSchemeReservation,normalizeWeekdays,formatWeekdaysLabel,estimateMessagerCompletion,formatDuration,messagerAdjustSlotKey,buildMessagerAdjustDraft,validateMessagerAdjustDraft,WEEKDAY_OPTIONS,MESSAGER_DEFAULT_DELETE_AFTER,MESSAGER_MAX_WINDOWS,MESSAGER_MAX_TOTAL,MESSAGER_MAX_POOL,MESSAGER_MAX_CORPUS_FILE_LINES,MESSAGER_MAX_MSG_LEN} from './messager.js';
 import {workbench,syncLinkedMessagerDom} from './workbench.js';
+import {initLiquidGlass,syncLiquidGlassLenses} from './liquid-glass.js';
 
 const main=document.querySelector('#main'),modal=document.querySelector('#modal'),chooser=document.querySelector('#chooser');
 const state={page:'overview',status:null,selected:null,checkedOverview:new Set(),query:'',accountFilter:'',filter:'all',focus:false,kindFilter:'',methodFilter:'',structureFilter:'',systemFilter:'',catalogOpen:false,
@@ -11,7 +12,7 @@ const state={page:'overview',status:null,selected:null,checkedOverview:new Set()
  chooser:{dialogs:[],folders:[],checked:new Set(),query:'',folder:'',loading:false,error:''},chooserTarget:'accounts',pendingPlan:null,pendingDelete:null,dismissedJobKey:null,
  automation:null,automationDraft:null,automationKey:'',automationClearKey:false,prevNotifyEnabled:false,automationScope:'all',automationDirty:false,testingNotification:false,
  automationExtra:null,lowResourceMode:true,autoUpdate:null,messagerMaxConcurrency:3,automationAdvOpen:false,automationHasExtApi:false,automationExtDirty:false,automationExtBaseline:null,updateStatus:null,updateLiveSig:'',checkingUpdate:false,applyingUpdate:false,exportingCloud:false,cloudExportIncludeMessager:false,cloudExportIncludeHistory:true,
- messager:null,messagerDraft:null,messagerTopics:null,messagerTopicsLoading:false,messagerTopicsError:'',messagerTopicReq:null,messagerPrevActive:false,messagerPrevSig:'',messagerProbe:null,messagerProbeReq:0,
+ messager:null,messagerDraft:null,messagerAdjustDrafts:{},pendingCorpusDeleteId:'',messagerTopics:null,messagerTopicsLoading:false,messagerTopicsError:'',messagerTopicReq:null,messagerPrevActive:false,messagerPrevSig:'',messagerProbe:null,messagerProbeReq:0,
  pendingMessagerPresetId:null,pendingStartPresetId:null,
  openPicker:null,tzQuery:'',tzShowAll:false,lastStartedJobId:null,qrLogin:null,cloudDiagnose:null,cloudDiagnosing:false,testingProxy:false,draftProxyCheckResult:null,cloudProxyCheckResult:null,importingCloud:false,effectiveLowResourceMode:true,bootId:'',reconnectingUntil:0,reconnectingDeadline:0,reconnectingStartErr:'',reconnectingTargetVer:''};
 const reqSeq={status:0,history:0,stats:0,logs:0,nav:0,messager:0,proxyDraft:0,proxyCloud:0};
@@ -230,9 +231,9 @@ function isDraftAccountActive(){
 function messagerRunsSig(live,payload){
  const runs=extractMessagerRuns(payload,live);
  if(runs.length){
-  return JSON.stringify(runs.map(r=>[r.account,r.run_id,r.status,Number(r.sent_count||0),Number(r.total_count||0),Number(r.deleted_count||0),Number(r.pending_delete_count||0),Boolean(r.pause_requested),Number(r.queued_count||0)]));
+  return JSON.stringify(runs.map(r=>[r.account,r.run_id,r.status,Number(r.sent_count||0),Number(r.total_count||0),Number(r.deleted_count||0),Number(r.pending_delete_count||0),Boolean(r.pause_requested),Number(r.queued_count||0),String(r.corpus_file||''),Number(r.batch_size||0),Number(r.interval_min_seconds||0),Number(r.interval_max_seconds||0),Boolean(r.delete_after_enabled),Number(r.delete_after_seconds||0),Boolean(r.show_browser)]));
  }
- return JSON.stringify([live?.run_id||'',live?.status||'idle',Number(live?.sent_count||0),Number(live?.deleted_count||0),Number(live?.pending_delete_count||0),Number(live?.queued_count||0)]);
+ return JSON.stringify([live?.run_id||'',live?.status||'idle',Number(live?.sent_count||0),Number(live?.deleted_count||0),Number(live?.pending_delete_count||0),Number(live?.queued_count||0),String(live?.corpus_file||'')]);
 }
 
 function render(){
@@ -263,6 +264,7 @@ function render(){
  const details=nextInspector?.querySelector('details');
  if(evidenceOpen&&inspected===nextInspector?.dataset.inspectedKey&&details)details.open=true;
  if(focused){const next=document.getElementById(focused);if(next){next.focus();if(typeof selStart==='number'&&next.setSelectionRange){try{next.setSelectionRange(selStart,typeof selEnd==='number'?selEnd:selStart);}catch{}}}}
+ syncLiquidGlassLenses();
 }
 
 function bannerKeyOf(status){
@@ -573,6 +575,14 @@ async function loadMessager(resetDraft=false){
    state.messagerDraft.account=accs[0].name;
    state.messagerTopics=null;state.messagerTopicsError='';state.messagerProbe=null;
   }
+  const cfId=String(state.messagerDraft.corpus_file||'').trim();
+  if(cfId&&Array.isArray(data.corpus_files)){
+   const cfEntry=data.corpus_files.find(f=>String(f.id)===cfId);
+   if(cfEntry){
+    state.messagerDraft.corpus_file_name=cfEntry.name||'';
+    state.messagerDraft.corpus_file_count=Number(cfEntry.line_count||0);
+   }
+  }
  }
 }
 function buildMessagerPayload(draft){
@@ -606,7 +616,14 @@ function buildMessagerPayload(draft){
   is_forum:Boolean(draft.is_forum),
   topic:String(draft.topic||'').trim(),
   topic_id:String(draft.topic_id||'').trim(),
-  messages:parseMessagerMessages(draft.messagesText),
+  corpus_file:String(draft.corpus_file||'').trim(),
+  ...(String(draft.corpus_file||'').trim()?{
+   corpus_file_name:String(draft.corpus_file_name||''),
+   corpus_file_count:Number(draft.corpus_file_count||0),
+   messages:[],
+  }:{
+   messages:parseMessagerMessages(draft.messagesText),
+  }),
   order:draft.order==='sequential'?'sequential':'random',
   mode:winEnabled?'window':'interval',
   windows_enabled:winEnabled,
@@ -654,22 +671,71 @@ function renderMessagerProbeOnly(){
  const box=main.querySelector('#messager-probe-result');
  if(box)box.innerHTML=messagerTargetProbeHtml(state.messagerProbe);
 }
+function findAdjustContext(slotKey){
+ const live=state.status?.messager;
+ const runs=extractMessagerRuns(state.messager,live);
+ const runtime=runs.find(r=>messagerAdjustSlotKey(r)===slotKey)||null;
+ if(!runtime)return null;
+ const base=buildMessagerAdjustDraft(runtime);
+ const cur=state.messagerAdjustDrafts[slotKey];
+ const draft=(cur&&cur.run_id===base.run_id)?cur:base;
+ state.messagerAdjustDrafts[slotKey]=draft;
+ return {runtime,draft};
+}
+function syncMessagerAdjustBoxDom(box,draft,runtime){
+ if(!box||!draft||!runtime)return;
+ const maxTotal=Number(state.messager?.guardrails?.max_total_count)||MESSAGER_MAX_TOTAL;
+ const check=validateMessagerAdjustDraft(draft,runtime,maxTotal);
+ const sent=Math.max(0,Number(runtime.sent_count||0));
+ const tag=box.querySelector('.messager-adjust-total-tag');
+ if(tag)tag.textContent=`调整后共 ${check.nextTotal} 条（已发 ${sent} + 剩余 ${check.rem}）`;
+ const errBox=box.querySelector('.messager-adjust-error');
+ if(errBox){
+  errBox.textContent=check.error||'';
+  errBox.hidden=check.ok;
+ }
+ const delSecInput=box.querySelector('[data-adjust-field="delete_after_seconds"]');
+ if(delSecInput)delSecInput.disabled=!draft.delete_after_enabled;
+ box.querySelectorAll('[data-action="apply-messager-adjust"],[data-action="apply-resume-messager-adjust"]').forEach(btn=>{
+  btn.disabled=!check.ok;
+ });
+}
 function renderMessagerRuntimeCard(){
  const card=main.querySelector('#messager-runtime-card');
  if(!card||!state.messager)return;
  if(isPointerDown||hasSelectionIn(card))return;
  const live=state.status?.messager;
  const runs=extractMessagerRuns(state.messager,live);
+ const validAdjustKeys=new Set(runs.filter(r=>r?.status==='paused'&&!r?.cleanup_mode).map(r=>messagerAdjustSlotKey(r)));
+ for(const k of Object.keys(state.messagerAdjustDrafts)){
+  if(!validAdjustKeys.has(k))delete state.messagerAdjustDrafts[k];
+ }
  const has=runs.length>0;
  card.hidden=!has;
  if(!has){card.innerHTML='';return;}
+ const ae=document.activeElement;
+ const editingAdjust=Boolean(ae&&card.contains(ae)&&ae.closest('.messager-adjust-box')&&ae.matches('input,select,textarea'));
+ if(editingAdjust){
+  runs.forEach(r=>{
+   const slotEl=runs.length===1?card:[...card.querySelectorAll('.messager-runtime-slot')].find(el=>el.dataset.runAccount===String(r.account||''));
+   if(!slotEl)return;
+   const pNum=slotEl.querySelector('.messager-progress-num');
+   if(pNum)pNum.textContent=`${Number(r.sent_count||0)} / ${Number(r.total_count||0)}`;
+  });
+  return;
+ }
  const openAccs=new Set([...card.querySelectorAll('.messager-runtime-slot')].filter(s=>s.querySelector('.messager-logs')?.open).map(s=>s.dataset.runAccount||''));
  const logScrollByAcc=new Map([...card.querySelectorAll('.messager-runtime-slot')].map(s=>[s.dataset.runAccount||'',s.querySelector('.messager-log-list')?.scrollTop||0]));
  const singleLogScroll=card.querySelector('.messager-log-list')?.scrollTop||0;
  const singleOpen=Boolean(!card.querySelector('.messager-runtime-slot')&&card.querySelector('.messager-logs')?.open);
  const zone=state.status?.automation?.settings?.timezone||'Asia/Hong_Kong';
  const nowMs=state.status?.server_time?state.status.server_time*1000+Math.max(0,Date.now()-(state.statusReceivedAt||Date.now())):Date.now();
- card.innerHTML=messagerRuntimeCardHtml(runs,zone,nowMs/1000);
+ const corpusFiles=Array.isArray(state.messager.corpus_files)?state.messager.corpus_files:[];
+ const visibleOk=state.status?.browser?.visible_available!==false;
+ const maxTotal=Number(state.messager?.guardrails?.max_total_count)||MESSAGER_MAX_TOTAL;
+ const html=messagerRuntimeCardHtml(runs,zone,nowMs/1000,{adjustDrafts:state.messagerAdjustDrafts,corpusFiles,visibleOk,maxTotal});
+ if(!html){card.hidden=true;card.innerHTML='';return;}
+ card.innerHTML=html;
  if(runs.length===1){
   const d=card.querySelector('.messager-logs');if(d&&singleOpen)d.open=true;
   const lst=card.querySelector('.messager-log-list');if(lst&&singleLogScroll)lst.scrollTop=singleLogScroll;
@@ -1619,7 +1685,11 @@ function messagerStartModalHtml(src,todaySent=0,isPreset=false,{zone='Asia/Hong_
   :'';
  const delDesc=src.delete_after_enabled?`；每条发出约 ${src.delete_after_seconds} 秒后核对本人消息 ID 与原文自动撤回`:'';
  const modeDesc=`按句间 ${src.interval_min_seconds}–${src.interval_max_seconds} 秒分批发送（每批 ${batch} 条）共 ${total} 条${restPart}${winDesc}${delDesc}`;
- const msgCount=Array.isArray(src.messages)?src.messages.length:parseMessagerMessages(src.messagesText).length;
+ const cfLabel=String(src.corpus_file_name||src.corpus_file||'').trim();
+ const hasCf=Boolean(String(src.corpus_file||'').trim());
+ const cfEntry=hasCf?(state.messager?.corpus_files||[]).find(f=>String(f.id)===String(src.corpus_file)):null;
+ const msgCount=hasCf?Number(cfEntry?.line_count??src.corpus_file_count??0):(Array.isArray(src.messages)?src.messages.length:parseMessagerMessages(src.messagesText).length);
+ const poolText=hasCf?`语料 TXT「${esc(cfEntry?.name||cfLabel)}」共 ${msgCount} 条`:`共 ${msgCount} 条`;
  const heading=isPreset?`确认运行预设「${esc(src.name||src.title||src.chat)}」？`:'确认启动群聊定量发言？';
  const winStatus=wins.length?inspectWindowStatusForNow(wins,zone,nowMs):null;
  const winBypassHtml=wins.length
@@ -1632,7 +1702,7 @@ function messagerStartModalHtml(src,todaySent=0,isPreset=false,{zone='Asia/Hong_
   :'';
  const etaNow=estimateMessagerCompletion(src,{nowMs,zone,startMsOverride:nowMs});
  const etaDesc=`预计总耗时约 ${formatDuration(etaNow.totalSeconds)}${etaNow.clockText?`（若现在启动预计 ${etaNow.clockText} 完成）`:''}`;
- return `<h2>${heading}</h2><p class="muted">本任务将按预设分批节奏向群聊发送自定义内容。</p><div class="plan-list"><p><strong>发送账号</strong>：${esc(src.account)}</p><p><strong>目标群聊</strong>：${esc(src.title||src.chat)}${src.topic?` · 话题「${esc(src.topic)}」`:''}</p><p><strong>发送计划</strong>：${esc(modeDesc)}</p><p><strong>预计完成</strong>：${esc(etaDesc)}</p><p><strong>今日已发</strong>：${todaySent} 条 · <strong>候选语料</strong>：共 ${msgCount} 条（${src.order==='sequential'?'按顺序循环':'随机洗牌 · 相邻不重复'}）</p></div>${winBypassHtml}${dirtySaveHtml}<div class="evidence-block draft-warning"><div class="eyebrow">Telegram 官方风控与慢速适配</div><p class="small-note">句间基础间隔 ≥3 秒；发送前后自动备份并无损恢复原会话草稿；遇群聊慢速模式会自动等待冷却后继续，遇每日签到自动避让或续接，若触发 Telegram 官方 FROZEN / PEER_FLOOD / 连续或长时 FLOOD_WAIT / 禁言则安全熔断。</p></div><div class="dialog-actions">${button('close-modal','返回检查')}${button('confirm-start-messager','确认启动',{primary:true,iconName:'play'})}</div>`;
+ return `<h2>${heading}</h2><p class="muted">本任务将按预设分批节奏向群聊发送自定义内容。</p><div class="plan-list"><p><strong>发送账号</strong>：${esc(src.account)}</p><p><strong>目标群聊</strong>：${esc(src.title||src.chat)}${src.topic?` · 话题「${esc(src.topic)}」`:''}</p><p><strong>发送计划</strong>：${esc(modeDesc)}</p><p><strong>预计完成</strong>：${esc(etaDesc)}</p><p><strong>今日已发</strong>：${todaySent} 条 · <strong>候选语料</strong>：${poolText}（${src.order==='sequential'?'按顺序循环':'随机洗牌 · 相邻不重复'}）</p></div>${winBypassHtml}${dirtySaveHtml}<div class="evidence-block draft-warning"><div class="eyebrow">Telegram 官方风控与慢速适配</div><p class="small-note">句间基础间隔 ≥3 秒；发送前后自动备份并无损恢复原会话草稿；遇群聊慢速模式会自动等待冷却后继续，遇每日签到自动避让或续接，若触发 Telegram 官方 FROZEN / PEER_FLOOD / 连续或长时 FLOOD_WAIT / 禁言则安全熔断。</p></div><div class="dialog-actions">${button('close-modal','返回检查')}${button('confirm-start-messager','确认启动',{primary:true,iconName:'play'})}</div>`;
 }
 
 async function onAction(el){
@@ -1760,6 +1830,119 @@ async function onAction(el){
   if(ta)ta.value='';
   syncMessagerPrecheck();
   notify('已清空发言内容池');
+  return;
+ }
+ if(el.dataset.action==='messager-upload-corpus-files'){main.querySelector('#messager-corpus-files-input')?.click();return;}
+ if(el.dataset.action==='messager-corpus-file-manual'&&state.messagerDraft){
+  state.messagerDraft.corpus_file='';
+  state.messagerDraft.corpus_file_name='';
+  state.messagerDraft.corpus_file_count=0;
+  render();notify('已切换为手动编写/粘贴发言内容');return;
+ }
+ if(el.dataset.action==='messager-corpus-file-rename'){
+  const fid=String(el.dataset.fileId||state.messagerDraft?.corpus_file||'').trim();
+  const entry=(state.messager?.corpus_files||[]).find(f=>String(f.id)===fid);
+  if(!entry)throw new Error('找不到该语料 TXT 文件');
+  showModal(`<form id="messager-corpus-rename-form">
+   <div class="dialog-heading"><h2>重命名语料 TXT</h2>${button('close-modal','关闭',{kind:'dialog-close',iconName:'close'})}</div>
+   <p class="muted">修改显示名称，已绑定此语料 TXT 的预设方案将自动同步名称。</p>
+   <input type="hidden" name="file_id" value="${esc(entry.id)}">
+   <div class="fields"><label class="field span-full"><span>语料名称（1–80 字）</span><input id="rename-corpus-input" name="name" maxlength="80" value="${esc(entry.name||entry.id)}" required></label></div>
+   <div class="dialog-actions"><button type="button" data-action="close-modal">取消</button><button type="submit" class="primary">保存名称</button></div>
+  </form>`,'重命名语料 TXT');
+  return;
+ }
+ if(el.dataset.action==='messager-corpus-file-delete'){
+  const fid=String(el.dataset.fileId||state.messagerDraft?.corpus_file||'').trim();
+  const entry=(state.messager?.corpus_files||[]).find(f=>String(f.id)===fid);
+  if(!entry)throw new Error('找不到该语料 TXT 文件');
+  state.pendingDelete={type:'corpus-file',id:entry.id,name:entry.name||entry.id};
+  showModal(`<h2>删除本地语料 TXT？</h2><p class="muted">将从本机移除语料文件「${esc(entry.name||entry.id)}」（${Number(entry.line_count||0)} 条）。若仍有预设或运行任务引用该文件，系统会阻止删除。</p><div class="dialog-actions">${button('close-modal','取消保留')}${button('confirm-delete-corpus-file','确认删除',{kind:'danger'})}</div>`,'删除语料 TXT');
+  return;
+ }
+ if(el.dataset.action==='confirm-delete-corpus-file'){
+  const fid=state.pendingDelete?.type==='corpus-file'?state.pendingDelete.id:'';
+  if(!fid)throw new Error('删除目标已失效，请重试');
+  const res=await api('/api/messager/corpus_files/delete',{id:fid});
+  if(state.messager)state.messager.corpus_files=res.corpus_files||[];
+  if(state.messagerDraft?.corpus_file===fid){
+   state.messagerDraft.corpus_file='';
+   state.messagerDraft.corpus_file_name='';
+   state.messagerDraft.corpus_file_count=0;
+  }
+  closeModal();
+  await refreshStatus();
+  if(state.page==='messager')render();
+  notify('已删除本地语料 TXT 文件');
+  return;
+ }
+ if(el.dataset.action==='messager-adjust-step'){
+  const slotKey=el.dataset.adjustSlot||'';
+  const delta=Number(el.dataset.delta||0);
+  const ctx=findAdjustContext(slotKey);
+  if(!ctx||!Number.isFinite(delta))return;
+  const {runtime,draft}=ctx;
+  const sent=Math.max(0,Number(runtime.sent_count||0));
+  const maxTotal=Number(state.messager?.guardrails?.max_total_count)||MESSAGER_MAX_TOTAL;
+  const maxRem=Math.max(1,maxTotal-sent);
+  const cur=Number(draft.remaining_count);
+  const baseVal=Number.isInteger(cur)&&cur>=1?cur:Math.max(1,Number(runtime.adjustable_remaining||1));
+  const next=Math.max(1,Math.min(maxRem,baseVal+delta));
+  draft.remaining_count=next;
+  draft.dirty=true;
+  const box=el.closest('.messager-adjust-box');
+  const inp=box?.querySelector('[data-adjust-field="remaining_count"]');
+  if(inp)inp.value=String(next);
+  syncMessagerAdjustBoxDom(box,draft,runtime);
+  return;
+ }
+ if(el.dataset.action==='reset-messager-adjust'){
+  const slotKey=el.dataset.adjustSlot||'';
+  if(slotKey)delete state.messagerAdjustDrafts[slotKey];
+  renderMessagerRuntimeCard();
+  notify('已重置为当前任务参数');
+  return;
+ }
+ if(el.dataset.action==='apply-messager-adjust'||el.dataset.action==='apply-resume-messager-adjust'){
+  const resumeAfter=el.dataset.action==='apply-resume-messager-adjust';
+  const slotKey=el.dataset.adjustSlot||'';
+  const ctx=findAdjustContext(slotKey);
+  if(!ctx)throw new Error('找不到目标发言任务槽，可能已结束或被停止');
+  const {runtime,draft}=ctx;
+  const maxTotal=Number(state.messager?.guardrails?.max_total_count)||MESSAGER_MAX_TOTAL;
+  const check=validateMessagerAdjustDraft(draft,runtime,maxTotal);
+  if(!check.ok)throw new Error(check.error);
+  const body={
+   ...messagerReqScope(el),
+   remaining_count:Number(draft.remaining_count),
+   batch_size:Number(draft.batch_size),
+   interval_min_seconds:Number(draft.interval_min_seconds),
+   interval_max_seconds:Number(draft.interval_max_seconds),
+   rest_min_seconds:Number(draft.rest_min_seconds),
+   rest_max_seconds:Number(draft.rest_max_seconds),
+   delete_after_enabled:Boolean(draft.delete_after_enabled),
+   delete_after_seconds:Number(draft.delete_after_seconds),
+   show_browser:Boolean(draft.show_browser),
+   resume:resumeAfter,
+  };
+  const origCf=String(runtime.corpus_file??runtime.task?.corpus_file??'').trim();
+  const reqCf=String(draft.corpus_file||'').trim();
+  if(reqCf!==origCf)body.corpus_file=reqCf;
+  await api('/api/messager/adjust',body);
+  delete state.messagerAdjustDrafts[slotKey];
+  await Promise.all([refreshStatus(),loadMessager(false)]);
+  if(state.page==='messager')render();
+  else if(state.page==='overview')syncOverviewMessager();
+  notify(resumeAfter?'已保存调整并继续发言任务':'已更新暂停任务的剩余发送参数');
+  return;
+ }
+ if(el.dataset.action==='dismiss-messager-run'){
+  const scope=messagerReqScope(el);
+  await api('/api/messager/dismiss',scope);
+  await Promise.all([refreshStatus(),...(state.page==='messager'?[loadMessager(false)]:[])]);
+  if(state.page==='messager')render();
+  else if(state.page==='overview')syncOverviewMessager();
+  notify(Object.keys(scope).length?'已关闭该任务执行状态卡':'已清除所有已结束发言记录');
   return;
  }
  if(el.dataset.action==='messager-import-txt'){main.querySelector('#messager-txt-file')?.click();return;}
@@ -2646,7 +2829,7 @@ async function onAction(el){
  if(action==='import-config')document.querySelector('#config-file').click();
 }
 
-const inFlightActions=new Set(['save-config','save-automation','reload-automation','confirm-run','confirm-probe','recheck-all','recheck-selected-chats','recheck-from-plan','confirm-delete','confirm-clear-session','confirm-delete-messager-preset','cancel','login','retry-qr-login','switch-window-login','history-prev','history-next','save-messager-preset','messager-save-new-preset','messager-preset-cancel-reserve','duplicate-messager-preset','toggle-messager-daily','toggle-messager-checkin','run-messager-preset','run-checkin-messager','confirm-start-messager','continue-messager','pause-messager','resume-messager','stop-messager','cleanup-messager-deletes','clear-messager-deletes','messager-probe-target','check-update','cancel-update','apply-update','restart-service','export-cloud-bundle','cloud-diagnose','test-proxy','test-proxy-cloud','import-cloud-bundle']);
+const inFlightActions=new Set(['save-config','save-automation','reload-automation','confirm-run','confirm-probe','recheck-all','recheck-selected-chats','recheck-from-plan','confirm-delete','confirm-clear-session','confirm-delete-messager-preset','confirm-delete-corpus-file','cancel','login','retry-qr-login','switch-window-login','history-prev','history-next','save-messager-preset','messager-save-new-preset','messager-preset-cancel-reserve','duplicate-messager-preset','toggle-messager-daily','toggle-messager-checkin','run-messager-preset','run-checkin-messager','confirm-start-messager','continue-messager','pause-messager','resume-messager','stop-messager','apply-messager-adjust','apply-resume-messager-adjust','dismiss-messager-run','cleanup-messager-deletes','clear-messager-deletes','messager-probe-target','check-update','cancel-update','apply-update','restart-service','export-cloud-bundle','cloud-diagnose','test-proxy','test-proxy-cloud','import-cloud-bundle']);
 document.addEventListener('pointerdown',()=>{isPointerDown=true;},true);
 const endPointer=()=>{isPointerDown=false;flushDeferredUiUpdates();};
 document.addEventListener('pointerup',endPointer,true);
@@ -2934,7 +3117,7 @@ document.addEventListener('input',event=>{
    if(el.checked)state.messagerDraft[key]=el.value;
   }else if(el.type==='number'){
    state.messagerDraft[key]=el.value===''?'':Number(el.value);
-  }else if(key==='account'){
+  }else if(key==='account'||key==='corpus_file'){
    return;
   }else{
    state.messagerDraft[key]=el.value;
@@ -2992,10 +3175,72 @@ document.addEventListener('input',event=>{
  if(el.closest('#messager-reserve-form')&&['start_time','end_time','stop_time','stop_enabled','schedule_mode','weekdays','random_start'].includes(el.name)){
   updateReserveModalPreview();
  }
+ if(el.dataset.adjustField){
+  const slotKey=el.dataset.adjustSlot||'';
+  const fieldKey=el.dataset.adjustField;
+  const ctx=findAdjustContext(slotKey);
+  if(ctx){
+   const {runtime,draft}=ctx;
+   if(el.type==='checkbox')draft[fieldKey]=el.checked;
+   else if(el.type==='number')draft[fieldKey]=el.value===''?'':Number(el.value);
+   else draft[fieldKey]=el.value;
+   draft.dirty=true;
+   syncMessagerAdjustBoxDom(el.closest('.messager-adjust-box'),draft,runtime);
+  }
+ }
 });
 
 document.addEventListener('change',event=>{
  const el=event.target;
+ if(el.dataset.adjustField){
+  const slotKey=el.dataset.adjustSlot||'';
+  const fieldKey=el.dataset.adjustField;
+  const ctx=findAdjustContext(slotKey);
+  if(ctx){
+   const {runtime,draft}=ctx;
+   if(el.type==='checkbox')draft[fieldKey]=el.checked;
+   else if(el.type==='number')draft[fieldKey]=el.value===''?'':Number(el.value);
+   else draft[fieldKey]=el.value;
+   draft.dirty=true;
+   syncMessagerAdjustBoxDom(el.closest('.messager-adjust-box'),draft,runtime);
+  }
+  return;
+ }
+ if(el.dataset.messager==='corpus_file'&&state.messagerDraft){
+  const fid=String(el.value||'').trim();
+  const cfEntry=fid?(state.messager?.corpus_files||[]).find(f=>String(f.id)===fid):null;
+  state.messagerDraft.corpus_file=fid;
+  state.messagerDraft.corpus_file_name=cfEntry?.name||'';
+  state.messagerDraft.corpus_file_count=Number(cfEntry?.line_count||0);
+  render();return;
+ }
+ if(el.id==='messager-corpus-files-input'&&el.files?.length&&state.messagerDraft){
+  const files=[...el.files];el.value='';
+  (async()=>{
+   const fd=new FormData();
+   for(const f of files)fd.append('files',f,f.name);
+   const tok=getSavedToken();
+   const resp=await fetch('/api/messager/corpus_files/upload',{method:'POST',headers:{'X-Token':tok},body:fd});
+   if(resp.status===401){handleUnauthorized(tok);throw new Error('请输入有效访问令牌');}
+   const res=await resp.json().catch(()=>({error:'上传响应异常，请查看运行日志'}));
+   if(!resp.ok||res.ok===false)throw new Error(res.error||`上传失败 (${resp.status})`);
+   if(state.messager)state.messager.corpus_files=res.corpus_files||[];
+   const firstUploaded=Array.isArray(res.uploaded)&&res.uploaded[0];
+   if(firstUploaded?.id){
+    state.messagerDraft.corpus_file=firstUploaded.id;
+    state.messagerDraft.corpus_file_name=firstUploaded.name||'';
+    state.messagerDraft.corpus_file_count=Number(firstUploaded.line_count||0);
+   }
+   await refreshStatus();
+   if(state.page==='messager')render();
+   const upCnt=Array.isArray(res.uploaded)?res.uploaded.length:files.length;
+   const skipLong=Number(res.skipped_too_long||0);
+   const warns=Array.isArray(res.warnings)?res.warnings.filter(Boolean):[];
+   const extraMsg=[skipLong>0?`已自动跳过 ${skipLong} 行超长（>500 字）内容`:'',...warns].filter(Boolean).join('；');
+   notify(`已上传 ${upCnt} 份语料 TXT${firstUploaded?`并切换至「${firstUploaded.name}（${firstUploaded.line_count} 条）」`:''}${extraMsg?`（${extraMsg}）`:''}`,warns.length?'warn':false);
+  })().catch(e=>notify('上传语料 TXT 失败：'+e.message,true));
+  return;
+ }
  if(el.id==='reserve-preset-id'){
   const tasks=state.messager?.tasks||[];
   const picked=tasks.find(t=>t.id===el.value);
@@ -3305,6 +3550,17 @@ document.addEventListener('submit',event=>{
    notify('已更新方案名称');
    return;
   }
+  if(formId==='messager-corpus-rename-form'){
+   const fd=new FormData(form);
+   const fid=String(fd.get('file_id')||'').trim(),newName=String(fd.get('name')||'').trim();
+   const res=await api('/api/messager/corpus_files/rename',{id:fid,name:newName});
+   state.messager=res;
+   const updated=(res.corpus_files||[]).find(f=>String(f.id)===fid);
+   if(state.messagerDraft?.corpus_file===fid&&updated)state.messagerDraft.corpus_file_name=updated.name||'';
+   closeModal();await refreshStatus();if(state.page==='messager')render();
+   notify('已更新语料 TXT 名称');
+   return;
+  }
   if(formId==='judge-form'){
    const result=await api('/api/judge',{text:new FormData(form).get('text'),group:state.judgeGroup,settings:{success_keywords:state.draft.success_keywords||[],fail_keywords:state.draft.fail_keywords||[]}});
    const box=document.querySelector('#judge-result');
@@ -3340,12 +3596,13 @@ function applyTheme(theme){
   themeMetas.forEach(m=>{
    if(theme==='system'){
     const isDarkMeta=String(m.getAttribute('media')||'').includes('dark');
-    m.setAttribute('content',isDarkMeta?'#0b0b0d':'#f1f1f3');
+    m.setAttribute('content',isDarkMeta?'#0c0d12':'#eef2f7');
    }else{
-    m.setAttribute('content',eff==='dark'?'#0b0b0d':'#f1f1f3');
+    m.setAttribute('content',eff==='dark'?'#0c0d12':'#eef2f7');
    }
   });
  }
+ syncLiquidGlassLenses(true);
 }
 const initialTheme=['system','light','dark'].includes(localStorage.getItem('theme'))?localStorage.getItem('theme'):'system';
 applyTheme(initialTheme);
@@ -3367,6 +3624,7 @@ document.addEventListener('toggle',event=>{
 await Promise.allSettled([loadConfig(),refreshStatus()]);
 if(state.page==='messager')await loadMessager();
 render();
+initLiquidGlass();
 try{
  const upgWarn=sessionStorage.getItem('checkin_upgraded_warn');
  if(upgWarn){

@@ -5,6 +5,8 @@ import json
 import os
 import re
 import sys
+from email.parser import BytesParser
+from email.policy import default as email_policy
 from pathlib import Path
 from urllib.parse import parse_qs, urlparse
 from playwright.async_api import async_playwright
@@ -41,6 +43,7 @@ async def main():
             'count': 2600,
             'categories': synthetic_cats,
         },
+        'corpus_files': [],
         'today': '2026-12-01',
         'today_counts': {'示例账号甲::-101': 2},
         'today_task_counts': {},
@@ -76,7 +79,9 @@ async def main():
             'max_total_count': 5000,
             'default_batch_size': 10,
             'max_batch_size': 500,
-            'max_messages_pool': 5000,
+            'max_messages_pool': 50000,
+            'max_corpus_file_lines': 100000,
+            'max_corpus_files': 100,
             'rest_min_floor': 10,
             'max_rest_seconds': 86400,
             'max_windows': 12,
@@ -115,8 +120,108 @@ async def main():
         url = urlparse(req.url)
         query = parse_qs(url.query)
         if req.method != 'GET':
+            if url.path == '/api/messager/corpus_files/upload':
+                raw_buf = req.post_data_buffer or b''
+                ctype = req.headers.get('content-type', '')
+                msg = BytesParser(policy=email_policy).parsebytes(
+                    b'Content-Type: ' + ctype.encode('latin-1') + b'\r\n\r\n' + raw_buf
+                )
+                uploaded = []
+                skipped_long = 0
+                for part in (msg.iter_parts() if msg.is_multipart() else []):
+                    fname = part.get_filename() or 'corpus.txt'
+                    payload_bytes = part.get_payload(decode=True) or b''
+                    text_lines = [ln.strip() for ln in payload_bytes.decode('utf-8-sig', errors='replace').splitlines() if ln.strip()]
+                    kept = [ln for ln in text_lines if len(ln) <= 500]
+                    skipped_long += max(0, len(text_lines) - len(kept))
+                    fid = f'cf_{len(messager_data["corpus_files"]) + 1}'
+                    entry = {
+                        'id': fid,
+                        'name': Path(fname).stem or fid,
+                        'line_count': len(kept),
+                        'unique_count': len(dict.fromkeys(kept)),
+                        'bytes': len(payload_bytes),
+                        'preview': kept[:8],
+                    }
+                    messager_data['corpus_files'].insert(0, entry)
+                    uploaded.append(entry)
+                posts.append({'path': url.path, 'body': {'count': len(uploaded)}})
+                return await route.fulfill(json={
+                    'ok': True,
+                    'uploaded': uploaded,
+                    'skipped_too_long': skipped_long,
+                    'warnings': [],
+                    'corpus_files': copy.deepcopy(messager_data['corpus_files']),
+                })
             body = req.post_data_json
             posts.append({'path': url.path, 'body': copy.deepcopy(body)})
+            if url.path == '/api/messager/corpus_files/rename':
+                fid = str(body.get('id') or '')
+                new_name = str(body.get('name') or '').strip()
+                for cf in messager_data['corpus_files']:
+                    if cf['id'] == fid:
+                        cf['name'] = new_name
+                for t in messager_data['tasks']:
+                    if t.get('corpus_file') == fid:
+                        t['corpus_file_name'] = new_name
+                return await route.fulfill(json={**messager_data})
+            if url.path == '/api/messager/corpus_files/delete':
+                fid = str(body.get('id') or '')
+                messager_data['corpus_files'] = [cf for cf in messager_data['corpus_files'] if cf['id'] != fid]
+                return await route.fulfill(json={'ok': True, 'corpus_files': copy.deepcopy(messager_data['corpus_files'])})
+            if url.path == '/api/messager/adjust':
+                acc = (body or {}).get('account') if isinstance(body, dict) else None
+                resume_after = bool((body or {}).get('resume'))
+                def _apply_slot_adj(slot):
+                    sent_n = int(slot.get('sent_count') or 0)
+                    rem_n = int(body.get('remaining_count') or slot.get('adjustable_remaining') or 1)
+                    tot_n = sent_n + rem_n
+                    slot['total_count'] = tot_n
+                    slot['adjustable_remaining'] = rem_n
+                    for k in ('batch_size', 'interval_min_seconds', 'interval_max_seconds', 'rest_min_seconds', 'rest_max_seconds', 'delete_after_seconds'):
+                        if k in body and body[k] is not None:
+                            slot[k] = int(body[k])
+                    for bk in ('delete_after_enabled', 'show_browser'):
+                        if bk in body and isinstance(body[bk], bool):
+                            slot[bk] = body[bk]
+                    if 'corpus_file' in body:
+                        cf_id = str(body['corpus_file'] or '').strip()
+                        slot['corpus_file'] = cf_id
+                        cf_obj = next((c for c in messager_data['corpus_files'] if c['id'] == cf_id), None)
+                        slot['corpus_file_name'] = cf_obj['name'] if cf_obj else ''
+                    if resume_after:
+                        slot['status'] = 'waiting'
+                        slot['paused'] = False
+                        slot['next_send_at'] = '1970-01-01T00:18:40Z'
+                        slot['phase'] = '已应用调整并恢复发言…'
+                if isinstance(messager_data.get('runs'), list) and messager_data['runs']:
+                    target_slot = None
+                    for r in messager_data['runs']:
+                        if not acc or r.get('account') == acc:
+                            _apply_slot_adj(r)
+                            target_slot = copy.deepcopy(r)
+                            break
+                    for r in (status['messager'].get('runs') or []):
+                        if not acc or r.get('account') == acc:
+                            _apply_slot_adj(r)
+                            break
+                    return await route.fulfill(json={'ok': True, 'active': True, 'slot': target_slot})
+                _apply_slot_adj(messager_data['state'])
+                _apply_slot_adj(status['messager'])
+                return await route.fulfill(json={'ok': True, 'active': True, 'slot': copy.deepcopy(messager_data['state'])})
+            if url.path == '/api/messager/dismiss':
+                acc = (body or {}).get('account') if isinstance(body, dict) else None
+                if isinstance(messager_data.get('runs'), list):
+                    if acc:
+                        messager_data['runs'] = [r for r in messager_data['runs'] if r.get('account') != acc]
+                    else:
+                        messager_data['runs'] = [r for r in messager_data['runs'] if r.get('status') in ('running', 'waiting', 'waiting_checkin', 'paused', 'stopping')]
+                    status['messager']['runs'] = copy.deepcopy(messager_data['runs'])
+                    status['messager']['active'] = any(r.get('status') in ('running', 'waiting', 'waiting_checkin', 'paused', 'stopping') for r in messager_data['runs'])
+                elif not acc or status['messager'].get('account') == acc:
+                    messager_data['state'].update(run_id=None, status='idle', pending_delete_count=0, pending_deletes=[], can_continue=False)
+                    status['messager'].update(run_id=None, active=False, paused=False, status='idle', pending_delete_count=0, can_continue=False)
+                return await route.fulfill(json={'ok': True, 'dismissed': 1, 'active': bool(status['messager'].get('active'))})
             if url.path == '/api/messager/tasks':
                 messager_data['tasks'] = copy.deepcopy(body['tasks'])
                 used_ids = {t.get('id') for t in messager_data['tasks'] if t.get('id')}
@@ -281,7 +386,19 @@ async def main():
                     'estimated_remaining_seconds': 2400,
                     'stop_reason': '',
                     'risk_error': '',
-                    'logs': [{'index': 1, 'time': '2026-12-01T20:00:00+08:00', 'text': body['messages'][0], 'mid': '881', 'ok': True}],
+                    'logs': [{'index': 1, 'time': '2026-12-01T20:00:00+08:00', 'text': (body.get('messages') or [f"语料:{body.get('corpus_file_name','')}"])[0], 'mid': '881', 'ok': True}],
+                    'batch_size': int(body.get('batch_size') or 10),
+                    'interval_min_seconds': int(body.get('interval_min_seconds') or 5),
+                    'interval_max_seconds': int(body.get('interval_max_seconds') or 15),
+                    'rest_min_seconds': int(body.get('rest_min_seconds') or 300),
+                    'rest_max_seconds': int(body.get('rest_max_seconds') or 600),
+                    'delete_after_enabled': bool(body.get('delete_after_enabled')),
+                    'delete_after_seconds': int(body.get('delete_after_seconds') or 60),
+                    'show_browser': bool(body.get('show_browser', True)),
+                    'can_adjust': True,
+                    'adjustable_remaining': max(1, int(body['total_count']) - 1),
+                    'corpus_file': str(body.get('corpus_file') or ''),
+                    'corpus_file_name': str(body.get('corpus_file_name') or ''),
                 }
                 messager_data['state'] = rt
                 status['messager'] = {
@@ -295,6 +412,18 @@ async def main():
                     'topic': body.get('topic', ''), 'next_send_at': '1970-01-01T00:18:40Z',
                     'estimated_finish_at': '1970-01-01T01:00:00Z',
                     'estimated_remaining_seconds': 2400,
+                    'batch_size': rt['batch_size'],
+                    'interval_min_seconds': rt['interval_min_seconds'],
+                    'interval_max_seconds': rt['interval_max_seconds'],
+                    'rest_min_seconds': rt['rest_min_seconds'],
+                    'rest_max_seconds': rt['rest_max_seconds'],
+                    'delete_after_enabled': rt['delete_after_enabled'],
+                    'delete_after_seconds': rt['delete_after_seconds'],
+                    'show_browser': rt['show_browser'],
+                    'can_adjust': True,
+                    'adjustable_remaining': rt['adjustable_remaining'],
+                    'corpus_file': rt['corpus_file'],
+                    'corpus_file_name': rt['corpus_file_name'],
                 }
                 return await route.fulfill(status=202, json={'ok': True, 'run_id': 'run-1'})
             if url.path == '/api/messager/pause':
@@ -315,11 +444,19 @@ async def main():
                 status['messager'].update(active=True, paused=False, status='waiting', next_send_at='1970-01-01T00:18:40Z', phase='已恢复发言任务，继续准备发送…')
                 return await route.fulfill(json={'ok': True, 'active': True, 'paused': False, 'status': 'waiting'})
             if url.path == '/api/messager/stop':
-                if isinstance(messager_data.get('runs'), list) and not (isinstance(body, dict) and body.get('account')):
+                if isinstance(messager_data.get('runs'), list):
+                    acc = (body or {}).get('account') if isinstance(body, dict) else None
                     for r in messager_data['runs']:
-                        r.update(status='stopped', next_send_at=None, phase='已手动停止')
-                    status['messager'].update(active=False, active_count=0, active_accounts=[], runs=copy.deepcopy(messager_data['runs']))
-                    return await route.fulfill(json={'ok': True, 'active': False, 'status': 'stopped'})
+                        if not acc or r.get('account') == acc:
+                            r.update(status='stopped', next_send_at=None, phase='已手动停止')
+                    status['messager']['runs'] = copy.deepcopy(messager_data['runs'])
+                    active_accs = [r['account'] for r in messager_data['runs'] if r.get('status') in ('running', 'waiting', 'waiting_checkin', 'paused', 'stopping')]
+                    status['messager'].update(
+                        active=bool(active_accs),
+                        active_count=len(active_accs),
+                        active_accounts=active_accs,
+                    )
+                    return await route.fulfill(json={'ok': True, 'active': bool(active_accs), 'status': 'stopped'})
                 cur_sent = int(messager_data['state'].get('sent_count') or 0)
                 cur_total = int(messager_data['state'].get('total_count') or 0)
                 rem_left = max(0, cur_total - cur_sent)
@@ -638,7 +775,29 @@ async def main():
 
         await main_action(page, '暂停发言')
         await page.locator('#messager-runtime-card .status-badge').filter(has_text='已暂停').wait_for()
-        await main_action(page, '继续发言')
+        # Verify inline pause adjustment box & poll-focus preservation
+        adjust_box = page.locator('#messager-runtime-card .messager-adjust-box')
+        await adjust_box.wait_for(state='visible')
+        await adjust_box.get_by_role('button', name='剩余条数加 5', exact=True).click()
+        rem_inp = adjust_box.locator('[data-adjust-field="remaining_count"]')
+        assert await rem_inp.input_value() == '274'
+        await rem_inp.focus()
+        await rem_inp.fill('280')
+        await adjust_box.locator('[data-adjust-field="batch_size"]').fill('12')
+        await rem_inp.focus()
+        async with page.expect_response('**/api/status'):
+            pass
+        assert await rem_inp.input_value() == '280'
+        assert await page.evaluate("document.activeElement?.dataset?.adjustField") == 'remaining_count'
+        await adjust_box.get_by_role('button', name='应用调整', exact=True).click()
+        adj_post1 = next(reversed([p['body'] for p in posts if p['path'] == '/api/messager/adjust']))
+        assert adj_post1['remaining_count'] == 280 and adj_post1['batch_size'] == 12 and adj_post1['resume'] is False, adj_post1
+        await page.locator('#messager-runtime-card .messager-progress-num').get_by_text('1 / 281', exact=False).wait_for()
+        await adjust_box.locator('[data-adjust-field="remaining_count"]').fill('269')
+        await page.screenshot(path=str(OUT / 'paused-adjust.png'))
+        await adjust_box.get_by_role('button', name='保存并继续', exact=True).click()
+        adj_post2 = next(reversed([p['body'] for p in posts if p['path'] == '/api/messager/adjust']))
+        assert adj_post2['remaining_count'] == 269 and adj_post2['resume'] is True, adj_post2
         await page.locator('#messager-runtime-card .status-badge').filter(has_text='批间休息等待中').wait_for()
 
         await main_action(page, '停止发言任务')
@@ -731,6 +890,56 @@ async def main():
         await page.locator('.messager-multi-head').get_by_role('button', name='全部停止', exact=True).click()
         await page.locator('.messager-runtime-slot[data-run-account="示例账号乙"] .status-badge').filter(has_text='已手动停止').wait_for()
         assert posts[-1]['path'] == '/api/messager/stop' and posts[-1]['body'] == {}, posts[-1]
+
+        # Test multi-account paused slot adjustment, dismiss single slot, and dismiss all finished slots
+        messager_data['runs'][0].update(status='paused', active=True, paused=True, can_adjust=True, adjustable_remaining=8, sent_count=2, total_count=10)
+        status['messager']['runs'][0].update(status='paused', active=True, paused=True, can_adjust=True, adjustable_remaining=8, sent_count=2, total_count=10)
+        status['messager'].update(active=True, active_count=1, active_accounts=['示例账号甲'])
+        slot_a = page.locator('.messager-runtime-slot[data-run-account="示例账号甲"]')
+        await slot_a.locator('.messager-adjust-box').wait_for(state='visible', timeout=6000)
+        await slot_a.locator('[data-adjust-field="remaining_count"]').fill('12')
+        await slot_a.locator('.messager-adjust-box').get_by_role('button', name='应用调整', exact=True).click()
+        multi_adj = next(reversed([p['body'] for p in posts if p['path'] == '/api/messager/adjust']))
+        assert multi_adj['account'] == '示例账号甲' and multi_adj['remaining_count'] == 12, multi_adj
+        # Dismiss finished slot B cleanly and assert it does not reappear on subsequent polls
+        slot_b = page.locator('.messager-runtime-slot[data-run-account="示例账号乙"]')
+        await slot_b.get_by_role('button', name='关闭', exact=True).click()
+        await slot_b.wait_for(state='detached')
+        async with page.expect_response('**/api/status'):
+            pass
+        assert await slot_b.count() == 0
+        await main_action(page, '停止发言任务')
+        messager_data['runs'] = [{'run_id': 'r-a', 'account': '示例账号甲', 'status': 'stopped', 'sent_count': 2, 'total_count': 14, 'target_name': '日常交流群', 'chat': '-101', 'logs': []}]
+        status['messager'].update(active=False, active_count=0, active_accounts=[], runs=copy.deepcopy(messager_data['runs']))
+        await page.locator('#messager-runtime-card .status-badge').filter(has_text='已手动停止').wait_for(timeout=6000)
+        await page.locator('#messager-runtime-card').get_by_role('button', name='关闭', exact=True).click()
+        await page.locator('#messager-runtime-card').wait_for(state='hidden')
+
+        # Test multi-corpus TXT library upload (>5000 lines), switch, rename, and revert to manual
+        big_txt = '\n'.join(f'大规模测试短句{i:05d}' for i in range(1, 6006)).encode('utf-8')
+        small_txt = '\n'.join(f'备用精选短句{i:03d}' for i in range(1, 41)).encode('utf-8')
+        await page.locator('#messager-corpus-files-input').set_input_files([
+            {'name': 'pack_alpha_6000.txt', 'mimeType': 'text/plain', 'buffer': big_txt},
+            {'name': 'pack_beta.txt', 'mimeType': 'text/plain', 'buffer': small_txt},
+        ])
+        await page.locator('.messager-corpus-file-card').wait_for(state='visible')
+        await page.locator('.messager-corpus-file-card').get_by_text('6,005 条', exact=True).wait_for()
+        assert await page.locator('#messager-messages').count() == 0
+        await page.locator('#messager-corpus-file').select_option('cf_2')
+        await page.locator('.messager-corpus-file-card').get_by_text('40 条', exact=True).wait_for()
+        await page.locator('.messager-corpus-file-card').get_by_role('button', name='改名', exact=True).click()
+        await page.locator('#rename-corpus-input').fill('备用精选新名称')
+        await page.locator('#messager-corpus-rename-form').get_by_role('button', name='保存名称', exact=True).click()
+        await page.locator('.messager-corpus-file-card').get_by_text('备用精选新名称', exact=False).wait_for()
+        await page.screenshot(path=str(OUT / 'corpus-txt-library.png'))
+        await page.locator('.messager-corpus-file-card').get_by_role('button', name='切回手动编辑', exact=True).click()
+        await page.locator('#messager-messages').wait_for(state='visible')
+        for width in (390, 320):
+            await page.set_viewport_size({'width': width, 'height': 950})
+            await page.wait_for_timeout(80)
+            bounds = await page.evaluate('''()=>({width:innerWidth,scroll:document.documentElement.scrollWidth,buttons:[...document.querySelectorAll('main button,.sidebar button')].filter(el=>el.getBoundingClientRect().width && el.getBoundingClientRect().right>innerWidth+1).length})''')
+            assert bounds['scroll'] <= width + 1 and bounds['buttons'] == 0, bounds
+        await page.set_viewport_size({'width': 1440, 'height': 1020})
 
         # Verify pure public mode (without local-corpus.json): generator/refresh dropdowns hidden, manual tools stay visible
         messager_data['local_corpus'] = {'available': False, 'count': 0, 'categories': {}}

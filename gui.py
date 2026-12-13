@@ -164,8 +164,8 @@ def revision(cfg):
 
 
 def body():
-    if request.content_length and request.content_length > 2 * 1024 * 1024:
-        raise ValueError('请求正文过大（上限 2 MB）')
+    if request.content_length and request.content_length > 16 * 1024 * 1024:
+        raise ValueError('请求正文过大（上限 16 MB）')
     value = request.get_json(silent=True)
     if not isinstance(value, dict):
         raise ValueError('请求正文必须是 JSON 对象')
@@ -1883,6 +1883,98 @@ def api_messager_resume():
     cfg = read_cfg()
     normalize_config(cfg)
     return jsonify(**MESSAGER.resume(cfg=cfg, account=account, run_id=run_id))
+
+
+@app.post('/api/messager/adjust')
+def api_messager_adjust():
+    data = body()
+    account, run_id = _parse_messager_scope(data)
+    resume_after = data.get('resume', False)
+    if not isinstance(resume_after, bool):
+        raise ValueError('resume 必须是布尔值')
+    cfg = read_cfg()
+    normalize_config(cfg)
+    return jsonify(**MESSAGER.adjust_paused(
+        data,
+        cfg=cfg,
+        account=account,
+        run_id=run_id,
+        visible_ok=visible_browser_available(),
+        resume_after=resume_after,
+    ))
+
+
+@app.post('/api/messager/dismiss')
+def api_messager_dismiss():
+    data = body()
+    account, run_id = _parse_messager_scope(data)
+    return jsonify(**MESSAGER.dismiss_runs(account=account, run_id=run_id))
+
+
+@app.get('/api/messager/corpus_files')
+def api_messager_corpus_files():
+    return jsonify(ok=True, corpus_files=messager.list_corpus_files(MESSAGER._base_dir))
+
+
+@app.post('/api/messager/corpus_files/upload')
+def api_messager_corpus_upload():
+    files = request.files.getlist('files') or request.files.getlist('file')
+    if not files:
+        single = request.files.get('file')
+        files = [single] if single else []
+    files = [f for f in files if f and (getattr(f, 'filename', '') or '').strip()]
+    if not files:
+        raise ValueError('请至少选择一个 .txt 语料文件')
+    uploaded = []
+    skipped_too_long = 0
+    errors = []
+    for f in files:
+        fname = str(getattr(f, 'filename', '') or 'corpus.txt')
+        raw_bytes = f.read()
+        try:
+            res = messager.save_corpus_txt_file(fname, raw_bytes, base_dir=MESSAGER._base_dir)
+            uploaded.append(res['entry'])
+            skipped_too_long += int(res.get('skipped_too_long') or 0)
+        except ValueError as err:
+            errors.append(f'{Path(fname).name}：{err}')
+    if not uploaded:
+        raise ValueError('；'.join(errors) if errors else '语料 TXT 上传失败')
+    cfg = read_cfg()
+    normalize_config(cfg)
+    return jsonify(
+        ok=True,
+        uploaded=uploaded,
+        skipped_too_long=skipped_too_long,
+        warnings=errors,
+        corpus_files=messager.list_corpus_files(MESSAGER._base_dir),
+    )
+
+
+@app.post('/api/messager/corpus_files/rename')
+def api_messager_corpus_rename():
+    data = body()
+    cfg = read_cfg()
+    normalize_config(cfg)
+    return jsonify(ok=True, **MESSAGER.rename_corpus_file(data.get('id'), data.get('name'), cfg=cfg))
+
+
+@app.post('/api/messager/corpus_files/delete')
+def api_messager_corpus_delete():
+    data = body()
+    cfg = read_cfg()
+    normalize_config(cfg)
+    return jsonify(ok=True, **MESSAGER.delete_corpus_file(data.get('id'), cfg=cfg))
+
+
+@app.get('/api/messager/corpus_files/<file_id>/preview')
+def api_messager_corpus_preview(file_id):
+    fid = str(file_id or '').strip()
+    entries = messager.list_corpus_files(MESSAGER._base_dir)
+    entry = next((it for it in entries if it.get('id') == fid), None)
+    if entry is None:
+        raise ValueError('找不到指定的本地语料 TXT 文件')
+    lines = messager.read_corpus_txt_lines(fid, base_dir=MESSAGER._base_dir, limit=50)
+    return jsonify(ok=True, entry=entry, lines=lines)
 
 
 _UPDATE_RESTART_CALLBACK = None

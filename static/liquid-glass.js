@@ -1,0 +1,322 @@
+// ==========================================================================
+// Apple Liquid Glass — 光学折射贴图 + 动态镜面追踪 + 阻尼弹簧滑动透镜
+// 原则：Free at rest（静止零 rAF 消耗）、Your DOM（不改变既有 DOM 语义）
+// ==========================================================================
+
+const LENS_SPECS = [
+ {key:'nav',selector:'#navigation',activeSelector:'button[aria-current="page"]'},
+ {key:'theme',selector:'.theme-switch',activeSelector:'button[aria-pressed="true"]'},
+ {key:'filters',selector:'.task-surface > .filters',activeSelector:'button[aria-pressed="true"]'},
+];
+
+const HIGHLIGHT_SELECTOR = [
+ 'button.primary',
+ '#navigation button',
+ '.metric-card',
+ '.messager-preset-card',
+ '.messager-runtime-card',
+ '.messager-runtime-slot',
+ '.messager-corpus-file-card',
+ '.account-card',
+ '.panel',
+ '.task-surface',
+ '.inspector',
+ '.sidebar-footer',
+ 'dialog[open]',
+].join(',');
+
+const SPRING_OMEGA = 18;
+const SPRING_ZETA = 0.64;
+
+const lensStates = new Map();
+let initialized = false;
+let lensRafId = 0;
+let lastFrameMs = 0;
+let activeGlowTarget = null;
+let pendingPointer = null;
+let pointerRafId = 0;
+
+function prefersReducedMotion(){
+ try{return window.matchMedia('(prefers-reduced-motion: reduce)').matches;}
+ catch{return false;}
+}
+
+/**
+ * 依据 liquidglass.onemorethink.dev 的四次边缘折射曲线，生成圆角胶囊法线置换贴图。
+ * 中心保持中性灰 (128,128) 不扭曲背景，仅在边缘折射带产生柔和光线弯折。
+ */
+function buildDisplacementDataUrl(width,height,radius,bezelPx){
+ try{
+  const canvas=document.createElement('canvas');
+  canvas.width=width;
+  canvas.height=height;
+  const ctx=canvas.getContext('2d');
+  if(!ctx)return '';
+  const img=ctx.createImageData(width,height);
+  const data=img.data;
+  const halfW=width/2,halfH=height/2;
+  const r=Math.min(radius,halfW,halfH);
+  const innerW=Math.max(1,halfW-r);
+  const innerH=Math.max(1,halfH-r);
+
+  for(let y=0;y<height;y++){
+   const py=y+0.5-halfH;
+   const ay=Math.abs(py);
+   const qy=ay-innerH;
+   for(let x=0;x<width;x++){
+    const idx=(y*width+x)*4;
+    const px=x+0.5-halfW;
+    const ax=Math.abs(px);
+    const qx=ax-innerW;
+    const ox=Math.max(qx,0);
+    const oy=Math.max(qy,0);
+    const outDist=Math.hypot(ox,oy);
+    const inDist=Math.min(Math.max(qx,qy),0);
+    const sdf=outDist+inDist-r; // < 0 在圆角矩形内部
+
+    let dx=0,dy=0;
+    if(sdf<=0&&sdf>-bezelPx){
+     // 计算内向法线近似并叠加四次衰减曲线 (bendCurve)
+     const u=Math.max(0,Math.min(1,(-sdf)/bezelPx));
+     const strength=Math.pow(1-u,3.2);
+     let nx=0,ny=0;
+     if(outDist>0.001){
+      nx=(px>=0?ox:-ox)/outDist;
+      ny=(py>=0?oy:-oy)/outDist;
+     }else if(qx>qy){
+      nx=px>=0?1:-1;
+     }else{
+      ny=py>=0?1:-1;
+     }
+     // 光线向边缘法线轻度折射偏移
+     dx=nx*strength;
+     dy=ny*strength;
+    }
+    data[idx]=Math.max(0,Math.min(255,Math.round(128+dx*120)));
+    data[idx+1]=Math.max(0,Math.min(255,Math.round(128+dy*120)));
+    data[idx+2]=128;
+    data[idx+3]=255;
+   }
+  }
+  ctx.putImageData(img,0,0);
+  return canvas.toDataURL('image/png');
+ }catch{
+  return '';
+ }
+}
+
+function installOpticalSvgDefs(){
+ if(document.getElementById('lg-optical-defs'))return;
+ if(prefersReducedMotion())return;
+ const supported=typeof CSS!=='undefined'&&CSS.supports&&CSS.supports('backdrop-filter','url(#lg-refract-pill)');
+ if(!supported)return;
+ const pillUrl=buildDisplacementDataUrl(180,56,28,14);
+ if(!pillUrl)return;
+
+ const ns='http://www.w3.org/2000/svg';
+ const svg=document.createElementNS(ns,'svg');
+ svg.id='lg-optical-defs';
+ svg.setAttribute('aria-hidden','true');
+ svg.style.cssText='position:fixed;width:0;height:0;overflow:hidden;pointer-events:none;';
+ svg.innerHTML=`<defs>
+  <filter id="lg-refract-pill" x="-10%" y="-10%" width="120%" height="120%" color-interpolation-filters="sRGB">
+   <feImage href="${pillUrl}" x="0" y="0" width="100%" height="100%" preserveAspectRatio="none" result="map"/>
+   <feDisplacementMap in="SourceGraphic" in2="map" scale="6" xChannelSelector="R" yChannelSelector="G"/>
+  </filter>
+ </defs>`;
+ document.body.appendChild(svg);
+ document.documentElement.classList.add('lg-refract-ready');
+}
+
+function stepSpring(val,vel,target,omega,zeta,dt){
+ const diff=val-target;
+ const acc=-omega*omega*diff-2*zeta*omega*vel;
+ const nextVel=vel+acc*dt;
+ const nextVal=val+nextVel*dt;
+ return [nextVal,nextVel];
+}
+
+function applyLensTransform(st){
+ if(!st.el||!st.el.isConnected)return;
+ if(!st.visible||st.w<4||st.h<4){
+  st.el.style.opacity='0';
+  return;
+ }
+ st.el.style.opacity='1';
+ st.el.style.width=`${st.w.toFixed(2)}px`;
+ st.el.style.height=`${st.h.toFixed(2)}px`;
+ st.el.style.transform=`translate3d(${st.x.toFixed(2)}px, ${st.y.toFixed(2)}px, 0)`;
+}
+
+function tickLenses(nowMs){
+ const dt=lastFrameMs?Math.min(0.032,Math.max(0.004,(nowMs-lastFrameMs)/1000)):0.016;
+ lastFrameMs=nowMs;
+ let anyActive=false;
+
+ for(const st of lensStates.values()){
+  if(!st.animating||!st.el||!st.el.isConnected){
+   st.animating=false;
+   continue;
+  }
+  const [nx,nvx]=stepSpring(st.x,st.vx,st.tx,SPRING_OMEGA,SPRING_ZETA,dt);
+  const [ny,nvy]=stepSpring(st.y,st.vy,st.ty,SPRING_OMEGA,SPRING_ZETA,dt);
+  const [nw,nvw]=stepSpring(st.w,st.vw,st.tw,SPRING_OMEGA,SPRING_ZETA,dt);
+  const [nh,nvh]=stepSpring(st.h,st.vh,st.th,SPRING_OMEGA,SPRING_ZETA,dt);
+  st.x=nx;st.vx=nvx;
+  st.y=ny;st.vy=nvy;
+  st.w=nw;st.vw=nvw;
+  st.h=nh;st.vh=nvh;
+
+  const settled=
+   Math.abs(st.x-st.tx)<0.2&&Math.abs(st.vx)<0.6&&
+   Math.abs(st.y-st.ty)<0.2&&Math.abs(st.vy)<0.6&&
+   Math.abs(st.w-st.tw)<0.2&&Math.abs(st.vw)<0.6&&
+   Math.abs(st.h-st.th)<0.2&&Math.abs(st.vh)<0.6;
+
+  if(settled){
+   st.x=st.tx;st.y=st.ty;st.w=st.tw;st.h=st.th;
+   st.vx=0;st.vy=0;st.vw=0;st.vh=0;
+   st.animating=false;
+  }else{
+   anyActive=true;
+  }
+  applyLensTransform(st);
+ }
+
+ if(anyActive){
+  lensRafId=requestAnimationFrame(tickLenses);
+ }else{
+  lensRafId=0;
+  lastFrameMs=0;
+ }
+}
+
+/**
+ * 同步所有导航栏、主题切换器与筛选条中的液态玻璃滑动透镜。
+ * 即使 app.js 重写了容器 innerHTML，仍记忆上次几何坐标并弹簧飞抵新目标。
+ */
+export function syncLiquidGlassLenses(immediate=false){
+ const reduced=prefersReducedMotion()||document.documentElement.classList.contains('theme-switching');
+ const snap=Boolean(immediate||reduced);
+ let needStart=false;
+
+ for(const spec of LENS_SPECS){
+  const container=document.querySelector(spec.selector);
+  const btn=container?.querySelector(spec.activeSelector);
+  let st=lensStates.get(spec.key);
+  if(!st){
+   st={hasInit:false,x:0,y:0,w:0,h:0,vx:0,vy:0,vw:0,vh:0,tx:0,ty:0,tw:0,th:0,visible:false,animating:false,el:null};
+   lensStates.set(spec.key,st);
+  }
+  if(!container||!btn||btn.offsetWidth<=0||btn.offsetHeight<=0){
+   st.visible=false;
+   st.animating=false;
+   if(st.el?.isConnected)applyLensTransform(st);
+   continue;
+  }
+
+  let lensEl=container.querySelector(':scope > .lg-lens');
+  if(!lensEl){
+   lensEl=document.createElement('span');
+   lensEl.className='lg-lens';
+   lensEl.setAttribute('aria-hidden','true');
+   container.prepend(lensEl);
+  }
+  st.el=lensEl;
+
+  const tx=btn.offsetLeft;
+  const ty=btn.offsetTop;
+  const tw=btn.offsetWidth;
+  const th=btn.offsetHeight;
+  const largeJump=st.hasInit&&(Math.abs(tw-st.tw)>tw*1.4||Math.abs(ty-st.ty)>400);
+
+  st.tx=tx;st.ty=ty;st.tw=tw;st.th=th;
+  st.visible=true;
+
+  if(!st.hasInit||snap||largeJump){
+   st.hasInit=true;
+   st.x=tx;st.y=ty;st.w=tw;st.h=th;
+   st.vx=0;st.vy=0;st.vw=0;st.vh=0;
+   st.animating=false;
+   applyLensTransform(st);
+  }else if(Math.abs(st.x-tx)>0.3||Math.abs(st.y-ty)>0.3||Math.abs(st.w-tw)>0.3||Math.abs(st.h-th)>0.3){
+   st.animating=true;
+   needStart=true;
+  }else{
+   applyLensTransform(st);
+  }
+ }
+
+ if(needStart&&!lensRafId){
+  lastFrameMs=performance.now();
+  lensRafId=requestAnimationFrame(tickLenses);
+ }
+}
+
+function clearGlowTarget(){
+ if(activeGlowTarget){
+  activeGlowTarget.style.removeProperty('--lg-active');
+  activeGlowTarget=null;
+ }
+}
+
+function flushPointerGlow(){
+ pointerRafId=0;
+ const pt=pendingPointer;
+ pendingPointer=null;
+ if(!pt)return;
+ const target=pt.target instanceof Element?pt.target.closest(HIGHLIGHT_SELECTOR):null;
+ if(!target){
+  clearGlowTarget();
+  return;
+ }
+ if(activeGlowTarget&&activeGlowTarget!==target)clearGlowTarget();
+ const rect=target.getBoundingClientRect();
+ if(rect.width<=0||rect.height<=0)return;
+ const px=Math.max(0,Math.min(100,((pt.x-rect.left)/rect.width)*100));
+ const py=Math.max(0,Math.min(100,((pt.y-rect.top)/rect.height)*100));
+ target.style.setProperty('--lg-x',`${px.toFixed(1)}%`);
+ target.style.setProperty('--lg-y',`${py.toFixed(1)}%`);
+ target.style.setProperty('--lg-active','1');
+ activeGlowTarget=target;
+}
+
+function bindGlobalPointerPhysics(){
+ document.addEventListener('pointermove',ev=>{
+  if(ev.pointerType==='touch'||prefersReducedMotion())return;
+  pendingPointer={target:ev.target,x:ev.clientX,y:ev.clientY};
+  if(!pointerRafId)pointerRafId=requestAnimationFrame(flushPointerGlow);
+ },{passive:true});
+
+ document.addEventListener('pointerleave',()=>{
+  pendingPointer=null;
+  clearGlowTarget();
+ },true);
+
+ const clearPress=()=>document.querySelectorAll('[data-lg-pressed="1"]').forEach(el=>el.removeAttribute('data-lg-pressed'));
+ document.addEventListener('pointerdown',ev=>{
+  const rawEl=ev.target instanceof Element?ev.target:null;
+  if(!rawEl)return;
+  const pressTarget=rawEl.matches('[data-action="manage-account"]')
+   ?rawEl.closest('.account-card')
+   :rawEl.closest('button,.metric-card,.messager-preset-card,.account-card');
+  if(pressTarget&&!pressTarget.disabled)pressTarget.setAttribute('data-lg-pressed','1');
+ },{passive:true});
+ document.addEventListener('pointerup',clearPress,{passive:true});
+ document.addEventListener('pointercancel',clearPress,{passive:true});
+ window.addEventListener('blur',clearPress);
+
+ let resizeTimer=0;
+ window.addEventListener('resize',()=>{
+  clearTimeout(resizeTimer);
+  resizeTimer=setTimeout(()=>syncLiquidGlassLenses(true),90);
+ },{passive:true});
+}
+
+export function initLiquidGlass(){
+ if(initialized)return;
+ initialized=true;
+ installOpticalSvgDefs();
+ bindGlobalPointerPhysics();
+ syncLiquidGlassLenses(true);
+}

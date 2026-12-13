@@ -1,14 +1,14 @@
 {
   "automation.png": {
-    "sha256": "3098600bf8025f45e8e3ca314e669fb2abfcf930cca459715ab92581281684df",
+    "sha256": "b9c853754dee8f46febb15fb654afcdd1d81f1e21c3044348ad471ae866c91f6",
     "source": "anonymous API fixtures; visually reviewed"
   },
   "topic-picker.png": {
-    "sha256": "7037e0c78614775d6b409cfc2d9bf2754d8cbcf4ebc977ad48fba2f1862c9364",
+    "sha256": "e17b9ccb78376161c060e88a356fc2719caac4a0b3c4b62ce1092e43470e1ab4",
     "source": "anonymous API fixtures; visually reviewed"
   },
   "workbench.png": {
-    "sha256": "90d8583ffe64bcea4ad9ae297b26a62f989fbe44451b45afba486726fdac64d1",
+    "sha256": "b9906485ff277d693eb617024b9aa2553d41c103cf18c2acda312b0f1c22c933",
     "source": "anonymous API fixtures; visually reviewed"
   }
 }

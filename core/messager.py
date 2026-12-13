@@ -46,7 +46,13 @@ MAX_WINDOWS = 12
 CROSS_RUN_JITTER_RANGE = (1.0, 4.0)
 CHECKIN_BUFFER_MINUTES = 30
 MAX_MESSAGE_LENGTH = 500
-MAX_MESSAGES_POOL = 5000
+MAX_MESSAGES_POOL = 50000
+CORPUS_TXT_DIR_NAME = 'corpus_txt'
+MAX_CORPUS_FILE_LINES = 100000
+MAX_CORPUS_FILE_BYTES = 16 * 1024 * 1024
+MAX_CORPUS_FILES = 100
+CORPUS_FILE_ID_RE = re.compile(r'^[a-z0-9][a-z0-9_-]{2,40}$')
+_CORPUS_INDEX_LOCK = threading.RLock()
 MAX_TASKS = 50
 MAX_LOG_ENTRIES = 50
 MAX_RECENT_TEXTS = 3000
@@ -162,6 +168,221 @@ def _safe_int(value, fallback):
         return int(value)
     except (TypeError, ValueError):
         return fallback
+
+
+def _strict_int(val, label):
+    if isinstance(val, bool):
+        raise ValueError(f'{label} 必须是整数')
+    if isinstance(val, int):
+        return val
+    if isinstance(val, str):
+        s = val.strip()
+        if re.fullmatch(r'-?\d+', s):
+            return int(s)
+    if isinstance(val, float) and val.is_integer():
+        return int(val)
+    raise ValueError(f'{label} 必须是整数')
+
+
+def _corpus_txt_dir(base_dir=None):
+    return _root_dir(base_dir) / 'data' / CORPUS_TXT_DIR_NAME
+
+
+def _corpus_index_path(base_dir=None):
+    return _corpus_txt_dir(base_dir) / '_index.json'
+
+
+def _corpus_file_path(file_id, base_dir=None):
+    fid = str(file_id or '').strip()
+    if not CORPUS_FILE_ID_RE.fullmatch(fid):
+        raise ValueError('语料 TXT 文件标识无效')
+    cdir = _corpus_txt_dir(base_dir)
+    if cdir.is_symlink():
+        raise ValueError('语料库目录不能是符号链接')
+    target = cdir / f'{fid}.txt'
+    if target.is_symlink():
+        raise ValueError('语料 TXT 文件不能是符号链接')
+    resolved_dir = cdir.resolve()
+    resolved_target = target.resolve()
+    if not resolved_target.is_relative_to(resolved_dir):
+        raise ValueError('非法的语料 TXT 路径')
+    return target
+
+
+def _decode_txt_bytes(raw_bytes):
+    if not isinstance(raw_bytes, (bytes, bytearray)):
+        raise ValueError('文件内容必须是字节流')
+    data = bytes(raw_bytes)
+    try:
+        return data.decode('utf-8-sig')
+    except UnicodeDecodeError:
+        pass
+    try:
+        return data.decode('gb18030')
+    except UnicodeDecodeError:
+        return data.decode('utf-8', errors='replace')
+
+
+def _load_corpus_index_locked(base_dir=None):
+    idx_path = _corpus_index_path(base_dir)
+    if not idx_path.is_file() or idx_path.is_symlink():
+        return []
+    try:
+        data = json.loads(idx_path.read_text(encoding='utf-8'))
+    except (OSError, ValueError):
+        return []
+    raw_items = data.get('files') if isinstance(data, dict) else data
+    if not isinstance(raw_items, list):
+        return []
+    valid = []
+    for item in raw_items:
+        if not isinstance(item, dict):
+            continue
+        fid = str(item.get('id') or '').strip()
+        if not CORPUS_FILE_ID_RE.fullmatch(fid):
+            continue
+        try:
+            fp = _corpus_file_path(fid, base_dir=base_dir)
+        except ValueError:
+            continue
+        if not fp.is_file() or fp.is_symlink():
+            continue
+        valid.append({
+            'id': fid,
+            'name': str(item.get('name') or fid)[:60],
+            'filename': str(item.get('filename') or f'{fid}.txt')[:80],
+            'line_count': max(0, _safe_int(item.get('line_count'), 0)),
+            'unique_count': max(0, _safe_int(item.get('unique_count'), 0)),
+            'size': max(0, _safe_int(item.get('size'), 0)),
+            'updated_at': str(item.get('updated_at') or ''),
+            'preview': [str(p)[:120] for p in (item.get('preview') or []) if isinstance(p, str)][:8],
+        })
+    valid.sort(key=lambda x: x.get('updated_at') or '', reverse=True)
+    return valid
+
+
+def _save_corpus_index_locked(items, base_dir=None):
+    cdir = _corpus_txt_dir(base_dir)
+    cdir.mkdir(parents=True, exist_ok=True)
+    atomic_write(_corpus_index_path(base_dir), json.dumps({'files': items}, ensure_ascii=False, indent=2))
+
+
+def list_corpus_files(base_dir=None):
+    """Return sorted metadata entries for locally saved corpus TXT files."""
+    with _CORPUS_INDEX_LOCK:
+        return copy.deepcopy(_load_corpus_index_locked(base_dir=base_dir))
+
+
+def save_corpus_txt_file(filename, raw_bytes, *, name=None, base_dir=None):
+    """Parse, validate (up to 100k lines / 16 MB), and persist a reusable corpus TXT file."""
+    if not isinstance(raw_bytes, (bytes, bytearray)):
+        raise ValueError('文件内容必须是字节流')
+    if len(raw_bytes) > MAX_CORPUS_FILE_BYTES:
+        raise ValueError('单个语料 TXT 文件大小不能超过 16 MB')
+    text = _decode_txt_bytes(raw_bytes)
+    cleaned = []
+    skipped_too_long = 0
+    for raw_line in text.splitlines():
+        s = raw_line.strip()
+        if not s:
+            continue
+        if len(s) > MAX_MESSAGE_LENGTH:
+            skipped_too_long += 1
+            continue
+        cleaned.append(s)
+    if not cleaned:
+        if skipped_too_long > 0:
+            raise ValueError(f'所选 TXT 文件所有非空行均超过 {MAX_MESSAGE_LENGTH} 字限制（共跳过 {skipped_too_long} 条）')
+        raise ValueError('所选 TXT 文件没有有效的非空发言行')
+    if len(cleaned) > MAX_CORPUS_FILE_LINES:
+        raise ValueError(f'单份语料 TXT 最多支持 {MAX_CORPUS_FILE_LINES} 条有效发言（当前 {len(cleaned)} 条）')
+
+    stem = Path(str(filename or '语料库.txt')).stem
+    orig_filename = Path(str(filename or 'corpus.txt')).name[:80] or 'corpus.txt'
+    display_name = clean_title(str(name or stem))[:60] or clean_title(stem)[:60] or '未命名语料'
+    file_id = 'cf_' + uuid.uuid4().hex[:12]
+    encoded = '\n'.join(cleaned).encode('utf-8')
+    unique_count = len(dict.fromkeys(cleaned))
+    entry = {
+        'id': file_id,
+        'name': display_name,
+        'filename': orig_filename,
+        'line_count': len(cleaned),
+        'unique_count': unique_count,
+        'size': len(encoded),
+        'updated_at': datetime.now().isoformat(timespec='seconds'),
+        'preview': [line[:120] for line in cleaned[:8]],
+    }
+    with _CORPUS_INDEX_LOCK:
+        items = _load_corpus_index_locked(base_dir=base_dir)
+        if len(items) >= MAX_CORPUS_FILES:
+            raise ValueError(f'本地语料库最多保存 {MAX_CORPUS_FILES} 份 TXT，请先删除不再使用的旧语料')
+        cdir = _corpus_txt_dir(base_dir)
+        cdir.mkdir(parents=True, exist_ok=True)
+        fp = _corpus_file_path(file_id, base_dir=base_dir)
+        atomic_write(fp, encoded)
+        items.insert(0, entry)
+        _save_corpus_index_locked(items, base_dir=base_dir)
+    return {'entry': copy.deepcopy(entry), 'skipped_too_long': skipped_too_long}
+
+
+def read_corpus_txt_lines(file_id, base_dir=None, *, limit=None):
+    """Read cleaned non-empty lines from a locally stored corpus TXT file."""
+    fp = _corpus_file_path(file_id, base_dir=base_dir)
+    if not fp.is_file() or fp.is_symlink():
+        raise ValueError('找不到指定的本地语料 TXT 文件，可能已被删除')
+    lines = []
+    cap = max(1, int(limit)) if limit is not None else None
+    with fp.open('r', encoding='utf-8', errors='replace') as fh:
+        for raw_line in fh:
+            s = raw_line.strip()
+            if not s or len(s) > MAX_MESSAGE_LENGTH:
+                continue
+            lines.append(s)
+            if cap is not None and len(lines) >= cap:
+                break
+    return lines
+
+
+def rename_corpus_txt_file(file_id, new_name, base_dir=None):
+    """Rename a stored corpus TXT file in the index."""
+    clean_name = clean_title(str(new_name or ''))[:60]
+    if not clean_name:
+        raise ValueError('请输入有效的语料名称')
+    _corpus_file_path(file_id, base_dir=base_dir)
+    with _CORPUS_INDEX_LOCK:
+        items = _load_corpus_index_locked(base_dir=base_dir)
+        target = next((it for it in items if it.get('id') == file_id), None)
+        if target is None:
+            raise ValueError('找不到指定的本地语料 TXT 文件')
+        target['name'] = clean_name
+        target['updated_at'] = datetime.now().isoformat(timespec='seconds')
+        _save_corpus_index_locked(items, base_dir=base_dir)
+        return copy.deepcopy(target)
+
+
+def delete_corpus_txt_file(file_id, base_dir=None):
+    """Delete a stored corpus TXT file and remove it from the index."""
+    fp = _corpus_file_path(file_id, base_dir=base_dir)
+    with _CORPUS_INDEX_LOCK:
+        items = _load_corpus_index_locked(base_dir=base_dir)
+        new_items = [it for it in items if it.get('id') != file_id]
+        if len(new_items) == len(items) and not fp.exists():
+            raise ValueError('找不到指定的本地语料 TXT 文件')
+        if fp.is_file():
+            fp.unlink()
+        _save_corpus_index_locked(new_items, base_dir=base_dir)
+
+
+def resolve_task_messages(task, base_dir=None):
+    """Return message lines either from a linked corpus TXT file or inline task messages."""
+    if not isinstance(task, dict):
+        return []
+    cf_id = str(task.get('corpus_file') or '').strip()
+    if cf_id:
+        return read_corpus_txt_lines(cf_id, base_dir=base_dir)
+    msgs = task.get('messages') or []
+    return [str(m).strip() for m in msgs if isinstance(m, str) and str(m).strip()]
 
 
 def _hhmm_to_minutes(hhmm):
@@ -1021,7 +1242,25 @@ def validate_messager_task(raw, cfg=None, *, now_dt=None, for_start=False, requi
     elif topic_id and not (topic_id.isdigit() and int(topic_id) > 0):
         raise ValueError('topic_id 必须是正整数字符串')
 
-    messages = parse_messages(raw.get('messages', []))
+    raw_cf = str(raw.get('corpus_file') or '').strip()
+    if raw_cf:
+        if not CORPUS_FILE_ID_RE.fullmatch(raw_cf):
+            raise ValueError('语料 TXT 文件标识无效')
+        cf_lines = read_corpus_txt_lines(raw_cf, base_dir=base_dir)
+        if not cf_lines:
+            raise ValueError('所选语料 TXT 文件内容为空，请重新上传或切换')
+        if len(cf_lines) > MAX_CORPUS_FILE_LINES:
+            raise ValueError(f'语料 TXT 最多允许 {MAX_CORPUS_FILE_LINES} 条发言')
+        cf_entry = next((it for it in list_corpus_files(base_dir=base_dir) if it.get('id') == raw_cf), None)
+        corpus_file = raw_cf
+        corpus_file_name = (cf_entry.get('name') if cf_entry else '') or clean_title(str(raw.get('corpus_file_name') or raw_cf))[:60] or raw_cf
+        corpus_file_count = len(cf_lines)
+        messages = []
+    else:
+        corpus_file = ''
+        corpus_file_name = ''
+        corpus_file_count = 0
+        messages = parse_messages(raw.get('messages', []))
     order = str(raw.get('order') or 'random').strip()
     if order not in ('random', 'sequential'):
         raise ValueError('内容发送顺序只能为 random（随机洗牌）或 sequential（按顺序）')
@@ -1230,6 +1469,9 @@ def validate_messager_task(raw, cfg=None, *, now_dt=None, for_start=False, requi
         'topic': topic,
         'topic_id': topic_id,
         'messages': messages,
+        'corpus_file': corpus_file,
+        'corpus_file_name': corpus_file_name,
+        'corpus_file_count': corpus_file_count,
         'order': order,
         'mode': mode,
         'windows_enabled': windows_enabled,
@@ -1884,8 +2126,18 @@ class MessagerService:
                     'triggered_by_checkin': False,
                     'scheduled_run': False,
                     'window_end_ts': None,
+                    'segment_start_sent': 0,
                     'segment_end_sent': None,
                     'segment_min_count': 0,
+                    'has_more_segments': False,
+                    'task_ref': None,
+                    'deck_ref': None,
+                    'segments': None,
+                    'cur_seg_idx': 0,
+                    'cur_seg_sent': 0,
+                    'sent_total': 0,
+                    'planned_total': 0,
+                    'adjusted_rev': 0,
                     'quota_date': None,
                     'official_flood_hits': 0,
                     'send_error_hits': 0,
@@ -2223,10 +2475,10 @@ class MessagerService:
             st_val = 'interrupted'
         sent_val = int(slot.get('sent_count') or 0)
         total_val = int(slot.get('total_count') or 0)
+        has_corpus = bool(isinstance(task, dict) and (task.get('messages') or task.get('corpus_file')))
         can_continue = bool(
             st_val in {'stopped', 'failed', 'interrupted'}
-            and isinstance(task, dict)
-            and bool(task.get('messages'))
+            and has_corpus
             and 0 < sent_val < total_val
         )
         est_finish_at, est_rem_seconds = self._slot_eta(
@@ -2235,21 +2487,43 @@ class MessagerService:
         )
         acc_queue = self._pending_queues.get(acc_name) or []
         is_active = st_val in ACTIVE_STATUSES
+        is_paused = (st_val == 'paused')
+        cleanup_mode = bool((ctx.get('cleanup_mode') if ctx else slot.get('cleanup_mode')) and is_active)
+        sending_now = bool((ctx.get('sending_now') if ctx else slot.get('sending_now')) and is_active)
+        can_adjust = bool(is_paused and not cleanup_mode and not sending_now)
+        adj_rem = max(0, total_val - sent_val) if (is_active and not cleanup_mode) else 0
+        slot_pending_cnt = sum(
+            1 for it in (pending_deletes or ())
+            if isinstance(it, dict) and (not acc_name or it.get('account') == acc_name)
+        )
         return {
             'run_id': slot.get('run_id'),
             'account': acc_name,
             'active': is_active,
-            'paused': st_val == 'paused',
-            'pause_requested': bool((ctx.get('pause_requested') if ctx else slot.get('pause_requested')) and st_val != 'paused'),
-            'cleanup_mode': bool((ctx.get('cleanup_mode') if ctx else slot.get('cleanup_mode')) and is_active),
+            'paused': is_paused,
+            'pause_requested': bool((ctx.get('pause_requested') if ctx else slot.get('pause_requested')) and not is_paused),
+            'cleanup_mode': cleanup_mode,
             'status': st_val,
             'phase': slot.get('phase', ''),
-            'sending_now': bool((ctx.get('sending_now') if ctx else slot.get('sending_now')) and is_active),
+            'sending_now': sending_now,
             'sent_count': sent_val,
             'total_count': total_val,
             'can_continue': can_continue,
             'remaining_count': max(0, total_val - sent_val) if can_continue else 0,
+            'can_adjust': can_adjust,
+            'adjustable_remaining': adj_rem,
+            'batch_size': int(task.get('batch_size') or DEFAULT_BATCH_SIZE),
+            'interval_min_seconds': int(task.get('interval_min_seconds') or DEFAULT_INTERVAL_MIN),
+            'interval_max_seconds': int(task.get('interval_max_seconds') or DEFAULT_INTERVAL_MAX),
+            'rest_min_seconds': int(task.get('rest_min_seconds') or DEFAULT_REST_MIN),
+            'rest_max_seconds': int(task.get('rest_max_seconds') or DEFAULT_REST_MAX),
+            'show_browser': bool(task.get('show_browser', False)),
+            'max_total_count': MAX_TOTAL_COUNT,
+            'corpus_file': str(task.get('corpus_file') or ''),
+            'corpus_file_name': str(task.get('corpus_file_name') or ''),
+            'corpus_file_count': int(task.get('corpus_file_count') or 0),
             'deleted_count': int(slot.get('deleted_count') or 0),
+            'pending_delete_count': slot_pending_cnt,
             'delete_after_enabled': bool(task.get('delete_after_enabled')),
             'delete_after_seconds': int(task.get('delete_after_seconds') or DEFAULT_DELETE_AFTER_SECONDS),
             'task_id': str(task.get('id') or ''),
@@ -2277,8 +2551,78 @@ class MessagerService:
             'logs': list((slot.get('logs') or [])[-15:]),
         }
 
+    @staticmethod
+    def _is_finished_slot_sticky(slot_like, acc_name='', pending_deletes=()):
+        if not isinstance(slot_like, dict):
+            return False
+        st = slot_like.get('status')
+        if st in {'halted_risk', 'failed', 'interrupted'}:
+            return True
+        if slot_like.get('unmet_conditions'):
+            return True
+        if 'can_continue' in slot_like:
+            if slot_like.get('can_continue'):
+                return True
+        else:
+            task = slot_like.get('task')
+            sent_v = int(slot_like.get('sent_count') or 0)
+            total_v = int(slot_like.get('total_count') or 0)
+            if (
+                st == 'stopped'
+                and isinstance(task, dict)
+                and bool(task.get('messages') or task.get('corpus_file'))
+                and 0 < sent_v < total_v
+            ):
+                return True
+        if 'pending_delete_count' in slot_like:
+            if int(slot_like.get('pending_delete_count') or 0) > 0:
+                return True
+        elif any(isinstance(it, dict) and (not acc_name or it.get('account') == acc_name) for it in (pending_deletes or ())):
+            return True
+        return False
+
+    def _prune_finished_runs_locked(self, today_str, *, keep_recent_after=None, exclude_account=None, save=False):
+        runs = self._state.get('runs')
+        if not isinstance(runs, dict) or not runs:
+            return False
+        pending_deletes = list(self._state.get('pending_deletes') or [])
+        changed = False
+        for acc_k in list(runs.keys()):
+            if exclude_account and acc_k == exclude_account:
+                continue
+            slot = runs.get(acc_k)
+            if not isinstance(slot, dict) or slot.get('status') == 'idle':
+                runs.pop(acc_k, None)
+                changed = True
+                continue
+            st = slot.get('status')
+            if st in ACTIVE_STATUSES:
+                continue
+            if acc_k == CLEANUP_SLOT:
+                runs.pop(acc_k, None)
+                changed = True
+                continue
+            if self._is_finished_slot_sticky(slot, acc_k, pending_deletes):
+                continue
+            stamp = str(slot.get('ended_at') or slot.get('started_at') or '').strip()
+            day_part = stamp[:10] if len(stamp) >= 10 else ''
+            if today_str and day_part and day_part < today_str:
+                runs.pop(acc_k, None)
+                changed = True
+                continue
+            if keep_recent_after is not None:
+                # Prune prior finished slots that ended before the current active batch/run started
+                if not stamp or stamp < keep_recent_after:
+                    runs.pop(acc_k, None)
+                    changed = True
+        if changed and save:
+            self._sync_primary_state_locked()
+            self._save_state()
+        return changed
+
     def _build_runs_summary_locked(self, now_dt, eff_cfg):
         pending_deletes = list(self._state.get('pending_deletes') or [])
+        today_str = now_dt.strftime('%Y-%m-%d')
         raw_runs = self._state.get('runs') or {}
         runs_summary = []
         for acc_k, slot in raw_runs.items():
@@ -2287,10 +2631,31 @@ class MessagerService:
             if acc_k == CLEANUP_SLOT and slot.get('status') not in ACTIVE_STATUSES:
                 continue
             runs_summary.append(self._summarize_slot_locked(slot, self._ctxs.get(acc_k), now_dt, eff_cfg, pending_deletes))
-        return (
-            sorted([r for r in runs_summary if r['active']], key=lambda r: r.get('started_at') or '', reverse=True)
-            + sorted([r for r in runs_summary if not r['active']], key=lambda r: r.get('ended_at') or r.get('started_at') or '', reverse=True)
-        )
+        active_list = sorted([r for r in runs_summary if r['active']], key=lambda r: r.get('started_at') or '', reverse=True)
+        finished_list = sorted([r for r in runs_summary if not r['active']], key=lambda r: r.get('ended_at') or r.get('started_at') or '', reverse=True)
+        if active_list:
+            start_times = [str(r.get('started_at') or '') for r in active_list if r.get('started_at')]
+            earliest_active = min(start_times) if start_times else ''
+            kept_finished = []
+            for r in finished_list:
+                if self._is_finished_slot_sticky(r, r.get('account', ''), pending_deletes):
+                    kept_finished.append(r)
+                    continue
+                stamp = str(r.get('ended_at') or r.get('started_at') or '').strip()
+                day_part = stamp[:10] if len(stamp) >= 10 else ''
+                if today_str and day_part and day_part < today_str:
+                    continue
+                if earliest_active and (not stamp or stamp < earliest_active):
+                    continue
+                kept_finished.append(r)
+            finished_list = kept_finished
+        else:
+            finished_list = [
+                r for r in finished_list
+                if self._is_finished_slot_sticky(r, r.get('account', ''), pending_deletes)
+                or not (today_str and len(str(r.get('ended_at') or r.get('started_at') or '')) >= 10 and str(r.get('ended_at') or r.get('started_at') or '')[:10] < today_str)
+            ]
+        return active_list + finished_list
 
     def summary(self, cfg=None):
         eff_cfg = cfg if cfg is not None else self._safe_cfg()
@@ -2354,6 +2719,9 @@ class MessagerService:
                     'delete_after_enabled': bool(t.get('delete_after_enabled')),
                     'delete_after_seconds': int(t.get('delete_after_seconds') or DEFAULT_DELETE_AFTER_SECONDS),
                     'show_browser': bool(t.get('show_browser', True)),
+                    'corpus_file': str(t.get('corpus_file') or ''),
+                    'corpus_file_name': str(t.get('corpus_file_name') or ''),
+                    'corpus_file_count': int(t.get('corpus_file_count') or 0),
                 })
 
             pending_deletes = list(s.get('pending_deletes') or [])
@@ -2377,7 +2745,7 @@ class MessagerService:
             can_continue = bool(
                 st_val in {'stopped', 'failed', 'interrupted'}
                 and isinstance(task, dict)
-                and bool(task.get('messages'))
+                and bool(task.get('messages') or task.get('corpus_file'))
                 and 0 < sent_val < total_val
             )
             any_active = bool(runs_summary and any(r['active'] for r in runs_summary)) or (not runs_summary and st_val in ACTIVE_STATUSES)
@@ -2404,6 +2772,15 @@ class MessagerService:
                 'total_count': total_val,
                 'can_continue': can_continue,
                 'remaining_count': max(0, total_val - sent_val) if can_continue else 0,
+                'can_adjust': bool(st_val == 'paused' and not (primary_ctx.get('cleanup_mode') or self._cleanup_active_locked()) and not primary_ctx.get('sending_now')),
+                'adjustable_remaining': max(0, total_val - sent_val) if (any_active and not (primary_ctx.get('cleanup_mode') or self._cleanup_active_locked())) else 0,
+                'batch_size': int(task.get('batch_size') or DEFAULT_BATCH_SIZE) if isinstance(task, dict) else DEFAULT_BATCH_SIZE,
+                'interval_min_seconds': int(task.get('interval_min_seconds') or DEFAULT_INTERVAL_MIN) if isinstance(task, dict) else DEFAULT_INTERVAL_MIN,
+                'interval_max_seconds': int(task.get('interval_max_seconds') or DEFAULT_INTERVAL_MAX) if isinstance(task, dict) else DEFAULT_INTERVAL_MAX,
+                'rest_min_seconds': int(task.get('rest_min_seconds') or DEFAULT_REST_MIN) if isinstance(task, dict) else DEFAULT_REST_MIN,
+                'rest_max_seconds': int(task.get('rest_max_seconds') or DEFAULT_REST_MAX) if isinstance(task, dict) else DEFAULT_REST_MAX,
+                'show_browser': bool(task.get('show_browser', False)) if isinstance(task, dict) else False,
+                'max_total_count': MAX_TOTAL_COUNT,
                 'deleted_count': int(s.get('deleted_count') or 0),
                 'pending_delete_count': len(pending_deletes),
                 'delete_after_enabled': bool(task.get('delete_after_enabled')),
@@ -2468,6 +2845,7 @@ class MessagerService:
                 'upcoming_reservations': upcoming_reservations,
                 'checkin_schedule': checkin_schedule_info(eff_cfg),
                 'local_corpus': load_local_corpus(self._base_dir),
+                'corpus_files': list_corpus_files(self._base_dir),
                 'scheduler': {'active': self.scheduler_active, 'error': self.scheduler_error},
                 'guardrails': {
                     'min_interval_seconds': MIN_INTERVAL_SECONDS,
@@ -2485,6 +2863,9 @@ class MessagerService:
                     'checkin_buffer_minutes': CHECKIN_BUFFER_MINUTES,
                     'max_message_length': MAX_MESSAGE_LENGTH,
                     'max_messages_pool': MAX_MESSAGES_POOL,
+                    'max_corpus_file_lines': MAX_CORPUS_FILE_LINES,
+                    'max_corpus_file_bytes': MAX_CORPUS_FILE_BYTES,
+                    'max_corpus_files': MAX_CORPUS_FILES,
                     'min_delete_after_seconds': MIN_DELETE_AFTER_SECONDS,
                     'max_delete_after_seconds': MAX_DELETE_AFTER_SECONDS,
                     'default_delete_after_seconds': DEFAULT_DELETE_AFTER_SECONDS,
@@ -2545,7 +2926,7 @@ class MessagerService:
         normalized = []
         seen_ids = set()
         for item in raw_tasks:
-            clean, _ = validate_messager_task(item, cfg, for_start=False)
+            clean, _ = validate_messager_task(item, cfg, for_start=False, base_dir=self._base_dir)
             if clean['id'] in seen_ids:
                 clean['id'] = uuid.uuid4().hex[:12]
             seen_ids.add(clean['id'])
@@ -2599,10 +2980,101 @@ class MessagerService:
                 raise ValueError('找不到指定的已保存发言方案')
             updated = copy.deepcopy(tasks[idx])
             updated['name'] = new_name
-            clean_updated, _ = validate_messager_task(updated, cfg, for_start=False, allow_manual_checkin_gap=True)
+            clean_updated, _ = validate_messager_task(updated, cfg, for_start=False, allow_manual_checkin_gap=True, base_dir=self._base_dir)
             tasks[idx] = clean_updated
             save_tasks_file(tasks, base_dir=self._base_dir)
         return self.get_payload(cfg)
+
+    def rename_corpus_file(self, file_id, new_name, cfg=None):
+        """Rename a stored corpus TXT file and sync preset references."""
+        fid = str(file_id or '').strip()
+        if not fid:
+            raise ValueError('请指定语料 TXT 文件 id')
+        updated_entry = rename_corpus_txt_file(fid, new_name, base_dir=self._base_dir)
+        self._sync_external_state()
+        with self._lock:
+            tasks = load_tasks(cfg, base_dir=self._base_dir)
+            changed = False
+            for t in tasks:
+                if isinstance(t, dict) and str(t.get('corpus_file') or '') == fid:
+                    if t.get('corpus_file_name') != updated_entry['name']:
+                        t['corpus_file_name'] = updated_entry['name']
+                        changed = True
+            if changed:
+                save_tasks_file(tasks, base_dir=self._base_dir)
+            for slot in (self._state.get('runs') or {}).values():
+                if isinstance(slot, dict) and isinstance(slot.get('task'), dict) and str(slot['task'].get('corpus_file') or '') == fid:
+                    slot['task']['corpus_file_name'] = updated_entry['name']
+            self._save_state()
+        payload = self.get_payload(cfg)
+        return {**payload, 'corpus_file': updated_entry}
+
+    def delete_corpus_file(self, file_id, cfg=None):
+        """Delete a stored corpus TXT file after ensuring no active run or saved preset relies on it."""
+        fid = str(file_id or '').strip()
+        if not fid:
+            raise ValueError('请指定语料 TXT 文件 id')
+        self._sync_external_state()
+        with self._lock:
+            for acc_k, slot in (self._state.get('runs') or {}).items():
+                if isinstance(slot, dict) and slot.get('status') in ACTIVE_STATUSES:
+                    t = slot.get('task') or {}
+                    if str(t.get('corpus_file') or '') == fid:
+                        raise RuntimeError(f'账号「{acc_k}」的当前活动发言任务正在使用该语料 TXT，请先停止任务后再删除')
+            for q in self._pending_queues.values():
+                for item in q:
+                    if isinstance(item, tuple) and isinstance(item[0], dict) and str(item[0].get('corpus_file') or '') == fid:
+                        raise RuntimeError('当前排队中的发言任务正在引用该语料 TXT，请等待或清空队列后再删除')
+            tasks = load_tasks(cfg, base_dir=self._base_dir)
+            in_use = [str(t.get('name') or t.get('title') or t.get('chat') or t.get('id')) for t in tasks if isinstance(t, dict) and str(t.get('corpus_file') or '') == fid]
+            if in_use:
+                raise ValueError(f"以下已保存方案正在使用该语料 TXT：{'、'.join(in_use[:5])}{' 等' if len(in_use) > 5 else ''}，请先切换它们的语料后再删除")
+        delete_corpus_txt_file(fid, base_dir=self._base_dir)
+        return self.get_payload(cfg)
+
+    def dismiss_runs(self, account=None, run_id=None):
+        """Remove finished/non-active run slots from runtime state so stale cards disappear cleanly."""
+        with self._lock:
+            runs = self._state.get('runs')
+            if not isinstance(runs, dict):
+                return {'ok': True, 'dismissed': 0, 'active': self._any_active_locked()}
+            dismissed = 0
+            if account or run_id:
+                matched = []
+                for acc_k, slot in list(runs.items()):
+                    if not isinstance(slot, dict):
+                        continue
+                    if account and acc_k != account:
+                        continue
+                    if run_id and slot.get('run_id') != run_id:
+                        continue
+                    matched.append((acc_k, slot))
+                for acc_k, slot in matched:
+                    if slot.get('status') in ACTIVE_STATUSES:
+                        raise RuntimeError('正在运行的任务槽不能关闭，请先停止任务')
+                for acc_k, _slot in matched:
+                    runs.pop(acc_k, None)
+                    dismissed += 1
+            else:
+                for acc_k in list(runs.keys()):
+                    slot = runs.get(acc_k)
+                    if not isinstance(slot, dict) or slot.get('status') not in ACTIVE_STATUSES:
+                        runs.pop(acc_k, None)
+                        dismissed += 1
+            if not runs and self._state.get('status') not in ACTIVE_STATUSES:
+                self._primary_account = ''
+                self._state['primary_account'] = ''
+                self._state.update(
+                    run_id=None, status='idle', phase='', task=None,
+                    sent_count=0, total_count=0, started_at=None, ended_at=None,
+                    next_send_at=None, stop_reason='', risk_error='',
+                    hard_stop_time='', hard_stop_at='', stopped_by_cutoff=False,
+                    unmet_conditions=[], logs=[],
+                )
+            else:
+                self._sync_primary_state_locked()
+            self._save_state()
+            return {'ok': True, 'dismissed': dismissed, 'active': self._any_active_locked()}
 
     def reserve_preset(
         self,
@@ -2668,7 +3140,7 @@ class MessagerService:
                     else:
                         raise ValueError('找不到指定的发言子时段')
                 target['windows'] = cur_wins
-                clean_target, _ = validate_messager_task(target, cfg, for_start=False, allow_manual_checkin_gap=True)
+                clean_target, _ = validate_messager_task(target, cfg, for_start=False, allow_manual_checkin_gap=True, base_dir=self._base_dir)
                 tasks[idx] = clean_target
                 save_tasks_file(tasks, base_dir=self._base_dir)
                 payload = self.get_payload(cfg)
@@ -2727,6 +3199,7 @@ class MessagerService:
                 cfg,
                 for_start=False,
                 allow_manual_checkin_gap=True,
+                base_dir=self._base_dir,
             )
             tasks[idx] = clean_target
             if smode in ('once', 'daily', 'weekly'):
@@ -3404,10 +3877,25 @@ class MessagerService:
             rkey = str(task.get('id') or '').strip() or target_key(acc_name, task['chat'])
             avoid_recent = list((ledger.get('recent_sent_texts') or {}).get(rkey) or [])
             start_idx = int((ledger.get('task_cursors') or {}).get(str(task.get('id') or ''), 0)) if (use_saved_cursor and task['order'] == 'sequential') else 0
+            other_active_starts = [
+                str(r.get('started_at') or '')
+                for k, r in (self._state.get('runs') or {}).items()
+                if k != acc_name and isinstance(r, dict) and r.get('status') in ACTIVE_STATUSES and r.get('started_at')
+            ]
+            prune_cutoff = min(other_active_starts) if other_active_starts else now_dt.isoformat(timespec='seconds')
+            self._prune_finished_runs_locked(today_str, keep_recent_after=prune_cutoff, exclude_account=acc_name)
             self._acquire_account_lock(acc_name)
             ctx = self._ctx_for(acc_name)
             ctx.update(
                 task=None,
+                task_ref=task,
+                deck_ref=None,
+                segments=bounds.get('segments'),
+                cur_seg_idx=0,
+                cur_seg_sent=0,
+                sent_total=0,
+                planned_total=planned_total,
+                adjusted_rev=0,
                 stop_requested=False,
                 pause_requested=False,
                 sending_now=False,
@@ -3510,7 +3998,7 @@ class MessagerService:
             if (
                 st_val in {'stopped', 'failed', 'interrupted'}
                 and isinstance(prev_task, dict)
-                and prev_task.get('messages')
+                and bool(prev_task.get('messages') or prev_task.get('corpus_file'))
                 and 0 < sent_now < planned_total
             ):
                 return acc_k, slot
@@ -3522,7 +4010,7 @@ class MessagerService:
             and (not account or top_task.get('account') == account)
             and (not run_id or self._state.get('run_id') == run_id)
             and self._state.get('status') in {'stopped', 'failed', 'interrupted'}
-            and top_task.get('messages')
+            and bool(top_task.get('messages') or top_task.get('corpus_file'))
             and 0 < int(self._state.get('sent_count') or 0) < int(self._state.get('total_count') or 0)
         ):
             return str(top_task.get('account') or ''), self._state
@@ -3672,10 +4160,25 @@ class MessagerService:
                 ctx_seg_min = 0
                 ctx_sched_run = bool(slot.get('scheduled_run', False))
                 ctx_quota_date = str(slot.get('quota_date') or today_str)
+            other_active_starts = [
+                str(r.get('started_at') or '')
+                for k, r in (self._state.get('runs') or {}).items()
+                if k != acc_name and isinstance(r, dict) and r.get('status') in ACTIVE_STATUSES and r.get('started_at')
+            ]
+            prune_cutoff = min(other_active_starts) if other_active_starts else now_dt.isoformat(timespec='seconds')
+            self._prune_finished_runs_locked(today_str, keep_recent_after=prune_cutoff, exclude_account=acc_name)
             self._acquire_account_lock(acc_name)
             ctx = self._ctx_for(acc_name)
             ctx.update(
                 task=None,
+                task_ref=validated_task,
+                deck_ref=None,
+                segments=bounds.get('segments'),
+                cur_seg_idx=0,
+                cur_seg_sent=0,
+                sent_total=sent_now,
+                planned_total=planned_total,
+                adjusted_rev=0,
                 stop_requested=False,
                 pause_requested=False,
                 sending_now=False,
@@ -4546,6 +5049,309 @@ class MessagerService:
             self._save_state()
             return {'ok': True, 'active': True, 'paused': False, 'status': self._state.get('status', 'waiting')}
 
+    def adjust_paused(self, updates, cfg=None, *, account=None, run_id=None, visible_ok=True, resume_after=False):
+        """Adjust remaining count and pacing options for a paused messager slot (optionally resuming immediately)."""
+        if not isinstance(updates, dict):
+            raise ValueError('调整参数必须是 JSON 对象')
+        if not isinstance(resume_after, bool):
+            raise ValueError('resume 必须是布尔值')
+        eff_cfg = cfg if cfg is not None else self._safe_cfg()
+        now_dt = local_now(eff_cfg)
+        today_str = now_dt.strftime('%Y-%m-%d')
+        with self._lock:
+            targets = self._resolve_targets_locked(account=account, run_id=run_id)
+            if not targets:
+                raise RuntimeError('当前没有可调整的发言任务')
+            if len(targets) > 1:
+                raise ValueError('当前有多个并行发言任务，请指定要调整的账号')
+            acc, slot = targets[0]
+            ctx = self._ctx_for(acc)
+            if acc == CLEANUP_SLOT or ctx.get('cleanup_mode') or slot.get('cleanup_mode'):
+                raise RuntimeError('待删消息清理任务不支持暂停调整')
+            if ctx.get('sending_now') or slot.get('sending_now'):
+                raise RuntimeError('当前消息正在安全发送并恢复草稿中，请稍候进入暂停后再调整')
+            if slot.get('status') != 'paused':
+                if ctx.get('pause_requested') or slot.get('pause_requested'):
+                    raise RuntimeError('任务正在安全完成本步后进入暂停，请稍候片刻再调整')
+                raise RuntimeError('仅支持在发言任务已暂停时调整运行参数')
+
+            task_slot = slot.get('task')
+            if not isinstance(task_slot, dict):
+                task_slot = {}
+                slot['task'] = task_slot
+            task_ref = ctx.get('task_ref') if isinstance(ctx.get('task_ref'), dict) else task_slot
+
+            sent_now = int(slot.get('sent_count') or 0)
+            cur_total = int(slot.get('total_count') or task_slot.get('total_count') or 0)
+            cur_rem = max(0, cur_total - sent_now)
+
+            has_rem = ('remaining_count' in updates and updates.get('remaining_count') is not None and updates.get('remaining_count') != '')
+            has_tot = ('total_count' in updates and updates.get('total_count') is not None and updates.get('total_count') != '')
+            if has_rem:
+                new_rem = _strict_int(updates['remaining_count'], '剩余发送数量')
+                if new_rem < 1:
+                    raise ValueError('剩余发送数量至少为 1 条；若无需继续发送请点击停止任务')
+                if sent_now + new_rem > MAX_TOTAL_COUNT:
+                    raise ValueError(f'调整后总发送条数（已发 {sent_now} + 剩余 {new_rem} = {sent_now + new_rem}）不能超过上限 {MAX_TOTAL_COUNT} 条')
+                if has_tot:
+                    req_tot = _strict_int(updates['total_count'], '计划总发送条数')
+                    if req_tot != sent_now + new_rem:
+                        raise ValueError('total_count 与 sent_count + remaining_count 不一致')
+            elif has_tot:
+                req_tot = _strict_int(updates['total_count'], '计划总发送条数')
+                new_rem = req_tot - sent_now
+                if new_rem < 1:
+                    raise ValueError(f'计划总发送条数至少须大于已发条数（当前已发 {sent_now} 条）')
+                if req_tot > MAX_TOTAL_COUNT:
+                    raise ValueError(f'计划总发送条数不能超过上限 {MAX_TOTAL_COUNT} 条')
+            else:
+                new_rem = cur_rem
+            new_total = sent_now + new_rem
+
+            old_batch = max(1, min(MAX_BATCH_SIZE, _safe_int(task_slot.get('batch_size'), DEFAULT_BATCH_SIZE)))
+            if 'batch_size' in updates and updates.get('batch_size') not in (None, ''):
+                new_batch = _strict_int(updates['batch_size'], '每批连续发送条数')
+                if not 1 <= new_batch <= MAX_BATCH_SIZE:
+                    raise ValueError(f'每批连续发送条数必须在 1 到 {MAX_BATCH_SIZE} 之间')
+            else:
+                new_batch = old_batch
+
+            old_int_min = max(MIN_INTERVAL_SECONDS, _safe_int(task_slot.get('interval_min_seconds'), DEFAULT_INTERVAL_MIN))
+            old_int_max = max(old_int_min, _safe_int(task_slot.get('interval_max_seconds'), DEFAULT_INTERVAL_MAX))
+            if 'interval_min_seconds' in updates and updates.get('interval_min_seconds') not in (None, ''):
+                new_int_min = _strict_int(updates['interval_min_seconds'], '句间最短秒数')
+                if not MIN_INTERVAL_SECONDS <= new_int_min <= MAX_INTERVAL_SECONDS:
+                    raise ValueError(f'句间最短秒数必须在 {MIN_INTERVAL_SECONDS} 到 {MAX_INTERVAL_SECONDS} 之间')
+            else:
+                new_int_min = old_int_min
+            if 'interval_max_seconds' in updates and updates.get('interval_max_seconds') not in (None, ''):
+                new_int_max = _strict_int(updates['interval_max_seconds'], '句间最长秒数')
+                if not MIN_INTERVAL_SECONDS <= new_int_max <= MAX_INTERVAL_SECONDS:
+                    raise ValueError(f'句间最长秒数必须在 {MIN_INTERVAL_SECONDS} 到 {MAX_INTERVAL_SECONDS} 之间')
+            else:
+                new_int_max = max(new_int_min, old_int_max)
+            if new_int_max < new_int_min:
+                raise ValueError('句间最长秒数不能小于最短秒数')
+
+            old_rest_min = max(REST_MIN_FLOOR, _safe_int(task_slot.get('rest_min_seconds'), DEFAULT_REST_MIN))
+            old_rest_max = max(old_rest_min, _safe_int(task_slot.get('rest_max_seconds'), DEFAULT_REST_MAX))
+            if 'rest_min_seconds' in updates and updates.get('rest_min_seconds') not in (None, ''):
+                new_rest_min = _strict_int(updates['rest_min_seconds'], '批间休息最短秒数')
+                if not REST_MIN_FLOOR <= new_rest_min <= MAX_REST_SECONDS:
+                    raise ValueError(f'批间休息最短秒数必须在 {REST_MIN_FLOOR} 到 {MAX_REST_SECONDS} 之间')
+            else:
+                new_rest_min = old_rest_min
+            if 'rest_max_seconds' in updates and updates.get('rest_max_seconds') not in (None, ''):
+                new_rest_max = _strict_int(updates['rest_max_seconds'], '批间休息最长秒数')
+                if not REST_MIN_FLOOR <= new_rest_max <= MAX_REST_SECONDS:
+                    raise ValueError(f'批间休息最长秒数必须在 {REST_MIN_FLOOR} 到 {MAX_REST_SECONDS} 之间')
+            else:
+                new_rest_max = max(new_rest_min, old_rest_max)
+            if new_rest_max < new_rest_min:
+                raise ValueError('批间休息最长秒数不能小于最短秒数')
+
+            old_del_on = bool(task_slot.get('delete_after_enabled', False))
+            old_del_sec = max(MIN_DELETE_AFTER_SECONDS, min(MAX_DELETE_AFTER_SECONDS, _safe_int(task_slot.get('delete_after_seconds'), DEFAULT_DELETE_AFTER_SECONDS)))
+            if 'delete_after_enabled' in updates and updates.get('delete_after_enabled') is not None:
+                if not isinstance(updates['delete_after_enabled'], bool):
+                    raise ValueError('delete_after_enabled 必须是布尔值')
+                new_del_on = bool(updates['delete_after_enabled'])
+            else:
+                new_del_on = old_del_on
+            if 'delete_after_seconds' in updates and updates.get('delete_after_seconds') not in (None, ''):
+                new_del_sec = _strict_int(updates['delete_after_seconds'], '发送后保留秒数')
+                if not MIN_DELETE_AFTER_SECONDS <= new_del_sec <= MAX_DELETE_AFTER_SECONDS:
+                    raise ValueError(f'发送后保留秒数必须在 {MIN_DELETE_AFTER_SECONDS} 到 {MAX_DELETE_AFTER_SECONDS} 之间')
+            else:
+                new_del_sec = old_del_sec
+
+            old_show = bool(task_slot.get('show_browser', False))
+            if 'show_browser' in updates and updates.get('show_browser') is not None:
+                if not isinstance(updates['show_browser'], bool):
+                    raise ValueError('show_browser 必须是布尔值')
+                new_show = bool(updates['show_browser'])
+                if new_show and not visible_ok:
+                    raise ValueError('当前服务器无可视桌面，无法切换显示发送窗口')
+            else:
+                new_show = old_show
+
+            old_cf = str(task_slot.get('corpus_file') or '').strip()
+            new_cf = old_cf
+            new_cf_name = str(task_slot.get('corpus_file_name') or '')
+            new_cf_count = int(task_slot.get('corpus_file_count') or 0)
+            new_deck = None
+            new_inline_messages = None
+            if 'corpus_file' in updates:
+                req_cf = '' if updates['corpus_file'] is None else str(updates['corpus_file']).strip()
+                if req_cf != old_cf:
+                    rkey = str(task_slot.get('id') or '').strip() or target_key(acc, task_slot.get('chat', ''))
+                    avoid_recent = list(((self._state.get('recent_sent_texts') or {}).get(rkey)) or [])
+                    if req_cf:
+                        if not CORPUS_FILE_ID_RE.fullmatch(req_cf):
+                            raise ValueError('语料 TXT 文件标识无效')
+                        cf_lines = read_corpus_txt_lines(req_cf, base_dir=self._base_dir)
+                        if not cf_lines:
+                            raise ValueError('所选语料 TXT 文件内容为空')
+                        if len(cf_lines) > MAX_CORPUS_FILE_LINES:
+                            raise ValueError(f'语料 TXT 最多允许 {MAX_CORPUS_FILE_LINES} 条发言')
+                        cf_entry = next((it for it in list_corpus_files(base_dir=self._base_dir) if it.get('id') == req_cf), None)
+                        new_cf = req_cf
+                        new_cf_name = (cf_entry.get('name') if cf_entry else '') or req_cf
+                        new_cf_count = len(cf_lines)
+                        new_inline_messages = []
+                        new_deck = MessageDeck(cf_lines, order=task_slot.get('order', 'random'), rng=self._rng, avoid_recent=avoid_recent)
+                    else:
+                        if 'messages' in updates and updates.get('messages') is not None:
+                            new_inline_messages = parse_messages(updates['messages'])
+                        elif isinstance(task_slot.get('messages'), list) and task_slot.get('messages'):
+                            new_inline_messages = list(task_slot['messages'])
+                        else:
+                            raise ValueError('当前任务未保留手动文本池，请保持使用语料 TXT 或停止后重新配置')
+                        new_cf = ''
+                        new_cf_name = ''
+                        new_cf_count = 0
+                        new_deck = MessageDeck(new_inline_messages, order=task_slot.get('order', 'random'), rng=self._rng, avoid_recent=avoid_recent)
+
+            segments = ctx.get('segments')
+            new_segments = None
+            cur_idx = int(ctx.get('cur_seg_idx') or 0)
+            cur_seg_sent = int(ctx.get('cur_seg_sent') or 0)
+            if isinstance(segments, list) and segments and 0 <= cur_idx < len(segments):
+                new_segments = copy.deepcopy(segments)
+                old_cur_rem = max(0, int(new_segments[cur_idx].get('count') or 0) - cur_seg_sent)
+                delta = new_rem - cur_rem
+                if delta > 0:
+                    if cur_idx == len(new_segments) - 1:
+                        target_idx = cur_idx
+                    else:
+                        imm_idx = next((i for i in range(len(new_segments) - 1, cur_idx, -1) if new_segments[i].get('kind') == 'immediate'), None)
+                        if imm_idx is not None:
+                            target_idx = imm_idx
+                        elif new_segments[cur_idx].get('kind') == 'window' and ctx.get('window_end_ts') is not None:
+                            eff_sec_cur = float(ctx['window_end_ts']) - now_dt.timestamp()
+                            cand_cur_rem = old_cur_rem + delta
+                            if eff_sec_cur >= 5 and (cand_cur_rem <= 1 or (cand_cur_rem - 1) * float(new_int_min) <= eff_sec_cur):
+                                target_idx = cur_idx
+                            else:
+                                target_idx = len(new_segments) - 1
+                        else:
+                            target_idx = cur_idx
+                    new_segments[target_idx]['count'] = int(new_segments[target_idx].get('count') or 0) + delta
+                elif delta < 0:
+                    rem_cut = -delta
+                    for i in range(len(new_segments) - 1, cur_idx - 1, -1):
+                        if rem_cut <= 0:
+                            break
+                        floor_cnt = cur_seg_sent if i == cur_idx else 0
+                        cur_cnt = int(new_segments[i].get('count') or 0)
+                        can_cut = max(0, cur_cnt - floor_cnt)
+                        if can_cut > 0:
+                            cut = min(can_cut, rem_cut)
+                            new_cnt = cur_cnt - cut
+                            new_segments[i]['count'] = new_cnt
+                            if int(new_segments[i].get('min_count') or 0) > new_cnt:
+                                new_segments[i]['min_count'] = new_cnt
+                            rem_cut -= cut
+                    if rem_cut > 0:
+                        raise ValueError('当前分段已完成进度与剩余数量冲突，无法继续调少')
+
+                new_cur_rem = max(0, int(new_segments[cur_idx].get('count') or 0) - cur_seg_sent)
+                has_more = any(int(s.get('count') or 0) > 0 for s in new_segments[cur_idx + 1:])
+                if ctx.get('window_end_ts') is not None:
+                    eff_sec = float(ctx['window_end_ts']) - now_dt.timestamp()
+                    eff_min = float(max(MIN_INTERVAL_SECONDS, new_int_min))
+                    if new_cur_rem > 0 and eff_sec < 5 and not has_more:
+                        raise ValueError('当前设定时间段已结束或即将结束，无法继续；请停止任务后调整')
+                    if new_cur_rem > 1 and (new_cur_rem - 1) * eff_min > eff_sec and not has_more:
+                        max_rem_win = max(1, int(eff_sec // eff_min) + 1)
+                        if new_cur_rem > old_cur_rem or new_int_min > old_int_min:
+                            raise ValueError(
+                                f'当前时间段剩余时间按 ≥{int(eff_min)} 秒间隔最多可再发 {max_rem_win} 条，请调小剩余条数或缩短句间最短间隔'
+                            )
+                        seg_min_req = int(new_segments[cur_idx].get('min_count') or 0)
+                        seg_done = max(0, sent_now - int(ctx.get('segment_start_sent') or 0))
+                        if resume_after and seg_min_req > 0 and (seg_done + max_rem_win) < seg_min_req:
+                            raise ValueError(
+                                f'当前时间段剩余时间仅够按 ≥{int(eff_min)} 秒间隔发送 {max_rem_win} 条（还剩 {new_cur_rem} 条未发，'
+                                f'无法满足本时段不少于 {seg_min_req} 条条件），无法继续；请停止任务后调整'
+                            )
+
+            changes = []
+            if new_rem != cur_rem:
+                changes.append(f'剩余 {new_rem} 条（总计 {new_total} 条）')
+            if new_batch != old_batch:
+                changes.append(f'每批 {new_batch} 条')
+            if (new_int_min, new_int_max) != (old_int_min, old_int_max):
+                changes.append(f'句间 {new_int_min}–{new_int_max}s')
+            if (new_rest_min, new_rest_max) != (old_rest_min, old_rest_max):
+                changes.append(f'批休 {new_rest_min}–{new_rest_max}s')
+            if new_del_on != old_del_on or (new_del_on and new_del_sec != old_del_sec):
+                changes.append(f'自动撤回 {new_del_sec}s' if new_del_on else '关闭自动撤回')
+            if new_show != old_show:
+                changes.append('显示窗口' if new_show else '后台发送')
+            if new_cf != old_cf:
+                changes.append(f'切换语料「{new_cf_name}」' if new_cf else '切换为手动文本池')
+
+            patch_fields = {
+                'total_count': new_total,
+                'batch_size': new_batch,
+                'interval_min_seconds': new_int_min,
+                'interval_max_seconds': new_int_max,
+                'rest_min_seconds': new_rest_min,
+                'rest_max_seconds': new_rest_max,
+                'delete_after_enabled': new_del_on,
+                'delete_after_seconds': new_del_sec,
+                'show_browser': new_show,
+                'corpus_file': new_cf,
+                'corpus_file_name': new_cf_name,
+                'corpus_file_count': new_cf_count,
+            }
+            if new_inline_messages is not None:
+                patch_fields['messages'] = new_inline_messages
+            task_slot.update(copy.deepcopy(patch_fields))
+            if task_ref is not task_slot:
+                task_ref.update(copy.deepcopy(patch_fields))
+            if new_deck is not None:
+                ctx['deck_ref'] = new_deck
+
+            slot['total_count'] = new_total
+            ctx['planned_total'] = new_total
+            ctx['adjusted_rev'] = int(ctx.get('adjusted_rev') or 0) + 1
+            if new_segments is not None and isinstance(segments, list):
+                segments[:] = new_segments
+                ctx['segment_end_sent'] = int(ctx.get('segment_start_sent') or 0) + int(segments[cur_idx].get('count') or 0)
+                ctx['segment_min_count'] = max(0, _safe_int(segments[cur_idx].get('min_count'), 0))
+                ctx['has_more_segments'] = any(int(s.get('count') or 0) > 0 for s in segments[cur_idx + 1:])
+            else:
+                ctx['segment_end_sent'] = new_total
+
+            if changes:
+                self._append_log({
+                    'time': now_dt.isoformat(timespec='seconds'),
+                    'text': f"已暂停微调：{' · '.join(changes)}",
+                    'ok': True,
+                }, account=acc)
+
+            if resume_after:
+                ctx['pause_requested'] = False
+                slot['pause_requested'] = False
+                slot['status'] = 'waiting'
+                slot['phase'] = f'已应用调整并恢复发言（剩余 {new_rem} 条，共 {new_total} 条）'
+            else:
+                slot['phase'] = f'已暂停发送（已调整：剩余 {new_rem} 条，共 {new_total} 条）'
+            self._sync_primary_state_locked(preferred_account=acc)
+            self._save_state()
+            pending_deletes = list(self._state.get('pending_deletes') or [])
+            run_summary = self._summarize_slot_locked(slot, ctx, now_dt, eff_cfg, pending_deletes)
+            return {
+                'ok': True,
+                'active': True,
+                'paused': not resume_after,
+                'status': slot['status'],
+                'run': run_summary,
+                'changes': changes,
+            }
+
     def stop(self, account=None, run_id=None):
         with self._lock:
             targets = self._resolve_targets_locked(account=account, run_id=run_id)
@@ -4822,8 +5628,19 @@ class MessagerService:
         next_at = (local_now(self._safe_cfg()) + timedelta(seconds=remaining)).isoformat(timespec='seconds')
         self._set_phase(target_status, f'{phase_prefix}（约 {int(round(remaining))} 秒）', next_send_at=next_at, account=acc)
         if self._sleep is not asyncio.sleep:
+            rev_before = int(ctx.get('adjusted_rev') or 0)
             resumed = await self._wait_if_paused(acc)
             if resumed:
+                with self._lock:
+                    segs = ctx.get('segments')
+                    c_idx = int(ctx.get('cur_seg_idx') or 0)
+                    c_sent = int(ctx.get('cur_seg_sent') or 0)
+                    if isinstance(segs, list) and 0 <= c_idx < len(segs) and c_sent >= int(segs[c_idx].get('count') or 0):
+                        return
+                    if int(ctx.get('adjusted_rev') or 0) != rev_before and '休息' in phase_prefix:
+                        t_ref = ctx.get('task_ref') or {}
+                        rest_cap = float(max(MIN_INTERVAL_SECONDS, _safe_int(t_ref.get('rest_max_seconds'), DEFAULT_REST_MAX)))
+                        remaining = min(remaining, rest_cap)
                 if deadline_ts is not None:
                     remaining = min(remaining, max(0.0, float(deadline_ts) - local_now(self._safe_cfg()).timestamp()))
                 next_at = (local_now(self._safe_cfg()) + timedelta(seconds=remaining)).isoformat(timespec='seconds')
@@ -4846,7 +5663,18 @@ class MessagerService:
                 pause_now = ctx['pause_requested']
             if pause_now:
                 paused_left = max(0.0, deadline - time.monotonic())
+                rev_before = int(ctx.get('adjusted_rev') or 0)
                 await self._wait_if_paused(acc)
+                with self._lock:
+                    segs = ctx.get('segments')
+                    c_idx = int(ctx.get('cur_seg_idx') or 0)
+                    c_sent = int(ctx.get('cur_seg_sent') or 0)
+                    if isinstance(segs, list) and 0 <= c_idx < len(segs) and c_sent >= int(segs[c_idx].get('count') or 0):
+                        return
+                    if int(ctx.get('adjusted_rev') or 0) != rev_before and '休息' in phase_prefix:
+                        t_ref = ctx.get('task_ref') or {}
+                        rest_cap = float(max(MIN_INTERVAL_SECONDS, _safe_int(t_ref.get('rest_max_seconds'), DEFAULT_REST_MAX)))
+                        paused_left = min(paused_left, rest_cap)
                 if deadline_ts is not None:
                     paused_left = min(paused_left, max(0.0, float(deadline_ts) - local_now(self._safe_cfg()).timestamp()))
                 deadline = time.monotonic() + paused_left
@@ -5422,7 +6250,7 @@ class MessagerService:
             preserve_unfinished = bool(
                 prev_status in {'stopped', 'failed', 'interrupted'}
                 and isinstance(prev_task, dict)
-                and prev_task.get('messages')
+                and bool(prev_task.get('messages') or prev_task.get('corpus_file'))
                 and 0 < prev_sent < prev_total
             )
             cleanup_slot = {
@@ -5645,6 +6473,10 @@ class MessagerService:
         cfg = self._safe_cfg()
         acc_name = task['account']
         ctx = self._ctx_for(acc_name)
+        with self._lock:
+            task = copy.deepcopy(ctx.get('task_ref') or task)
+            if ctx.get('deck_ref') is not None:
+                deck = ctx['deck_ref']
         account = next((a for a in cfg.get('accounts', []) if a.get('name') == acc_name), None)
         if account is None:
             raise ValueError(f'账号「{acc_name}」已从配置中移除，任务停止')
@@ -6198,7 +7030,8 @@ class MessagerService:
         from web_engine import TopicSelectionError
         ctx = self._ctx_for(account)
         was_scheduled = bool(ctx.get('scheduled_run'))
-        deck = MessageDeck(task['messages'], order=task['order'], rng=self._rng, start_index=deck_start_index, avoid_recent=avoid_recent)
+        raw_messages = resolve_task_messages(task, base_dir=self._base_dir)
+        deck = MessageDeck(raw_messages, order=task['order'], rng=self._rng, start_index=deck_start_index, avoid_recent=avoid_recent)
         segments = bounds.get('segments') or [{
             'kind': 'window' if bounds.get('window_end') is not None else 'immediate',
             'count': int(task['total_count']),
@@ -6211,6 +7044,12 @@ class MessagerService:
             with self._lock:
                 if ctx['stop_requested']:
                     raise asyncio.CancelledError()
+                ctx['task_ref'] = task
+                ctx['deck_ref'] = deck
+                ctx['segments'] = segments
+                ctx['sent_total'] = int(initial_sent)
+                ctx['planned_total'] = planned_total
+                ctx['adjusted_rev'] = int(ctx.get('adjusted_rev') or 0)
             sent = int(initial_sent)
             transient_retries = 0
             topic_retries = 0
@@ -6246,6 +7085,8 @@ class MessagerService:
                     hit_hard_stop = True
                     break
                 with self._lock:
+                    ctx['cur_seg_idx'] = seg_idx
+                    ctx['cur_seg_sent'] = 0
                     ctx['window_end_ts'] = window_end_ts
                     ctx['segment_start_sent'] = sent
                     ctx['segment_end_sent'] = sent + seg_total
@@ -6269,13 +7110,31 @@ class MessagerService:
                             hit_hard_stop = True
                             break
 
+                def _sync_mutable_targets():
+                    nonlocal seg_total, seg_min, planned_total, deck
+                    with self._lock:
+                        seg_total = int(segments[seg_idx]['count'])
+                        seg_min = max(0, _safe_int(segments[seg_idx].get('min_count'), 0))
+                        planned_total = int(ctx.get('planned_total') or planned_total)
+                        ctx['segment_end_sent'] = int(ctx.get('segment_start_sent') or 0) + seg_total
+                        ctx['segment_min_count'] = seg_min
+                        ctx['has_more_segments'] = any(int(s.get('count') or 0) > 0 for s in segments[seg_idx + 1:])
+                        if ctx.get('deck_ref') is not None:
+                            deck = ctx['deck_ref']
+
                 seg_sent = 0
                 while seg_sent < seg_total:
                     await self._wait_if_paused(account)
+                    _sync_mutable_targets()
+                    if seg_sent >= seg_total:
+                        break
                     with self._lock:
                         if ctx['stop_requested']:
                             raise asyncio.CancelledError()
                     await self._yield_for_checkin(account)
+                    _sync_mutable_targets()
+                    if seg_sent >= seg_total:
+                        break
                     if _past_hard_stop(0.0):
                         hit_hard_stop = True
                         break
@@ -6292,6 +7151,9 @@ class MessagerService:
                                 window_stop_notes.append('计入冷却后当前时间段即将结束')
                                 break
                             await self._sleep_cancellable(wait_sec, phase_prefix='距上次发言时间较近，执行短冷却等待', deadline_ts=hard_stop_ts, account=account)
+                            _sync_mutable_targets()
+                            if seg_sent >= seg_total:
+                                break
                             if _past_hard_stop(0.0):
                                 hit_hard_stop = True
                                 break
@@ -6301,6 +7163,9 @@ class MessagerService:
                             window_stop_notes.append('已到达设定时间段结束边界')
                             break
 
+                    _sync_mutable_targets()
+                    if seg_sent >= seg_total:
+                        break
                     batch_res = await self._send_batch(
                         task, deck, sent, window_end_ts,
                         seg_sent=seg_sent, seg_total=seg_total, global_total=planned_total, run_id=run_id,
@@ -6309,6 +7174,9 @@ class MessagerService:
                     batch_sent = int(batch_res.get('sent') or 0)
                     sent += batch_sent
                     seg_sent += batch_sent
+                    with self._lock:
+                        ctx['sent_total'] = sent
+                        ctx['cur_seg_sent'] = seg_sent
                     if batch_sent > 0:
                         transient_retries = 0
                         topic_retries = 0
@@ -6335,6 +7203,9 @@ class MessagerService:
                         break
                     if pause_now:
                         await self._wait_if_paused(account)
+                        _sync_mutable_targets()
+                        if seg_sent >= seg_total:
+                            break
                         if _past_hard_stop(0.0):
                             hit_hard_stop = True
                             break
@@ -6442,6 +7313,7 @@ class MessagerService:
                         await self._sleep_rest_with_cleanup(delay, task, cfg_after, run_id=run_id, window_end_ts=eff_deadline_ts, account=account)
                     else:
                         await self._sleep_cancellable(delay, phase_prefix='时间段分批均匀等待中' if tag == 'window' else '等待下批安全发送', deadline_ts=eff_deadline_ts, account=account)
+                    _sync_mutable_targets()
                     if _past_hard_stop(0.0):
                         hit_hard_stop = True
                         break
@@ -6464,6 +7336,8 @@ class MessagerService:
                 if hit_hard_stop:
                     break
 
+            with self._lock:
+                planned_total = int(ctx.get('planned_total') or planned_total)
             if hit_hard_stop:
                 cutoff_log = f'已到达设定的每日最晚停止时间（{hard_stop_time}），安全停止（已完成 {sent} / {planned_total} 条）'
                 log.info('[群聊发言] [%s] %s', account, cutoff_log)
@@ -6512,6 +7386,8 @@ class MessagerService:
                 if hit_hard_stop and isinstance(slot, dict):
                     slot['stopped_by_cutoff'] = True
                 del_total = int(slot.get('deleted_count') or self._state.get('deleted_count') or 0)
+            with self._lock:
+                planned_total = int(ctx.get('planned_total') or planned_total)
             if hit_hard_stop:
                 cutoff_base = f'已到达每日最晚停止时间（{hard_stop_time}），安全停止（已完成 {sent} / {planned_total} 条）'
                 done_msg = f"{cutoff_base} · {'；'.join(unmet_conditions)}" if unmet_conditions else cutoff_base

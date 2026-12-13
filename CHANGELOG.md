@@ -1,5 +1,20 @@
 # 更新记录
 
+## 1.8.0 — 2026-12-13
+
+- **暂停中的群聊发言支持任务卡内联实时调整**（`core/messager.py`、`gui.py`、`static/messager.js`、`static/app.js`）：
+  - 新增 `POST /api/messager/adjust` 与 `MessagerService.adjust_paused()`：仅当目标账号处于已暂停且非发信过渡／清理状态时，可直接在「发言执行状态」任务卡内动态调整剩余发送条数（步进按钮 `-5 / -1 / +1 / +5` 与直接输入，同步换算总条数并校验剩余时间段上限）、每批连续条数、句间与批休间隔、发后自动撤回开关及秒数、是否显示发送窗口，并支持在已有语料库时热切换不同语料 `.txt` 文件；提供「应用调整」与原子生效的「保存并继续」。
+  - 运行循环（`_run_loop`、`_sleep_cancellable`、`_send_batch`）在恢复后动态同步最新 `deck_ref`、每批数量、节奏区间、分段配额与可见选项；轮询刷新跳过已聚焦微调控件的卡片，防止用户输入中途被冲刷。
+- **全面升级 Apple Liquid Glass 液态玻璃设计系统**（`static/liquid-glass.js`、`static/app.css`、`gui.html`、`static/app.js`）：
+  - 新建轻量零依赖光学动效引擎 `static/liquid-glass.js`：离屏 Canvas 生成圆角 SDF 折射置换贴图仅贴附于 `.lg-lens` 滑动玻璃透镜（特性检测及减少动效偏好自动回退，正文与控件保持 100% 锐利），并以全局单代理与二阶阻尼弹簧驱动侧边导航、主题开关与筛选栏透镜平滑滑移，同时支持卡片动态高光与按压微馈。
+  - 全面重构 `static/app.css` 为 Daylight（日间）与 Midnight（夜间）双主题液态玻璃视觉体系，加入环境光斑背板、多层磨砂透光、边缘高光棱线、Apple System Blue 语义色及自适应 `<meta name="theme-color">`，严格满足 WCAG AA 对比度与桌面至 `320px` 全断点零溢出布局，并同步更新匿名夹具预览截图。
+- **修复发言任务槽多显示与旧任务幽灵残留**（`core/messager.py`、`gui.py`、`static/messager.js`、`static/app.js`）：
+  - 优化 `_summarize_slot_locked`、`is_finished_slot_sticky()` 与 `_prune_finished_runs_locked()`，精确按账号隔离统计 `pending_delete_count`，屏蔽非活跃 `__cleanup__` 幽灵槽，并在新一轮启动时自动清理早期非粘性已完结旧槽位（保留同轮并行同伴与待处理失败／续发／待撤回任务）；前端以 `summary.runs` 为权威列表按账号严格去重，防止跨轮回跳。
+  - 新增 `POST /api/messager/dismiss` 与 `MessagerService.dismiss_runs()`，支持一键「关闭」单个已结束任务卡或「清除已结束」批量收拢。
+- **支持批量导入、管理与切换多份大型 `.txt` 语料，突破 5,000 条导入限制**（`core/messager.py`、`gui.py`、`static/corpus.js`、`static/messager.js`、`static/app.js`、`core/migration.py`、`tools/privacy_check.py`）：
+  - 手动文本语料池与 `generateMessagerCorpus()` / `splitCoherentText()` 默认上限提升至 **`50,000` 条**；新增本地流式语料 `.txt` 库（存放于 `data/corpus_txt/`），单文件最高支持 **`100,000` 行 / 16 MB**（每行最长 500 字符，自动识别 UTF-8 BOM / UTF-8 / GB18030 等编码，超出 500 字长行安全跳过并统计）。
+  - 新增 `GET /api/messager/corpus_files`、`/upload`、`/rename`、`/delete` 与 `/preview` 接口，前端支持批量上传、下拉一键秒切不同语料库、前 5 行即时预览、改名联动 presets/runtime 同步、删除保护（被常用预设或运行任务引用时阻止误删）与一键切回手动编辑；云端迁移包在勾选包含发言数据时自动随包校验同步 `data/corpus_txt/`，隐私历史检查同步覆盖该目录。
+
 ## 1.7.1 — 2026-12-13
 
 - **彻底修复云端 Windows 代理预检报 `SSL: CERTIFICATE_VERIFY_FAILED` 错杀正常节点**（`core/proxy.py`、`core/notifications.py`、`core/diagnostics.py`、`web_engine.py`、`requirements.txt`、`requirements.lock.txt`、`telegram-checkin.spec`、`tools/smoke_portable.py`）：

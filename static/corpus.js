@@ -148,7 +148,7 @@ export function generateMessagerCorpus(existingText = '', targetCount = 60, pool
  const categorizedBlocks = normalizeCategoryBlocks(opts.categorizedBlocks);
  const category = String(opts.category || 'all').trim().toLowerCase();
  const replaceExisting = Boolean(opts.replaceExisting);
- const maxPool = Math.max(30, Math.min(5000, Number(opts.maxPool) || 5000));
+ const maxPool = Math.max(30, Math.min(50000, Number(opts.maxPool) || 50000));
  const want = Math.max(30, Math.min(maxPool, Number(targetCount) || 60));
  const rawLines = String(existingText || '').split(/\r?\n/).map(s => s.trim()).filter(Boolean);
  const isPlaceholder = isPlaceholderOnlyCorpus(existingText);
@@ -254,7 +254,7 @@ function splitLongClause(clause, idealMax, hardMax) {
  return finalParts.filter(Boolean);
 }
 
-export function splitCoherentText(rawText, {minHan = 4, idealMax = 32, hardMax = 500, maxLines = 5000} = {}) {
+export function splitCoherentText(rawText, {minHan = 4, idealMax = 32, hardMax = 500, maxLines = 50000} = {}) {
  const raw = String(rawText || '').trim();
  if (!raw) {
   return {text: '', lines: [], count: 0, truncated: false};

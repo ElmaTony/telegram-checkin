@@ -95,6 +95,23 @@ def private_values(root=ROOT):
                 if val and val not in builtin_titles:values.add(val)
             for msg in (task.get('messages') or []):
                 if isinstance(msg,str) and msg.strip():values.add(msg.strip())
+    corpus_txt_dir = root / 'data' / 'corpus_txt'
+    if corpus_txt_dir.is_dir() and not corpus_txt_dir.is_symlink():
+        for txt_path in sorted(corpus_txt_dir.glob('*.txt')):
+            if not txt_path.is_file() or txt_path.is_symlink():
+                continue
+            try:
+                with txt_path.open('r', encoding='utf-8', errors='replace') as fh:
+                    sampled = 0
+                    for raw_line in fh:
+                        line = raw_line.strip()
+                        if len(line) >= 6:
+                            values.add(line)
+                            sampled += 1
+                            if sampled >= 200:
+                                break
+            except OSError:
+                continue
     return [value.encode() for value in values if len(value)>=4]
 
 

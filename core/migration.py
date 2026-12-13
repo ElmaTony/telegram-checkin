@@ -746,6 +746,13 @@ async def export_cloud_bundle_async(
     history_entries = _collect_dir_files(root, 'history') if include_history else []
     history_csvs = [(arc, fp) for arc, fp in history_entries if fp.suffix.lower() == '.csv']
     has_history = bool(history_csvs)
+    corpus_txt_entries = []
+    if include_messager:
+        for arc, fp in _collect_dir_files(root, 'data/corpus_txt'):
+            if Path(arc).parent.as_posix() != 'data/corpus_txt':
+                continue
+            if fp.name == '_index.json' or re.fullmatch(r'[a-z0-9][a-z0-9_-]{2,40}\.txt', fp.name):
+                corpus_txt_entries.append((arc, fp))
 
     try:
         with ZipFile(tmp_path, 'w', compression=ZIP_DEFLATED, compresslevel=9) as archive:
@@ -765,6 +772,8 @@ async def export_cloud_bundle_async(
                         data_bytes = fpath.read_bytes()
                     _safe_add_bytes(archive, rel, data_bytes, manifest_files, mode=mode)
             for arcname, fpath in history_csvs:
+                _safe_add_bytes(archive, arcname, fpath.read_bytes(), manifest_files, mode=0o644)
+            for arcname, fpath in corpus_txt_entries:
                 _safe_add_bytes(archive, arcname, fpath.read_bytes(), manifest_files, mode=0o644)
             for arcname, fpath in referenced_images:
                 if arcname not in manifest_files:
@@ -1148,10 +1157,19 @@ def import_cloud_bundle(bundle_path, *, base_dir=None, cloud_adapt=True, force_h
                 raise ValueError(f'非法会话路径：{sname}')
             parsed_sessions.append((sname, pdir, sess))
             continue
+        is_corpus_txt_file = (
+            arcname.startswith('data/corpus_txt/')
+            and Path(arcname).parent.as_posix() == 'data/corpus_txt'
+            and (
+                Path(arcname).name == '_index.json'
+                or bool(re.fullmatch(r'[a-z0-9][a-z0-9_-]{2,40}\.txt', Path(arcname).name))
+            )
+        )
         allowed_prefix = (
             arcname in _ROOT_IMPORT_ALLOWED_FILES
             or arcname in _DATA_JSON_FILES
             or arcname.startswith(('history/', 'images/'))
+            or is_corpus_txt_file
         )
         if not allowed_prefix:
             raise ValueError(f'不允许写入路径：{arcname}')
@@ -1166,7 +1184,7 @@ def import_cloud_bundle(bundle_path, *, base_dir=None, cloud_adapt=True, force_h
             if cfg_err:
                 raise ValueError(f'迁移包配置校验失败：{cfg_err}')
             parsed_cfg = loaded_cfg
-        elif arcname in (*_DATA_JSON_FILES, 'state.json', 'state.json.bak'):
+        elif arcname in (*_DATA_JSON_FILES, 'state.json', 'state.json.bak') or arcname == 'data/corpus_txt/_index.json':
             loaded_json = json.loads(data.decode('utf-8'))
             if not isinstance(loaded_json, dict):
                 raise ValueError(f'迁移包 JSON 数据格式无效：{arcname}')
