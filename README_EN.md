@@ -7,15 +7,16 @@
     <a href="README.md">简体中文</a> · <strong>English</strong>
   </p>
 
-  <p><strong>End-to-End Multi-Account Telegram Web Automation Workbench</strong></p>
-  <p>No <code>api_id</code> or <code>api_hash</code> required · Built for desktop and 24/7 unattended low-spec Windows &amp; Linux cloud servers</p>
+  <p><strong>Multi-account Telegram Web automation workbench for check-ins and scheduled group messaging</strong></p>
+  <p>No <code>api_id</code> or <code>api_hash</code> required. Sign in once via QR code and run 24/7 unattended on desktop or low-spec Windows &amp; Linux cloud servers.</p>
 
   <p>
-    <a href="#installation--quick-start"><strong>Download v1.7.1</strong></a> ·
-    <a href="#core-capabilities">Capabilities</a> ·
-    <a href="#unattended-cloud-pipeline">Cloud Pipeline</a> ·
+    <a href="#download"><strong>Download v1.7.1</strong></a> ·
+    <a href="#key-features">Features</a> ·
     <a href="#screenshots">Screenshots</a> ·
-    <a href="#cloud-deployment--zero-rescan-migration">Cloud Deploy</a> ·
+    <a href="#quick-start">Quick Start</a> ·
+    <a href="#cloud-deployment">Cloud Deploy</a> ·
+    <a href="#faq">FAQ</a> ·
     <a href="#cli-reference">CLI Reference</a> ·
     <a href="CHANGELOG.md">Changelog</a>
   </p>
@@ -36,41 +37,32 @@
 
 ---
 
-## Core Capabilities
+## Key Features
 
-| Module | Key Design |
+| Need | How Telegram Checkin Solves It |
 | --- | --- |
-| **Zero API Credentials & Full Chat Coverage** | Drives Telegram Web K via Playwright with one-time QR login; supports standard groups, read-only channels, private bots, and **Forum Topics** with automatic topic discovery; supports **per-account & per-chat enable toggles, per-account `web_proxy`, per-chat wait overrides, and cross-account multi-select batch check-in / read-only recheck**. |
-| **Six Action Types & Shared Systems** | Supports text, slash commands, button-only, command + multi-step inline buttons, image + caption, image-only, and sequential multi-action chains; includes random message lines, `{n}` / `X` numeric wildcards, and **shared check-in systems** (primary-first execution with automatic group-wide completion). |
-| **Evidence Attribution & Anti-Resend** | Anchors every action to message IDs and send-time boundaries across bot replies, modal popups, toasts, and button edits (preserving ephemeral bubbles and auto-deleted command evidence) to separate **Success / Unconfirmed / Failed**; sent or uncertain chats default to read-only rechecks instead of blind resends. |
-| **Lossless Cloud Draft Protection** | Automatically backs up and cuts existing composer drafts before acting, then restores them to the exact account, chat, and forum topic upon success, failure, or cancellation; preserves a local backup with an explicit warning if safe restoration cannot be verified. |
-| **6-Stage Unattended Cloud Pipeline** | Timezone-independent daily scheduler orchestrating **cooperative Messager lock-yield → main check-in round → safe cooldown retry strictly for 0-sent transient timeouts → delayed read-only recheck → WeChat (ServerChan) summary push → automatic Messager resume & linked dispatch**, backed by self-healing scheduler lock takeover. |
-| **Parallel Anti-Flood Group Messager** | True per-account parallel messaging with decoupled whole-scheme reservations (`once` / `daily` / `weekly` weekdays, plus an optional **daily cutoff stop time** that halts cleanly without compressing intervals while still finishing scheduled auto-deletes), timed sub-window minimum count guarantees (`min_count`), punctual check-in linking, paragraph splitting & cross-run deduplication (zero built-in sentences in public source), official rate-limit circuit breakers, and multi-lock verified delayed auto-deletion. |
-| **Low-Spec Cloud Optimization & Safe Auto-Update** | Built-in **Low-Resource Browser Mode** for 1–2 GB Windows/Linux cloud VMs (disables hardware GPU cleanly without crashing headless rendering, blocks auto-playing media/sticker decoding, prevents Windows RDP occlusion throttling, and caps renderer processes and caches) plus zero-I/O mtime-cached polling; performs **pre-launch Telegram proxy/VPN connectivity preflight** before every browser task (combining OS trust store + bundled `certifi` CAs with automatic read-only two-stage verification for TLS cert-chain mismatches, supporting multi-user Windows registry/PAC/WinHTTP proxies, dual-stack TUN, local port scanning, an optional `skip_proxy_preflight` global toggle, and one-click Telegram & GitHub proxy testing) with unified single-kernel resolution across headed and headless runs; proxy-first update acceleration (HTTP/HTTPS/SOCKS5) with live speed/ETA, `.sha256` & manifest verification, stale ETag 304 self-healing, and a hardened detached Windows swapper with leftover-process cleanup and automatic rollback. |
-
----
-
-## Unattended Cloud Pipeline
-
-Once the daily schedule is enabled, the daemon executes a closed-loop 6-stage workflow designed for maximum resilience without ever double-sending:
+| **No API Credentials & Full Chat Support** | Automates Telegram Web K in a real browser with one-time QR sign-in; supports standard groups, read-only channels, private bots, and **Forum Topics** with automatic topic discovery, plus per-account/per-chat enable toggles and per-account proxies. |
+| **Six Action Types & Shared Systems** | Supports text, slash commands, button-only, command + multi-step inline buttons, image + caption, image-only, and sequential multi-action chains; includes random message lines, numeric wildcard keywords, and **shared check-in systems** (one confirmed primary check-in completes the group). |
+| **Evidence Attribution & Anti-Resend** | Anchors bot replies, modals, toasts, and button updates to message IDs and send timestamps to separate **Confirmed / Unconfirmed / Failed**; already-sent or uncertain chats default to read-only rechecks instead of blind resends. |
+| **Lossless Cloud Draft Protection** | Automatically backs up and clears existing input drafts before acting, then restores them to the exact account, chat, and forum topic upon success, failure, or cancellation; keeps a local backup and warning if safe restoration cannot be verified. |
+| **Unattended Schedule & WeChat Summaries** | Custom-timezone daily scheduler with ServerChan WeChat summaries that orchestrates **Messager yield → main check-in → safe retry for unsent transient failures → delayed read-only recheck → summary push → Messager resume & linked dispatch**. |
+| **Parallel Group Messaging & Low-Spec Cloud** | Independent per-account scheduled messaging with daily cutoff stop times, delayed auto-delete, and official rate-limit circuit breakers; built-in low-resource browser mode, pre-launch proxy connectivity checks, and checksum-verified auto-updates. |
 
 ```mermaid
 flowchart LR
     A["1. Punctual Trigger + Yield"] --> B["2. Bounded Parallel Check-in"]
-    B --> C["3. 0-Sent Transient Retry"]
+    B --> C["3. Retry Unsent Failures"]
     C --> D["4. Delayed Read-Only Recheck"]
     D --> E["5. WeChat Summary Push"]
     E --> F["6. Resume + Linked Dispatch"]
 ```
-
-- **Strict Anti-Resend Invariant**: Automatic failure retry (`auto_retry_failed`) is restricted exclusively to chats with `0` dispatches and `0` button clicks that hit recoverable network/load timeouts (excluding frozen accounts, restricted chats, logged-out sessions, or config errors). Any chat that already dispatched or has an uncertain delivery state only enters read-only recheck (`auto_recheck`).
-- **One-Click Low-Spec Cloud Preset**: Click **Apply Low-Spec Cloud Preset (`一键套用低配云端推荐配置`)** under **Schedule & Notifications** to configure headless execution, low-resource browser flags, single-browser concurrency capping, and full pipeline fault tolerance in one click.
 
 ---
 
 ## Screenshots
 
 ### Schedule & Cloud Pipeline Configuration
+
 <img src="docs/assets/automation.png" width="880" alt="Schedule and cloud pipeline configuration view">
 
 <details>
@@ -84,40 +76,65 @@ flowchart LR
 
 ---
 
-## Installation & Quick Start
+## Download
 
-### Option 1: Standalone Packages (Recommended, No Python Required)
+Current stable release: **v1.7.1** (standalone archives bundle the full Python runtime—no separate Python installation required; the browser kernel is downloaded on first setup).
 
-Download the archive for your OS from **[Latest Release](https://github.com/ElmaTony/telegram-checkin/releases/latest)** and keep the extracted folder structure intact (verify against the matching `.sha256` checksum):
+| Platform & Architecture | Standalone Archive | SHA-256 |
+| --- | --- | --- |
+| **Windows x64** | [`telegram-checkin-v1.7.1-windows-x64.zip`](https://github.com/ElmaTony/telegram-checkin/releases/download/v1.7.1/telegram-checkin-v1.7.1-windows-x64.zip) | [`.sha256`](https://github.com/ElmaTony/telegram-checkin/releases/download/v1.7.1/telegram-checkin-v1.7.1-windows-x64.zip.sha256) |
+| **Linux x64** | [`telegram-checkin-v1.7.1-linux-x64.tar.gz`](https://github.com/ElmaTony/telegram-checkin/releases/download/v1.7.1/telegram-checkin-v1.7.1-linux-x64.tar.gz) | [`.sha256`](https://github.com/ElmaTony/telegram-checkin/releases/download/v1.7.1/telegram-checkin-v1.7.1-linux-x64.tar.gz.sha256) |
+| **Linux ARM64** | [`telegram-checkin-v1.7.1-linux-arm64.tar.gz`](https://github.com/ElmaTony/telegram-checkin/releases/download/v1.7.1/telegram-checkin-v1.7.1-linux-arm64.tar.gz) | [`.sha256`](https://github.com/ElmaTony/telegram-checkin/releases/download/v1.7.1/telegram-checkin-v1.7.1-linux-arm64.tar.gz.sha256) |
+| **macOS Apple Silicon** | [`telegram-checkin-v1.7.1-macos-arm64.tar.gz`](https://github.com/ElmaTony/telegram-checkin/releases/download/v1.7.1/telegram-checkin-v1.7.1-macos-arm64.tar.gz) | [`.sha256`](https://github.com/ElmaTony/telegram-checkin/releases/download/v1.7.1/telegram-checkin-v1.7.1-macos-arm64.tar.gz.sha256) |
+| **macOS Intel** | [`telegram-checkin-v1.7.1-macos-x64.tar.gz`](https://github.com/ElmaTony/telegram-checkin/releases/download/v1.7.1/telegram-checkin-v1.7.1-macos-x64.tar.gz) | [`.sha256`](https://github.com/ElmaTony/telegram-checkin/releases/download/v1.7.1/telegram-checkin-v1.7.1-macos-x64.tar.gz.sha256) |
 
-| OS & Architecture | Release Archive |
-| --- | --- |
-| Windows x64 | `telegram-checkin-v*-windows-x64.zip` |
-| Linux x64 | `telegram-checkin-v*-linux-x64.tar.gz` |
-| Linux ARM64 | `telegram-checkin-v*-linux-arm64.tar.gz` |
-| macOS Apple Silicon | `telegram-checkin-v*-macos-arm64.tar.gz` |
-| macOS Intel | `telegram-checkin-v*-macos-x64.tar.gz` |
+[Release Source Archive](https://github.com/ElmaTony/telegram-checkin/releases/download/v1.7.1/telegram-checkin-v1.7.1.zip) ([`.sha256`](https://github.com/ElmaTony/telegram-checkin/releases/download/v1.7.1/telegram-checkin-v1.7.1.zip.sha256)) · [Latest Release](https://github.com/ElmaTony/telegram-checkin/releases/latest) · [All Releases](https://github.com/ElmaTony/telegram-checkin/releases)
 
-Install the Chromium kernel once, then launch the workbench:
+<details>
+<summary>Verify SHA-256 checksums</summary>
 
 ```powershell
-# Windows (PowerShell) — single-kernel install (avoids duplicate headless_shell download)
+# Windows (PowerShell)
+Get-FileHash .\telegram-checkin-v1.7.1-windows-x64.zip -Algorithm SHA256
+```
+
+```bash
+# Linux
+sha256sum -c telegram-checkin-v1.7.1-linux-x64.tar.gz.sha256
+
+# macOS
+shasum -a 256 -c telegram-checkin-v1.7.1-macos-arm64.tar.gz.sha256
+```
+
+</details>
+
+> [!NOTE]
+> Network access to Telegram Web is required. On Linux, run `sudo ./telegram-checkin --install-browser-deps` if browser system libraries are missing. macOS packages are currently unsigned/unnotarized and need to be allowed in System Settings on first launch.
+
+---
+
+## Quick Start
+
+### 1. Install the Browser Kernel and Launch
+
+Extract the archive for your platform while keeping the folder structure intact, install Chromium once, and start the workbench:
+
+```powershell
+# Windows (PowerShell) — single-kernel install
 .\telegram-checkin.exe --install-browser --no-shell
 .\telegram-checkin.exe
 ```
 
 ```bash
-# macOS / Linux (add --only-shell on headless Linux servers to save ~200 MB)
+# macOS / Linux (add --only-shell on headless Linux servers to save disk space)
 ./telegram-checkin --install-browser
 ./telegram-checkin
 ```
 
 Open **[http://127.0.0.1:8577](http://127.0.0.1:8577)** in your browser.
 
-> [!NOTE]
-> Network connectivity to Telegram Web is required. On Linux, run `sudo ./telegram-checkin --install-browser-deps` if system browser libraries are missing. macOS archives are currently unsigned/unnotarized and require allowing first launch in System Settings.
-
-### Option 2: Run from Source (Python 3.11+)
+<details>
+<summary>Run from source (Python 3.11+)</summary>
 
 ```bash
 git clone https://github.com/ElmaTony/telegram-checkin.git
@@ -140,43 +157,86 @@ python3 -m venv .venv
 .venv/bin/python app.py
 ```
 
-### Four Steps to Go Live
+</details>
 
-1. **Add & Sign In Accounts**: Add an account under **Accounts & Rules (`账号与规则`)** and save; sign in via a local browser window, **headless Web UI remote QR + 2FA password login**, or by importing a cloud migration bundle without re-scanning.
-2. **Select Chats & Rules**: Pick groups, channels, or bots directly from your Telegram dialog list (forum groups automatically list topics), then configure check-in actions and optional custom keywords.
-3. **Run & Verify Evidence**: Execute all pending chats, a single account, or **multi-selected chats** for batch check-in / read-only recheck on the **Workbench (`签到工作台`)**, and inspect attributed replies and message IDs.
-4. **Enable Unattended Schedule**: Turn on the daily schedule under **Schedule & Notifications (`定时与通知`)**, optionally apply the **Low-Spec Cloud Preset**, save your ServerChan `SendKey`, and send a test push.
+### 2. Four Steps to Go Live
+
+1. **Add & Sign In Accounts**: Add an account under **Accounts & Rules (`账号与规则`)** and save; sign in via a local browser window, headless Web UI remote QR + 2FA login, or an imported migration bundle.
+2. **Pick Chats & Rules**: Select target groups, channels, or bots directly from your Telegram dialog list (forum groups list topics automatically), then configure actions and optional custom keywords.
+3. **Run & Inspect Evidence**: Trigger all pending chats, a single account, or multi-selected batch check-in / read-only recheck on the **Workbench (`签到工作台`)**, and inspect replies and message IDs in the detail pane.
+4. **Enable Automation**: Turn on the daily schedule and timezone under **Schedule & Notifications (`定时与通知`)** (or apply the one-click **Low-Spec Cloud Preset**), add your ServerChan `SendKey`, and send a test push.
 
 ---
 
-## Cloud Deployment & Zero-Rescan Migration
+## Cloud Deployment
 
-Migrate signed-in Telegram sessions from your desktop to a **Windows Cloud Server** or **Linux VPS** completely offline without re-scanning QR codes while preserving same-day anti-resend ledgers (local private corpora in `data/local-corpus.json` are never exported):
+Migrate signed-in Telegram sessions from your desktop to a **Windows** or **Linux** cloud server (optimized for 1–2 GB RAM VMs) completely offline without re-scanning QR codes while keeping same-day anti-resend records:
 
 ### 1. Export a Slimmed Bundle Locally
 
 ```powershell
-# Export an ultra-compact bundle containing only offline auth sessions & check-in rules (excludes corpus & CSV history)
+# Export only offline auth sessions & check-in rules (excludes corpus & CSV history; typically tens of KB)
 .\telegram-checkin.exe --export-data cloud-bundle.zip --no-messager --no-history
 
-# Or build an all-in-one lock-free Windows Cloud-Ready deployment zip (app + sessions + auto-adapt & autostart scripts)
+# Or build an all-in-one Windows Cloud-Ready archive (app + sessions + auto-adapt & boot autostart scripts)
 .\telegram-checkin.exe --pack-cloud-ready TelegramCheckin-Cloud-Ready.zip --app-dir .\ --no-messager
 ```
 
-### 2. Windows Cloud Server (Optimized for 1–2 GB RAM VMs)
+### 2. Windows Cloud Server
 
-- **Cloud-Ready Zip**: Extract to an ASCII path (e.g. `C:\TelegramCheckin`) and run `Start-GUI.bat` — automatically clears dead loopback proxies to restore system/port auto-detection, caps concurrency for low RAM, enables low-resource Chromium mode, disables Windows CMD `QuickEdit` click-freezes, installs single-kernel Chromium only when missing, and enforces single-instance lock protection. Use `Run-Headless-Service.bat` for silent headless hosting, and run `Install-AutoStart-Task.bat` as Administrator to register unattended boot autostart (runs 30s after boot without requiring RDP logon, with no 72-hour execution timeout and automatic restart on failure; pass `/logon` for interactive logon trigger).
-- **Standalone Package**: Extract `windows-x64.zip`, then upload `cloud-bundle.zip` directly from the Web UI (**Import Cloud Migration Bundle**) or run `.\telegram-checkin.exe --import-data cloud-bundle.zip`.
+- **Cloud-Ready Zip**: Extract to an ASCII path (e.g. `C:\TelegramCheckin`) and run `Start-GUI.bat` (auto-adapts low-RAM concurrency, low-resource mode, and proxy detection). Use `Run-Headless-Service.bat` for headless hosting, and run `Install-AutoStart-Task.bat` as Administrator to register unattended boot autostart.
+- **Standalone Package**: Extract `windows-x64.zip`, then upload `cloud-bundle.zip` in the Web UI or run `.\telegram-checkin.exe --import-data cloud-bundle.zip`.
 
 ### 3. Linux Cloud Server One-Command Setup (Ubuntu 22.04 / 24.04)
 
 ```bash
 curl -fsSL https://github.com/ElmaTony/telegram-checkin/raw/main/deploy/install-cloud.sh -o install-cloud.sh
-# Installs headless-shell Chromium, imports & adapts the bundle, runs full diagnostics, and registers systemd (use --swap 2048 on 1-2G VMs)
+# Installs headless Chromium, imports the bundle, runs diagnostics, and sets up systemd (add --swap 2048 on 1-2 GB VMs)
 sudo bash install-cloud.sh --swap 2048 --bundle /tmp/cloud-bundle.zip
 ```
 
-Access the remote console securely over an SSH tunnel: `ssh -L 8577:127.0.0.1:8577 user@server` (binding to non-loopback addresses strictly requires `CHECKIN_GUI_TOKEN`). See **[docs/CLOUD.md](docs/CLOUD.md)** (Chinese) for full operational details.
+Access the remote console securely via SSH port forwarding: `ssh -L 8577:127.0.0.1:8577 user@server` (non-loopback bindings require `CHECKIN_GUI_TOKEN`). See **[Cloud Deployment Guide](docs/CLOUD.md)** (Chinese) for full details.
+
+---
+
+## FAQ
+
+<details>
+<summary><strong>What do Confirmed, Unconfirmed, and Failed mean? Should I resend Unconfirmed items?</strong></summary>
+
+- **Confirmed**: Verified reply, popup, or button update attributed to your account (or completed via a shared check-in system).
+- **Unconfirmed**: A message was sent, but no conclusive attributed feedback was captured yet. **Always run Read-Only Recheck first** instead of blindly resending.
+- **Failed**: Navigation, permission, or interaction error; the workbench distinguishes pre-send failures from post-send failures so sent chats are not double-sent.
+
+</details>
+
+<details>
+<summary><strong>Do I need a proxy or VPN? What if a cloud VM still reports connection issues?</strong></summary>
+
+The host must be able to reach Telegram Web. Telegram Checkin automatically detects OS proxies, environment proxies, and common local proxy ports, supports global or per-account proxies, and includes a one-click Telegram / GitHub connectivity tester. If needed, you can also enable **Skip pre-launch proxy preflight** in Global Settings to hand connections directly to Chromium.
+
+</details>
+
+<details>
+<summary><strong>Will my unfinished Telegram chat drafts be overwritten?</strong></summary>
+
+No. Before acting in a chat, Telegram Checkin backs up and clears any existing draft, then restores it to the same account, chat, and forum topic after success, failure, or cancellation so Telegram saves it to the cloud. If safe restoration cannot be verified, the local backup is preserved with a clear warning.
+
+</details>
+
+<details>
+<summary><strong>How do I upgrade without losing my sessions or settings?</strong></summary>
+
+Use the one-click updater under **Schedule & Notifications** (verifies `.sha256` checksums and restarts cleanly), or exit the app and replace the program folder with the new archive. Standalone builds store user data and login sessions in an isolated OS user directory, so upgrades never overwrite your data.
+
+</details>
+
+<details>
+<summary><strong>Can I run scheduled check-ins for the same account on multiple machines?</strong></summary>
+
+No. Running active daily schedules for the same account on multiple hosts simultaneously risks session conflicts and duplicate messages. Disable the schedule on your old machine after migrating to a cloud server.
+
+</details>
 
 ---
 
@@ -185,38 +245,39 @@ Access the remote console securely over an SSH tunnel: `ssh -L 8577:127.0.0.1:85
 | Flag | Description |
 | --- | --- |
 | *(none)* / `--gui` | Start the Web Workbench and built-in scheduler (`http://127.0.0.1:8577` by default) |
-| `--schedule` | Run the unattended scheduler daemon in pure headless CLI mode (mutually exclusive with `--gui`) |
-| `--run` | Execute one check-in round and exit (combine with `--account <name>` for a single account) |
-| `--recheck` | Read-only feedback recheck for today's unconfirmed chats without resending (`--account <name>` supported) |
-| `--probe` | Read-only health check for account sign-in status, target chats, and forum topics (sends nothing) |
-| `--status` | Instant offline JSON snapshot of version, login markers, staged sessions, today's counts, schedule, and Messager |
-| `--doctor --browser --network` | Diagnose web assets, data permissions, timezone DB, headless Chromium launch, and Telegram Web latency |
-| `--install-browser` | Download Chromium (`--only-shell` recommended on headless servers; `--no-shell` for single-kernel desktop) |
-| `--export-data <path>` | Export a SHA-256 deduplicated offline migration bundle (`.zip`; supports `--no-messager` & `--no-history`) |
-| `--import-data <path>` | Verify manifest hashes and import a migration bundle with automatic host & low-RAM adaptation |
-| `--inspect-bundle <path>` | Verify migration bundle integrity read-only and print an account/session summary |
-| `--adapt-cloud` | Idempotently adapt dead loopback proxies, unavailable browser channels, low-resource mode, and concurrency caps |
-| `--pack-cloud-ready <path>` | Build a clean, lock-free standalone Cloud-Ready deployment zip (add `--with-browser` for offline kernel embedding) |
-| `--check-update` / `--update` | Check GitHub Releases, download proxy-first with `.sha256` & manifest verification, and apply delta or lock-free updates |
-| `--notify-test` | Send a ServerChan WeChat preview notification using saved state without triggering check-ins |
+| `--schedule` | Run the headless CLI scheduler daemon (mutually exclusive with `--gui`) |
+| `--run` | Execute one check-in round and exit (add `--account <name>` for a single account) |
+| `--recheck` | Read-only recheck for today's unconfirmed chats without resending (`--account` supported) |
+| `--probe` | Read-only check of sign-in status, target chats, and forum topics (sends nothing) |
+| `--status` | Instant offline JSON snapshot of version, login status, today's counts, and schedule |
+| `--doctor --browser --network` | Diagnose environment, permissions, timezone DB, headless browser, and Telegram latency |
+| `--install-browser` | Install Chromium (`--only-shell` for headless Linux; `--no-shell` for single-kernel desktop) |
+| `--export-data <path>` | Export an offline migration bundle (`.zip`; supports `--no-messager` & `--no-history`) |
+| `--import-data <path>` | Verify integrity and import a migration bundle with automatic host adaptation |
+| `--inspect-bundle <path>` | Read-only check of bundle integrity and contained accounts/sessions |
+| `--adapt-cloud` | Auto-adapt proxy settings, browser channel, low-resource mode, and concurrency limits |
+| `--pack-cloud-ready <path>` | Build a standalone Windows Cloud-Ready deployment zip (`--with-browser` optional) |
+| `--check-update` / `--update` | Check, verify, and apply the latest GitHub Release update |
+| `--notify-test` | Send a ServerChan WeChat preview using saved results without triggering check-ins |
 | `--home <dir>` | Override the persistent data directory (equivalent to `CHECKIN_HOME`) |
 
 ---
 
-## Safety Invariants & Data Storage
+## Data Storage and Security
 
-- **Tri-State Verdicts & Anti-Resend**: **Success** requires verified feedback attributed to the account (or shared-system propagation); **Unconfirmed** means a send occurred without conclusive attribution — always run **Read-Only Recheck** before resending; **Failed** separates pre-send failures from post-send failures.
-- **Official Rate-Limit Guardrails**: Group messaging enforces `≥ 3`-second intervals and `≥ 30`-minute separation from daily check-ins; group slow-mode waits out cooldowns automatically, while frozen accounts, chat bans, or official Telegram flood limits (`FROZEN`, `PEER_FLOOD`, long/repeated `FLOOD_WAIT`) trigger an immediate circuit-breaker halt and alert.
-- **Isolated Persistent Data**: Source installs default to the repository root, while standalone packages store user data in OS user directories (overridable via `--home` or `CHECKIN_HOME`) and are never overwritten during in-place updates:
-  - **Windows**: `%LOCALAPPDATA%\TelegramCheckin`
-  - **Linux**: `~/.local/share/telegram-checkin` (respects `XDG_DATA_HOME`)
-  - **macOS**: `~/Library/Application Support/TelegramCheckin`
+Source installs default to the repository root; standalone packages isolate user data in OS user directories (overridable via `--home` or `CHECKIN_HOME`):
+
+- **Windows**: `%LOCALAPPDATA%\TelegramCheckin`
+- **Linux**: `~/.local/share/telegram-checkin` (respects `XDG_DATA_HOME`)
+- **macOS**: `~/Library/Application Support/TelegramCheckin`
 
 > [!IMPORTANT]
-> Your data directory and exported migration bundles contain `config.yaml`, live Telegram browser sessions, `data/secrets.json` (SendKey), and check-in ledgers. Keep them strictly private, never commit or upload them publicly, and never run active schedules for the same account on multiple hosts simultaneously.
+> Your data directory and exported migration bundles contain `config.yaml`, live Telegram browser sessions, `data/secrets.json` (SendKey), and check-in ledgers. Keep them private and never upload them to any public repository. Local private corpora (`data/local-corpus.json`) stay strictly on your device and are never included in source or migration bundles.
 
 ---
 
-## Documentation
+## Documentation and License
 
 **[Configuration & Verdict Reference](docs/CONFIGURATION.md)** (Chinese) · **[Cloud Deployment Guide](docs/CLOUD.md)** (Chinese) · **[Changelog](CHANGELOG.md)** (Chinese) · **[MIT License](LICENSE)**
+
+Released under the [MIT License](LICENSE). Telegram Checkin is an independent open-source project and is not affiliated with Telegram.
