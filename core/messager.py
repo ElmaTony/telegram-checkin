@@ -2620,6 +2620,18 @@ class MessagerService:
             self._save_state()
         return changed
 
+    def _prune_finished_for_launch_locked(self, today_str, now_dt, acc_name, *, own_started_at=None):
+        """Prune stale finished runs older than the earliest active/resumed wave origin."""
+        anchors = [
+            str(r.get('started_at') or '')
+            for k, r in (self._state.get('runs') or {}).items()
+            if k != acc_name and isinstance(r, dict) and r.get('status') in ACTIVE_STATUSES and r.get('started_at')
+        ]
+        if own_started_at:
+            anchors.append(str(own_started_at))
+        prune_cutoff = min(anchors) if anchors else now_dt.isoformat(timespec='seconds')
+        return self._prune_finished_runs_locked(today_str, keep_recent_after=prune_cutoff, exclude_account=acc_name)
+
     def _build_runs_summary_locked(self, now_dt, eff_cfg):
         pending_deletes = list(self._state.get('pending_deletes') or [])
         today_str = now_dt.strftime('%Y-%m-%d')
@@ -3877,13 +3889,7 @@ class MessagerService:
             rkey = str(task.get('id') or '').strip() or target_key(acc_name, task['chat'])
             avoid_recent = list((ledger.get('recent_sent_texts') or {}).get(rkey) or [])
             start_idx = int((ledger.get('task_cursors') or {}).get(str(task.get('id') or ''), 0)) if (use_saved_cursor and task['order'] == 'sequential') else 0
-            other_active_starts = [
-                str(r.get('started_at') or '')
-                for k, r in (self._state.get('runs') or {}).items()
-                if k != acc_name and isinstance(r, dict) and r.get('status') in ACTIVE_STATUSES and r.get('started_at')
-            ]
-            prune_cutoff = min(other_active_starts) if other_active_starts else now_dt.isoformat(timespec='seconds')
-            self._prune_finished_runs_locked(today_str, keep_recent_after=prune_cutoff, exclude_account=acc_name)
+            self._prune_finished_for_launch_locked(today_str, now_dt, acc_name)
             self._acquire_account_lock(acc_name)
             ctx = self._ctx_for(acc_name)
             ctx.update(
@@ -4160,13 +4166,7 @@ class MessagerService:
                 ctx_seg_min = 0
                 ctx_sched_run = bool(slot.get('scheduled_run', False))
                 ctx_quota_date = str(slot.get('quota_date') or today_str)
-            other_active_starts = [
-                str(r.get('started_at') or '')
-                for k, r in (self._state.get('runs') or {}).items()
-                if k != acc_name and isinstance(r, dict) and r.get('status') in ACTIVE_STATUSES and r.get('started_at')
-            ]
-            prune_cutoff = min(other_active_starts) if other_active_starts else now_dt.isoformat(timespec='seconds')
-            self._prune_finished_runs_locked(today_str, keep_recent_after=prune_cutoff, exclude_account=acc_name)
+            self._prune_finished_for_launch_locked(today_str, now_dt, acc_name, own_started_at=slot.get('started_at'))
             self._acquire_account_lock(acc_name)
             ctx = self._ctx_for(acc_name)
             ctx.update(

@@ -2982,17 +2982,18 @@ class MessagerV180FeaturesTests(unittest.TestCase):
             self.svc._save_state()
 
         # Starting TesterA should prune old completed TesterB automatically
-        res_start = self.client.post('/api/messager/start', json=_valid_task(account='TesterA', total_count=4, batch_size=1))
-        self.assertEqual(res_start.status_code, 202)
-        for _ in range(200):
-            if self.svc.summary(self.cfg)['active']:
-                break
-            time.sleep(0.01)
-        self.client.post('/api/messager/pause', json={'account': 'TesterA'})
-        for _ in range(200):
-            if self.svc.summary(self.cfg)['status'] == 'paused':
-                break
-            time.sleep(0.01)
+        with patch.object(self.svc, '_engine_factory', lambda acc, cfg: FakeEngine(self.svc_script)):
+            res_start = self.client.post('/api/messager/start', json=_valid_task(account='TesterA', total_count=4, batch_size=1))
+            self.assertEqual(res_start.status_code, 202)
+            for _ in range(200):
+                if self.svc.summary(self.cfg)['sent_count'] >= 1:
+                    break
+                time.sleep(0.01)
+            self.client.post('/api/messager/pause', json={'account': 'TesterA'})
+            for _ in range(200):
+                if self.svc.summary(self.cfg)['status'] == 'paused':
+                    break
+                time.sleep(0.01)
 
         snap = self.svc.summary(self.cfg)
         self.assertEqual([r['account'] for r in snap['runs']], ['TesterA'])
@@ -3003,7 +3004,7 @@ class MessagerV180FeaturesTests(unittest.TestCase):
 
         # Inject a same-wave finished peer slot (ended after TesterA started) and verify both appear & peer can be dismissed
         with self.svc._lock:
-            ta_start = self.svc._state['runs']['TesterA'].get('started_at') or '2026-12-13T10:00:00+08:00'
+            ta_start = self.svc._state['runs']['TesterA'].get('started_at') or messager.local_now(self.cfg).isoformat(timespec='seconds')
             self.svc._state['runs']['TesterA']['started_at'] = ta_start
             self.svc._state['runs']['TesterB'] = {
                 'run_id': 'peer-b', 'account': 'TesterB', 'chat': '-100201',
@@ -3022,12 +3023,35 @@ class MessagerV180FeaturesTests(unittest.TestCase):
         self.assertEqual(dis_b.get_json()['dismissed'], 1)
         self.assertEqual([r['account'] for r in self.svc.summary(self.cfg)['runs']], ['TesterA'])
 
-        # Stop TesterA, wait idle, then dismiss all finished slots
+        # Stop TesterA, verify continuing TesterA across a timestamp boundary keeps same-wave completed TesterB,
+        # then let TesterA finish and dismiss all finished slots
         self.client.post('/api/messager/stop', json={'account': 'TesterA'})
         for _ in range(200):
             if not self.svc.active:
                 break
             time.sleep(0.01)
+        now_local = messager.local_now(self.cfg)
+        today_str = now_local.strftime('%Y-%m-%d')
+        wave_ts = now_local.replace(hour=0, minute=0, second=1, microsecond=0).isoformat(timespec='seconds')
+        with self.svc._lock:
+            self.svc._state['runs']['TesterA']['started_at'] = wave_ts
+            self.svc._state['runs']['TesterB'] = {
+                'run_id': 'wave-b', 'account': 'TesterB', 'chat': '-100201',
+                'status': 'completed', 'sent_count': 2, 'total_count': 2,
+                'quota_date': today_str,
+                'started_at': wave_ts,
+                'ended_at': wave_ts,
+                'task': _valid_task(account='TesterB', chat='-100201'),
+            }
+            self.svc._save_state()
+        with patch.object(self.svc, '_engine_factory', lambda acc, cfg: FakeEngine(self.svc_script)):
+            cont_res = self.client.post('/api/messager/continue', json={'account': 'TesterA'})
+            self.assertEqual(cont_res.status_code, 202)
+            for _ in range(200):
+                if not self.svc.active:
+                    break
+                time.sleep(0.01)
+        self.assertEqual({r['account'] for r in self.svc.summary(self.cfg)['runs']}, {'TesterA', 'TesterB'})
         dis_all = self.client.post('/api/messager/dismiss', json={})
         self.assertEqual(dis_all.status_code, 200)
         self.assertEqual(self.svc.summary(self.cfg)['runs'], [])
