@@ -262,11 +262,18 @@ def main():
                 'last_error': result.get('last_error', ''),
             }, ensure_ascii=False, indent=2))
             return 0 if result.get('ok') else 1
-        for lock_name, msg in (
+        lock_checks = [
             ('gui.lock', '控制台服务正在运行；请在工作台内点击更新，或先退出控制台后再执行 --update'),
             ('round.lock', '当前有签到或体检任务正在运行，请等待结束后再执行 --update'),
-        ):
-            probe_lock = FileLock(BASE_DIR / 'data' / 'locks' / lock_name)
+            ('scheduler.lock', '定时签到守护进程正在运行，请先停止后再执行 --update'),
+            ('messager-scheduler.lock', '群聊自动发言定时守护正在运行，请先停止后再执行 --update'),
+        ]
+        locks_dir = BASE_DIR / 'data' / 'locks'
+        if locks_dir.is_dir():
+            for p in sorted(locks_dir.glob('messager-run-*.lock')):
+                lock_checks.append((p.name, '当前有群聊发言任务正在运行，请先停止后再执行 --update'))
+        for lock_name, msg in lock_checks:
+            probe_lock = FileLock(locks_dir / lock_name)
             if probe_lock.try_acquire():
                 probe_lock.release()
             else:

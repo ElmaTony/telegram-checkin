@@ -923,4 +923,122 @@ class MobileAndRemoteRoutesTests(unittest.TestCase):
                     self.assertTrue(allowed.get_json()['token_required'])
 
 
+class V1110AuditRegressionTests(unittest.TestCase):
+    def test_has_telegram_auth_storage_rejects_bare_dcId(self):
+        from core import migration
+
+        self.assertFalse(migration.has_telegram_auth_storage({'account1': '{"dcId": 5}'}))
+        self.assertTrue(migration.has_telegram_auth_storage({'account1': '{"userId": 712345678, "dcId": 5}'}))
+
+    def test_api_delete_account_failure_preserves_rollback_and_config_save_cleans_uid_cache(self):
+        from core import messager
+        from tests import auth_helpers
+
+        with tempfile.TemporaryDirectory(prefix='v1110-gui-reg-') as directory:
+            root = Path(directory)
+            profiles = root / 'data' / 'web_profiles'
+            profiles.mkdir(parents=True)
+            (root / 'data' / 'locks').mkdir(parents=True)
+            cfg = {'accounts': [{'name': 'AcctA', 'groups': [{'chat': '-101', 'method': 'text', 'message': '签到'}]}, {'name': 'AcctB', 'groups': [{'chat': '-102', 'method': 'text', 'message': '签到'}]}]}
+            with patch.object(config, 'BASE_DIR', root), \
+                 patch.object(config, 'CONFIG_PATH', root / 'config.yaml'), \
+                 patch.object(state, 'STATE_PATH', root / 'state.json'), \
+                 patch.object(gui, 'BASE_DIR', root), \
+                 patch.object(gui, 'CONFIG_PATH', root / 'config.yaml'), \
+                 patch.object(web_engine, 'PROFILES_DIR', profiles), \
+                 patch.object(gui, 'load_state', return_value={}), \
+                 patch.object(gui, 'save_state', lambda s: None), \
+                 patch.object(gui, '_RUNTIME_LISTEN', {'host': '127.0.0.1', 'port': 8577, 'token': ''}), \
+                 auth_helpers.public_key_patcher():
+                config.save_config(cfg)
+                gui._invalidate_cfg_cache()
+                (profiles / 'accta.loggedin').write_text('1', encoding='utf-8')
+                (profiles / 'accta.uid.json').write_text('{"uid":"711111111"}', encoding='utf-8')
+                (profiles / 'acctb.uid.json').write_text('{"uid":"722222222"}', encoding='utf-8')
+                imsg = messager.MessagerService(gui.read_cfg, lambda: False, base_dir=root, recover_on_init=False)
+                client = gui.app.test_client()
+                with patch.object(gui, 'MESSAGER', imsg):
+                    with patch.object(imsg, 'remove_account', side_effect=RuntimeError('remove hook fail')), \
+                         patch.object(gui.shutil, 'rmtree') as rmtree_mock:
+                        r_fail = client.post('/api/delete_account', json={'account': 'AcctA', 'revision': gui.revision(gui.read_cfg())})
+                        self.assertEqual(r_fail.status_code, 409)
+                        rmtree_mock.assert_not_called()
+                    # Rollback must have restored session marker AND .uid.json
+                    self.assertTrue((profiles / 'accta.loggedin').is_file())
+                    self.assertTrue((profiles / 'accta.uid.json').is_file())
+
+                    # Removing AcctB via /api/config failure rolls back acctb.uid.json, then success deletes it
+                    with patch.object(imsg, 'apply_account_changes', side_effect=RuntimeError('apply fail')):
+                        r_cfg_fail = client.post('/api/config', json={'accounts': [cfg['accounts'][0]], 'revision': gui.revision(gui.read_cfg())})
+                        self.assertEqual(r_cfg_fail.status_code, 409)
+                        self.assertTrue((profiles / 'acctb.uid.json').is_file())
+
+                    r_cfg_ok = client.post('/api/config', json={'accounts': [cfg['accounts'][0]], 'revision': gui.revision(gui.read_cfg())})
+                    self.assertEqual(r_cfg_ok.status_code, 200)
+                    self.assertFalse((profiles / 'acctb.uid.json').exists())
+
+    def test_api_cloud_import_invalidates_auth_caches_and_upload_enforces_byte_limit(self):
+        import io
+        from core import messager
+        from tests import auth_helpers
+
+        with tempfile.TemporaryDirectory(prefix='v1110-imp-') as directory:
+            root = Path(directory)
+            (root / 'data' / 'locks').mkdir(parents=True)
+            (root / 'data' / 'web_profiles').mkdir(parents=True)
+            with patch.object(config, 'BASE_DIR', root), \
+                 patch.object(config, 'CONFIG_PATH', root / 'config.yaml'), \
+                 patch.object(gui, 'BASE_DIR', root), \
+                 patch.object(gui, 'CONFIG_PATH', root / 'config.yaml'), \
+                 patch.object(gui, '_RUNTIME_LISTEN', {'host': '127.0.0.1', 'port': 8577, 'token': ''}), \
+                 auth_helpers.public_key_patcher():
+                config.save_config({'accounts': [{'name': 'AcctA', 'groups': []}]})
+                gui._invalidate_cfg_cache()
+                imsg = messager.MessagerService(gui.read_cfg, lambda: False, base_dir=root, recover_on_init=False)
+                client = gui.app.test_client()
+                with patch.object(gui, 'MESSAGER', imsg):
+                    # Oversized corpus upload stream returns 400
+                    with patch.object(messager, 'MAX_CORPUS_FILE_BYTES', 64):
+                        r_big = client.post(
+                            '/api/messager/corpus_files/upload',
+                            data={'file': (io.BytesIO(b'x' * 80), 'too_big.txt')},
+                            content_type='multipart/form-data',
+                        )
+                        self.assertEqual(r_big.status_code, 400)
+                        self.assertIn('上限', r_big.get_json()['error'])
+
+                    # Cloud import calls invalidate_all_caches() on MESSAGER.auth_service
+                    with patch('core.migration.import_cloud_bundle', return_value={'ok': True, 'adaptations': []}), \
+                         patch.object(imsg.auth_service, 'invalidate_all_caches', wraps=imsg.auth_service.invalidate_all_caches) as inv_mock:
+                        r_imp = client.post(
+                            '/api/cloud/import',
+                            data={'file': (io.BytesIO(b'PKfake'), 'bundle.zip')},
+                            content_type='multipart/form-data',
+                        )
+                        self.assertEqual(r_imp.status_code, 200)
+                        inv_mock.assert_called_once()
+
+
+class V1110AsyncAuditRegressionTests(unittest.IsolatedAsyncioTestCase):
+    async def test_recheck_main_passes_today_to_run_web_round(self):
+        import checkin
+
+        seen_kwargs = {}
+
+        async def _fake_round(cfg, st, **kwargs):
+            seen_kwargs.update(kwargs)
+            return {}
+
+        cfg = copy.deepcopy(FIXTURE)
+        today_str = f'{timeutil.now(cfg):%Y-%m-%d}'
+        st = {'_last': {'Audit': {'-101': {'date': today_str, 'confirm': 'unconfirmed', 'sent': True}}}}
+        with patch.object(checkin, '_prepare_account_scope', return_value=(cfg, None)), \
+             patch.object(checkin, 'load_state', return_value=st), \
+             patch.object(checkin, 'collect_recheck_targets', return_value={'Audit': ['-101']}), \
+             patch.object(checkin, 'run_web_round', side_effect=_fake_round):
+            rc = await checkin.recheck_main()
+        self.assertEqual(rc, 0)
+        self.assertEqual(seen_kwargs.get('today'), today_str)
+
+
 if __name__=='__main__': unittest.main()

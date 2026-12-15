@@ -1022,7 +1022,7 @@ def api_config_save():
         if blocked_acc:
             raise RuntimeError(f'账号「{blocked_acc}」正在执行群聊发言任务，请先停止发言任务后再修改或移除')
         state = load_state()
-        locks, staged_moves, final_moves = [], [], []
+        locks, staged_moves, final_moves, removed_uid_moves = [], [], [], []
         staging_dir = None
         messager_snapshot = None
         original_state = copy.deepcopy(state)
@@ -1077,6 +1077,14 @@ def api_config_save():
                             bucket.pop(rem, None)
                     try:
                         rem_prof = safe_name(rem)
+                        uid_src = (PROFILES_DIR.resolve() / (rem_prof + '.uid.json')).resolve()
+                        if uid_src.parent == PROFILES_DIR.resolve() and uid_src.exists():
+                            if staging_dir is None:
+                                staging_dir = PROFILES_DIR.parent / 'session-rename' / uuid.uuid4().hex
+                                staging_dir.mkdir(parents=True, exist_ok=True)
+                            uid_tmp = staging_dir / f'rm-{len(removed_uid_moves)}.uid.json'
+                            uid_src.rename(uid_tmp)
+                            removed_uid_moves.append((uid_src, uid_tmp))
                         if any((PROFILES_DIR / f'{rem_prof}{suf}').exists() for suf in ('', '.loggedin', '.session.json', '.session.applied.bak')):
                             warnings.append(f'账号「{rem}」已从配置移除，但本地登录会话仍保留（如需彻底清理请手动删除会话文件）')
                     except ValueError:
@@ -1093,9 +1101,14 @@ def api_config_save():
                 save_state(state)
                 _invalidate_state_cache()
                 messager_snapshot = MESSAGER.apply_account_changes(active_renames, removed_accounts)
+            for rem in sorted(removed_accounts):
+                MESSAGER.auth_service.invalidate_uid_cache(rem)
         except BaseException:
             if messager_snapshot is not None:
                 MESSAGER.restore_account_snapshot(messager_snapshot)
+            for uid_src, uid_tmp in reversed(removed_uid_moves):
+                if uid_tmp.exists():
+                    uid_tmp.rename(uid_src)
             if final_moves:
                 rollback_dir = PROFILES_DIR.parent / 'session-rename' / ('rb-' + uuid.uuid4().hex)
                 rollback_dir.mkdir(parents=True, exist_ok=True)
@@ -1586,8 +1599,9 @@ def api_delete_account():
                 config_written = True
                 save_state(state)
                 _invalidate_state_cache()
-                committed = True
                 MESSAGER.remove_account(name)
+                committed = True
+                MESSAGER.auth_service.invalidate_uid_cache(name)
             except BaseException:
                 for source, target in reversed(staged):
                     if target.exists():
@@ -2054,7 +2068,11 @@ def api_messager_corpus_upload():
     errors = []
     for f in files:
         fname = str(getattr(f, 'filename', '') or 'corpus.txt')
-        raw_bytes = f.read()
+        raw_bytes = f.read(messager.MAX_CORPUS_FILE_BYTES + 1)
+        if len(raw_bytes) > messager.MAX_CORPUS_FILE_BYTES:
+            limit_mb = messager.MAX_CORPUS_FILE_BYTES // (1024 * 1024)
+            errors.append(f'{Path(fname).name}：文件超过 {limit_mb} MiB 上限')
+            continue
         try:
             res = messager.save_corpus_txt_file(fname, raw_bytes, base_dir=MESSAGER._base_dir)
             uploaded.append(res['entry'])
@@ -2306,6 +2324,7 @@ def api_cloud_import():
                 except ValueError:
                     pass
             MESSAGER.reload_from_disk()
+            MESSAGER.auth_service.invalidate_all_caches()
     finally:
         shutil.rmtree(tmp_dir, ignore_errors=True)
     return jsonify(**res)

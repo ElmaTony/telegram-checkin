@@ -2,6 +2,7 @@
 import base64
 import hashlib
 import hmac
+import re
 import secrets
 
 _P = 2**255 - 19
@@ -117,6 +118,9 @@ def _secret_expand(seed_32b):
     return a, digest[32:]
 
 
+_B64U_RE = re.compile(r'^[A-Za-z0-9_-]+={0,2}$')
+
+
 def b64u_encode(data):
     """Encode raw bytes to unpadded URL-safe Base64 ASCII string."""
     return base64.urlsafe_b64encode(bytes(data)).rstrip(b'=').decode('ascii')
@@ -127,13 +131,21 @@ def b64u_decode(text):
     if not isinstance(text, str) or not text:
         raise ValueError('Base64Url 内容不能为空')
     raw = text.strip()
-    if any(c in raw for c in ('+', '/', ' ', '\t', '\r', '\n')):
+    if not _B64U_RE.match(raw):
         raise ValueError('非法的 Base64Url 字符')
-    pad_len = (-len(raw)) % 4
-    if pad_len == 3:
-        raise ValueError('非法的 Base64Url 长度')
+    unpadded = raw.rstrip('=')
+    if not unpadded or len(raw) - len(unpadded) > 2:
+        raise ValueError('非法的 Base64Url 填充')
+    if '=' in raw:
+        if len(raw) % 4 != 0:
+            raise ValueError('非法的 Base64Url 填充长度')
+    else:
+        pad_len = (-len(raw)) % 4
+        if pad_len == 3:
+            raise ValueError('非法的 Base64Url 长度')
+        raw = raw + ('=' * pad_len)
     try:
-        return base64.urlsafe_b64decode(raw + ('=' * pad_len))
+        return base64.urlsafe_b64decode(raw)
     except Exception as err:
         raise ValueError(f'Base64Url 解码失败：{err}') from err
 

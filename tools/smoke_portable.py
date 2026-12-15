@@ -20,6 +20,7 @@ def main(binary):
     for name in ('telegram-checkin.service','telegram-checkin-portable.service','telegram-checkin.env.example','install-cloud.sh'):
         assert (binary.parent/'deploy'/name).is_file(), 'Missing deployment template: '+name
     assert any(binary.parent.rglob('cacert.pem')), 'Missing bundled certifi cacert.pem'
+    assert any(binary.parent.rglob('revocation.json')), 'Missing bundled auth/revocation.json'
     expected=(ROOT/'VERSION').read_text(encoding='utf-8').strip()
     from core import updater
     tgt = updater.current_target()
@@ -64,14 +65,22 @@ def main(binary):
                 assert isinstance(status.get('update_status'), dict), status
                 for path in (
                     '/',
+                    '/m',
+                    '/manifest.webmanifest',
                     '/static/app.js',
+                    '/static/mobile.js',
                     '/static/core.js',
                     '/static/views.js',
                     '/static/automation.js',
                     '/static/workbench.js',
                     '/static/messager.js',
                     '/static/corpus.js',
+                    '/static/theme.js',
+                    '/static/liquid-glass.js',
+                    '/static/qrcode.js',
+                    '/static/design-tokens.css',
                     '/static/app.css',
+                    '/static/mobile.css',
                 ):
                     with urllib.request.urlopen(base+path,timeout=5) as response:assert response.status==200
             finally:

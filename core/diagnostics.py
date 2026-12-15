@@ -199,8 +199,15 @@ async def diagnose(browser=False, network=False, cfg=None):
     def add(name, ok, detail):
         checks.append({'name': name, 'ok': bool(ok), 'detail': detail})
 
-    web_ok = (RESOURCE_DIR / 'gui.html').is_file() and (RESOURCE_DIR / 'static/app.js').is_file()
-    add('web_resources', web_ok, '网页资源完整' if web_ok else '网页资源缺失')
+    req_res = (
+        (RESOURCE_DIR / 'gui.html').is_file()
+        and (RESOURCE_DIR / 'mobile.html').is_file()
+        and (RESOURCE_DIR / 'static/app.js').is_file()
+        and (RESOURCE_DIR / 'static/mobile.js').is_file()
+    )
+    rev_ok = (RESOURCE_DIR / 'auth/revocation.json').is_file()
+    web_ok = req_res and rev_ok
+    add('web_resources', web_ok, '网页与授权基线资源完整' if web_ok else ('随包基线吊销清单 auth/revocation.json 缺失' if req_res else '网页资源缺失'))
     try:
         BASE_DIR.mkdir(parents=True, exist_ok=True)
         with tempfile.TemporaryFile(dir=BASE_DIR) as stream:

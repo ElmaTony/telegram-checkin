@@ -31,6 +31,7 @@ CLOCK_SKEW_TOLERANCE = 300
 MAX_CLOCK_PERSIST_INTERVAL = 3600
 MAX_TOKEN_LENGTH = 8192
 MAX_LICENSE_TOKENS = 200
+MAX_REVOCATION_BYTES = 2 * 1024 * 1024
 
 _UID_RE = re.compile(r'^[1-9]\d{4,19}$')
 _JTI_RE = re.compile(r'^[A-Za-z0-9_.-]{4,64}$')
@@ -534,8 +535,10 @@ class MessagerAuthService:
                 except ValueError as err:
                     log.warning('[发言授权] 本地吊销列表缓存验签失败，已忽略：%s', err)
             etag = str(raw_doc.get('etag') or '').strip()
-            synced_at = int(raw_doc.get('synced_at') or 0) if isinstance(raw_doc.get('synced_at'), int) else 0
-            max_seen_utc = int(raw_doc.get('max_seen_utc') or 0) if isinstance(raw_doc.get('max_seen_utc'), int) else 0
+            raw_synced = raw_doc.get('synced_at')
+            raw_max_seen = raw_doc.get('max_seen_utc')
+            synced_at = int(raw_synced) if isinstance(raw_synced, int) and not isinstance(raw_synced, bool) else 0
+            max_seen_utc = int(raw_max_seen) if isinstance(raw_max_seen, int) and not isinstance(raw_max_seen, bool) else 0
             last_error = str(raw_doc.get('last_error') or '').strip()[:240]
 
         self._rev_cache = {
@@ -564,7 +567,8 @@ class MessagerAuthService:
         if synced_at is not None:
             doc['synced_at'] = int(synced_at)
         if max_seen_utc is not None:
-            prev_seen = int(doc.get('max_seen_utc') or 0) if isinstance(doc.get('max_seen_utc'), int) else 0
+            raw_prev = doc.get('max_seen_utc')
+            prev_seen = int(raw_prev) if isinstance(raw_prev, int) and not isinstance(raw_prev, bool) else 0
             doc['max_seen_utc'] = max(prev_seen, int(max_seen_utc))
         if last_error is not None:
             doc['last_error'] = str(last_error)[:240]
@@ -611,6 +615,15 @@ class MessagerAuthService:
             except ValueError:
                 self._uid_caches.clear()
 
+    def invalidate_all_caches(self):
+        """Reset all in-memory license, revocation, and account UID caches."""
+        with self._lock:
+            if isinstance(self._lic_cache, dict):
+                self._lic_cache['sig'] = None
+            if isinstance(self._rev_cache, dict):
+                self._rev_cache['sig'] = None
+            self._uid_caches.clear()
+
     def _has_any_active_license_locked(self, eff_now):
         lic = self._load_licenses_locked()
         rev = self._load_revocation_locked()
@@ -623,6 +636,103 @@ class MessagerAuthService:
                 if any(hash_revoked_uid(uid) not in rev_hashes for uid in entry['uids']):
                     return True
         return False
+
+    def _verify_uid_locked(self, clean_uid, eff_now, rollback):
+        lic = self._load_licenses_locked()
+        rev = self._load_revocation_locked()
+        uid_hash = hashlib.sha256((REVOCATION_UID_SALT + clean_uid).encode('utf-8')).hexdigest()
+        if uid_hash in rev['revoked_uid_hashes']:
+            return {
+                'authorized': False,
+                'status': 'revoked',
+                'uid': clean_uid,
+                'jti': '',
+                'expires_at': 0,
+                'expires_label': '',
+                'permanent': False,
+                'note': '',
+                'reason': f'Telegram 账号（UID {clean_uid}）的自动发言授权已被吊销',
+            }
+        candidates = lic['uid_index'].get(clean_uid) or ()
+        if not candidates:
+            return {
+                'authorized': False,
+                'status': 'unauthorized',
+                'uid': clean_uid,
+                'jti': '',
+                'expires_at': 0,
+                'expires_label': '',
+                'permanent': False,
+                'note': '',
+                'reason': f'账号 UID {clean_uid} 尚未获得自动发言授权，请复制 UID 联系作者签发并导入授权码',
+            }
+
+        active = []
+        expired = []
+        future = []
+        revoked_entries = []
+        for entry in candidates:
+            if entry['jti'] in rev['revoked_jti']:
+                revoked_entries.append(entry)
+            elif eff_now < entry['nbf']:
+                future.append(entry)
+            elif not entry['permanent'] and eff_now >= entry['exp']:
+                expired.append(entry)
+            else:
+                active.append(entry)
+
+        if active:
+            best = max(active, key=lambda e: (1 if e['permanent'] else 0, e['exp'], e['iat']))
+            return {
+                'authorized': True,
+                'status': 'authorized',
+                'uid': clean_uid,
+                'jti': best['jti'],
+                'expires_at': best['exp'],
+                'expires_label': '永久有效' if best['permanent'] else f'至 {_format_utc_date(best["exp"])}',
+                'permanent': best['permanent'],
+                'note': best['note'],
+                'reason': '',
+            }
+        if expired:
+            latest = max(expired, key=lambda e: e['exp'])
+            extra = '（检测到系统时间回拨）' if rollback else ''
+            return {
+                'authorized': False,
+                'status': 'expired',
+                'uid': clean_uid,
+                'jti': latest['jti'],
+                'expires_at': latest['exp'],
+                'expires_label': f'已于 {_format_utc_date(latest["exp"])} 过期',
+                'permanent': False,
+                'note': latest['note'],
+                'reason': f'账号 UID {clean_uid} 的发言授权已于 {_format_utc(latest["exp"])} 过期{extra}，请联系作者续期',
+            }
+        if future:
+            earliest = min(future, key=lambda e: e['nbf'])
+            return {
+                'authorized': False,
+                'status': 'not_yet_valid',
+                'uid': clean_uid,
+                'jti': earliest['jti'],
+                'expires_at': earliest['exp'],
+                'expires_label': f'将于 {_format_utc_date(earliest["nbf"])} 生效',
+                'permanent': earliest['permanent'],
+                'note': earliest['note'],
+                'reason': f'账号 UID {clean_uid} 的发言授权尚未到生效时间（{_format_utc(earliest["nbf"])}）',
+            }
+        rev_item = revoked_entries[0]
+        return {
+            'authorized': False,
+            'status': 'revoked',
+            'uid': clean_uid,
+            'jti': rev_item['jti'],
+            'expires_at': rev_item['exp'],
+            'expires_label': '已吊销',
+            'permanent': False,
+            'note': rev_item['note'],
+            'reason': f'账号 UID {clean_uid} 关联的授权码（{rev_item["jti"]}）已被吊销',
+        }
 
     def verify_uid(self, uid, *, now_ts=None):
         """Perform O(1) verification of a Telegram numeric UID against verified offline tokens and revocations."""
@@ -641,101 +751,7 @@ class MessagerAuthService:
             }
         with self._lock:
             eff_now, rollback = self._effective_now_locked(now_ts)
-            lic = self._load_licenses_locked()
-            rev = self._load_revocation_locked()
-            uid_hash = hashlib.sha256((REVOCATION_UID_SALT + clean_uid).encode('utf-8')).hexdigest()
-            if uid_hash in rev['revoked_uid_hashes']:
-                return {
-                    'authorized': False,
-                    'status': 'revoked',
-                    'uid': clean_uid,
-                    'jti': '',
-                    'expires_at': 0,
-                    'expires_label': '',
-                    'permanent': False,
-                    'note': '',
-                    'reason': f'Telegram 账号（UID {clean_uid}）的自动发言授权已被吊销',
-                }
-            candidates = lic['uid_index'].get(clean_uid) or ()
-            if not candidates:
-                return {
-                    'authorized': False,
-                    'status': 'unauthorized',
-                    'uid': clean_uid,
-                    'jti': '',
-                    'expires_at': 0,
-                    'expires_label': '',
-                    'permanent': False,
-                    'note': '',
-                    'reason': f'账号 UID {clean_uid} 尚未获得自动发言授权，请复制 UID 联系作者签发并导入授权码',
-                }
-
-            active = []
-            expired = []
-            future = []
-            revoked_entries = []
-            for entry in candidates:
-                if entry['jti'] in rev['revoked_jti']:
-                    revoked_entries.append(entry)
-                elif eff_now < entry['nbf']:
-                    future.append(entry)
-                elif not entry['permanent'] and eff_now >= entry['exp']:
-                    expired.append(entry)
-                else:
-                    active.append(entry)
-
-            if active:
-                best = max(active, key=lambda e: (1 if e['permanent'] else 0, e['exp'], e['iat']))
-                return {
-                    'authorized': True,
-                    'status': 'authorized',
-                    'uid': clean_uid,
-                    'jti': best['jti'],
-                    'expires_at': best['exp'],
-                    'expires_label': '永久有效' if best['permanent'] else f'至 {_format_utc_date(best["exp"])}',
-                    'permanent': best['permanent'],
-                    'note': best['note'],
-                    'reason': '',
-                }
-            if expired:
-                latest = max(expired, key=lambda e: e['exp'])
-                extra = '（检测到系统时间回拨）' if rollback else ''
-                return {
-                    'authorized': False,
-                    'status': 'expired',
-                    'uid': clean_uid,
-                    'jti': latest['jti'],
-                    'expires_at': latest['exp'],
-                    'expires_label': f'已于 {_format_utc_date(latest["exp"])} 过期',
-                    'permanent': False,
-                    'note': latest['note'],
-                    'reason': f'账号 UID {clean_uid} 的发言授权已于 {_format_utc(latest["exp"])} 过期{extra}，请联系作者续期',
-                }
-            if future:
-                earliest = min(future, key=lambda e: e['nbf'])
-                return {
-                    'authorized': False,
-                    'status': 'not_yet_valid',
-                    'uid': clean_uid,
-                    'jti': earliest['jti'],
-                    'expires_at': earliest['exp'],
-                    'expires_label': f'将于 {_format_utc_date(earliest["nbf"])} 生效',
-                    'permanent': earliest['permanent'],
-                    'note': earliest['note'],
-                    'reason': f'账号 UID {clean_uid} 的发言授权尚未到生效时间（{_format_utc(earliest["nbf"])}）',
-                }
-            rev_item = revoked_entries[0]
-            return {
-                'authorized': False,
-                'status': 'revoked',
-                'uid': clean_uid,
-                'jti': rev_item['jti'],
-                'expires_at': rev_item['exp'],
-                'expires_label': '已吊销',
-                'permanent': False,
-                'note': rev_item['note'],
-                'reason': f'账号 UID {clean_uid} 关联的授权码（{rev_item["jti"]}）已被吊销',
-            }
+            return self._verify_uid_locked(clean_uid, eff_now, rollback)
 
     def check_account_prelaunch(self, account, *, cfg=None, now_ts=None):
         """Gate A: Fast cached pre-launch check; defers to Gate B only if UID is uncached and valid licenses exist."""
@@ -750,10 +766,11 @@ class MessagerAuthService:
                 'reason': '未指定发送账号',
             }
         with self._lock:
-            eff_now, _ = self._effective_now_locked(now_ts)
+            eff_now, rollback = self._effective_now_locked(now_ts)
             cached = self._get_cached_uid_locked(acc_name)
             if cached and cached.get('uid'):
-                res = self.verify_uid(cached['uid'], now_ts=eff_now)
+                clean_uid = try_normalize_uid(cached['uid'])
+                res = self._verify_uid_locked(clean_uid, eff_now, rollback) if clean_uid else self.verify_uid(cached['uid'], now_ts=eff_now)
                 return {
                     **res,
                     'account': acc_name,
@@ -975,7 +992,6 @@ class MessagerAuthService:
                     status = getattr(resp, 'status', 200)
                     server_ts = _parse_server_date(getattr(resp, 'headers', None))
                     new_etag = str(resp.headers.get('ETag') or '').strip() if getattr(resp, 'headers', None) else ''
-                    raw_bytes = resp.read()
                     if status == 304:
                         with self._lock:
                             self._persist_revocation_state_locked(
@@ -984,6 +1000,9 @@ class MessagerAuthService:
                                 last_error='',
                             )
                         return {'ok': True, 'not_modified': True, 'seq': prev_seq}
+                    raw_bytes = resp.read(MAX_REVOCATION_BYTES + 1)
+                    if len(raw_bytes) > MAX_REVOCATION_BYTES:
+                        raise ValueError('远端吊销列表体积超出安全上限（>2 MiB）')
                     doc = json.loads(raw_bytes.decode('utf-8'))
                     verified = verify_revocation_payload(doc, public_keys=self._public_keys)
                     if verified['seq'] < prev_seq:
@@ -1087,7 +1106,8 @@ class MessagerAuthService:
                 uid = cached['uid'] if cached else ''
                 if uid:
                     known_uid_accounts += 1
-                    ver = self.verify_uid(uid, now_ts=eff_now)
+                    clean_uid = try_normalize_uid(uid)
+                    ver = self._verify_uid_locked(clean_uid, eff_now, rollback) if clean_uid else self.verify_uid(uid, now_ts=eff_now)
                     if ver['authorized']:
                         authorized_accounts += 1
                     acc_map[name] = {
@@ -1128,9 +1148,12 @@ class MessagerAuthService:
             licenses_out = []
             for entry in lic['entries']:
                 is_revoked_jti = entry['jti'] in rev['revoked_jti']
+                is_revoked_uids = bool(entry['uids']) and all(
+                    hash_revoked_uid(u) in rev['revoked_uid_hashes'] for u in entry['uids']
+                )
                 is_expired = (not entry['permanent']) and eff_now >= entry['exp']
                 is_future = eff_now < entry['nbf']
-                if is_revoked_jti:
+                if is_revoked_jti or is_revoked_uids:
                     st = 'revoked'
                 elif is_expired:
                     st = 'expired'

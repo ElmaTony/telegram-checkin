@@ -461,7 +461,7 @@ async def recheck_main(only=None):
         return 0
     log.info("开始只读补查%s（不重发消息）", f"（账号：{only}）" if only else "")
     try:
-        retry_map = await run_web_round(cfg, state, only=only, chats_by_account=chats_by_account, recheck=True)
+        retry_map = await run_web_round(cfg, state, only=only, chats_by_account=chats_by_account, recheck=True, today=today)
     except RuntimeError as error:
         if "正在被其他进程使用" in str(error):
             log.warning("%s", error)

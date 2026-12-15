@@ -9,6 +9,10 @@
   - **双端交互与接口**：新增 `/api/messager/auth` 系列接口及 `--status` `messager_auth` 概览；桌面端 `/` 与手机端 `/m` 均新增 Liquid Glass 授权状态条与管理弹窗（一键识别/复制 UID、批量导入与移除 `TCML1` 授权码、手动同步吊销状态）。
 - **开源协议变更为 CC BY-NC 4.0，并清理历史旧版上传附件**（`LICENSE`、`README.md`、`README_EN.md`、`tools/prune_old_releases.py`）：
   - 全文切换为 **Creative Commons Attribution-NonCommercial 4.0 International (CC BY-NC 4.0)** 开源协议（署名-非商业性使用），同步更新双语文档与徽章；新增 `tools/prune_old_releases.py` 清理早期历史版本上传的发行压缩包并完整保留全部更新说明。
+- **全量代码审查与多端稳定性修复**（`core/`、`web_engine.py`、`gui.py`、`app.py`、`checkin.py`、`static/`、`telegram-checkin.spec`、`tools/`）：
+  - **随包授权基线与前端布局/二维码修复**：`telegram-checkin.spec` 与 `core/diagnostics.py`、`tools/smoke_portable.py` 纳入随包基线吊销清单 `auth/revocation.json` 与 `/m` 移动端全资源检查；修复 `static/mobile.css` 中 `@media (max-width: 380px)` 花括号错位导致所有宽度退化单列及 `mobile.js` 联动按钮重复 `class` 属性失效问题；修正 `static/qrcode.js` Version 11-M 纠错码字长度（`20 -> 30`）使 214–251 字节遥控链接生成合法可扫二维码。
+  - **授权校验与群聊发言引擎加固**：`core/messager_auth.py` 同步按 UID 哈希吊销授权码状态、`check_account_prelaunch()`/`get_status_summary()` 保留系统时钟回拨提示、增加 2 MiB 下载限流与 `bool` 元数据防御、新增 `invalidate_all_caches()`；`core/ed25519.py` 严格校验 Base64URL 字符与填充；`core/messager.py` 与 `web_engine.py` 修复 `max_per_minute` 批前超窗未跳出外层、`resume()`/`adjust_paused()` 容量漏算每分钟上限、开启限速传入 `0` 静默放行、9 处跨 DST 耗时偏差、发后已获正式 ID 仍被残留 `.is-error` 误回滚、中途关闭自删遗留待删队、中途授权停发补写错误日志并禁止继续拉起排队、`remove_account()` 运行锁保护与顶层 `task` 清理、`summary()` 损坏 `reservation` 容错、`delete_corpus_file()` 拦阻待自动重试断点槽位，以及 2FA 隐藏 `.error` 节点阻断错误提示。
+  - **数据清理与双端实时交互同步**：修复 `core/migration.py` 遗留裸 `dcId` 伪登录判定、`gui.py` 删号失败异常标志时序与移除账号残留 `.uid.json` 污染、云端导入刷新授权缓存、语料上传流式限长、`app.py --update` 检查 `scheduler.lock`/`messager-scheduler.lock`/`messager-run-*.lock` 与 `checkin.py` 补查传递 `today`；桌面端 `/` 与手机端 `/m` 修复授权弹窗操作及运行时轮询同步预设卡片授权徽章、`mobile.js` 改读真实 `progress`/`activity` 横幅进度、多账号暂停微调防串槽、更新失败复位与预约起止同点校验、`app.js` 停止时间失焦归一化与初始 hash 参数解析。
 
 ## 1.10.0 — 2026-12-15
 

@@ -232,9 +232,9 @@ function isDraftAccountActive(){
 function messagerRunsSig(live,payload){
  const runs=extractMessagerRuns(payload,live);
  if(runs.length){
-  return JSON.stringify(runs.map(r=>[r.account,r.run_id,r.status,Number(r.sent_count||0),Number(r.total_count||0),Number(r.deleted_count||0),Number(r.pending_delete_count||0),Boolean(r.pause_requested),Number(r.queued_count||0),String(r.corpus_file||''),Number(r.batch_size||0),Number(r.interval_min_seconds||0),Number(r.interval_max_seconds||0),Boolean(r.delete_after_enabled),Number(r.delete_after_seconds||0),Boolean(r.show_browser),String(r.stop_time||r.hard_stop_time||''),Boolean(r.recoverable_failure),Number(r.auto_retry_count||0),String(r.next_auto_retry_at||'')]));
+  return JSON.stringify(runs.map(r=>[r.account,r.run_id,r.status,Number(r.sent_count||0),Number(r.total_count||0),Number(r.deleted_count||0),Number(r.pending_delete_count||0),Boolean(r.pause_requested),Number(r.queued_count||0),String(r.corpus_file||''),Number(r.batch_size||0),Number(r.interval_min_seconds||0),Number(r.interval_max_seconds||0),Number(r.rest_min_seconds||0),Number(r.rest_max_seconds||0),Number(r.max_per_minute??r.task?.max_per_minute??0),Boolean(r.delete_after_enabled),Number(r.delete_after_seconds||0),Boolean(r.show_browser),String(r.stop_time||r.hard_stop_time||''),Boolean(r.recoverable_failure),Number(r.auto_retry_count||0),String(r.next_auto_retry_at||'')]));
  }
- return JSON.stringify([live?.run_id||'',live?.status||'idle',Number(live?.sent_count||0),Number(live?.deleted_count||0),Number(live?.pending_delete_count||0),Number(live?.queued_count||0),String(live?.corpus_file||''),String(live?.stop_time||live?.hard_stop_time||''),Boolean(live?.recoverable_failure),Number(live?.auto_retry_count||0),String(live?.next_auto_retry_at||'')]);
+ return JSON.stringify([live?.run_id||'',live?.status||'idle',Number(live?.sent_count||0),Number(live?.deleted_count||0),Number(live?.pending_delete_count||0),Number(live?.queued_count||0),String(live?.corpus_file||''),Number(live?.max_per_minute||0),String(live?.stop_time||live?.hard_stop_time||''),Boolean(live?.recoverable_failure),Number(live?.auto_retry_count||0),String(live?.next_auto_retry_at||'')]);
 }
 
 function render(){
@@ -683,6 +683,13 @@ function renderMessagerAuthBarOnly(){
   bar.hidden=!html;
   bar.innerHTML=html;
  }
+ const presetsEl=main.querySelector('#messager-presets');
+ if(state.page==='messager'&&presetsEl&&state.messagerDraft&&state.messager){
+  const {zone,nowMs}=messagerClockContext();
+  const live=state.status?.messager;
+  const summaryMap=new Map((live?.tasks_summary||[]).map(x=>[x.id,x]));
+  presetsEl.innerHTML=messagerPresetsHtml(state.messager.tasks||[],Boolean(state.status?.busy&&!state.status?.scanning),state.messagerDraft.id||'',state.messager.today_task_counts||{},live?.queued_ids||[],{zone,nowMs,summaryMap,activeAccounts:activeMessagerAccountsSet(),messagerPayload:state.messager});
+ }
  if(modal.open&&state.messagerAuthOpen&&state.messager){
   const savedDraft=modal.querySelector('#messager-auth-tokens-input')?.value||'';
   const busy=Boolean(state.status?.busy&&!state.status?.scanning);
@@ -865,7 +872,7 @@ function syncMessagerRuntime(){
    if(presetsEl&&state.messagerDraft){
     const {zone,nowMs}=messagerClockContext();
     const summaryMap=new Map((live?.tasks_summary||[]).map(x=>[x.id,x]));
-    presetsEl.innerHTML=messagerPresetsHtml(state.messager.tasks||[],Boolean(state.status?.busy),state.messagerDraft.id||'',state.messager.today_task_counts||{},live.queued_ids||[],{zone,nowMs,summaryMap,activeAccounts:activeMessagerAccountsSet()});
+    presetsEl.innerHTML=messagerPresetsHtml(state.messager.tasks||[],Boolean(state.status?.busy&&!state.status?.scanning),state.messagerDraft.id||'',state.messager.today_task_counts||{},live.queued_ids||[],{zone,nowMs,summaryMap,activeAccounts:activeMessagerAccountsSet(),messagerPayload:state.messager});
    }
   }).catch(()=>{}).finally(()=>{messagerFetching=false;});
  }else{
@@ -3132,7 +3139,8 @@ document.addEventListener('keydown',event=>{
 });
 document.addEventListener('focusout',event=>{
  const el=event.target;
- if(el?.id==='schedule-time'||el?.id==='reserve-start-time'||el?.id==='reserve-end-time'||el?.id==='reserve-stop-time'||parseMessagerWinPicker(el?.id)){
+ const isAdjustStop=el?.dataset?.adjustField==='stop_time';
+ if(el?.id==='schedule-time'||el?.id==='reserve-start-time'||el?.id==='reserve-end-time'||el?.id==='messager-stop-time'||isAdjustStop||parseMessagerWinPicker(el?.id)){
   const pad=normalizeHmTime(el.value);
   if(/^(?:[01]\d|2[0-3]):[0-5]\d$/.test(pad)&&pad!==el.value){
    el.value=pad;
@@ -3142,7 +3150,13 @@ document.addEventListener('focusout',event=>{
     if(win)win[winSpec.field]=pad;
     syncTimePickerDom(pad,el.id);syncMessagerPrecheck();
    }else if(el.id==='schedule-time'){state.automationDraft.schedule.time=pad;syncTimePickerDom(pad,'time');syncScheduleConflictDom();markAutomationDirty();}
-   else if(el.id==='reserve-start-time'||el.id==='reserve-end-time'||el.id==='reserve-stop-time'){updateReserveModalPreview();}
+   else if(el.id==='reserve-start-time'||el.id==='reserve-end-time'){updateReserveModalPreview();}
+   else if(el.id==='messager-stop-time'){if(state.messagerDraft)state.messagerDraft.stop_time=pad;syncTimePickerDom(pad,'messager-stop');syncMessagerPrecheck();}
+   else if(isAdjustStop){
+    const box=el.closest('.messager-adjust-box');
+    const ctx=box?findAdjustContext(box.dataset.adjustSlot||''):null;
+    if(ctx){ctx.draft.stop_time=pad;ctx.draft.dirty=true;syncMessagerAdjustBoxDom(box,ctx.draft,ctx.runtime);}
+   }
   }
  }
 });
@@ -3810,7 +3824,6 @@ document.addEventListener('submit',event=>{
     if(rej>0)notes.push(`${rej} 条无效或已过期`);
     if(rej>0&&res.rejected?.[0]?.reason)state.messagerAuthErr=`部分授权码未导入：${res.rejected[0].reason}`;
     renderMessagerAuthBarOnly();
-    if(state.page==='messager')renderMessagerAuthBarOnly();
     notify(notes.join(' · ')||'已校验授权码');
    }catch(err){
     state.messagerAuthErr=err.message;
@@ -3838,7 +3851,8 @@ initTheme(()=>syncLiquidGlassLenses(true));
 syncLiquidGlassLenses(true);
 consumeHashToken();
 syncLockButton();
-state.page=pages[location.hash.slice(1)]?location.hash.slice(1):'overview';
+const initPage=location.hash.slice(1).split(/[?&]/)[0];
+state.page=pages[initPage]?initPage:'overview';
 document.addEventListener('toggle',event=>{
  if(event.target?.classList?.contains('automation-advanced')){
   state.automationAdvOpen=Boolean(event.target.open);

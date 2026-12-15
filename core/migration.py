@@ -419,7 +419,6 @@ def has_telegram_auth_storage(storage):
             parsed = None
         if isinstance(parsed, dict) and (
             parsed.get('userId')
-            or parsed.get('dcId')
             or parsed.get('auth_key')
             or any(parsed.get(f'dc{dc}_auth_key') for dc in range(1, 6))
         ):

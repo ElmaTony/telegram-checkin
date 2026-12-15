@@ -1744,8 +1744,8 @@ export function messagerView(state){
      <label class="check-label"><input id="messager-rate-limit-enabled" type="checkbox" data-messager="max_per_minute_enabled" ${draft.max_per_minute_enabled?'checked':''} ${msgActive?'disabled':''}>限制每分钟（60 秒）内最多发言数量（平滑防频控，暂停、续发或重启后依然严格遵守）</label>
      <div class="messager-rate-limit-body" data-messager-rate-limit-body ${draft.max_per_minute_enabled?'':'hidden'}>
       <div class="messager-rate-limit-row">
-       ${field(`每分钟最多发送条数（${MESSAGER_MIN_MAX_PER_MINUTE}–${MESSAGER_MAX_PER_MINUTE}）`,`<input id="messager-max-per-minute" type="number" min="${MESSAGER_MIN_MAX_PER_MINUTE}" max="${MESSAGER_MAX_PER_MINUTE}" data-messager="max_per_minute" value="${esc(draft.max_per_minute??5)}" aria-label="每分钟最多发送条数" ${msgActive?'disabled':''}>`,'按连续 60 秒滑动窗口计数；达到上限后自动冷却释放再继续')}
-       <div class="field"><span>常用每分钟上限快捷设置</span><div class="actions">${MAX_PER_MINUTE_PRESETS.map(([cnt,label])=>button('messager-mpm-preset',label,{kind:'small',disabled:msgActive,extra:`data-mpm="${cnt}"`})).join('')}</div></div>
+       ${field(`每分钟最多发送条数（${MESSAGER_MIN_MAX_PER_MINUTE}–${MESSAGER_MAX_PER_MINUTE}）`,`<input id="messager-max-per-minute" type="number" min="${MESSAGER_MIN_MAX_PER_MINUTE}" max="${MESSAGER_MAX_PER_MINUTE}" data-messager="max_per_minute" value="${esc(draft.max_per_minute??5)}" aria-label="每分钟最多发送条数" ${msgActive||!draft.max_per_minute_enabled?'disabled':''}>`,'按连续 60 秒滑动窗口计数；达到上限后自动冷却释放再继续')}
+       <div class="field"><span>常用每分钟上限快捷设置</span><div class="actions">${MAX_PER_MINUTE_PRESETS.map(([cnt,label])=>button('messager-mpm-preset',label,{kind:'small',disabled:msgActive||!draft.max_per_minute_enabled,extra:`data-mpm="${cnt}"`})).join('')}</div></div>
       </div>
      </div>
     </div>

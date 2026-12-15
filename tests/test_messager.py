@@ -3621,6 +3621,252 @@ class MessagerV1100RateLimitAndAuditTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(res['run']['max_per_minute'], 5)
         self.assertEqual(res['run']['total_count'], 6)
 
+    def test_validate_messager_task_rejects_zero_or_empty_when_mpm_enabled(self):
+        for bad in (0, '0', '', None):
+            with self.subTest(bad=bad), self.assertRaisesRegex(ValueError, '已开启每分钟发言上限'):
+                messager.validate_messager_task(
+                    _valid_task(max_per_minute_enabled=True, max_per_minute=bad),
+                    self.cfg,
+                )
+
+    def test_summary_tolerates_corrupted_task_reservation_and_corpus_delete_blocks_recoverable(self):
+        messager.save_tasks_file([
+            {**_valid_task(id='bad_res_1'), 'reservation': 'corrupted-not-a-dict'},
+        ], base_dir=self.root)
+        saved_cf = messager.save_corpus_txt_file('broken.txt', '一句测试\n二句测试\n'.encode('utf-8'), base_dir=self.root)
+        fid = saved_cf['entry']['id']
+
+        svc = messager.MessagerService(lambda: self.cfg, lambda: False, base_dir=self.root)
+        snap = svc.summary(self.cfg)
+        self.assertEqual(len(snap['tasks_summary']), 1)
+        self.assertFalse(snap['tasks_summary'][0]['reservation']['enabled'])
+
+        with svc._lock:
+            svc._state['runs']['TesterA'] = {
+                'run_id': 'run-rec-1',
+                'account': 'TesterA',
+                'chat': '-100101',
+                'status': 'failed',
+                'recoverable_failure': True,
+                'task': {'corpus_file': fid},
+            }
+        with self.assertRaisesRegex(RuntimeError, '断点发言任务'):
+            svc.delete_corpus_file(fid, self.cfg)
+
+    def test_remove_account_guards_active_slot_and_clears_top_level_task(self):
+        svc = messager.MessagerService(lambda: self.cfg, lambda: False, base_dir=self.root)
+        with svc._lock:
+            svc._state['runs']['TesterA'] = {
+                'run_id': 'run-rm-1',
+                'account': 'TesterA',
+                'chat': '-100101',
+                'status': 'paused',
+                'task': _valid_task(),
+            }
+            svc._state['task'] = _valid_task()
+        with self.assertRaisesRegex(RuntimeError, '正在执行群聊发言任务'):
+            svc.remove_account('TesterA')
+
+        with svc._lock:
+            svc._state['runs']['TesterA']['status'] = 'stopped'
+        svc.remove_account('TesterA')
+        self.assertIsNone(svc._state.get('task'))
+        self.assertNotIn('TesterA', svc._state.get('runs') or {})
+
+    async def test_mpm_wait_crossing_window_end_exits_without_sending_batch(self):
+        tz = ZoneInfo('Asia/Hong_Kong')
+        now_dt = datetime(2026, 12, 15, 20, 9, 40, tzinfo=tz)
+        script = {'calls': [], 'sent': [], 'events': []}
+
+        async def _fast_sleep(_):
+            await asyncio.sleep(0)
+
+        with patch.object(messager, 'local_now', return_value=now_dt):
+            svc = messager.MessagerService(
+                lambda: self.cfg,
+                lambda: False,
+                base_dir=self.root,
+                engine_factory=lambda acc, cfg: FakeEngine(script),
+                sleep_fn=_fast_sleep,
+                post_send_settle=0.0,
+                pre_send_settle=(0.0, 0.0),
+            )
+            now_ts = now_dt.timestamp()
+            with svc._lock:
+                svc._state.setdefault('recent_send_timestamps', {})['TesterA::-100101'] = [now_ts - 4.0, now_ts - 2.0]
+                svc._save_state()
+            svc.start(
+                _valid_task(
+                    mode='window',
+                    windows_enabled=True,
+                    windows=[{'id': 'w1', 'start_time': '20:00', 'end_time': '20:10', 'count': 2, 'schedule_mode': 'manual'}],
+                    total_count=2,
+                    max_per_minute=2,
+                ),
+                self.cfg,
+                asyncio.get_running_loop(),
+                visible_ok=False,
+            )
+            await svc.wait_all_done()
+            snap = svc.summary(self.cfg)
+            self.assertEqual(snap['status'], 'completed')
+            self.assertEqual(script['sent'], [])
+            self.assertEqual(script['calls'], [])
+            self.assertEqual(snap['sent_count'], 0)
+
+    def test_resume_and_adjust_paused_enforce_max_per_minute_capacity(self):
+        tz = ZoneInfo('Asia/Hong_Kong')
+        now_dt = datetime(2026, 12, 15, 20, 8, 25, tzinfo=tz)
+        w1_end = datetime(2026, 12, 15, 20, 10, 0, tzinfo=tz)
+        w2_start = datetime(2026, 12, 15, 21, 0, 0, tzinfo=tz)
+        w2_end = datetime(2026, 12, 15, 21, 10, 0, tzinfo=tz)
+        svc = messager.MessagerService(lambda: self.cfg, lambda: False, base_dir=self.root)
+        with patch.object(messager, 'local_now', return_value=now_dt):
+            with svc._lock:
+                svc._state['runs']['TesterA'] = {
+                    'run_id': 'run-mpm-res',
+                    'account': 'TesterA',
+                    'chat': '-100101',
+                    'status': 'paused',
+                    'paused': True,
+                    'sent_count': 0,
+                    'total_count': 10,
+                    'task': _valid_task(total_count=10, interval_min_seconds=3, interval_max_seconds=3, max_per_minute=2),
+                }
+                svc._state['active'] = True
+                svc._state['paused'] = True
+                svc._state['status'] = 'paused'
+                svc._ctxs['TesterA'] = {
+                    **svc._ctx_for('TesterA'),
+                    'window_end_ts': w1_end.timestamp(),
+                    'segment_start_sent': 0,
+                    'segment_end_sent': 10,
+                    'segment_min_count': 10,
+                    'has_more_segments': False,
+                    'cur_seg_idx': 0,
+                    'cur_seg_sent': 0,
+                    'segments': [{'kind': 'window', 'count': 10, 'min_count': 10, 'window_start': now_dt, 'window_end': w1_end}],
+                }
+            with self.assertRaisesRegex(ValueError, '每分钟≤2'):
+                svc.resume(cfg=self.cfg, account='TesterA')
+
+            with svc._lock:
+                svc._ctxs['TesterA']['segments'] = [
+                    {'kind': 'window', 'count': 4, 'min_count': 0, 'window_start': now_dt, 'window_end': w1_end},
+                    {'kind': 'window', 'count': 2, 'min_count': 0, 'window_start': w2_start, 'window_end': w2_end},
+                ]
+                svc._state['runs']['TesterA']['total_count'] = 6
+            svc.adjust_paused({'remaining_count': 7, 'max_per_minute': 2, 'interval_min_seconds': 3, 'interval_max_seconds': 3}, cfg=self.cfg, account='TesterA')
+            segs = svc._ctxs['TesterA']['segments']
+            self.assertEqual(segs[0]['count'], 4)
+            self.assertEqual(segs[1]['count'], 3)
+
+    async def test_mid_run_disabling_delete_after_still_cleans_queued_pending_deletes(self):
+        script = {'calls': [], 'sent': [], 'events': []}
+
+        class _MidDelEngine(FakeEngine):
+            def __init__(self, scr, svc_ref):
+                super().__init__(scr)
+                self._svc = svc_ref
+
+            async def send_text(self, text):
+                await super().send_text(text)
+                if len(self.script['sent']) == 1:
+                    self._svc._ctxs['TesterA']['pause_requested'] = True
+                    slot = self._svc._state['runs']['TesterA']
+                    slot['pause_requested'] = True
+
+        async def _fast_sleep(_):
+            await asyncio.sleep(0)
+
+        svc = messager.MessagerService(
+            lambda: self.cfg,
+            lambda: False,
+            base_dir=self.root,
+            engine_factory=lambda acc, cfg: _MidDelEngine(script, svc),
+            sleep_fn=_fast_sleep,
+            post_send_settle=0.0,
+            pre_send_settle=(0.0, 0.0),
+        )
+        svc.start(
+            _valid_task(total_count=2, batch_size=1, delete_after_enabled=True, delete_after_seconds=10, rest_min_seconds=10, rest_max_seconds=10, order='sequential'),
+            self.cfg,
+            asyncio.get_running_loop(),
+            visible_ok=False,
+        )
+        for _ in range(300):
+            slot = (svc._state.get('runs') or {}).get('TesterA') or {}
+            if slot.get('status') == 'paused' and svc._state.get('pending_deletes'):
+                break
+            await asyncio.sleep(0.01)
+        self.assertEqual((svc._state.get('runs') or {}).get('TesterA', {}).get('status'), 'paused')
+        with svc._lock:
+            for item in svc._state.get('pending_deletes') or []:
+                item['due_ts'] = 0.0
+        svc.adjust_paused({'delete_after_enabled': False}, cfg=self.cfg, account='TesterA', resume_after=True)
+        await svc.wait_all_done()
+        snap = svc.summary(self.cfg)
+        self.assertEqual(snap['status'], 'completed')
+        self.assertEqual(snap['sent_count'], 2)
+        self.assertEqual(snap['pending_delete_count'], 0)
+        self.assertEqual([d['mid'] for d in script.get('deleted') or []], ['901'])
+
+    async def test_post_send_error_ignored_when_server_mid_already_confirmed_and_auth_stop_logged(self):
+        script = {'calls': [], 'sent': [], 'events': []}
+
+        class _ErrAfterConfirmEngine(FakeEngine):
+            async def detect_send_restriction(self, *, since_ts=None, check_popups=False):
+                if since_ts is not None:
+                    return {'kind': 'send_error', 'official_risk': False, 'subkind': 'send_error', 'reason': 'stale error bubble'}
+                return None
+
+        async def _fast_sleep(_):
+            await asyncio.sleep(0)
+
+        svc = messager.MessagerService(
+            lambda: self.cfg,
+            lambda: False,
+            base_dir=self.root,
+            engine_factory=lambda acc, cfg: _ErrAfterConfirmEngine(script),
+            sleep_fn=_fast_sleep,
+            post_send_settle=0.0,
+            pre_send_settle=(0.0, 0.0),
+        )
+        svc.start(_valid_task(total_count=1, order='sequential'), self.cfg, asyncio.get_running_loop(), visible_ok=False)
+        await svc.wait_all_done()
+        snap = svc.summary(self.cfg)
+        self.assertEqual(snap['status'], 'completed')
+        self.assertEqual(snap['sent_count'], 1)
+        self.assertEqual(len(script['sent']), 1)
+
+        script2 = {'calls': [], 'sent': [], 'events': []}
+        svc2 = messager.MessagerService(
+            lambda: self.cfg,
+            lambda: False,
+            base_dir=self.root,
+            engine_factory=lambda acc, cfg: FakeEngine(script2),
+            sleep_fn=_fast_sleep,
+            post_send_settle=0.0,
+            pre_send_settle=(0.0, 0.0),
+        )
+        orig_verify = svc2.auth_service.verify_uid
+
+        def _fail_second(uid, **kw):
+            if len(script2['sent']) >= 1:
+                return {'authorized': False, 'status': 'expired', 'uid': uid, 'jti': 'exp', 'expires_at': 1, 'expires_label': '已过期', 'permanent': False, 'note': '', 'reason': '中途过期'}
+            return orig_verify(uid, **kw)
+
+        with patch.object(svc2.auth_service, 'verify_uid', side_effect=_fail_second):
+            svc2._pending_queues['TesterA'] = [(_valid_task(id='queued-after-auth'), False, False, {})]
+            svc2.start(_valid_task(total_count=2, order='sequential'), self.cfg, asyncio.get_running_loop(), visible_ok=False)
+            await svc2.wait_all_done()
+        snap2 = svc2.summary(self.cfg)
+        self.assertEqual(snap2['status'], 'completed')
+        self.assertEqual(len(script2['sent']), 1)
+        self.assertFalse(svc2._pending_queues.get('TesterA'))
+        run_logs = ((snap2.get('runs') or [{}])[0].get('logs') or [])
+        self.assertTrue(any((not it.get('ok')) and '授权已失效' in it.get('text', '') for it in run_logs))
+
 
 if __name__ == '__main__':
     unittest.main()

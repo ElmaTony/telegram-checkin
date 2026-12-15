@@ -818,5 +818,101 @@ class MessagerAuthLifecycleTests(unittest.TestCase):
             srv_thread.join(timeout=2)
 
 
+class MessagerAuthAuditRegressionTests(unittest.TestCase):
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory(prefix='auth-audit-reg-')
+        self.root = Path(self._tmp.name)
+        (self.root / 'data' / 'web_profiles').mkdir(parents=True)
+        self.clock = [1_760_000_000]
+        self._pk = patch.dict(messager_auth.OFFICIAL_PUBLIC_KEYS, auth_helpers.TEST_PUBLIC_KEYS, clear=True)
+        self._pk.start()
+        self.svc = messager_auth.MessagerAuthService(base_dir=self.root, wall_ts=lambda: self.clock[0], sync_enabled=False)
+
+    def tearDown(self):
+        self.svc.shutdown(timeout=1.0)
+        self._pk.stop()
+        self._tmp.cleanup()
+
+    def test_status_summary_marks_license_revoked_when_all_bound_uids_revoked(self):
+        tok_both = auth_helpers.make_test_token(['711111111', '722222222'], jti='lic_both_uids', iat=self.clock[0] - 10)
+        tok_part = auth_helpers.make_test_token(['733333333', '744444444'], jti='lic_part_uids', iat=self.clock[0] - 10)
+        self.svc.import_tokens(f'{tok_both}\n{tok_part}')
+
+        rev_doc = auth_helpers.make_test_revocation(
+            seq=2,
+            revoked_jti=[],
+            revoked_uids=['711111111', '722222222', '733333333'],
+            issued_at=self.clock[0],
+        )
+        self.svc._write_json_with_backup(
+            self.svc._revocation_cache_file(),
+            {'signed_list': rev_doc, 'etag': '', 'synced_at': self.clock[0], 'max_seen_utc': self.clock[0], 'last_error': ''},
+        )
+        self.svc.invalidate_all_caches()
+        summary = self.svc.get_status_summary({'accounts': []})
+        by_jti = {lic['jti']: lic['status'] for lic in summary['licenses']}
+        self.assertEqual(by_jti['lic_both_uids'], 'revoked')
+        self.assertEqual(by_jti['lic_part_uids'], 'active')
+
+    def test_check_account_prelaunch_and_summary_preserve_clock_rollback_reason(self):
+        exp_ts = self.clock[0] + 1000
+        tok = auth_helpers.make_test_token(['711111111'], jti='rb_pre', iat=self.clock[0] - 100, exp=exp_ts)
+        self.svc.import_tokens(tok)
+        messager_auth.write_account_uid_cache('TesterA', '711111111', base_dir=self.root, source='test')
+
+        self.clock[0] = exp_ts + 4000
+        self.assertFalse(self.svc.check_account_prelaunch('TesterA')['authorized'])
+
+        self.clock[0] = exp_ts - 500
+        pre = self.svc.check_account_prelaunch('TesterA')
+        self.assertEqual(pre['status'], 'expired')
+        self.assertIn('时间回拨', pre['reason'])
+        summary = self.svc.get_status_summary({'accounts': [{'name': 'TesterA'}]})
+        self.assertIn('时间回拨', summary['accounts']['TesterA']['reason'])
+
+    def test_b64u_decode_rejects_invalid_characters_and_padding(self):
+        for bad in ('abc!def', 'abc+def', 'abc/def', '=abcd', 'ab=d', 'a', 'abcd==='):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                ed25519.b64u_decode(bad)
+        self.assertEqual(ed25519.b64u_decode(ed25519.b64u_encode(b'hello-ed25519')), b'hello-ed25519')
+
+    def test_invalidate_all_caches_and_bool_metadata_defense(self):
+        tok = auth_helpers.make_test_token(['755555555'], jti='cache_jti_1', iat=self.clock[0] - 10)
+        self.svc.import_tokens(tok)
+        self.assertTrue(self.svc.verify_uid('755555555')['authorized'])
+        self.svc._write_json_with_backup(
+            self.svc._revocation_cache_file(),
+            {'synced_at': True, 'max_seen_utc': True, 'etag': 'x', 'last_error': ''},
+        )
+        self.svc.invalidate_all_caches()
+        with self.svc._lock:
+            rev = self.svc._load_revocation_locked()
+            self.assertEqual(rev['synced_at'], 0)
+            self.assertEqual(rev['max_seen_utc'], 0)
+
+    def test_sync_revocation_rejects_oversized_response(self):
+        class _HugeHandler(BaseHTTPRequestHandler):
+            def do_GET(self):
+                self.send_response(200)
+                self.send_header('Content-Type', 'application/json')
+                self.end_headers()
+                self.wfile.write(b'{' + (b' ' * (messager_auth.MAX_REVOCATION_BYTES + 128)) + b'}')
+
+            def log_message(self, *args):
+                pass
+
+        server = ThreadingHTTPServer(('127.0.0.1', 0), _HugeHandler)
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            res = self.svc.sync_revocation({'messager_auth_revocation_url': f'http://127.0.0.1:{server.server_port}/rev.json'}, force=True)
+            self.assertFalse(res['ok'])
+            self.assertIn('安全上限', res['error'])
+        finally:
+            server.shutdown()
+            server.server_close()
+            thread.join(timeout=2)
+
+
 if __name__ == '__main__':
     unittest.main()

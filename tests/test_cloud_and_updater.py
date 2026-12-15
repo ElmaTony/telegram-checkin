@@ -2909,8 +2909,35 @@ class SecurityAndNetworkRegressionTests(unittest.TestCase):
         smoke_txt = (root / 'tools' / 'smoke_portable.py').read_text(encoding='utf-8')
         self.assertIn('certifi', spec_txt)
         self.assertIn('collect_data_files', spec_txt)
+        self.assertIn('revocation.json', spec_txt)
         self.assertIn('cacert.pem', smoke_txt)
-        self.assertIn('/static/corpus.js', smoke_txt)
+        self.assertIn('revocation.json', smoke_txt)
+        for p in ('/static/corpus.js', '/m', '/static/mobile.js', '/static/qrcode.js', '/static/mobile.css'):
+            self.assertIn(p, smoke_txt)
+
+    def test_update_cli_rejects_scheduler_and_active_messager_locks(self):
+        import app as app_mod
+        from core import locks
+
+        with tempfile.TemporaryDirectory(prefix='upd-locks-') as tmp:
+            root = Path(tmp)
+            lock_dir = root / 'data' / 'locks'
+            lock_dir.mkdir(parents=True)
+            for lock_name in ('scheduler.lock', 'messager-scheduler.lock', 'messager-run-tester.lock'):
+                with self.subTest(lock_name=lock_name):
+                    lk = locks.FileLock(lock_dir / lock_name)
+                    self.assertTrue(lk.try_acquire())
+                    try:
+                        with (
+                            patch('core.paths.BASE_DIR', root),
+                            patch('core.log.setup_logging'),
+                            patch.object(sys, 'argv', ['app.py', '--update']),
+                            patch('sys.stdout', io.StringIO()),
+                        ):
+                            rc = app_mod.main()
+                        self.assertEqual(rc, 1)
+                    finally:
+                        lk.release()
 
 
 if __name__ == '__main__':

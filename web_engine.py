@@ -1378,10 +1378,12 @@ class WebEngine:
             }
         }
         let hasSendError = false;
+        const cap = window.__checkinPopupCapture;
         if (sinceTs !== null && sinceTs !== undefined) {
             const floorTs = Math.floor(Number(sinceTs)) - 5;
             hasSendError = [...root.querySelectorAll('.bubbles .bubble.is-out.is-error')].some(b => {
                 if (!isVisible(b)) return false;
+                if (cap?.preErrors?.has?.(b)) return false;
                 if (peer && b.dataset.peerId && b.dataset.peerId !== String(peer)) return false;
                 const ts = Number(b.dataset.timestamp || 0);
                 return !b.dataset.timestamp || ts >= floorTs;
@@ -1389,7 +1391,6 @@ class WebEngine:
         }
         const popups = [];
         if (checkPopups) {
-            const cap = window.__checkinPopupCapture;
             if (Array.isArray(cap?.toasts)) {
                 for (const t of cap.toasts) {
                     const txt = clean(t);
@@ -2567,7 +2568,8 @@ class WebEngine:
         if (window.__checkinPopupCapture?.observer) window.__checkinPopupCapture.observer.disconnect();
         const preToasts = new WeakSet([...document.querySelectorAll('.toast')].filter(visible));
         const preDialogs = new WeakSet([...document.querySelectorAll('.popup-confirmation')].filter(visible));
-        const cap = {toasts: [], preToasts, preDialogs, observer: null};
+        const preErrors = new WeakSet(document.querySelectorAll('.bubbles .bubble.is-out.is-error'));
+        const cap = {toasts: [], preToasts, preDialogs, preErrors, observer: null};
         const recordToast = el => {
             if (!el?.matches?.('.toast') || preToasts.has(el)) return;
             const text = clean(el.innerText || el.textContent);
@@ -4831,9 +4833,14 @@ class HeadlessQrLoginSession:
                     err_txt = ''
                     try:
                         err_txt = await self.engine.page.evaluate(r"""() => {
-                            const errEl = document.querySelector('.page-password .input-field.error .input-field-label, .page-password .input-field-input.error, .page-password .error, #auth-pages .input-field.error .input-field-label, #auth-pages .input-field-input.error, #auth-pages [class*="error"]');
-                            if (!errEl || !errEl.checkVisibility || !errEl.checkVisibility()) return '';
-                            return String(errEl.textContent || '').trim();
+                            const els = document.querySelectorAll('.page-password .input-field.error .input-field-label, .page-password .input-field-input.error, .page-password .error, #auth-pages .input-field.error .input-field-label, #auth-pages .input-field-input.error, #auth-pages [class*="error"]');
+                            for (const el of els) {
+                                const vis = typeof el.checkVisibility === 'function' ? el.checkVisibility() : Boolean(el.offsetParent);
+                                if (!vis) continue;
+                                const txt = String(el.textContent || '').trim();
+                                if (txt) return txt;
+                            }
+                            return '';
                         }""")
                     except Exception:
                         err_txt = ''

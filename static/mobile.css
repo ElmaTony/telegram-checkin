@@ -516,15 +516,14 @@ body.m-body .notifications {
   .notifications { inset: auto 10px calc(76px + env(safe-area-inset-bottom, 0px)) auto; max-width: calc(100% - 20px); }
 }
 
-@media (max-width: 380px) {
-  .m-topbar { padding-inline: 10px; }
-}
-
 .messager-auth-mobile .messager-auth-title-row,
 .messager-auth-mobile .messager-auth-account-row { min-width: 0; }
 .messager-auth-mobile .messager-auth-title-row .actions { width: 100%; }
 .messager-auth-mobile .messager-auth-title-row .actions button { flex: 1 1 auto; min-width: 0; }
 .messager-auth-mobile .messager-auth-uid { max-width: 100%; overflow-wrap: anywhere; }
+
+@media (max-width: 380px) {
+  .m-topbar { padding-inline: 10px; }
   .m-main { padding-inline: 10px; }
   .m-filter-row { grid-template-columns: 1fr; }
   .m-quick-actions { grid-template-columns: 1fr; }

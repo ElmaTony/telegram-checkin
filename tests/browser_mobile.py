@@ -252,12 +252,18 @@ async def main():
                         'expires_label': '永久有效', 'note': '移动导入', 'status': 'active',
                     })
                     auth_obj['license_count'] = len(auth_obj['licenses'])
+                if auth_obj['accounts'].get('示例账号乙', {}).get('uid') == '722222222':
+                    auth_obj['accounts']['示例账号乙'].update(authorized=True, status='active', jti='m_demo_2', expires_label='永久有效', permanent=True)
+                    auth_obj['authorized_count'] = 2
                 return await route.fulfill(json={'ok': True, 'imported_count': 1, 'rejected': [], 'auth': copy.deepcopy(auth_obj)})
             if url.path == '/api/messager/auth/remove':
                 jti = str(body.get('jti') or '')
                 auth_obj = messager_data['auth']
                 auth_obj['licenses'] = [x for x in auth_obj['licenses'] if x.get('jti') != jti]
                 auth_obj['license_count'] = len(auth_obj['licenses'])
+                if jti == 'm_demo_2' and auth_obj['accounts'].get('示例账号乙', {}).get('uid') == '722222222':
+                    auth_obj['accounts']['示例账号乙'].update(authorized=False, status='unauthorized', jti='', expires_label='未获授权', permanent=False)
+                    auth_obj['authorized_count'] = sum(1 for v in auth_obj['accounts'].values() if v.get('authorized'))
                 return await route.fulfill(json={'ok': True, 'removed': True, 'auth': copy.deepcopy(auth_obj)})
             if url.path == '/api/messager/auth/sync':
                 auth_obj = messager_data['auth']
@@ -528,6 +534,87 @@ async def main():
         await page.locator('#messager-auth-import-form [data-action="messager-remove-auth"][data-jti="m_demo_2"]').click()
         await assert_no_overflow(page, 390)
         await assert_no_overflow(page, 320)
+        await page.locator('#sheet [data-action="close-sheet"]').first.click()
+
+        # 8) v1.11.0 regression checks: mobile.css 390px 2-col layout + m-span-2 button, V1-V15 QR (incl. V11-M 230B URL), live busy banner, and preset card auth badge sync
+        await page.locator('#tab-overview').click()
+        await page.set_viewport_size({'width': 390, 'height': 844})
+        overview_layout = await page.evaluate('''() => {
+            const qa = document.querySelector('.m-quick-actions');
+            const spanBtn = document.querySelector('[data-action="run-checkin-messager"]');
+            const cols = qa ? getComputedStyle(qa).gridTemplateColumns.trim().split(/\\s+/).length : 0;
+            const qaRect = qa ? qa.getBoundingClientRect() : null;
+            const btnRect = spanBtn ? spanBtn.getBoundingClientRect() : null;
+            return {
+                cols,
+                hasSpanClass: Boolean(spanBtn && spanBtn.classList.contains('m-span-2')),
+                spansFull: Boolean(qaRect && btnRect && Math.abs(btnRect.right - (qaRect.right - parseFloat(getComputedStyle(qa).paddingRight || '0'))) < 6 && btnRect.width > qaRect.width * 0.7),
+            };
+        }''')
+        assert overview_layout['cols'] == 2 and overview_layout['hasSpanClass'] and overview_layout['spansFull'], overview_layout
+
+        await page.locator('#tab-checkin').click()
+        filter_cols = await page.evaluate('''() => {
+            const fr = document.querySelector('.m-filter-row');
+            return fr ? getComputedStyle(fr).gridTemplateColumns.trim().split(/\\s+/).length : 0;
+        }''')
+        assert filter_cols == 2, filter_cols
+
+        # Live busy banner reads s.progress & s.activity accurately instead of static '处理中'
+        status['busy'] = True
+        status['activity'] = '正在读取会话进度'
+        status['job'] = {'mode': 'checkin', 'status': 'running'}
+        status['progress'] = {'示例账号甲': {'chat': '-100102', 'name': '技术讨论群', 'stage': '等待机器人回复'}}
+        async with page.expect_response('**/api/status'):
+            await page.locator('#m-refresh-btn').click()
+        banner_txt = await page.locator('#m-banner').inner_text()
+        assert '示例账号甲' in banner_txt and '技术讨论群' in banner_txt and '等待机器人回复' in banner_txt, banner_txt
+        status['busy'] = False
+        status['job'] = None
+        status['progress'] = {}
+        async with page.expect_response('**/api/status'):
+            await page.locator('#m-refresh-btn').click()
+
+        # Verify V1-V15 QR matrix encoding including V11-M (230 bytes) produces valid matrices & format BCH
+        v11_check = await page.evaluate('''async () => {
+            const {encodeQrMatrix} = await import('/static/qrcode.js');
+            const lengths = [12, 24, 40, 60, 80, 100, 120, 150, 175, 210, 230, 270, 320, 355, 400];
+            for (const len of lengths) {
+                const payload = 'https://example.invalid/m#' + 'a'.repeat(Math.max(1, len - 26));
+                const g = encodeQrMatrix(payload);
+                if (!g) return {ok: false, reason: 'null at ' + len};
+                const n = g.length;
+                if (g[n - 8][8] !== 1) return {ok: false, reason: 'dark module fail at ' + len};
+                const c1 = [];
+                for (let i = 0; i < 6; i++) c1.push(g[8][i]);
+                c1.push(g[8][7], g[8][8], g[7][8]);
+                for (let i = 0; i < 6; i++) c1.push(g[5 - i][8]);
+                const val = c1.reduce((a, b) => (a << 1) | b, 0) ^ 0x5412;
+                let rem = val;
+                for (let i = 14; i >= 10; i--) if ((rem >> i) & 1) rem ^= (0x537 << (i - 10));
+                if (rem !== 0) return {ok: false, reason: 'bch fail at ' + len};
+                if (len === 230 && n !== (4 * 11 + 17)) return {ok: false, reason: 'expected V11 size 61, got ' + n};
+            }
+            return {ok: true};
+        }''')
+        assert v11_check['ok'], v11_check
+
+        # Verify preset card auth badge syncs live while bottom sheet is open (no close needed)
+        messager_data['tasks'].append({
+            'id': 'preset-m2', 'name': '乙账号未授权方案', 'account': '示例账号乙',
+            'chat': '-100201', 'title': '资料备份群', 'messages': ['你好'], 'order': 'random',
+            'total_count': 5, 'batch_size': 5, 'interval_min_seconds': 5, 'interval_max_seconds': 10,
+            'rest_min_seconds': 120, 'rest_max_seconds': 240,
+        })
+        messager_data['auth']['accounts']['示例账号乙'].update(authorized=False, status='unauthorized', reason='未获授权')
+        await page.locator('#tab-messager').click()
+        await page.locator('[data-preset-id="preset-m2"] .tag-auth-failed').wait_for(state='visible')
+        await page.locator('#m-messager-auth [data-action="messager-open-auth-modal"]').click()
+        await page.locator('#messager-auth-tokens-input').fill('TCML1.mobile2.sig')
+        await page.locator('#messager-auth-import-form').get_by_role('button', name='验证并激活授权码', exact=True).click()
+        await page.locator('[data-preset-id="preset-m2"] .tag-auth-failed').wait_for(state='detached')
+        await page.locator('#messager-auth-import-form [data-action="messager-remove-auth"][data-jti="m_demo_2"]').click()
+        await page.locator('[data-preset-id="preset-m2"] .tag-auth-failed').wait_for(state='visible')
         await page.locator('#sheet [data-action="close-sheet"]').first.click()
 
         assert not errors, errors

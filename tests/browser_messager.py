@@ -579,6 +579,9 @@ async def main():
                 auth_obj = messager_data['auth']
                 auth_obj['licenses'] = [x for x in auth_obj['licenses'] if x.get('jti') != jti]
                 auth_obj['license_count'] = len(auth_obj['licenses'])
+                if jti == 'demo_2' and auth_obj['accounts'].get('示例账号乙', {}).get('uid') == '722222222':
+                    auth_obj['accounts']['示例账号乙'].update(authorized=False, status='unauthorized', jti='', expires_label='未获授权', permanent=False)
+                    auth_obj['authorized_count'] = sum(1 for v in auth_obj['accounts'].values() if v.get('authorized'))
                 return await route.fulfill(json={'ok': True, 'removed': True, 'auth': copy.deepcopy(auth_obj)})
             if url.path == '/api/messager/auth/sync':
                 auth_obj = messager_data['auth']
@@ -1114,6 +1117,38 @@ async def main():
         await page.locator('#messager-auth-import-form [data-action="messager-sync-auth"]').click()
         await page.locator('#messager-auth-import-form .messager-auth-rev-foot').get_by_text('seq 2', exact=False).wait_for()
         await page.locator('#messager-auth-import-form [data-action="messager-remove-auth"][data-jti="demo_2"]').click()
+        await page.locator('#messager-auth-import-form [data-action="close-modal"]').first.click()
+
+        # Verify desktop v1.11.0 fixes: stop_time focusout normalization, syncMessagerRuntime preserves preset auth badge, and modal updates presets live
+        await page.locator('#messager-stop-enabled').check()
+        await page.locator('#messager-stop-time').fill('9:05')
+        await page.locator('#messager-stop-time').dispatch_event('focusout')
+        assert await page.locator('#messager-stop-time').input_value() == '09:05'
+
+        # Add preset bound to 示例账号乙 while unauthorized -> auth badge appears on #messager-presets
+        await page.locator('#messager-presets').locator('.messager-preset-card').first.wait_for()
+        messager_data['tasks'].append({
+            'id': 'preset-auth-b', 'name': '乙未授权测试方案', 'account': '示例账号乙',
+            'chat': '-201', 'title': '匿名论坛群', 'messages': ['你好'], 'order': 'random',
+            'total_count': 10, 'batch_size': 5, 'interval_min_seconds': 5, 'interval_max_seconds': 15,
+            'rest_min_seconds': 120, 'rest_max_seconds': 240,
+        })
+        messager_data['auth']['accounts']['示例账号乙'].update(authorized=False, status='unauthorized')
+        # Trigger runtime sync via /api/messager + status change while keeping form focus
+        status['messager']['runs'] = [{'run_id': 'sync-badge-check', 'account': '示例账号甲', 'chat': '-101', 'target_name': '日常交流群', 'status': 'paused', 'sent_count': 1, 'total_count': 5, 'max_per_minute': 3, 'can_adjust': True, 'adjustable_remaining': 4, 'task': messager_data['tasks'][0], 'logs': []}]
+        status['messager']['active'] = True
+        messager_data['runs'] = copy.deepcopy(status['messager']['runs'])
+        await page.locator('#messager-stop-time').focus()
+        await page.locator('[data-preset-id="preset-auth-b"] .tag-auth-failed').wait_for(state='visible', timeout=6000)
+        # Clear runtime slot and verify importing demo_2 removes preset badge even while modal stays open
+        messager_data['runs'] = []
+        status['messager'].update(runs=[], active=False)
+        await page.locator('#messager-auth-bar [data-action="messager-open-auth-modal"]').click()
+        await page.locator('#messager-auth-tokens-input').fill('TCML1.demo2.sig')
+        await page.locator('#messager-auth-import-form').get_by_role('button', name='验证并激活授权码', exact=True).click()
+        await page.locator('[data-preset-id="preset-auth-b"] .tag-auth-failed').wait_for(state='detached')
+        await page.locator('#messager-auth-import-form [data-action="messager-remove-auth"][data-jti="demo_2"]').click()
+        await page.locator('[data-preset-id="preset-auth-b"] .tag-auth-failed').wait_for(state='visible')
         await page.locator('#messager-auth-import-form [data-action="close-modal"]').first.click()
 
         await browser.close()
