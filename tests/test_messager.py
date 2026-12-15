@@ -17,7 +17,7 @@ from zoneinfo import ZoneInfo
 
 import gui
 from core import config, history as history_mod, log as log_mod, messager, migration, runner, state
-from web_engine import AccountFrozenError, ChatRestrictedError
+from web_engine import AccountFrozenError, ChatRestrictedError, LoginRequiredError, ProxyConnectivityError
 
 
 CFG_BASE = {
@@ -3167,6 +3167,255 @@ class MessagerV180FeaturesTests(unittest.TestCase):
                 messager.read_corpus_txt_lines(restored_files[0]['id'], base_dir=restore_root, limit=2),
                 ['大语料短句编号00001', '大语料短句编号00002'],
             )
+
+
+class MessagerV190ReliabilityAndStopTimeTests(unittest.TestCase):
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory(prefix='messager-v190-')
+        self.root = Path(self._tmp.name)
+        (self.root / 'data' / 'locks').mkdir(parents=True)
+        (self.root / 'data' / 'web_profiles').mkdir(parents=True)
+        (self.root / 'history').mkdir()
+        (self.root / 'logs').mkdir()
+        self.cfg = copy.deepcopy(CFG_BASE)
+        self.loop = asyncio.new_event_loop()
+        self._loop_thread = threading.Thread(target=self.loop.run_forever, daemon=True)
+        self._loop_thread.start()
+        self.svc_script = {'calls': [], 'sent': [], 'events': []}
+
+        async def fast_sleep(_):
+            await asyncio.sleep(0.01)
+
+        self.svc = messager.MessagerService(
+            gui.read_cfg,
+            lambda: bool(gui.BOT['busy'] or gui.BOT['scanning']),
+            base_dir=self.root,
+            engine_factory=lambda acc, cfg: FakeEngine(self.svc_script),
+            sleep_fn=fast_sleep,
+            post_send_settle=0.0,
+            pre_send_settle=(0.0, 0.0),
+        )
+        self.patchers = [
+            patch.object(config, 'BASE_DIR', self.root),
+            patch.object(config, 'CONFIG_PATH', self.root / 'config.yaml'),
+            patch.object(state, 'STATE_PATH', self.root / 'state.json'),
+            patch.object(history_mod, 'HISTORY_DIR', self.root / 'history'),
+            patch.object(log_mod, 'LOG_PATH', self.root / 'logs' / 'checkin.log'),
+            patch.object(gui, 'BASE_DIR', self.root),
+            patch.object(gui, 'CONFIG_PATH', self.root / 'config.yaml'),
+            patch.object(gui, 'HISTORY_DIR', self.root / 'history'),
+            patch.object(gui, 'LOG_PATH', self.root / 'logs' / 'checkin.log'),
+            patch.object(gui, 'MESSAGER', self.svc),
+            patch.object(runner, 'BASE_DIR', self.root),
+            patch('web_engine.PROFILES_DIR', self.root / 'data' / 'web_profiles'),
+        ]
+        for p in self.patchers:
+            p.start()
+        config.save_config(self.cfg)
+        self.orig_loop = gui.BOT.get('loop')
+        gui.BOT['loop'] = self.loop
+
+    def tearDown(self):
+        asyncio.run_coroutine_threadsafe(self.svc.shutdown(timeout=3), self.loop).result(timeout=5)
+        self.loop.call_soon_threadsafe(self.loop.stop)
+        self._loop_thread.join(timeout=3)
+        self.loop.close()
+        gui.BOT['loop'] = self.orig_loop
+        for p in reversed(self.patchers):
+            p.stop()
+        self._tmp.cleanup()
+
+    def test_top_level_stop_time_migration_clear_and_validation(self):
+        legacy = _valid_task(
+            reservation={
+                'enabled': True,
+                'schedule_mode': 'daily',
+                'start_time': '20:00',
+                'end_time': '20:30',
+                'stop_time': '23:15',
+            }
+        )
+        clean, _ = messager.validate_messager_task(legacy, self.cfg, for_start=False, base_dir=self.root)
+        self.assertEqual(clean['stop_time'], '23:15')
+        self.assertEqual(clean['reservation']['stop_time'], '23:15')
+
+        # Turning off stop_time explicitly clears mirrored reservation.stop_time
+        disabled_payload = {**clean, 'stop_time_enabled': False, 'stop_time': ''}
+        cleared, _ = messager.validate_messager_task(disabled_payload, self.cfg, for_start=False, base_dir=self.root)
+        self.assertEqual(cleared['stop_time'], '')
+        self.assertEqual(cleared['reservation']['stop_time'], '')
+
+        # Invalid HH:MM format rejected
+        bad = _valid_task(stop_time='25:99')
+        with self.assertRaisesRegex(ValueError, '最晚停止时间'):
+            messager.validate_messager_task(bad, self.cfg, for_start=False, base_dir=self.root)
+
+    def test_manual_start_and_pause_adjust_enforce_and_modify_stop_time(self):
+        tz = ZoneInfo('Asia/Hong_Kong')
+        fixed_now = datetime(2026, 12, 15, 22, 55, 0, tzinfo=tz)
+
+        class _PausableEngine(FakeEngine):
+            async def send_text(self, text):
+                await super().send_text(text)
+                if len(self.script['sent']) == 1:
+                    self.script['pause_event'].set()
+
+        self.svc_script['pause_event'] = asyncio.Event()
+        self.svc._engine_factory = lambda acc, cfg: _PausableEngine(self.svc_script)
+
+        task = _valid_task(total_count=4, batch_size=10, stop_time='23:30')
+        with patch.object(messager, 'local_now', return_value=fixed_now):
+            self.svc.start(task, self.cfg, self.loop)
+            for _ in range(300):
+                if len(self.svc_script['sent']) >= 1:
+                    break
+                time.sleep(0.01)
+            snap = self.svc.summary(self.cfg)
+            self.assertEqual(snap['hard_stop_time'], '23:30')
+
+            self.svc.pause(account='TesterA')
+            for _ in range(300):
+                if self.svc.summary(self.cfg)['status'] == 'paused':
+                    break
+                time.sleep(0.01)
+
+            # Update stop_time during pause via adjust_paused
+            adj = self.svc.adjust_paused(
+                {'remaining_count': 3, 'stop_time': '23:45'},
+                cfg=self.cfg,
+                account='TesterA',
+                resume_after=False,
+            )
+            self.assertEqual(adj['run']['hard_stop_time'], '23:45')
+            self.assertEqual(adj['run']['stop_time'], '23:45')
+            persisted_slot = self.svc._state['runs']['TesterA']
+            self.assertIsNotNone(persisted_slot['hard_stop_ts'])
+
+            # Clear stop_time during pause and resume to finish remaining
+            adj2 = self.svc.adjust_paused(
+                {'remaining_count': 3, 'stop_time': ''},
+                cfg=self.cfg,
+                account='TesterA',
+                resume_after=True,
+            )
+            self.assertEqual(adj2['run']['hard_stop_time'], '')
+            for _ in range(400):
+                if not self.svc.active:
+                    break
+                time.sleep(0.01)
+        self.assertEqual(self.svc.summary(self.cfg)['status'], 'completed')
+        self.assertEqual(len(self.svc_script['sent']), 4)
+
+    def test_proxy_connectivity_error_retries_and_post_send_jitter_preserves_ledger(self):
+        # 1) Pre-send ProxyConnectivityError should trigger transient retry and succeed
+        self.svc_script['open_exc_seq'] = [lambda: ProxyConnectivityError('proxy tunnel timeout')]
+        task = _valid_task(total_count=2, batch_size=2, delete_after_enabled=True, delete_after_seconds=3600)
+        with patch.object(messager, 'TRANSIENT_RETRY_DELAYS', (0.01, 0.01, 0.01)):
+            self.svc.start(task, self.cfg, self.loop)
+            for _ in range(400):
+                if not self.svc.active:
+                    break
+                time.sleep(0.01)
+        snap = self.svc.summary(self.cfg)
+        self.assertEqual(snap['status'], 'completed')
+        self.assertEqual(snap['sent_count'], 2)
+        self.assertEqual(len(self.svc_script['sent']), 2)
+
+        # 2) Post-send detect_send_restriction failure must NOT lose sent_count or duplicate send
+        class _PostJitterEngine(FakeEngine):
+            async def detect_send_restriction(self, *, since_ts=None, check_popups=False):
+                if since_ts is not None and not self.script.get('jitter_fired'):
+                    self.script['jitter_fired'] = True
+                    raise ProxyConnectivityError('transient post-send drop')
+                return None
+
+        self.svc_script.clear()
+        self.svc_script.update({'calls': [], 'sent': [], 'events': []})
+        self.svc._engine_factory = lambda acc, cfg: _PostJitterEngine(self.svc_script)
+        task2 = _valid_task(id='p2', total_count=2, batch_size=2, delete_after_enabled=True, delete_after_seconds=3600)
+        with patch.object(messager, 'TRANSIENT_RETRY_DELAYS', (0.01, 0.01, 0.01)):
+            self.svc.start(task2, self.cfg, self.loop)
+            for _ in range(400):
+                if not self.svc.active:
+                    break
+                time.sleep(0.01)
+        snap2 = self.svc.summary(self.cfg)
+        self.assertEqual(snap2['status'], 'completed')
+        self.assertEqual(snap2['sent_count'], 2)
+        self.assertEqual(len(self.svc_script['sent']), 2)
+        self.assertEqual(snap2['deleted_count'] + snap2['pending_delete_count'], 2)
+        self.assertEqual(len(self.svc_script.get('deleted') or []), 2)
+
+    def test_login_required_non_recoverable_and_pass3_auto_retry_sent_zero_and_boot_resume(self):
+        # 1) LoginRequiredError stays 0-retry & non-recoverable
+        self.svc_script['open_exc'] = lambda: LoginRequiredError('session expired')
+        task_login = _valid_task(total_count=2)
+        self.svc.start(task_login, self.cfg, self.loop)
+        for _ in range(300):
+            if not self.svc.active:
+                break
+            time.sleep(0.01)
+        login_snap = self.svc.summary(self.cfg)
+        self.assertEqual(login_snap['status'], 'failed')
+        self.assertFalse(login_snap['recoverable_failure'])
+
+        # 2) Generic recoverable failure at sent_count == 0 -> can_continue & Pass 3 auto-retries cleanly
+        self.svc_script.clear()
+        self.svc_script.update({'calls': [], 'sent': [], 'events': []})
+        self.svc_script['open_exc'] = lambda: RuntimeError('page crashed before first send')
+        task_fail0 = _valid_task(total_count=2, batch_size=2)
+        with patch.object(messager, 'TRANSIENT_RETRY_DELAYS', (0.01,)):
+            self.svc.start(task_fail0, self.cfg, self.loop)
+            for _ in range(300):
+                if not self.svc.active:
+                    break
+                time.sleep(0.01)
+        fail0_snap = self.svc.summary(self.cfg)
+        self.assertEqual(fail0_snap['status'], 'failed')
+        self.assertEqual(fail0_snap['sent_count'], 0)
+        self.assertTrue(fail0_snap['recoverable_failure'])
+        self.assertTrue(fail0_snap['can_continue'])
+        self.assertTrue(fail0_snap['next_auto_retry_at'])
+
+        # Clear error injection and rewind next_auto_retry_at so scheduler_tick Pass 3 triggers auto-resume
+        self.svc_script.pop('open_exc', None)
+        with self.svc._lock:
+            past_iso = (messager.local_now(self.cfg) - messager.timedelta(seconds=5)).isoformat(timespec='seconds')
+            self.svc._state['runs']['TesterA']['next_auto_retry_at'] = past_iso
+            self.svc._state['next_auto_retry_at'] = past_iso
+            self.svc._save_state()
+        self.svc.scheduler_tick(self.loop, visible_ok=False)
+        for _ in range(400):
+            if not self.svc.active and self.svc.summary(self.cfg)['sent_count'] >= 2:
+                break
+            time.sleep(0.01)
+        recovered = self.svc.summary(self.cfg)
+        self.assertEqual(recovered['status'], 'completed')
+        self.assertEqual(recovered['sent_count'], 2)
+
+        # 3) Interrupted at sent_count == 0 resumes automatically via resume_boot_interrupted()
+        self.svc_script['sent'].clear()
+        with self.svc._lock:
+            slot = self.svc._state['runs']['TesterA']
+            slot.update(
+                status='interrupted',
+                sent_count=0,
+                total_count=2,
+                recoverable_failure=True,
+                auto_retry_count=0,
+                stopped_by_cutoff=False,
+                task=_valid_task(total_count=2, batch_size=2),
+            )
+            self.svc._sync_primary_state_locked(preferred_account='TesterA')
+            self.svc._save_state()
+        resumed = self.svc.resume_boot_interrupted(self.cfg, self.loop)
+        self.assertTrue(resumed)
+        for _ in range(400):
+            if not self.svc.active and self.svc.summary(self.cfg)['status'] == 'completed':
+                break
+            time.sleep(0.01)
+        self.assertEqual(self.svc.summary(self.cfg)['status'], 'completed')
+        self.assertEqual(self.svc.summary(self.cfg)['sent_count'], 2)
 
 
 if __name__ == '__main__':

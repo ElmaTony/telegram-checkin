@@ -62,7 +62,12 @@ WEEKDAY_LABELS = {1: '周一', 2: '周二', 3: '周三', 4: '周四', 5: '周五
 MIN_DELETE_AFTER_SECONDS = 5
 MAX_DELETE_AFTER_SECONDS = 86400
 DEFAULT_DELETE_AFTER_SECONDS = 60
-MAX_TRANSIENT_RETRIES = 8
+MAX_TRANSIENT_RETRIES = 12
+TRANSIENT_RETRY_DELAYS = (5, 10, 15, 25, 40, 60, 90, 120, 180, 240, 300, 300)
+MAX_TOPIC_RETRIES = 4
+TOPIC_RETRY_DELAYS = (5, 10, 20, 30)
+MAX_AUTO_RESUME_RETRIES = 6
+AUTO_RETRY_BACKOFFS = (30, 60, 120, 300, 600, 900)
 DEFAULT_MAX_CONCURRENCY = 3
 MAX_CONCURRENCY = 10
 CLEANUP_SLOT = '__cleanup__'
@@ -655,6 +660,48 @@ def normalize_scheme_reservation(raw_res, *, sch_info=None, allow_manual_checkin
     return out
 
 
+def resolve_task_stop_dt(stop_hhmm, ref_dt, *, anchor_date=None, anchor_start_hhmm='', tzinfo=None):
+    """Resolve daily stop cutoff datetime from task-level stop_time (next occurrence or anchored cross-midnight)."""
+    stop_str = str(stop_hhmm or '').strip()
+    if not stop_str or not _HHMM_RE.fullmatch(stop_str):
+        return None
+    stop_h, stop_m = map(int, stop_str.split(':'))
+    stop_t = dt_time(stop_h, stop_m)
+
+    eff_tz = tzinfo
+    if isinstance(ref_dt, datetime) and ref_dt.tzinfo is not None:
+        eff_tz = ref_dt.tzinfo
+    elif isinstance(anchor_date, datetime) and anchor_date.tzinfo is not None and eff_tz is None:
+        eff_tz = anchor_date.tzinfo
+
+    anchor_d = None
+    if anchor_date is not None:
+        if isinstance(anchor_date, datetime):
+            anchor_d = anchor_date.date()
+        elif isinstance(anchor_date, date):
+            anchor_d = anchor_date
+        else:
+            raw_s = str(anchor_date or '').strip()[:10]
+            if re.fullmatch(r'\d{4}-\d{2}-\d{2}', raw_s):
+                anchor_d = datetime.strptime(raw_s, '%Y-%m-%d').date()
+
+    start_str = str(anchor_start_hhmm or '').strip()
+    if anchor_d is not None and start_str and _HHMM_RE.fullmatch(start_str):
+        stop_d = anchor_d + timedelta(days=1) if _hhmm_to_minutes(stop_str) < _hhmm_to_minutes(start_str) else anchor_d
+        return datetime.combine(stop_d, stop_t, tzinfo=eff_tz)
+
+    if isinstance(ref_dt, datetime):
+        base_dt = ref_dt
+    elif anchor_d is not None:
+        base_dt = datetime.combine(anchor_d, dt_time(0, 0), tzinfo=eff_tz)
+    else:
+        return None
+    cand_dt = datetime.combine(base_dt.date(), stop_t, tzinfo=eff_tz)
+    if cand_dt <= base_dt:
+        cand_dt = cand_dt + timedelta(days=1)
+    return cand_dt
+
+
 def resolve_reservation_stop_dt(res_cfg, anchor_date_or_dt, tzinfo=None):
     """Resolve scheme reservation daily stop cutoff datetime for the given anchor date/datetime."""
     if not isinstance(res_cfg, dict):
@@ -914,7 +961,8 @@ def compute_upcoming_reservations(tasks, runtime_state=None, now_dt=None, cfg=No
                 sec_until_start = 0 if is_active_now else max(0, int(round((start_dt - cur_dt).total_seconds())))
                 sec_until_trigger = max(0, int(round((trigger_dt - cur_dt).total_seconds()))) if trigger_dt > cur_dt else 0
                 sec_until_end = max(0, int(round((end_dt - cur_dt).total_seconds())))
-                stop_dt = resolve_reservation_stop_dt(res_cfg, start_dt)
+                eff_stop_t = str(raw_t.get('stop_time') or res_cfg.get('stop_time') or '').strip()
+                stop_dt = resolve_reservation_stop_dt({**res_cfg, 'stop_time': eff_stop_t}, start_dt)
                 out.append({
                     'kind': 'scheme',
                     'task_id': tid,
@@ -929,7 +977,7 @@ def compute_upcoming_reservations(tasks, runtime_state=None, now_dt=None, cfg=No
                     'random_start': bool(res_cfg.get('random_start', False)),
                     'start_time': str(res_cfg.get('start_time') or ''),
                     'end_time': str(res_cfg.get('end_time') or ''),
-                    'stop_time': str(res_cfg.get('stop_time') or ''),
+                    'stop_time': eff_stop_t,
                     'stop_at': stop_dt.isoformat(timespec='seconds') if stop_dt else '',
                     'count': _safe_int(raw_t.get('total_count'), 1),
                     'anchor_date': anchor_date,
@@ -1453,11 +1501,41 @@ def validate_messager_task(raw, cfg=None, *, now_dt=None, for_start=False, requi
     has_once = bool(windows_enabled and any(w['schedule_mode'] == 'once' for w in windows))
     sch_info = checkin_schedule_info(cfg)
     eff_ignore_windows = bool(ignore_windows or raw.get('ignore_windows', False))
+    raw_res_in = copy.deepcopy(raw.get('reservation')) if isinstance(raw.get('reservation'), dict) else None
+    if raw.get('stop_time_enabled') is False:
+        stop_t = ''
+    elif 'stop_time' in raw:
+        raw_stop_val = raw.get('stop_time')
+        if raw_stop_val not in (None, '') and not isinstance(raw_stop_val, str):
+            raise ValueError('每日最晚停止时间格式无效（HH:MM）')
+        raw_stop = str(raw_stop_val or '').strip()
+        stop_t = _parse_hhmm(raw_stop, '每日最晚停止时间') if raw_stop else ''
+    elif isinstance(raw_res_in, dict):
+        raw_stop_res = raw_res_in.get('stop_time')
+        if raw_stop_res not in (None, '') and not isinstance(raw_stop_res, str):
+            raise ValueError('每日最晚停止时间格式无效（HH:MM）')
+        raw_stop = str(raw_stop_res or '').strip()
+        stop_t = _parse_hhmm(raw_stop, '每日最晚停止时间') if raw_stop else ''
+    else:
+        stop_t = ''
+    if isinstance(raw_res_in, dict):
+        raw_res_in['stop_time'] = stop_t
     reservation = normalize_scheme_reservation(
-        raw.get('reservation'),
+        raw_res_in if isinstance(raw_res_in, dict) else raw.get('reservation'),
         sch_info=sch_info,
         allow_manual_checkin_gap=allow_manual_checkin_gap or eff_ignore_windows or ignore_checkin_buffer,
     )
+    if stop_t and reservation.get('enabled'):
+        res_st = str(reservation.get('start_time') or '').strip()
+        res_et = str(reservation.get('end_time') or '').strip()
+        if stop_t == res_st:
+            raise ValueError('每日最晚停止时间不能与预约开始时间相同')
+        st_m = _hhmm_to_minutes(res_st)
+        et_m = _hhmm_to_minutes(res_et)
+        stop_m = _hhmm_to_minutes(stop_t)
+        if ((stop_m - st_m) % 1440) < ((et_m - st_m) % 1440):
+            raise ValueError(f'每日最晚停止时间（{stop_t}）不能早于预约启动时间窗结束时间（{res_et}）')
+    reservation['stop_time'] = stop_t
     result = {
         'id': task_id,
         'name': name,
@@ -1485,6 +1563,7 @@ def validate_messager_task(raw, cfg=None, *, now_dt=None, for_start=False, requi
         'rest_max_seconds': rest_max,
         'start_time': first_start,
         'end_time': first_end,
+        'stop_time': stop_t,
         'daily_enabled': has_daily,
         'once_enabled': has_once,
         'reservation': reservation,
@@ -1788,7 +1867,18 @@ def load_tasks(cfg=None, base_dir=None):
     raw_tasks = data.get('tasks') if isinstance(data, dict) else data
     if not isinstance(raw_tasks, list):
         return []
-    return [item for item in raw_tasks if isinstance(item, dict)]
+    out = []
+    for item in raw_tasks:
+        if not isinstance(item, dict):
+            continue
+        if not str(item.get('stop_time') or '').strip():
+            res = item.get('reservation')
+            if isinstance(res, dict):
+                res_stop = str(res.get('stop_time') or '').strip()
+                if res_stop:
+                    item = {**item, 'stop_time': res_stop}
+        out.append(item)
+    return out
 
 
 def save_tasks_file(tasks, base_dir=None):
@@ -1811,9 +1901,16 @@ def default_account_run(account=''):
         'next_send_at': None,
         'stop_reason': '',
         'risk_error': '',
+        'hard_stop_ts': None,
         'hard_stop_time': '',
         'hard_stop_at': '',
         'stopped_by_cutoff': False,
+        'scheduled_run': False,
+        'quota_date': '',
+        'window_constrained': False,
+        'recoverable_failure': False,
+        'auto_retry_count': 0,
+        'next_auto_retry_at': None,
         'unmet_conditions': [],
         'logs': [],
         'triggered_by_checkin': False,
@@ -1840,6 +1937,9 @@ def default_runtime_state():
         'hard_stop_time': '',
         'hard_stop_at': '',
         'stopped_by_cutoff': False,
+        'recoverable_failure': False,
+        'auto_retry_count': 0,
+        'next_auto_retry_at': None,
         'unmet_conditions': [],
         'logs': [],
         'primary_account': '',
@@ -2139,6 +2239,8 @@ class MessagerService:
                     'planned_total': 0,
                     'adjusted_rev': 0,
                     'quota_date': None,
+                    'hard_stop_ts': None,
+                    'hard_stop_time': '',
                     'official_flood_hits': 0,
                     'send_error_hits': 0,
                 }
@@ -2265,6 +2367,7 @@ class MessagerService:
                 'run_id', 'status', 'phase', 'task', 'sent_count', 'total_count',
                 'started_at', 'ended_at', 'next_send_at', 'stop_reason', 'risk_error',
                 'hard_stop_time', 'hard_stop_at', 'stopped_by_cutoff',
+                'recoverable_failure', 'auto_retry_count', 'next_auto_retry_at',
                 'unmet_conditions', 'logs',
             ):
                 self._state[field] = copy.deepcopy(src.get(field))
@@ -2288,6 +2391,9 @@ class MessagerService:
                 hard_stop_time='',
                 hard_stop_at='',
                 stopped_by_cutoff=False,
+                recoverable_failure=False,
+                auto_retry_count=0,
+                next_auto_retry_at=None,
                 unmet_conditions=[],
                 logs=[],
             )
@@ -2476,11 +2582,7 @@ class MessagerService:
         sent_val = int(slot.get('sent_count') or 0)
         total_val = int(slot.get('total_count') or 0)
         has_corpus = bool(isinstance(task, dict) and (task.get('messages') or task.get('corpus_file')))
-        can_continue = bool(
-            st_val in {'stopped', 'failed', 'interrupted'}
-            and has_corpus
-            and 0 < sent_val < total_val
-        )
+        can_continue = self._slot_can_continue(st_val, slot, sent_val, total_val, has_corpus)
         est_finish_at, est_rem_seconds = self._slot_eta(
             {**slot, 'status': st_val} if st_val != slot.get('status') else slot,
             now_dt, eff_cfg, pending_deletes,
@@ -2496,6 +2598,7 @@ class MessagerService:
             1 for it in (pending_deletes or ())
             if isinstance(it, dict) and (not acc_name or it.get('account') == acc_name)
         )
+        stop_t_val = str((task.get('stop_time') if isinstance(task, dict) else '') or slot.get('hard_stop_time') or '').strip()
         return {
             'run_id': slot.get('run_id'),
             'account': acc_name,
@@ -2545,11 +2648,31 @@ class MessagerService:
             'ended_at': slot.get('ended_at'),
             'stop_reason': slot.get('stop_reason', ''),
             'risk_error': slot.get('risk_error', ''),
+            'stop_time': stop_t_val,
             'hard_stop_time': str(slot.get('hard_stop_time') or ''),
             'hard_stop_at': str(slot.get('hard_stop_at') or ''),
+            'stopped_by_cutoff': bool(slot.get('stopped_by_cutoff', False)),
+            'recoverable_failure': bool(slot.get('recoverable_failure', False)) if not is_active else False,
+            'auto_retry_count': int(slot.get('auto_retry_count') or 0),
+            'max_auto_retries': MAX_AUTO_RESUME_RETRIES,
+            'next_auto_retry_at': slot.get('next_auto_retry_at') if not is_active else None,
             'unmet_conditions': list(slot.get('unmet_conditions') or []),
             'logs': list((slot.get('logs') or [])[-15:]),
         }
+
+    @staticmethod
+    def _slot_can_continue(st_val, slot_like, sent_val, total_val, has_corpus, *, ignore_cutoff=False):
+        if not has_corpus or not isinstance(slot_like, dict):
+            return False
+        if not ignore_cutoff and slot_like.get('stopped_by_cutoff'):
+            return False
+        if total_val <= 0 or sent_val >= total_val:
+            return False
+        if st_val == 'stopped':
+            return sent_val > 0
+        if st_val in {'failed', 'interrupted'}:
+            return sent_val >= 0
+        return False
 
     @staticmethod
     def _is_finished_slot_sticky(slot_like, acc_name='', pending_deletes=()):
@@ -2719,6 +2842,7 @@ class MessagerService:
                     'join_checkin': bool(t.get('join_checkin')),
                     'daily_enabled': has_daily,
                     'once_enabled': has_once,
+                    'stop_time': str(t.get('stop_time') or scheme_res.get('stop_time') or ''),
                     'reservation': scheme_res,
                     'has_reservation': bool(scheme_res.get('enabled') or has_daily or has_once),
                     'next_reservation': next_res,
@@ -2754,12 +2878,8 @@ class MessagerService:
                 st_val = 'interrupted'
             sent_val = int(s.get('sent_count') or 0)
             total_val = int(s.get('total_count') or 0)
-            can_continue = bool(
-                st_val in {'stopped', 'failed', 'interrupted'}
-                and isinstance(task, dict)
-                and bool(task.get('messages') or task.get('corpus_file'))
-                and 0 < sent_val < total_val
-            )
+            has_primary_corpus = bool(isinstance(task, dict) and (task.get('messages') or task.get('corpus_file')))
+            can_continue = self._slot_can_continue(st_val, s, sent_val, total_val, has_primary_corpus)
             any_active = bool(runs_summary and any(r['active'] for r in runs_summary)) or (not runs_summary and st_val in ACTIVE_STATUSES)
             est_finish_at, est_rem_seconds = self._slot_eta(
                 {
@@ -2819,8 +2939,14 @@ class MessagerService:
                 'ended_at': s.get('ended_at'),
                 'stop_reason': s.get('stop_reason', ''),
                 'risk_error': s.get('risk_error', ''),
+                'stop_time': str((task.get('stop_time') if isinstance(task, dict) else '') or s.get('hard_stop_time') or ''),
                 'hard_stop_time': str(s.get('hard_stop_time') or ''),
                 'hard_stop_at': str(s.get('hard_stop_at') or ''),
+                'stopped_by_cutoff': bool(s.get('stopped_by_cutoff', False)),
+                'recoverable_failure': bool(s.get('recoverable_failure', False)) if st_val not in ACTIVE_STATUSES else False,
+                'auto_retry_count': int(s.get('auto_retry_count') or 0),
+                'max_auto_retries': MAX_AUTO_RESUME_RETRIES,
+                'next_auto_retry_at': s.get('next_auto_retry_at') if st_val not in ACTIVE_STATUSES else None,
                 'unmet_conditions': list(s.get('unmet_conditions') or []),
                 'scheduler_active': self.scheduler_active,
             }
@@ -3081,6 +3207,7 @@ class MessagerService:
                     sent_count=0, total_count=0, started_at=None, ended_at=None,
                     next_send_at=None, stop_reason='', risk_error='',
                     hard_stop_time='', hard_stop_at='', stopped_by_cutoff=False,
+                    recoverable_failure=False, auto_retry_count=0, next_auto_retry_at=None,
                     unmet_conditions=[], logs=[],
                 )
             else:
@@ -3159,13 +3286,15 @@ class MessagerService:
                 return {**payload, 'reserved_task': clean_target}
 
             prev_res = target.get('reservation') if isinstance(target.get('reservation'), dict) else {}
+            prev_stop = str(target.get('stop_time') or prev_res.get('stop_time') or '').strip()
             if smode == 'manual':
+                target['stop_time'] = prev_stop
                 target['reservation'] = {
                     'enabled': False,
                     'schedule_mode': 'manual',
                     'start_time': str(prev_res.get('start_time') or '20:00'),
                     'end_time': str(prev_res.get('end_time') or '20:30'),
-                    'stop_time': str(prev_res.get('stop_time') or ''),
+                    'stop_time': prev_stop,
                     'weekdays': list(prev_res.get('weekdays') or []),
                     'random_start': bool(prev_res.get('random_start', False)),
                 }
@@ -3185,7 +3314,7 @@ class MessagerService:
                     raise ValueError('预约开始时间与结束时间不能相同')
                 if stop_time is not None and not isinstance(stop_time, str):
                     raise ValueError('每日最晚停止时间格式无效（HH:MM）')
-                eff_stop = str(prev_res.get('stop_time') or '').strip() if stop_time is None else str(stop_time or '').strip()
+                eff_stop = prev_stop if stop_time is None else str(stop_time or '').strip()
                 eff_weekdays = _parse_weekdays(weekdays if weekdays is not None else prev_res.get('weekdays'))
                 eff_random = bool(prev_res.get('random_start', False)) if random_start is None else bool(random_start)
                 cand_res = normalize_scheme_reservation(
@@ -3204,6 +3333,7 @@ class MessagerService:
                 if smode == 'once':
                     anchor_date, _, _, _, _, _, _ = resolve_next_scheme_reservation(pid, cand_res, now_dt)
                     cand_res['once_anchor_date'] = anchor_date
+                target['stop_time'] = cand_res['stop_time']
                 target['reservation'] = cand_res
 
             clean_target, _ = validate_messager_task(
@@ -3804,10 +3934,36 @@ class MessagerService:
         hard_stop_dt = None
         hard_stop_time = ''
         res_cfg = task.get('reservation') if isinstance(task.get('reservation'), dict) else {}
-        if triggered_by_reservation and res_cfg.get('enabled') and res_cfg.get('stop_time'):
-            anchor_ref = scheduled_anchor or now_dt.date()
-            hard_stop_dt = resolve_reservation_stop_dt(res_cfg, anchor_ref, tzinfo=now_dt.tzinfo)
-            hard_stop_time = str(res_cfg.get('stop_time') or '')
+        eff_stop_time = str(task.get('stop_time') or res_cfg.get('stop_time') or '').strip()
+        if eff_stop_time:
+            if triggered_by_reservation and res_cfg.get('enabled'):
+                hard_stop_dt = resolve_task_stop_dt(
+                    eff_stop_time,
+                    now_dt,
+                    anchor_date=scheduled_anchor or now_dt.date(),
+                    anchor_start_hhmm=str(res_cfg.get('start_time') or ''),
+                    tzinfo=now_dt.tzinfo,
+                )
+            elif scheduled_window is not None:
+                hard_stop_dt = resolve_task_stop_dt(
+                    eff_stop_time,
+                    now_dt,
+                    anchor_date=scheduled_anchor or now_dt.date(),
+                    anchor_start_hhmm=str(scheduled_window.get('start_time') or ''),
+                    tzinfo=now_dt.tzinfo,
+                )
+            elif triggered_by_checkin and checkin_schedule_info(cfg).get('enabled'):
+                hard_stop_dt = resolve_task_stop_dt(
+                    eff_stop_time,
+                    now_dt,
+                    anchor_date=now_dt.date(),
+                    anchor_start_hhmm=str(checkin_schedule_info(cfg).get('time') or ''),
+                    tzinfo=now_dt.tzinfo,
+                )
+            else:
+                hard_stop_dt = resolve_task_stop_dt(eff_stop_time, now_dt, tzinfo=now_dt.tzinfo)
+            if hard_stop_dt is not None:
+                hard_stop_time = eff_stop_time
         run_id = uuid.uuid4().hex[:12]
         is_sched = bool(scheduled_anchor or triggered_by_reservation or triggered_by_checkin) if scheduled_run is None else bool(scheduled_run)
         with self._lock:
@@ -3948,6 +4104,9 @@ class MessagerService:
                 'hard_stop_time': hard_stop_time,
                 'hard_stop_at': hard_stop_dt.isoformat(timespec='seconds') if hard_stop_dt is not None else '',
                 'stopped_by_cutoff': False,
+                'recoverable_failure': False,
+                'auto_retry_count': 0,
+                'next_auto_retry_at': None,
                 'window_constrained': bool(seg0['kind'] == 'window'),
                 'cleanup_mode': False,
                 'pause_requested': False,
@@ -3983,7 +4142,7 @@ class MessagerService:
             use_saved_cursor=True,
         )
 
-    def _find_resumable_slot_locked(self, *, account=None, run_id=None):
+    def _find_resumable_slot_locked(self, *, account=None, run_id=None, ignore_cutoff=False):
         runs = self._state.get('runs') or {}
         candidates = []
         for acc_k, slot in runs.items():
@@ -4001,28 +4160,30 @@ class MessagerService:
             prev_task = slot.get('task')
             sent_now = int(slot.get('sent_count') or 0)
             planned_total = int(slot.get('total_count') or 0)
-            if (
-                st_val in {'stopped', 'failed', 'interrupted'}
-                and isinstance(prev_task, dict)
-                and bool(prev_task.get('messages') or prev_task.get('corpus_file'))
-                and 0 < sent_now < planned_total
-            ):
+            has_corpus = bool(isinstance(prev_task, dict) and (prev_task.get('messages') or prev_task.get('corpus_file')))
+            if self._slot_can_continue(st_val, slot, sent_now, planned_total, has_corpus, ignore_cutoff=ignore_cutoff):
                 return acc_k, slot
         # Fallback for legacy single-run state without runs map
         top_task = self._state.get('task')
+        top_corpus = bool(isinstance(top_task, dict) and (top_task.get('messages') or top_task.get('corpus_file')))
         if (
             not candidates
             and isinstance(top_task, dict)
             and (not account or top_task.get('account') == account)
             and (not run_id or self._state.get('run_id') == run_id)
-            and self._state.get('status') in {'stopped', 'failed', 'interrupted'}
-            and bool(top_task.get('messages') or top_task.get('corpus_file'))
-            and 0 < int(self._state.get('sent_count') or 0) < int(self._state.get('total_count') or 0)
+            and self._slot_can_continue(
+                self._state.get('status'),
+                self._state,
+                int(self._state.get('sent_count') or 0),
+                int(self._state.get('total_count') or 0),
+                top_corpus,
+                ignore_cutoff=ignore_cutoff,
+            )
         ):
             return str(top_task.get('account') or ''), self._state
         return None, None
 
-    def continue_unfinished(self, cfg, loop, *, visible_ok=True, show_browser=None, account=None, run_id=None, auto_resume=False):
+    def continue_unfinished(self, cfg, loop, *, visible_ok=True, show_browser=None, account=None, run_id=None, auto_resume=False, auto_retry_attempt=None):
         """Resume an interrupted/stopped/failed run from its sent_count breakpoint."""
         if loop is None or not loop.is_running():
             raise RuntimeError('后台事件循环尚未就绪，请稍后重试')
@@ -4036,7 +4197,7 @@ class MessagerService:
                 raise RuntimeError('当前正在执行签到或扫描任务，请等待完成后再继续发言')
             if self._cleanup_active_locked():
                 raise RuntimeError('当前正在清理待删消息，请等待完成后再继续发言')
-            acc_name, slot = self._find_resumable_slot_locked(account=account, run_id=run_id)
+            acc_name, slot = self._find_resumable_slot_locked(account=account, run_id=run_id, ignore_cutoff=bool(auto_resume))
             if slot is None or not acc_name:
                 if account and self._is_account_active_locked(account):
                     raise RuntimeError(f'账号「{account}」已有群聊发言任务正在运行，请先停止当前任务')
@@ -4048,6 +4209,8 @@ class MessagerService:
             prev_task = slot.get('task')
             if auto_resume and slot.get('stopped_by_cutoff'):
                 raise ValueError('原预约发言任务已按每日最晚停止时间正常停止，跳过自动续发')
+            if auto_resume and auto_retry_attempt is not None and slot.get('status') == 'failed' and not slot.get('recoverable_failure'):
+                raise ValueError('原异常任务已标记为不可自动恢复，跳过自动重试')
             active_win_bounds = None
             if auto_resume and isinstance(prev_task, dict):
                 slot_date = str(slot.get('quota_date') or str(slot.get('started_at') or '')[:10]).strip()
@@ -4109,14 +4272,42 @@ class MessagerService:
             cand_hard_ts = slot.get('hard_stop_ts')
             cand_hard_time = str(slot.get('hard_stop_time') or '')
             cand_hard_at = str(slot.get('hard_stop_at') or '')
-            if cand_hard_ts is None and auto_resume and slot.get('scheduled_run') and isinstance(prev_task, dict):
-                prev_res = prev_task.get('reservation') if isinstance(prev_task.get('reservation'), dict) else {}
-                if prev_res.get('enabled') and prev_res.get('stop_time'):
+            eff_stop_task = str(
+                validated_task.get('stop_time')
+                or ((validated_task.get('reservation') or {}).get('stop_time') if isinstance(validated_task.get('reservation'), dict) else '')
+                or cand_hard_time
+                or ''
+            ).strip()
+            if cand_hard_ts is None and eff_stop_task:
+                if auto_resume:
+                    prev_res = (prev_task.get('reservation') if isinstance(prev_task, dict) and isinstance(prev_task.get('reservation'), dict) else {})
                     anchor_hint = str(slot.get('quota_date') or str(slot.get('started_at') or '')[:10] or today_str)
-                    hs_dt = resolve_reservation_stop_dt(prev_res, anchor_hint, tzinfo=now_dt.tzinfo)
+                    started_iso = str(slot.get('started_at') or '').strip()
+                    ref_started = None
+                    if started_iso:
+                        try:
+                            ref_started = datetime.fromisoformat(started_iso)
+                            if ref_started.tzinfo is None and now_dt.tzinfo is not None:
+                                ref_started = ref_started.replace(tzinfo=now_dt.tzinfo)
+                        except ValueError:
+                            ref_started = None
+                    anchor_st = str(prev_res.get('start_time') or '') if (slot.get('scheduled_run') and prev_res.get('enabled')) else ''
+                    hs_dt = resolve_task_stop_dt(
+                        eff_stop_task,
+                        ref_started or now_dt,
+                        anchor_date=anchor_hint if anchor_st else None,
+                        anchor_start_hhmm=anchor_st,
+                        tzinfo=now_dt.tzinfo,
+                    )
                     if hs_dt is not None:
                         cand_hard_ts = hs_dt.timestamp()
-                        cand_hard_time = str(prev_res.get('stop_time') or '')
+                        cand_hard_time = eff_stop_task
+                        cand_hard_at = hs_dt.isoformat(timespec='seconds')
+                else:
+                    hs_dt = resolve_task_stop_dt(eff_stop_task, now_dt, tzinfo=now_dt.tzinfo)
+                    if hs_dt is not None:
+                        cand_hard_ts = hs_dt.timestamp()
+                        cand_hard_time = eff_stop_task
                         cand_hard_at = hs_dt.isoformat(timespec='seconds')
             cont_hard_ts = None
             cont_hard_time = ''
@@ -4124,10 +4315,16 @@ class MessagerService:
             if cand_hard_ts is not None:
                 if now_dt.timestamp() >= float(cand_hard_ts) - 5:
                     if auto_resume:
-                        raise ValueError('原预约发言任务已超过设定的每日最晚停止时间，跳过自动续发')
+                        raise ValueError('原发言任务已超过设定的每日最晚停止时间，跳过自动续发')
+                    if eff_stop_task:
+                        hs_next = resolve_task_stop_dt(eff_stop_task, now_dt, tzinfo=now_dt.tzinfo)
+                        if hs_next is not None:
+                            cont_hard_ts = hs_next.timestamp()
+                            cont_hard_time = eff_stop_task
+                            cont_hard_at = hs_next.isoformat(timespec='seconds')
                 else:
                     cont_hard_ts = float(cand_hard_ts)
-                    cont_hard_time = cand_hard_time
+                    cont_hard_time = cand_hard_time or eff_stop_task
                     cont_hard_at = cand_hard_at or datetime.fromtimestamp(cont_hard_ts, tz=now_dt.tzinfo).isoformat(timespec='seconds')
             if active_win_bounds is not None:
                 anc, w_start, w_end, w_min, w_label, w_obj = active_win_bounds
@@ -4200,11 +4397,21 @@ class MessagerService:
                 bounds['hard_stop_ts'] = cont_hard_ts
                 bounds['hard_stop_time'] = cont_hard_time
             self._loop = loop
+            retry_num = int(auto_retry_attempt) if (auto_resume and auto_retry_attempt is not None) else 0
+            cont_phase = (
+                f'自动重试续发（第 {retry_num}/{MAX_AUTO_RESUME_RETRIES} 次，从第 {sent_now + 1} / {planned_total} 条继续，剩余 {rem_count} 条）'
+                if retry_num > 0
+                else (
+                    f'断点续发（重新开始 {planned_total} 条）'
+                    if sent_now == 0
+                    else f'断点续发（从第 {sent_now + 1} / {planned_total} 条继续，剩余 {rem_count} 条）'
+                )
+            )
             new_slot = {
                 'run_id': new_run_id,
                 'account': acc_name,
                 'status': 'running',
-                'phase': f'断点续发（从第 {sent_now + 1} / {planned_total} 条继续，剩余 {rem_count} 条）',
+                'phase': cont_phase,
                 'task': copy.deepcopy(validated_task),
                 'sent_count': sent_now,
                 'total_count': planned_total,
@@ -4223,6 +4430,9 @@ class MessagerService:
                 'hard_stop_time': cont_hard_time,
                 'hard_stop_at': cont_hard_at,
                 'stopped_by_cutoff': False,
+                'recoverable_failure': False,
+                'auto_retry_count': retry_num,
+                'next_auto_retry_at': None,
                 'window_constrained': bool(active_win_bounds is not None),
                 'cleanup_mode': False,
                 'pause_requested': False,
@@ -4239,6 +4449,55 @@ class MessagerService:
             self._save_state()
         self._attach_loop(acc_name, new_run_id, validated_task, bounds, cfg, initial_sent=sent_now, deck_start_index=cursor_start, avoid_recent=avoid_recent)
         return new_run_id
+
+    def resume_boot_interrupted(self, cfg, loop, *, visible_ok=True, show_browser=None):
+        """Auto-resume interrupted messager slots on startup; defer transient errors to scheduler_tick."""
+        sch = cfg.get('schedule') if isinstance(cfg, dict) else {}
+        if isinstance(sch, dict) and not sch.get('auto_resume_messager', True):
+            return []
+        resumed = []
+        now_dt = local_now(cfg)
+        for run_item in self.summary(cfg).get('runs') or []:
+            if run_item.get('status') not in {'interrupted', 'failed'}:
+                continue
+            if run_item.get('status') == 'failed' and not run_item.get('recoverable_failure'):
+                continue
+            if not run_item.get('can_continue'):
+                continue
+            acc_name = run_item.get('account') or None
+            cur_retry = int(run_item.get('auto_retry_count') or 0)
+            try:
+                rid = self.continue_unfinished(
+                    cfg,
+                    loop,
+                    visible_ok=visible_ok,
+                    show_browser=show_browser,
+                    account=acc_name,
+                    auto_resume=True,
+                    auto_retry_attempt=cur_retry + 1 if run_item.get('status') == 'failed' else 0,
+                )
+                resumed.append(acc_name or '')
+                log.info('[断点自动恢复] 已自动接续中断的群聊发言任务（账号：%s，run_id=%s）', acc_name or '默认', rid)
+            except ValueError as resume_err:
+                log.warning('[断点自动恢复] 跳过自动接续（账号：%s）：%s', acc_name or '默认', resume_err)
+                with self._lock:
+                    s_drop = (self._state.get('runs') or {}).get(acc_name or '')
+                    if isinstance(s_drop, dict):
+                        s_drop['recoverable_failure'] = False
+                        s_drop['next_auto_retry_at'] = None
+                        s_drop['auto_retry_count'] = MAX_AUTO_RESUME_RETRIES
+                        self._sync_primary_state_locked()
+                        self._save_state()
+            except Exception as resume_err:
+                log.warning('[断点自动恢复] 启动即接续暂未就绪，将在 30 秒后自动重试（账号：%s）：%s', acc_name or '默认', resume_err)
+                with self._lock:
+                    s_defer = (self._state.get('runs') or {}).get(acc_name or '')
+                    if isinstance(s_defer, dict):
+                        s_defer['recoverable_failure'] = True
+                        s_defer['next_auto_retry_at'] = (now_dt + timedelta(seconds=30)).isoformat(timespec='seconds')
+                        self._sync_primary_state_locked()
+                        self._save_state()
+        return resumed
 
     def _queue_has_run_key_locked(self, account, task_id, run_key=None):
         for item in self._pending_queues.get(str(account or ''), ()):
@@ -4664,7 +4923,14 @@ class MessagerService:
                 continue
             if not (is_active and is_due):
                 continue
-            stop_dt = resolve_reservation_stop_dt(res_cfg, win_start)
+            eff_scheme_stop = str(task.get('stop_time') or res_cfg.get('stop_time') or '').strip()
+            stop_dt = resolve_task_stop_dt(
+                eff_scheme_stop,
+                now_dt,
+                anchor_date=win_start.date(),
+                anchor_start_hhmm=str(res_cfg.get('start_time') or ''),
+                tzinfo=now_dt.tzinfo,
+            )
             if stop_dt is not None and now_dt >= stop_dt:
                 continue
             if claimed_date >= anchor_date:
@@ -4803,6 +5069,27 @@ class MessagerService:
                 claimed = daily_runs.get(run_key) or (daily_runs.get(task['id']) if len(validated_windows) == 1 else None) or {}
                 if claimed.get('last_date', '') >= anchor_date:
                     continue
+                eff_win_stop = str(task.get('stop_time') or '').strip()
+                if eff_win_stop:
+                    win_stop_dt = resolve_task_stop_dt(
+                        eff_win_stop,
+                        now_dt,
+                        anchor_date=win_start.date(),
+                        anchor_start_hhmm=win['start_time'],
+                        tzinfo=now_dt.tzinfo,
+                    )
+                    if win_stop_dt is not None and now_dt >= win_stop_dt:
+                        if smode == 'once':
+                            with self._lock:
+                                runs = self._state.setdefault('daily_runs', {})
+                                runs[run_key] = {
+                                    'last_date': anchor_date,
+                                    'status': 'missed_window',
+                                    'started_at': now_dt.isoformat(timespec='seconds'),
+                                }
+                                self._save_state()
+                            self._mark_once_window_consumed(task['id'], win['id'])
+                        continue
                 if rem_quota <= 0:
                     with self._lock:
                         runs = self._state.setdefault('daily_runs', {})
@@ -4898,6 +5185,74 @@ class MessagerService:
                 except Exception as err:
                     log.warning('[群聊定时发言] 启动预设「%s」时段（%s–%s）未完成：%s', task['name'], win['start_time'], win['end_time'], err)
                     continue
+
+        # Pass 3: 空闲账号意外中断 / 可恢复瞬时异常自动退避续发自愈
+        auto_resume_on = bool(((cfg.get('schedule') or {}) if isinstance(cfg, dict) else {}).get('auto_resume_messager', True))
+        if auto_resume_on and not sys_blocked:
+            retry_candidates = []
+            with self._lock:
+                runs_map = self._state.get('runs') or {}
+                for acc_k, slot in runs_map.items():
+                    if acc_k == CLEANUP_SLOT or not isinstance(slot, dict):
+                        continue
+                    st_val = slot.get('status')
+                    if st_val not in {'interrupted', 'failed'}:
+                        continue
+                    if slot.get('stopped_by_cutoff'):
+                        continue
+                    if st_val == 'failed' and not slot.get('recoverable_failure'):
+                        continue
+                    if self._is_account_active_locked(acc_k) or self._pending_queues.get(acc_k):
+                        continue
+                    cur_retry = int(slot.get('auto_retry_count') or 0)
+                    if cur_retry >= MAX_AUTO_RESUME_RETRIES:
+                        continue
+                    prev_task = slot.get('task')
+                    sent_v = int(slot.get('sent_count') or 0)
+                    total_v = int(slot.get('total_count') or 0)
+                    has_c = bool(isinstance(prev_task, dict) and (prev_task.get('messages') or prev_task.get('corpus_file')))
+                    if not self._slot_can_continue(st_val, slot, sent_v, total_v, has_c):
+                        continue
+                    next_at_str = str(slot.get('next_auto_retry_at') or '').strip()
+                    if next_at_str:
+                        try:
+                            next_at_dt = datetime.fromisoformat(next_at_str)
+                            if next_at_dt.tzinfo is None and now_dt.tzinfo is not None:
+                                next_at_dt = next_at_dt.replace(tzinfo=now_dt.tzinfo)
+                            if now_dt < next_at_dt:
+                                continue
+                        except ValueError:
+                            pass
+                    retry_candidates.append((acc_k, cur_retry))
+            for acc_k, cur_retry in retry_candidates:
+                try:
+                    self.continue_unfinished(
+                        cfg, loop,
+                        visible_ok=visible_ok,
+                        account=acc_k,
+                        auto_resume=True,
+                        auto_retry_attempt=cur_retry + 1,
+                    )
+                    log.info('[群聊发言] [%s] 自动重试续发已拉起（第 %d/%d 次）', acc_k, cur_retry + 1, MAX_AUTO_RESUME_RETRIES)
+                    triggered_any = True
+                except ValueError as err:
+                    log.info('[群聊发言] [%s] 跳过自动重试续发：%s', acc_k, err)
+                    with self._lock:
+                        s_drop = (self._state.get('runs') or {}).get(acc_k)
+                        if isinstance(s_drop, dict):
+                            s_drop['recoverable_failure'] = False
+                            s_drop['next_auto_retry_at'] = None
+                            s_drop['auto_retry_count'] = MAX_AUTO_RESUME_RETRIES
+                            self._sync_primary_state_locked()
+                            self._save_state()
+                except Exception as err:
+                    log.warning('[群聊发言] [%s] 本轮自动重试暂未就绪，稍后重试：%s', acc_k, err)
+                    with self._lock:
+                        s_defer = (self._state.get('runs') or {}).get(acc_k)
+                        if isinstance(s_defer, dict):
+                            s_defer['next_auto_retry_at'] = (now_dt + timedelta(seconds=30)).isoformat(timespec='seconds')
+                            self._sync_primary_state_locked()
+                            self._save_state()
 
         if triggered_any:
             return True
@@ -5175,6 +5530,19 @@ class MessagerService:
             else:
                 new_show = old_show
 
+            old_stop_time = str(task_slot.get('stop_time') or slot.get('hard_stop_time') or '').strip()
+            has_stop_update = 'stop_time' in updates
+            if has_stop_update:
+                raw_st = updates.get('stop_time')
+                if raw_st is None or str(raw_st).strip() == '':
+                    new_stop_time = ''
+                elif not isinstance(raw_st, str):
+                    raise ValueError('每日最晚停止时间格式无效（HH:MM）')
+                else:
+                    new_stop_time = _parse_hhmm(raw_st.strip(), '每日最晚停止时间')
+            else:
+                new_stop_time = old_stop_time
+
             old_cf = str(task_slot.get('corpus_file') or '').strip()
             new_cf = old_cf
             new_cf_name = str(task_slot.get('corpus_file_name') or '')
@@ -5289,6 +5657,8 @@ class MessagerService:
                 changes.append(f'自动撤回 {new_del_sec}s' if new_del_on else '关闭自动撤回')
             if new_show != old_show:
                 changes.append('显示窗口' if new_show else '后台发送')
+            if has_stop_update and new_stop_time != old_stop_time:
+                changes.append(f'自动停止 {new_stop_time}' if new_stop_time else '关闭自动停止')
             if new_cf != old_cf:
                 changes.append(f'切换语料「{new_cf_name}」' if new_cf else '切换为手动文本池')
 
@@ -5302,6 +5672,7 @@ class MessagerService:
                 'delete_after_enabled': new_del_on,
                 'delete_after_seconds': new_del_sec,
                 'show_browser': new_show,
+                'stop_time': new_stop_time,
                 'corpus_file': new_cf,
                 'corpus_file_name': new_cf_name,
                 'corpus_file_count': new_cf_count,
@@ -5309,8 +5680,25 @@ class MessagerService:
             if new_inline_messages is not None:
                 patch_fields['messages'] = new_inline_messages
             task_slot.update(copy.deepcopy(patch_fields))
+            if isinstance(task_slot.get('reservation'), dict):
+                task_slot['reservation']['stop_time'] = new_stop_time
             if task_ref is not task_slot:
                 task_ref.update(copy.deepcopy(patch_fields))
+                if isinstance(task_ref.get('reservation'), dict):
+                    task_ref['reservation']['stop_time'] = new_stop_time
+            if has_stop_update:
+                if new_stop_time:
+                    hs_dt = resolve_task_stop_dt(new_stop_time, now_dt, tzinfo=now_dt.tzinfo)
+                    hs_ts = hs_dt.timestamp() if hs_dt is not None else None
+                    hs_iso = hs_dt.isoformat(timespec='seconds') if hs_dt is not None else ''
+                else:
+                    hs_ts = None
+                    hs_iso = ''
+                ctx['hard_stop_ts'] = hs_ts
+                ctx['hard_stop_time'] = new_stop_time
+                slot['hard_stop_ts'] = hs_ts
+                slot['hard_stop_time'] = new_stop_time
+                slot['hard_stop_at'] = hs_iso
             if new_deck is not None:
                 ctx['deck_ref'] = new_deck
 
@@ -5369,6 +5757,8 @@ class MessagerService:
                 ctx['stop_requested'] = True
                 ctx['pause_requested'] = False
                 slot['pause_requested'] = False
+                slot['recoverable_failure'] = False
+                slot['next_auto_retry_at'] = None
                 slot['status'] = 'stopping'
                 if ctx['sending_now']:
                     slot['phase'] = '正在完成本条发送并安全恢复草稿后停止…'
@@ -5788,7 +6178,10 @@ class MessagerService:
             with self._lock:
                 if ctx['stop_requested']:
                     raise asyncio.CancelledError()
+                hs_ts = ctx.get('hard_stop_ts')
             cfg = self._safe_cfg()
+            if hs_ts is not None and local_now(cfg).timestamp() >= float(hs_ts):
+                return
             busy = self._is_checkin_busy()
             buf_wait = self._buffer_wait(cfg, account=acc)
             if not busy and buf_wait <= 0:
@@ -5845,6 +6238,7 @@ class MessagerService:
         announced_queue = False
         acquired = False
         paused_abort = False
+        hard_stop_abort = False
         while True:
             with self._lock:
                 if ctx['stop_requested']:
@@ -5852,6 +6246,10 @@ class MessagerService:
                 if ctx['pause_requested'] and acc != CLEANUP_SLOT:
                     paused_abort = True
                     break
+                hs_ts_now = ctx.get('hard_stop_ts')
+            if hs_ts_now is not None and acc != CLEANUP_SLOT and local_now(self._safe_cfg()).timestamp() >= float(hs_ts_now):
+                hard_stop_abort = True
+                break
             if self._is_checkin_busy() or self._buffer_wait(self._safe_cfg(), account=acc) > 0:
                 lock_wait_since = None
                 await self._yield_for_checkin(acc)
@@ -5873,6 +6271,10 @@ class MessagerService:
                         if ctx['pause_requested'] and acc != CLEANUP_SLOT:
                             paused_abort = True
                             break
+                        hs_ts_wait = ctx.get('hard_stop_ts')
+                    if hs_ts_wait is not None and acc != CLEANUP_SLOT and local_now(self._safe_cfg()).timestamp() >= float(hs_ts_wait):
+                        hard_stop_abort = True
+                        break
                     if self._is_checkin_busy() or self._buffer_wait(self._safe_cfg(), account=acc) > 0:
                         break
                     if not announced_queue and acc and acc != CLEANUP_SLOT:
@@ -5889,6 +6291,7 @@ class MessagerService:
                         max_conc = self._max_concurrency(self._safe_cfg() or cfg)
                 if (
                     not paused_abort
+                    and not hard_stop_abort
                     and gate['active'] < max_conc
                     and not self._is_checkin_busy()
                     and self._buffer_wait(self._safe_cfg(), account=acc) <= 0
@@ -5896,7 +6299,7 @@ class MessagerService:
                 ):
                     gate['active'] += 1
                     acquired = True
-            if paused_abort or acquired:
+            if paused_abort or hard_stop_abort or acquired:
                 break
         try:
             yield gate
@@ -6497,6 +6900,9 @@ class MessagerService:
                     raise asyncio.CancelledError()
                 if ctx['pause_requested']:
                     return {'sent': 0, 'paused_early': True}
+            if hard_stop_ts is not None and local_now(self._safe_cfg()).timestamp() >= float(hard_stop_ts):
+                return {'sent': 0, 'hard_stop_hit': True}
+            with self._lock:
                 ctx['sending_now'] = True
                 slot = (self._state.get('runs') or {}).get(acc_name)
                 if isinstance(slot, dict):
@@ -6660,6 +7066,7 @@ class MessagerService:
                         send_ts = time.time()
                         in_dispatch_zone = True
                         uncertain_submitted = False
+                        post_check_failed = False
                         try:
                             await engine.send_text(message_text)
                         except Exception as err:
@@ -6711,11 +7118,20 @@ class MessagerService:
                                 break
                             else:
                                 raise
+                        in_dispatch_zone = False
                         if not uncertain_submitted and self._post_send_settle > 0:
-                            await self._sleep_tracked(self._post_send_settle)
+                            try:
+                                await self._sleep_tracked(self._post_send_settle)
+                            except Exception as settle_err:
+                                log.debug('[群聊发言] [%s] 发后等待阶段异常（消息已发送）：%s', acc_name, settle_err)
+                                post_check_failed = True
                         post_risk = None
-                        if hasattr(engine, 'detect_send_restriction'):
-                            post_risk = await engine.detect_send_restriction(since_ts=send_ts, check_popups=True)
+                        if not post_check_failed and hasattr(engine, 'detect_send_restriction'):
+                            try:
+                                post_risk = await engine.detect_send_restriction(since_ts=send_ts, check_popups=True)
+                            except Exception as risk_err:
+                                log.debug('[群聊发言] [%s] 发后风控检测异常（消息已发送）：%s', acc_name, risk_err)
+                                post_check_failed = True
                             if post_risk and post_risk.get('kind') == 'send_error':
                                 deck.rewind(message_text)
                                 early_result = self._apply_restriction(post_risk, sent_in_batch=sent_in_batch, account=acc_name)
@@ -6839,6 +7255,10 @@ class MessagerService:
                         if post_risk:
                             early_result = self._apply_restriction(post_risk, sent_in_batch=sent_in_batch, account=acc_name)
                             break
+                        if post_check_failed:
+                            log.warning('[群聊发言] [%s] 发后页面连接异常，已完整记账并退出本批以自动重连后续发送', acc_name)
+                            early_result = {'sent': sent_in_batch, 'transient_error': '发后页面连接断开，将自动重连继续'}
+                            break
                         if stop_now or pause_now:
                             break
                         if (seg_sent + sent_in_batch) < seg_target and (sent_so_far + sent_in_batch) < target_total:
@@ -6930,7 +7350,15 @@ class MessagerService:
             except asyncio.CancelledError:
                 _record_draft_warning()
                 raise
-            except (ValueError, RiskHaltError, ProxyConnectivityError, LoginRequiredError) as err:
+            except ProxyConnectivityError as err:
+                draft_warn = _record_draft_warning()
+                if draft_warn:
+                    raise RiskHaltError(f'{err}（原草稿告警：{draft_warn}）') from err
+                if in_dispatch_zone:
+                    raise
+                log.warning('[群聊发言] [%s] 网络或代理预检暂未通过，将自动退避重试（已保留 %d 条）：%s', acc_name, sent_in_batch, err)
+                return {'sent': sent_in_batch, 'network_error': str(err), 'transient_error': str(err)}
+            except (ValueError, RiskHaltError, LoginRequiredError) as err:
                 draft_warn = _record_draft_warning()
                 if draft_warn and draft_warn not in str(err):
                     raise RiskHaltError(f'{err}（原草稿告警：{draft_warn}）') from err
@@ -7111,7 +7539,7 @@ class MessagerService:
                             break
 
                 def _sync_mutable_targets():
-                    nonlocal seg_total, seg_min, planned_total, deck
+                    nonlocal seg_total, seg_min, planned_total, deck, hard_stop_ts, hard_stop_time
                     with self._lock:
                         seg_total = int(segments[seg_idx]['count'])
                         seg_min = max(0, _safe_int(segments[seg_idx].get('min_count'), 0))
@@ -7121,6 +7549,9 @@ class MessagerService:
                         ctx['has_more_segments'] = any(int(s.get('count') or 0) > 0 for s in segments[seg_idx + 1:])
                         if ctx.get('deck_ref') is not None:
                             deck = ctx['deck_ref']
+                        if 'hard_stop_ts' in ctx:
+                            hard_stop_ts = ctx.get('hard_stop_ts')
+                            hard_stop_time = str(ctx.get('hard_stop_time') or '')
 
                 seg_sent = 0
                 while seg_sent < seg_total:
@@ -7180,7 +7611,17 @@ class MessagerService:
                     if batch_sent > 0:
                         transient_retries = 0
                         topic_retries = 0
-                        ctx['send_error_hits'] = 0
+                        with self._lock:
+                            ctx['send_error_hits'] = 0
+                            cur_slot = (self._state.get('runs') or {}).get(account)
+                            if isinstance(cur_slot, dict) and (
+                                cur_slot.get('auto_retry_count') or cur_slot.get('recoverable_failure') or cur_slot.get('next_auto_retry_at')
+                            ):
+                                cur_slot['auto_retry_count'] = 0
+                                cur_slot['recoverable_failure'] = False
+                                cur_slot['next_auto_retry_at'] = None
+                                self._sync_primary_state_locked(preferred_account=account)
+                                self._save_state()
                     cfg_after = self._safe_cfg()
                     with self._lock:
                         stop_now = ctx['stop_requested']
@@ -7230,19 +7671,19 @@ class MessagerService:
                         continue
                     if batch_res.get('topic_error'):
                         topic_retries += 1
-                        if topic_retries > 2:
+                        if topic_retries > MAX_TOPIC_RETRIES:
                             raise TopicSelectionError(batch_res['topic_error'])
-                        retry_wait = 5 * topic_retries
+                        retry_wait = TOPIC_RETRY_DELAYS[min(topic_retries - 1, len(TOPIC_RETRY_DELAYS) - 1)]
                         if _past_hard_stop(retry_wait):
                             hit_hard_stop = True
                             break
                         log.warning(
-                            '[群聊发言] [%s] 话题列表暂未同步就绪，将在 %d 秒后重连继续（第 %d/2 次）：%s',
-                            account, retry_wait, topic_retries, batch_res['topic_error'],
+                            '[群聊发言] [%s] 话题列表暂未同步就绪，将在 %d 秒后重连继续（第 %d/%d 次）：%s',
+                            account, retry_wait, topic_retries, MAX_TOPIC_RETRIES, batch_res['topic_error'],
                         )
                         await self._sleep_cancellable(
                             retry_wait,
-                            phase_prefix=f'话题同步暂未就绪，自动重连继续（第 {topic_retries}/2 次）',
+                            phase_prefix=f'话题同步暂未就绪，自动重连继续（第 {topic_retries}/{MAX_TOPIC_RETRIES} 次）',
                             deadline_ts=eff_deadline_ts,
                             account=account,
                         )
@@ -7269,17 +7710,27 @@ class MessagerService:
                             transient_retries += 1
                         if transient_retries > MAX_TRANSIENT_RETRIES:
                             raise RuntimeError(batch_res['transient_error'])
-                        retry_wait = min(30, 5 * max(1, transient_retries))
+                        delay_idx = min(max(0, transient_retries - 1), len(TRANSIENT_RETRY_DELAYS) - 1)
+                        retry_wait = TRANSIENT_RETRY_DELAYS[delay_idx]
                         if _past_hard_stop(retry_wait):
                             hit_hard_stop = True
                             break
-                        log.warning(
-                            '[群聊发言] [%s] 页面连接或话题同步暂未就绪，将在 %d 秒后自动重连继续（第 %d/%d 次）：%s',
-                            account, retry_wait, transient_retries, MAX_TRANSIENT_RETRIES, batch_res['transient_error'],
-                        )
+                        shown_attempt = max(1, transient_retries)
+                        if batch_res.get('network_error'):
+                            retry_phase = f'网络或代理连接波动，自动重连重试（第 {shown_attempt}/{MAX_TRANSIENT_RETRIES} 次）'
+                            log.warning(
+                                '[群聊发言] [%s] 网络或代理连接未通，将在 %d 秒后自动重连重试（第 %d/%d 次）：%s',
+                                account, retry_wait, shown_attempt, MAX_TRANSIENT_RETRIES, batch_res['network_error'],
+                            )
+                        else:
+                            retry_phase = f'页面或会话同步暂未就绪，自动重连继续（第 {shown_attempt}/{MAX_TRANSIENT_RETRIES} 次）'
+                            log.warning(
+                                '[群聊发言] [%s] 页面连接或话题同步暂未就绪，将在 %d 秒后自动重连继续（第 %d/%d 次）：%s',
+                                account, retry_wait, shown_attempt, MAX_TRANSIENT_RETRIES, batch_res['transient_error'],
+                            )
                         await self._sleep_cancellable(
                             retry_wait,
-                            phase_prefix=f'页面或会话同步暂未就绪，自动重连继续（第 {transient_retries}/{MAX_TRANSIENT_RETRIES} 次）',
+                            phase_prefix=retry_phase,
                             deadline_ts=eff_deadline_ts,
                             account=account,
                         )
@@ -7447,6 +7898,10 @@ class MessagerService:
             with self._lock:
                 self._pending_queues.pop(account, None)
                 slot = (self._state.get('runs') or {}).get(account) or {}
+                if isinstance(slot, dict):
+                    slot['recoverable_failure'] = False
+                    slot['next_auto_retry_at'] = None
+                    slot['auto_retry_count'] = 0
                 sent_now = int(slot.get('sent_count') or 0)
                 total = int(slot.get('total_count') or 0)
                 self._finish_locked('stopped', f'已手动停止（已完成 {sent_now} / {total} 条）', cfg=self._safe_cfg(), account=account)
@@ -7458,18 +7913,71 @@ class MessagerService:
             snap = None
             with self._lock:
                 self._pending_queues.pop(account, None)
+                cur_slot = (self._state.get('runs') or {}).get(account)
+                if isinstance(cur_slot, dict):
+                    cur_slot['recoverable_failure'] = False
+                    cur_slot['next_auto_retry_at'] = None
                 self._append_log({'time': local_now(cfg_halt).isoformat(timespec='seconds'), 'text': reason, 'ok': False, 'risk': True}, account=account)
                 self._finish_locked('halted_risk', f'风控/限制熔断已停止：{reason}', reason, cfg=cfg_halt, account=account)
                 snap = self._run_snapshot_locked(account, scheduled=was_scheduled)
             await self._notify_run_event(cfg_halt, snap)
         except Exception as err:
+            from web_engine import LoginRequiredError
             reason = str(err)
             log.exception('[群聊发言] [%s] 任务异常终止：%s', account, reason)
             cfg_fail = self._safe_cfg()
+            now_fail = local_now(cfg_fail)
             snap = None
+            is_uncertain_err = bool(getattr(err, 'uncertain', False))
+            is_non_recoverable = (
+                isinstance(err, (LoginRequiredError, ValueError, RiskHaltError))
+                or is_uncertain_err
+                or '未登录' in reason
+                or '登录态' in reason
+                or '同名话题' in reason
+                or '不在当前已保存配置中' in reason
+                or '已从配置中移除' in reason
+            )
             with self._lock:
                 self._pending_queues.pop(account, None)
-                self._append_log({'time': local_now(cfg_fail).isoformat(timespec='seconds'), 'text': reason, 'ok': False}, account=account)
-                self._finish_locked('failed', f'执行异常已停止：{reason}', reason, cfg=cfg_fail, account=account)
+                cur_slot = (self._state.get('runs') or {}).get(account)
+                cur_retry_cnt = int((cur_slot or {}).get('auto_retry_count') or 0)
+                cur_sent = int((cur_slot or {}).get('sent_count') or 0)
+                cur_total = int((cur_slot or {}).get('total_count') or 0)
+                cur_hard_ts = (cur_slot or {}).get('hard_stop_ts')
+                if cur_hard_ts is None:
+                    cur_hard_ts = ctx.get('hard_stop_ts')
+                cur_win_end_ts = ctx.get('window_end_ts')
+                can_sched_retry = (
+                    not is_non_recoverable
+                    and cur_sent < cur_total
+                    and not (cur_slot or {}).get('stopped_by_cutoff')
+                    and cur_retry_cnt < MAX_AUTO_RESUME_RETRIES
+                    and bool((cfg_fail.get('schedule') or {}).get('auto_resume_messager', True))
+                )
+                retry_note = ''
+                if can_sched_retry:
+                    backoff_s = AUTO_RETRY_BACKOFFS[min(cur_retry_cnt, len(AUTO_RETRY_BACKOFFS) - 1)]
+                    retry_ts = now_fail.timestamp() + backoff_s
+                    if (cur_hard_ts is not None and retry_ts >= float(cur_hard_ts) - 5) or (cur_win_end_ts is not None and retry_ts >= float(cur_win_end_ts) - 5):
+                        can_sched_retry = False
+                    else:
+                        next_retry_iso = (now_fail + timedelta(seconds=backoff_s)).isoformat(timespec='seconds')
+                        if isinstance(cur_slot, dict):
+                            cur_slot['recoverable_failure'] = True
+                            cur_slot['next_auto_retry_at'] = next_retry_iso
+                        else:
+                            self._state['recoverable_failure'] = True
+                            self._state['next_auto_retry_at'] = next_retry_iso
+                        retry_note = f'（将在约 {backoff_s} 秒后自动重试续发，第 {cur_retry_cnt + 1}/{MAX_AUTO_RESUME_RETRIES} 次）'
+                if not can_sched_retry:
+                    if isinstance(cur_slot, dict):
+                        cur_slot['recoverable_failure'] = False
+                        cur_slot['next_auto_retry_at'] = None
+                    else:
+                        self._state['recoverable_failure'] = False
+                        self._state['next_auto_retry_at'] = None
+                self._append_log({'time': now_fail.isoformat(timespec='seconds'), 'text': reason + retry_note, 'ok': False}, account=account)
+                self._finish_locked('failed', f'执行异常已停止：{reason}{retry_note}', reason, cfg=cfg_fail, account=account)
                 snap = self._run_snapshot_locked(account, scheduled=was_scheduled)
             await self._notify_run_event(cfg_fail, snap)

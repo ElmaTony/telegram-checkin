@@ -39,6 +39,8 @@ const DELETE_AFTER_PRESETS = [
  ['1800','30 分钟'],
 ];
 
+const STOP_TIME_PRESETS = ['22:00','23:00','23:30','00:00','01:00'];
+
 const INTERVAL_PRESETS = [
  ['3','8','3–8 秒'],
  ['5','15','5–15 秒'],
@@ -189,6 +191,13 @@ function canonicalMessagerTask(src,fromDraft=false){
   ?[]
   :(fromDraft?parseMessagerMessages(src?.messagesText):(Array.isArray(src?.messages)?src.messages.map(s=>String(s).trim()).filter(Boolean):parseMessagerMessages(src?.messagesText)));
  const rawWins=Array.isArray(src?.windows)&&src.windows.length?src.windows:[{start_time:src?.start_time||'20:00',end_time:src?.end_time||'22:00',count:Number(src?.total_count),min_count:Number(src?.min_count||0),daily_enabled:Boolean(src?.daily_enabled),once_enabled:Boolean(src?.once_enabled)}];
+ const stopTime=fromDraft
+  ?(src?.stop_time_enabled?String(src?.stop_time||'').trim():'')
+  :(src?.stop_time_enabled===false
+    ?''
+    :(String(src?.stop_time||'').trim()||String(src?.reservation?.stop_time||'').trim()));
+ const normRes=normalizeSchemeReservation(src?.reservation);
+ normRes.stop_time=stopTime;
  return {
   name:String(src?.name||'').trim()||String(src?.title||src?.chat||'').trim(),
   account:String(src?.account||'').trim(),
@@ -216,7 +225,8 @@ function canonicalMessagerTask(src,fromDraft=false){
     once_enabled:smode==='once',
    };
   }):[],
-  reservation:normalizeSchemeReservation(src?.reservation),
+  stop_time:stopTime,
+  reservation:normRes,
   total_count:Number(src?.total_count),
   interval_min_seconds:Number(src?.interval_min_seconds),
   interval_max_seconds:Number(src?.interval_max_seconds),
@@ -239,6 +249,7 @@ export function isMessagerDraftDirty(draft,savedTasks){
    ||String(draft.corpus_file||'').trim()
    ||String(draft.messagesText||'').trim()
    ||draft.windows_enabled
+   ||draft.stop_time_enabled
    ||draft.delete_after_enabled
    ||draft.join_checkin
    ||draft.reservation?.enabled
@@ -358,6 +369,8 @@ export function createMessagerDraft(cfg,status,preset=null){
   end_time:'22:00',
   daily_enabled:false,
   once_enabled:false,
+  stop_time_enabled:false,
+  stop_time:'23:00',
   reservation:normalizeSchemeReservation(null),
   show_browser:status?.browser?.visible_available!==false,
   delete_after_enabled:false,
@@ -370,6 +383,7 @@ export function createMessagerDraft(cfg,status,preset=null){
  const batchSize=preset.batch_size??(Number(preset.rest_every||0)>0?Math.min(MESSAGER_MAX_BATCH,Number(preset.rest_every)):MESSAGER_DEFAULT_BATCH);
  const winEnabled=preset.windows_enabled!==undefined?Boolean(preset.windows_enabled):Boolean(preset.mode==='window');
  const windows=normalizeDraftWindows(preset,total);
+ const taskStop=String(preset.stop_time||preset.reservation?.stop_time||'').trim();
  return {
   ...base,
   ...preset,
@@ -390,6 +404,8 @@ export function createMessagerDraft(cfg,status,preset=null){
   end_time:windows[0]?.end_time||preset.end_time||'22:00',
   daily_enabled:Boolean(winEnabled&&windows.some(w=>w.daily_enabled)),
   once_enabled:Boolean(winEnabled&&windows.some(w=>w.once_enabled)),
+  stop_time_enabled:Boolean(taskStop),
+  stop_time:taskStop||'23:00',
   reservation:normalizeSchemeReservation(preset.reservation),
   delete_after_enabled:Boolean(preset.delete_after_enabled),
   delete_after_seconds:preset.delete_after_seconds??MESSAGER_DEFAULT_DELETE_AFTER,
@@ -765,6 +781,12 @@ export function evaluateMessagerRisk(draft,messagerPayload=null,cfg=null,status=
   violations.push(`发送后自动删除保留时间必须在 ${minDeleteAfter}–${maxDeleteAfter} 秒之间`);
  }
 
+ const stopTimeEnabled=Boolean(draft?.stop_time_enabled);
+ const stopTime=stopTimeEnabled?String(draft?.stop_time||'').trim():'';
+ if(stopTimeEnabled&&!timeRe.test(stopTime)){
+  violations.push('最晚停止时间必须为 HH:MM 格式（00:00–23:59）');
+ }
+
  let estimateText='';
  const zone=checkinSchedule.timezone||status?.automation?.settings?.timezone||'Asia/Hong_Kong';
  const nowMs=status?.server_time?status.server_time*1000:Date.now();
@@ -792,7 +814,7 @@ export function evaluateMessagerRisk(draft,messagerPayload=null,cfg=null,status=
  }
  const errors=[...violations,...missing];
  const joinCheckin=Boolean(draft?.join_checkin);
- return {ok:errors.length===0,hasViolations:violations.length>0,errors,violations,missing,warnings,estimateText,messageCount,uniqueCount,corpusFileId,corpusFileEntry,maxCorpusLines,todaySent,checkinSchedule,needRest,windowsEnabled,windowSum,immediateCount,windowsCount:windows.length,deleteAfterEnabled,deleteSec,joinCheckin,maxTotal,maxBatch,maxPool};
+ return {ok:errors.length===0,hasViolations:violations.length>0,errors,violations,missing,warnings,estimateText,messageCount,uniqueCount,corpusFileId,corpusFileEntry,maxCorpusLines,todaySent,checkinSchedule,needRest,windowsEnabled,windowSum,immediateCount,windowsCount:windows.length,deleteAfterEnabled,deleteSec,stopTimeEnabled,stopTime,joinCheckin,maxTotal,maxBatch,maxPool};
 }
 
 export function messagerPrecheckHtml(draft,visibleAvailable=true,messagerPayload=null,cfg=null,status=null){
@@ -805,6 +827,9 @@ export function messagerPrecheckHtml(draft,visibleAvailable=true,messagerPayload
   :'<li>未启用每日自动签到；若开启定时签到，关联预设会在签到完成后自动接续执行，独立定时时段自动避让前后 30 分钟</li>';
  const delNote=risk.deleteAfterEnabled&&Number.isInteger(risk.deleteSec)
   ?`<li>已开启防留痕定时删除：发出约 <strong>${esc(formatDuration(risk.deleteSec))}</strong> 后自动撤回（仅删除本轮登记正式 ID 且正文 100% 一致的本人消息，绝不误删）</li>`
+  :'';
+ const stopNote=risk.stopTimeEnabled&&/^(?:[01]\d|2[0-3]):[0-5]\d$/.test(risk.stopTime)
+  ?`<li>已设置方案最晚停止时间 <strong>${esc(risk.stopTime)}</strong>（无论手动启动、预约、签到联动或续发，到达后均自动停止发送，已发消息仍正常执行定时撤回）</li>`
   :'';
  const linkedNote=risk.joinCheckin
   ?'<li>已加入「每日/手动签到任务」：将在签到工作台集中展示，并在签到完成后自动排队执行今日剩余配额</li>'
@@ -829,6 +854,7 @@ export function messagerPrecheckHtml(draft,visibleAvailable=true,messagerPayload
    <li>针对 Telegram 官方风控防护：遇群聊慢速模式自动等待冷却后继续；若触发 <code>FROZEN</code>、<code>PEER_FLOOD</code>、长时/连续 <code>FLOOD_WAIT</code> 或禁言立即熔断停止</li>
    <li>若网络波动出现仅临时消息 ID 或滚屏未完全对齐，将自动重试同步而非盲目中断；已取得正式 ID 的消息照常延时撤回</li>
    ${linkedNote}
+   ${stopNote}
    ${delNote}
    ${schNote}
   </ul>
@@ -965,6 +991,7 @@ export function buildMessagerAdjustDraft(runtime){
   rest_max_seconds:rMax,
   delete_after_enabled:Boolean(runtime?.delete_after_enabled??task?.delete_after_enabled),
   delete_after_seconds:Math.max(MESSAGER_MIN_DELETE_AFTER,Math.min(MESSAGER_MAX_DELETE_AFTER,Number(runtime?.delete_after_seconds??task?.delete_after_seconds??MESSAGER_DEFAULT_DELETE_AFTER))),
+  stop_time:String(runtime?.stop_time??task?.stop_time??'').trim(),
   show_browser:Boolean(runtime?.show_browser??task?.show_browser),
   corpus_file:String(runtime?.corpus_file??task?.corpus_file??'').trim(),
   dirty:false,
@@ -998,6 +1025,10 @@ export function validateMessagerAdjustDraft(draft,runtime,maxTotal=MESSAGER_MAX_
   if(!Number.isInteger(delSec)||delSec<MESSAGER_MIN_DELETE_AFTER||delSec>MESSAGER_MAX_DELETE_AFTER){
    return {ok:false,error:`发后自动撤回秒数必须为 ${MESSAGER_MIN_DELETE_AFTER}–${MESSAGER_MAX_DELETE_AFTER} 秒整数`,nextTotal,rem};
   }
+ }
+ const stopStr=String(draft?.stop_time||'').trim();
+ if(stopStr&&!/^(?:[01]\d|2[0-3]):[0-5]\d$/.test(stopStr)){
+  return {ok:false,error:'最晚停止时间须留空（不限）或填 HH:MM（00:00–23:59）',nextTotal,rem};
  }
  return {ok:true,error:'',nextTotal,rem};
 }
@@ -1052,6 +1083,7 @@ function messagerAdjustBoxHtml(runtime,{adjustDrafts=null,corpusFiles=[],visible
    <label class="field"><span>句间最长（秒）</span><input type="number" min="${MESSAGER_MIN_INTERVAL}" max="${MESSAGER_MAX_INTERVAL}" data-adjust-field="interval_max_seconds" ${slotAttr} value="${esc(draft.interval_max_seconds)}" aria-label="调整句间最长秒数"></label>
    <label class="field"><span>批间最短休息（秒）</span><input type="number" min="${MESSAGER_REST_MIN_FLOOR}" max="${MESSAGER_MAX_REST_SECONDS}" data-adjust-field="rest_min_seconds" ${slotAttr} value="${esc(draft.rest_min_seconds)}" aria-label="调整批间最短休息"></label>
    <label class="field"><span>批间最长休息（秒）</span><input type="number" min="${MESSAGER_REST_MIN_FLOOR}" max="${MESSAGER_MAX_REST_SECONDS}" data-adjust-field="rest_max_seconds" ${slotAttr} value="${esc(draft.rest_max_seconds)}" aria-label="调整批间最长休息"></label>
+   <label class="field"><span>最晚停止（HH:MM）</span><input type="text" inputmode="numeric" maxlength="5" placeholder="不限，如 23:00" data-adjust-field="stop_time" ${slotAttr} value="${esc(draft.stop_time||'')}" aria-label="调整最晚停止时间" class="mono"></label>
    ${corpusSelectHtml}
    <div class="field messager-adjust-toggles">
     <label class="check-label"><input type="checkbox" data-adjust-field="delete_after_enabled" ${slotAttr} ${delOn?'checked':''}>发后自动撤回</label>
@@ -1131,7 +1163,8 @@ function messagerSlotBodyHtml(runtime,zone='Asia/Hong_Kong',serverTime=null,{sho
  const topicLabel=runtime.topic||runtime.task?.topic||'';
  const queuedCount=Number(runtime.queued_count||0);
  const linkedTag=runtime.triggered_by_checkin?'<span class="tag tag-checkin">签到联动</span>':'';
- const stopCutTag=(isActive&&runtime.hard_stop_time)?`<span class="tag">${esc(runtime.hard_stop_time)} 自动停止</span>`:'';
+ const effectiveStopTime=String(runtime.hard_stop_time||runtime.stop_time||runtime.task?.stop_time||'').trim();
+ const stopCutTag=effectiveStopTime?`<span class="tag">${esc(effectiveStopTime)} ${isActive?'自动停止':'截止停止'}</span>`:'';
  const queueTag=queuedCount>0?`<span class="tag">后续排队 ${queuedCount} 个</span>`:'';
  const cfName=String(runtime.corpus_file_name||runtime.task?.corpus_file_name||'').trim();
  const cfTag=cfName?`<span class="tag">语料：${esc(cfName)}</span>`:'';
@@ -1143,10 +1176,22 @@ function messagerSlotBodyHtml(runtime,zone='Asia/Hong_Kong',serverTime=null,{sho
  const logs=(runtime.logs||[]).slice(-15).reverse();
  const totalCountNum=Number(runtime.total_count||0);
  const hasCorpus=Boolean(runtime.can_continue||runtime.corpus_file||runtime.task?.corpus_file||(Array.isArray(runtime.task?.messages)&&runtime.task.messages.length>0));
- const canContinue=Boolean(!isActive&&['stopped','failed','interrupted'].includes(runtime.status)&&sent>0&&sent<totalCountNum&&hasCorpus);
+ const canResumeStatus=['stopped','failed','interrupted'].includes(runtime.status);
+ const canContinue=Boolean(!isActive&&(runtime.can_continue||(canResumeStatus&&(sent>0||['failed','interrupted'].includes(runtime.status))&&sent<totalCountNum&&!runtime.stopped_by_cutoff&&hasCorpus)));
  const remContinue=Math.max(0,totalCountNum-sent);
+ let autoRetryBanner='';
+ if(!isActive&&runtime.recoverable_failure&&runtime.next_auto_retry_at){
+  const rawRetry=runtime.next_auto_retry_at;
+  const retryAtMs=typeof rawRetry==='number'?(rawRetry<1e12?rawRetry*1000:rawRetry):Date.parse(String(rawRetry));
+  if(!Number.isNaN(retryAtMs)){
+   const retryWaitSec=Math.max(0,Math.ceil((retryAtMs-nowMs)/1000));
+   const retryAttempt=Math.max(1,Number(runtime.auto_retry_count||0)+1);
+   const maxRetries=Math.max(1,Number(runtime.max_auto_retries||6));
+   autoRetryBanner=`<div class="messager-retry-banner" role="status">网络/页面临时异常，将在约 <strong>${esc(formatDuration(retryWaitSec))}</strong> 后自动续发重试（第 ${retryAttempt}/${maxRetries} 次），也可手动点击下方「继续发送」立即重试。</div>`;
+  }
+ }
  const continueBar=canContinue
-  ?`<div class="messager-runtime-actions"><span class="small-note">当前已发送 <strong>${sent} / ${totalCountNum}</strong> 条，尚余 <strong>${remContinue}</strong> 条未完成，可从断点直接接续发送。</span><div class="actions">${button('continue-messager',`继续发送剩余 ${remContinue} 条`,{kind:'small',primary:true,iconName:'play',extra:accAttr})}</div></div>`
+  ?`<div class="messager-runtime-actions"><span class="small-note">${sent===0?`当前任务尚未发出消息（共 <strong>${totalCountNum}</strong> 条），可从断点直接接续发送。`:`当前已发送 <strong>${sent} / ${totalCountNum}</strong> 条，尚余 <strong>${remContinue}</strong> 条未完成，可从断点直接接续发送。`}</span><div class="actions">${button('continue-messager',sent===0?`继续发送全部 ${remContinue} 条`:`继续发送剩余 ${remContinue} 条`,{kind:'small',primary:true,iconName:'play',extra:accAttr})}</div></div>`
   :'';
  const pendingBar=!isActive&&pendingCount>0
   ?`<div class="messager-runtime-actions"><span class="small-note">当前仍有 <strong>${pendingCount}</strong> 条已登记正式 ID 的消息待清理（将严格核对本人消息与原文后删除）。</span><div class="actions">${button('cleanup-messager-deletes',`立即清理待删消息（${pendingCount} 条）`,{kind:'small',primary:!canContinue,iconName:'trash'})}${button('clear-messager-deletes','忽略待删记录',{kind:'small ghost'})}</div></div>`
@@ -1162,8 +1207,8 @@ function messagerSlotBodyHtml(runtime,zone='Asia/Hong_Kong',serverTime=null,{sho
    <div class="messager-runtime-right">${linkedTag}${cfTag}${stopCutTag}${queueTag}<span class="status-badge ${meta.cls}"><span aria-hidden="true">${meta.symbol}</span>${esc(meta.label)}</span><strong class="messager-progress-num">${sent} / ${Number(runtime.total_count||0)}${esc(delStat)}</strong>${inlineSlotCtrls}${dismissBtn}</div>
   </div>
   <div class="messager-progress-track" role="progressbar" aria-valuenow="${sent}" aria-valuemin="0" aria-valuemax="${Number(runtime.total_count||0)}"><span class="messager-progress-fill ${meta.cls}" style="width:${pct}%"></span></div>
-  <p class="small-note messager-phase-line">${esc(runtime.phase||runtime.stop_reason||'准备就绪')}${countdown?` · <strong>${esc(countdown)}</strong>`:''}${etaTag?` · <span class="messager-eta-badge">${esc(etaTag)}</span>`:''}</p>
-  ${adjustBoxHtml}${unmetBar}${continueBar}${pendingBar}
+  <p class="small-note messager-phase-line">${esc(runtime.phase||runtime.stop_reason||'准备就绪')}${effectiveStopTime?` · 最晚停止：${esc(effectiveStopTime)}`:''}${countdown?` · <strong>${esc(countdown)}</strong>`:''}${etaTag?` · <span class="messager-eta-badge">${esc(etaTag)}</span>`:''}</p>
+  ${adjustBoxHtml}${autoRetryBanner}${unmetBar}${continueBar}${pendingBar}
   ${runtime.risk_error&&(runtime.status==='halted_risk'||runtime.status==='failed')?`<div class="evidence-block error-block"><div class="eyebrow">${runtime.status==='halted_risk'?'Telegram 官方风控 / 限制熔断详情':'异常终止详情'}</div><pre>${esc(runtime.risk_error)}</pre></div>`:''}
   ${logs.length?`<details class="messager-logs"><summary>最近发送记录（${logs.length} 条）</summary><div class="messager-log-list">${logs.map(item=>{const dtag=item.delete_status?`<span class="tag">${esc(DELETE_STATUS_LABELS[item.delete_status]||item.delete_status)}</span>`:'';return `<div class="messager-log-item ${item.ok?'':'is-error'}"><span class="mono">${esc(formatTime(item.time,zone)||item.time||'')}</span><span>${item.ok?`#${item.index||''} ${esc(item.text)}`:esc(item.text)}</span>${item.mid?`<span class="muted mono">mid:${esc(item.mid)}</span>`:''}${dtag}</div>`;}).join('')}</div></details>`:''}`;
 }
@@ -1232,13 +1277,14 @@ export function messagerPresetsHtml(tasks,active,currentDraftId='',todayTaskCoun
   const anyDaily=wins.some(w=>normalizeWindowScheduleMode(w)==='daily');
   const resCfg=normalizeSchemeReservation(t.reservation);
   const resEnabled=resCfg.enabled;
-  const stopSuffix=resCfg.stop_time?`（${resCfg.stop_time}停）`:'';
+  const taskStop=String(t.stop_time||resCfg.stop_time||'').trim();
+  const stopTag=taskStop?`<span class="tag">${esc(taskStop)} 停止</span>`:'';
   const resBadge=resEnabled
    ?(resCfg.schedule_mode==='weekly'
-     ?`${formatWeekdaysLabel(resCfg.weekdays)} ${resCfg.start_time}–${resCfg.end_time}启动${stopSuffix}`
+     ?`${formatWeekdaysLabel(resCfg.weekdays)} ${resCfg.start_time}–${resCfg.end_time}启动`
      :resCfg.schedule_mode==='daily'
-      ?`每日 ${resCfg.start_time}–${resCfg.end_time}启动${stopSuffix}`
-      :`单次预约 ${resCfg.start_time}–${resCfg.end_time}${stopSuffix}`)
+      ?`每日 ${resCfg.start_time}–${resCfg.end_time}启动`
+      :`单次预约 ${resCfg.start_time}–${resCfg.end_time}`)
    :'';
   const tagText=winEnabled
    ?(wins.length>1?`${anyDaily?'每日定时 · ':''}${wins.length} 个特定时段`:`${anyDaily?'每日定时 · ':''}${wins[0].start_time}–${wins[0].end_time}`)
@@ -1260,7 +1306,7 @@ export function messagerPresetsHtml(tasks,active,currentDraftId='',todayTaskCoun
   const reserveBtn=button('messager-preset-reserve',resEnabled?'调整预约':'预约执行',{kind:'small',disabled:cardBusy,extra:`data-id="${esc(t.id)}"`});
   const cancelResBtn=resEnabled?button('messager-preset-cancel-reserve','取消预约',{kind:'small ghost',disabled:cardBusy,extra:`data-id="${esc(t.id)}"`}):'';
   return `<article class="messager-preset-card${isSelected?' is-selected':''}" data-preset-id="${esc(t.id)}">
-   <div class="messager-preset-head"><h3>${esc(t.name||t.title||t.chat)}</h3><div class="messager-preset-tags">${isSelected?'<span class="tag tag-selected">当前编辑</span>':''}${resEnabled?`<span class="tag tag-selected">${esc(resBadge)}</span>`:''}${t.join_checkin?'<span class="tag tag-checkin">已入签到</span>':''}${isQueued?'<span class="tag">待执行队列</span>':''}<span class="tag">${esc(tagText)}</span></div></div>
+   <div class="messager-preset-head"><h3>${esc(t.name||t.title||t.chat)}</h3><div class="messager-preset-tags">${isSelected?'<span class="tag tag-selected">当前编辑</span>':''}${resEnabled?`<span class="tag tag-selected">${esc(resBadge)}</span>`:''}${stopTag}${t.join_checkin?'<span class="tag tag-checkin">已入签到</span>':''}${isQueued?'<span class="tag">待执行队列</span>':''}<span class="tag">${esc(tagText)}</span></div></div>
    <p class="small-note">${esc(t.account)} → ${esc(t.title||t.chat)}${t.topic?` (${esc(t.topic)})`:''}</p>
    <p class="small-note">目标 ${Number(t.total_count||0)} 条${sentToday>0?`（今日已发 ${sentToday} · 余 ${remToday} 条）`:''} · ${esc(batchInfo)} · ${t.corpus_file?`语料 TXT：${esc(t.corpus_file_name||t.corpus_file)}（${Number(t.corpus_file_count||0)} 句）`:`候选 ${(t.messages||[]).length} 句`}</p>
    <p class="small-note messager-eta-line">${esc(etaLine)}</p>
@@ -1448,6 +1494,26 @@ export function messagerView(state){
       <div class="messager-delete-row">
        ${field(`发送后保留秒数（${MESSAGER_MIN_DELETE_AFTER}–${MESSAGER_MAX_DELETE_AFTER}）`,`<input id="messager-delete-seconds" type="number" min="${MESSAGER_MIN_DELETE_AFTER}" max="${MESSAGER_MAX_DELETE_AFTER}" data-messager="delete_after_seconds" value="${esc(draft.delete_after_seconds)}" aria-label="发送后删除保留秒数" ${msgActive?'disabled':''}>`,'仅删除本轮成功取得服务器正式 ID 且正文完全匹配的本人消息')}
        <div class="field"><span>常用保留时长快捷设置</span><div class="actions">${DELETE_AFTER_PRESETS.map(([sec,label])=>button('messager-delete-preset',label,{kind:'small',disabled:msgActive,extra:`data-sec="${sec}"`})).join('')}</div></div>
+      </div>
+     </div>
+    </div>
+
+    <div class="span-full messager-stop-box">
+     <label class="check-label"><input id="messager-stop-enabled" type="checkbox" data-messager="stop_time_enabled" ${draft.stop_time_enabled?'checked':''} ${msgActive?'disabled':''}>设定任务最晚停止时间（无论手动立即启动、预约、签到联动或续发均生效）</label>
+     <div class="messager-stop-body" data-messager-stop-body ${draft.stop_time_enabled?'':'hidden'}>
+      <div class="messager-stop-row">
+       <div class="field">
+        <span>最晚停止时间（HH:MM）</span>
+        <div class="picker-wrap${state.openPicker==='messager-stop'?' is-open':''}" data-picker="messager-stop">
+         <div class="picker-input-row">
+          <input id="messager-stop-time" class="picker-input mono" type="text" inputmode="numeric" maxlength="5" autocomplete="off" placeholder="23:00" data-messager="stop_time" value="${esc(draft.stop_time||'23:00')}" aria-label="最晚停止时间" ${msgActive?'disabled':''}>
+          <button type="button" class="picker-trigger" data-action="toggle-messager-picker" data-picker-target="messager-stop" aria-label="选择最晚停止时间" aria-expanded="${state.openPicker==='messager-stop'?'true':'false'}" ${msgActive?'disabled':''}>${icon('clock')}</button>
+         </div>
+         ${state.openPicker==='messager-stop'?timePopoverHtml(draft.stop_time||'23:00'):''}
+        </div>
+        <small>到达该时间后不再发送新消息，已发消息仍正常执行自动撤回；早于启动时间表示次日凌晨（跨零点）。</small>
+       </div>
+       <div class="field"><span>常用停止时间快捷设置</span><div class="actions">${STOP_TIME_PRESETS.map(t=>button('messager-stop-preset',t,{kind:'small',disabled:msgActive,extra:`data-time="${t}"`})).join('')}</div></div>
       </div>
      </div>
     </div>

@@ -1,5 +1,16 @@
 # 更新记录
 
+## 1.9.0 — 2026-12-15
+
+- **新增 Apple Liquid Glass 手机端远程控制界面 `/m` 与桌面顶栏扫码联动**（`mobile.html`、`static/mobile.css`、`static/mobile.js`、`static/design-tokens.css`、`static/theme.js`、`static/liquid-glass.js`、`static/qrcode.js`、`gui.py`、`gui.html`、`static/app.js`）：
+  - 抽离 `static/design-tokens.css` 与 `static/theme.js` 为桌面端 `/` 与手机端 `/m` 的唯一视觉与主题真源，并扩展 `static/liquid-glass.js` 支持双端共享弹簧滑动透镜与动态高光；内置零外链纯前端 QR 编码器 `static/qrcode.js`，桌面顶栏新增「手机遥控」二维码弹窗，支持多网卡局域网 IP 探测（`GET /api/remote-info`）、自定义地址、`#token=` 本地免输导入（自动抹除地址栏哈希）与回环监听提醒。
+  - 新增 `/m`（含 `/mobile` 重定向及 PWA `/manifest.webmanifest`）四标签页控制台：**总览**（2×2 KPI、快捷调度、账号扫码 + 2FA）、**签到**（多维筛选与会话详情/单群补查 Bottom Sheet）、**发言**（运行态实时卡片与暂停微调、预约与方案快捷编辑）、**系统**（定时与通知、网络/代理体检、检查更新与运行日志），全面通过 `390px` / `320px` 零横向溢出验证。
+- **修复群聊发言任务意外中断后不自动重试的问题**（`core/messager.py`、`checkin.py`、`gui.py`、`static/messager.js`）：
+  - 发前网络／代理异常 `ProxyConnectivityError` 纳入批内 `MAX_TRANSIENT_RETRIES = 12` 瞬时重连退避；`send_text()` 正常返回后立即退出派发危区并保护发后状态检测抖动，确保已发出消息必入账不漏记不重发；`LoginRequiredError` 仍保持 0 次重试不死循环。
+  - 放宽断点续发至 `0 <= sent < total` 的可恢复 `failed` / `interrupted` 槽位（覆盖第 1 条前意外失败场景），新增 `MessagerService.scheduler_tick()` 第三阶段退避自动续发（`MAX_AUTO_RESUME_RETRIES = 6`，前端状态卡实时倒计时横幅提示）及统一开机自愈 `resume_boot_interrupted()`。
+- **将发言任务「最晚停止时间（`stop_time`）」从预约时间迁入方案配置顶层**（`core/messager.py`、`static/messager.js`、`static/app.js`）：
+  - `stop_time` 升级为方案顶层独立开关与字段，双向兼容并自动迁移旧版 `reservation.stop_time`；无论手动立即启动、预约启动、签到联动启动、子时段启动、开机续发或暂停运行中微调，均强制校验并记录持久化 `hard_stop_ts`，到达截止点即平稳停发并照常完成待删消息撤回；预约弹窗改为只读展示方案停止时间。
+
 ## 1.8.0 — 2026-12-13
 
 - **暂停中的群聊发言支持任务卡内联实时调整**（`core/messager.py`、`gui.py`、`static/messager.js`、`static/app.js`）：

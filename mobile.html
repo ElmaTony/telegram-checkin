@@ -1,0 +1,91 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="theme-color" media="(prefers-color-scheme: light)" content="#eef2f7">
+  <meta name="theme-color" media="(prefers-color-scheme: dark)" content="#0c0d12">
+  <meta name="apple-mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-status-bar-style" content="default">
+  <title>Telegram 签到 · 手机遥控</title>
+  <link rel="manifest" href="/manifest.webmanifest">
+  <link rel="icon" href="/static/icon.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="/static/design-tokens.css">
+  <link rel="stylesheet" href="/static/mobile.css">
+  <script type="module" src="/static/mobile.js"></script>
+</head>
+<body class="m-body">
+  <div class="ambient-backdrop" aria-hidden="true"></div>
+  <div class="m-shell">
+    <header class="m-topbar">
+      <div class="m-brand">
+        <span class="m-brand-mark" aria-hidden="true">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="m21 3-6.5 18-4-7.5L3 9.5 21 3Z M21 3 10.5 13.5"/></svg>
+        </span>
+        <div class="m-brand-text">
+          <strong>Telegram 签到</strong>
+          <div class="m-conn-line">
+            <span class="connection-dot" aria-hidden="true"></span>
+            <span id="connection" aria-live="polite">正在连接…</span>
+            <span id="m-busy-pill" class="tag tag-selected" hidden>运行中</span>
+          </div>
+        </div>
+      </div>
+      <div class="m-topbar-actions">
+        <button type="button" id="m-refresh-btn" class="ghost small icon-only" data-action="refresh" title="立即刷新" aria-label="立即刷新">
+          <svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M20 7a9 9 0 1 0 1 7"/><path d="M20 3v5h-5"/></svg>
+        </button>
+        <button type="button" id="logout-token-btn" class="ghost small topbar-lock-btn icon-only" data-action="logout-token" hidden title="清除本地访问令牌" aria-label="锁定并清除访问令牌">
+          <svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="4" y="11" width="16" height="10" rx="2"/><path d="M8 11V7a4 4 0 0 1 8 0v4"/></svg>
+        </button>
+        <div id="m-theme-switch" class="theme-switch" role="group" aria-label="外观主题">
+          <button type="button" id="theme-light" class="theme-btn" data-action="set-theme" data-theme-value="light" aria-label="日间模式" title="切换为日间浅色模式" aria-pressed="false">
+            <svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41"/></svg>
+          </button>
+          <button type="button" id="theme-dark" class="theme-btn" data-action="set-theme" data-theme-value="dark" aria-label="夜间模式" title="切换为夜间深色模式" aria-pressed="false">
+            <svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3a6 6 0 0 0 9 9 9 9 0 1 1-9-9Z"/></svg>
+          </button>
+        </div>
+      </div>
+    </header>
+
+    <div id="m-banner" class="m-banner" hidden aria-live="polite"></div>
+
+    <main id="m-main" class="m-main" aria-label="手机远程控制台">
+      <div class="empty-state">正在连接服务并加载状态…</div>
+    </main>
+
+    <nav id="m-tabbar" class="m-tabbar" aria-label="移动端主导航">
+      <button type="button" id="tab-overview" data-tab="overview" aria-current="page">
+        <svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="3" width="7" height="7" rx="1.5"/><rect x="14" y="3" width="7" height="7" rx="1.5"/><rect x="3" y="14" width="7" height="7" rx="1.5"/><rect x="14" y="14" width="7" height="7" rx="1.5"/></svg>
+        <span>总览</span>
+      </button>
+      <button type="button" id="tab-checkin" data-tab="checkin">
+        <svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m12 3 8 4v6c0 5-8 8-8 8s-8-3-8-8V7z"/><path d="m8 12 3 3 5-6"/></svg>
+        <span>签到</span>
+      </button>
+      <button type="button" id="tab-messager" data-tab="messager">
+        <svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m21 3-6.5 18-4-7.5L3 9.5 21 3Z M21 3 10.5 13.5"/></svg>
+        <span>发言</span>
+      </button>
+      <button type="button" id="tab-system" data-tab="system">
+        <svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 7h10M18 7h2M4 12h4M12 12h8M4 17h9M17 17h3"/></svg>
+        <span>系统</span>
+      </button>
+    </nav>
+  </div>
+
+  <dialog id="sheet" class="m-sheet" aria-label="操作与详情面板"></dialog>
+  <dialog id="token-dialog" aria-labelledby="token-heading">
+    <form id="token-form">
+      <h2 id="token-heading">连接工作台</h2>
+      <p class="muted">此工作台设置了访问令牌。输入后继续。</p>
+      <div id="token-error" class="dialog-error" role="alert" hidden></div>
+      <label class="field">访问令牌<input id="token-input" type="password" autocomplete="current-password" required></label>
+      <label class="check-label token-remember"><input id="token-remember" type="checkbox" checked>在此浏览器记住访问令牌（下次免输入）</label>
+      <div class="dialog-actions"><button class="primary" type="submit">连接</button></div>
+    </form>
+  </dialog>
+  <div id="notifications" class="notifications" role="status" aria-live="polite" popover="manual"></div>
+</body>
+</html>

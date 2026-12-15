@@ -4,6 +4,8 @@ import {automationView,updateLiveCardHtml,scheduleConflictHtml,parseTimeParts,re
 import {messagerView,createMessagerDraft,evaluateMessagerRisk,parseMessagerMessages,cleanMessagerMessages,extractMessagerRuns,findMessagerRunForAccount,isMessagerSlotActive,hasAvailableLocalCorpus,messagerPrecheckHtml,messagerTopicsFieldHtml,messagerRuntimeCardHtml,messagerReservationsBarHtml,messagerPresetsHtml,messagerTargetProbeHtml,messagerWindowsListHtml,messagerWindowsSummaryText,nextWindowSuggestion,resolveCheckinSchedule,suggestMessagerName,generateMessagerCorpus,splitCoherentText,inspectWindowStatusForNow,isMessagerDraftDirty,normalizeSchemeReservation,normalizeWeekdays,formatWeekdaysLabel,estimateMessagerCompletion,formatDuration,messagerAdjustSlotKey,buildMessagerAdjustDraft,validateMessagerAdjustDraft,WEEKDAY_OPTIONS,MESSAGER_DEFAULT_DELETE_AFTER,MESSAGER_MAX_WINDOWS,MESSAGER_MAX_TOTAL,MESSAGER_MAX_POOL,MESSAGER_MAX_CORPUS_FILE_LINES,MESSAGER_MAX_MSG_LEN} from './messager.js';
 import {workbench,syncLinkedMessagerDom} from './workbench.js';
 import {initLiquidGlass,syncLiquidGlassLenses} from './liquid-glass.js';
+import {initTheme,setTheme} from './theme.js';
+import {qrSvgMarkup} from './qrcode.js';
 
 const main=document.querySelector('#main'),modal=document.querySelector('#modal'),chooser=document.querySelector('#chooser');
 const state={page:'overview',status:null,selected:null,checkedOverview:new Set(),query:'',accountFilter:'',filter:'all',focus:false,kindFilter:'',methodFilter:'',structureFilter:'',systemFilter:'',catalogOpen:false,
@@ -231,9 +233,9 @@ function isDraftAccountActive(){
 function messagerRunsSig(live,payload){
  const runs=extractMessagerRuns(payload,live);
  if(runs.length){
-  return JSON.stringify(runs.map(r=>[r.account,r.run_id,r.status,Number(r.sent_count||0),Number(r.total_count||0),Number(r.deleted_count||0),Number(r.pending_delete_count||0),Boolean(r.pause_requested),Number(r.queued_count||0),String(r.corpus_file||''),Number(r.batch_size||0),Number(r.interval_min_seconds||0),Number(r.interval_max_seconds||0),Boolean(r.delete_after_enabled),Number(r.delete_after_seconds||0),Boolean(r.show_browser)]));
+  return JSON.stringify(runs.map(r=>[r.account,r.run_id,r.status,Number(r.sent_count||0),Number(r.total_count||0),Number(r.deleted_count||0),Number(r.pending_delete_count||0),Boolean(r.pause_requested),Number(r.queued_count||0),String(r.corpus_file||''),Number(r.batch_size||0),Number(r.interval_min_seconds||0),Number(r.interval_max_seconds||0),Boolean(r.delete_after_enabled),Number(r.delete_after_seconds||0),Boolean(r.show_browser),String(r.stop_time||r.hard_stop_time||''),Boolean(r.recoverable_failure),Number(r.auto_retry_count||0),String(r.next_auto_retry_at||'')]));
  }
- return JSON.stringify([live?.run_id||'',live?.status||'idle',Number(live?.sent_count||0),Number(live?.deleted_count||0),Number(live?.pending_delete_count||0),Number(live?.queued_count||0),String(live?.corpus_file||'')]);
+ return JSON.stringify([live?.run_id||'',live?.status||'idle',Number(live?.sent_count||0),Number(live?.deleted_count||0),Number(live?.pending_delete_count||0),Number(live?.queued_count||0),String(live?.corpus_file||''),String(live?.stop_time||live?.hard_stop_time||''),Boolean(live?.recoverable_failure),Number(live?.auto_retry_count||0),String(live?.next_auto_retry_at||'')]);
 }
 
 function render(){
@@ -644,7 +646,9 @@ function buildMessagerPayload(draft){
   end_time:windows[0]?.end_time||normalizeHmTime(draft.end_time||'22:00'),
   daily_enabled:Boolean(winEnabled&&windows.some(w=>w.daily_enabled)),
   once_enabled:Boolean(winEnabled&&windows.some(w=>w.once_enabled)),
-  reservation:normalizeSchemeReservation(draft.reservation),
+  stop_time_enabled:Boolean(draft.stop_time_enabled),
+  stop_time:draft.stop_time_enabled?normalizeHmTime(draft.stop_time||'23:00'):'',
+  reservation:(()=>{const r=normalizeSchemeReservation(draft.reservation);r.stop_time=draft.stop_time_enabled?normalizeHmTime(draft.stop_time||'23:00'):'';return r;})(),
   delete_after_enabled:Boolean(draft.delete_after_enabled),
   delete_after_seconds:Number(draft.delete_after_seconds||MESSAGER_DEFAULT_DELETE_AFTER),
   join_checkin:Boolean(draft.join_checkin),
@@ -1100,9 +1104,9 @@ function openPickerDom(kind,focusSearch=false){
   if(!state.automationDraft)return;
   if(kind==='timezone'){state.tzQuery='';state.tzShowAll=false;}
   html=kind==='time'?timePopoverHtml(state.automationDraft.schedule.time):timezonePopoverHtml(state.automationDraft.schedule.timezone,state.tzQuery,state.tzShowAll);
- }else if(kind==='messager-start'||kind==='messager-end'){
+ }else if(kind==='messager-start'||kind==='messager-end'||kind==='messager-stop'){
   if(!state.messagerDraft)return;
-  const val=kind==='messager-start'?state.messagerDraft.start_time:state.messagerDraft.end_time;
+  const val=kind==='messager-start'?state.messagerDraft.start_time:kind==='messager-end'?state.messagerDraft.end_time:(state.messagerDraft.stop_time||'23:00');
   html=timePopoverHtml(val);
  }else if(parseMessagerWinPicker(kind)){
   if(!state.messagerDraft)return;
@@ -1129,7 +1133,7 @@ function togglePicker(kind){
 }
 function syncTimePickerDom(value,pickerKind=state.openPicker||'time'){
  const winSpec=parseMessagerWinPicker(pickerKind);
- const inputSel=winSpec?winSpec.inputSel:(pickerKind==='messager-start'?'#messager-start-time':pickerKind==='messager-end'?'#messager-end-time':'#schedule-time');
+ const inputSel=winSpec?winSpec.inputSel:(pickerKind==='messager-start'?'#messager-start-time':pickerKind==='messager-end'?'#messager-end-time':pickerKind==='messager-stop'?'#messager-stop-time':'#schedule-time');
  const inputEl=main.querySelector(inputSel);
  if(inputEl)inputEl.value=value;
  const scope=main.querySelector(`.picker-wrap[data-picker="${pickerKind}"]`)||main;
@@ -1610,13 +1614,10 @@ function updateReserveModalPreview(){
  const modeVal=form.querySelector('input[name="schedule_mode"]:checked')?.value||'once';
  const wkWrap=form.querySelector('#reserve-weekdays-wrap');
  if(wkWrap)wkWrap.hidden=modeVal!=='weekly';
- const stopOn=Boolean(form.querySelector('#reserve-stop-enabled')?.checked);
- const stopWrap=form.querySelector('#reserve-stop-wrap');
- if(stopWrap)stopWrap.hidden=!stopOn;
  const weekdays=[...form.querySelectorAll('input[name="weekdays"]:checked')].map(el=>Number(el.value));
  const st=form.querySelector('#reserve-start-time')?.value||'20:00';
  const et=form.querySelector('#reserve-end-time')?.value||'20:30';
- const stopVal=stopOn?(form.querySelector('#reserve-stop-time')?.value||''):'';
+ const stopVal=String(target.stop_time||target.reservation?.stop_time||'').trim();
  const meta=form.querySelector('#reserve-preset-meta');
  if(meta)meta.textContent=reservePresetMetaText(target,tasks,{scheduleMode:modeVal,startTime:st,endTime:et,stopTime:stopVal,weekdays});
 }
@@ -1627,8 +1628,7 @@ function messagerReserveModalHtml(tasks,selectedId){
  const resCfg=normalizeSchemeReservation(target.reservation);
  const startVal=resCfg.start_time||'20:00';
  const endVal=resCfg.end_time||'20:30';
- const hasStop=Boolean(resCfg.stop_time);
- const stopVal=resCfg.stop_time||'23:00';
+ const stopVal=String(target.stop_time||resCfg.stop_time||'').trim();
  const curMode=resCfg.enabled?resCfg.schedule_mode:'once';
  const curWeekdays=resCfg.weekdays?.length?resCfg.weekdays:[1,2,3,4,5];
  const sch=resolveCheckinSchedule(state.messager,state.cfg||state.draft,state.status);
@@ -1637,6 +1637,9 @@ function messagerReserveModalHtml(tasks,selectedId){
  const dirtyHtml=draftDirty
   ?'<label class="check-label span-full"><input type="checkbox" id="reserve-save-before-submit" checked>预约前同步保存当前表单修改到该方案</label>'
   :'';
+ const stopInfoHtml=stopVal
+  ?`<div class="evidence-block span-full"><div class="eyebrow">方案最晚停止时间（只读）</div><p class="small-note">该方案已设定最晚停止时间为 <strong class="mono">${esc(stopVal)}</strong>（如需调整或取消，请前往方案配置区「设定任务最晚停止时间」处修改）。</p></div>`
+  :`<div class="evidence-block span-full"><div class="eyebrow">方案最晚停止时间（只读）</div><p class="small-note">当前方案未设置最晚停止时间（如需到点自动停发，请在方案配置区开启）。</p></div>`;
  const wkSet=new Set(curWeekdays);
  const weekdaysHtml=`<div id="reserve-weekdays-wrap" class="field span-full" ${curMode==='weekly'?'':'hidden'}>
   <div class="messager-weekdays-head"><span>选择每周启动日期（可多选）</span><div class="actions">${button('reserve-weekdays-preset','工作日',{kind:'small ghost',extra:'data-days="1,2,3,4,5"'})}${button('reserve-weekdays-preset','周末',{kind:'small ghost',extra:'data-days="6,7"'})}${button('reserve-weekdays-preset','每天',{kind:'small ghost',extra:'data-days="1,2,3,4,5,6,7"'})}</div></div>
@@ -1653,9 +1656,8 @@ function messagerReserveModalHtml(tasks,selectedId){
    <fieldset class="account-scope span-full"><legend>预约执行模式</legend><div class="actions"><label class="check-label"><input type="radio" name="schedule_mode" value="once" ${curMode==='once'?'checked':''}>单次预约（执行一次后自动复位）</label><label class="check-label"><input type="radio" name="schedule_mode" value="daily" ${curMode==='daily'?'checked':''}>每日预约（每天在此时间窗启动）</label><label class="check-label"><input type="radio" name="schedule_mode" value="weekly" ${curMode==='weekly'?'checked':''}>每周预约（按周几在此时间窗启动）</label></div></fieldset>
    ${weekdaysHtml}
    <label class="check-label span-full"><input type="checkbox" id="reserve-random-start" name="random_start" ${resCfg.random_start?'checked':''}>在所选启动时间窗内随机时间点开始任务（更自然拟人）</label>
-   <label class="check-label span-full"><input type="checkbox" id="reserve-stop-enabled" name="stop_enabled" ${hasStop?'checked':''}>设定每天最晚停止时间（到达后自动停止发送，不强行加速）</label>
-   <div id="reserve-stop-wrap" class="field span-full" ${hasStop?'':'hidden'}><span>每日最晚停止时间（HH:MM）</span><input id="reserve-stop-time" name="stop_time" class="mono" type="text" inputmode="numeric" maxlength="5" placeholder="23:00" value="${esc(stopVal)}"><small>到达该时间后不再发送新消息，已发消息仍正常执行自动撤回；早于启动时间表示次日凌晨（跨零点）。</small></div>
-   <p id="reserve-preset-meta" class="small-note span-full">${esc(reservePresetMetaText(target,tasks,{scheduleMode:curMode,startTime:startVal,endTime:endVal,stopTime:hasStop?stopVal:'',weekdays:curWeekdays}))}</p>
+   ${stopInfoHtml}
+   <p id="reserve-preset-meta" class="small-note span-full">${esc(reservePresetMetaText(target,tasks,{scheduleMode:curMode,startTime:startVal,endTime:endVal,stopTime:stopVal,weekdays:curWeekdays}))}</p>
    ${dirtyHtml}
   </div>
   ${schTip}
@@ -1702,14 +1704,76 @@ function messagerStartModalHtml(src,todaySent=0,isPreset=false,{zone='Asia/Hong_
   :'';
  const etaNow=estimateMessagerCompletion(src,{nowMs,zone,startMsOverride:nowMs});
  const etaDesc=`预计总耗时约 ${formatDuration(etaNow.totalSeconds)}${etaNow.clockText?`（若现在启动预计 ${etaNow.clockText} 完成）`:''}`;
- return `<h2>${heading}</h2><p class="muted">本任务将按预设分批节奏向群聊发送自定义内容。</p><div class="plan-list"><p><strong>发送账号</strong>：${esc(src.account)}</p><p><strong>目标群聊</strong>：${esc(src.title||src.chat)}${src.topic?` · 话题「${esc(src.topic)}」`:''}</p><p><strong>发送计划</strong>：${esc(modeDesc)}</p><p><strong>预计完成</strong>：${esc(etaDesc)}</p><p><strong>今日已发</strong>：${todaySent} 条 · <strong>候选语料</strong>：${poolText}（${src.order==='sequential'?'按顺序循环':'随机洗牌 · 相邻不重复'}）</p></div>${winBypassHtml}${dirtySaveHtml}<div class="evidence-block draft-warning"><div class="eyebrow">Telegram 官方风控与慢速适配</div><p class="small-note">句间基础间隔 ≥3 秒；发送前后自动备份并无损恢复原会话草稿；遇群聊慢速模式会自动等待冷却后继续，遇每日签到自动避让或续接，若触发 Telegram 官方 FROZEN / PEER_FLOOD / 连续或长时 FLOOD_WAIT / 禁言则安全熔断。</p></div><div class="dialog-actions">${button('close-modal','返回检查')}${button('confirm-start-messager','确认启动',{primary:true,iconName:'play'})}</div>`;
+ const stopTimeVal=src.stop_time_enabled===false?'':String(src.stop_time||src.reservation?.stop_time||'').trim();
+ const stopRow=stopTimeVal?`<p><strong>最晚停止</strong>：<span class="mono">${esc(stopTimeVal)}</span>（到达后自动停止发送，已发消息仍按设置撤回）</p>`:'';
+ return `<h2>${heading}</h2><p class="muted">本任务将按预设分批节奏向群聊发送自定义内容。</p><div class="plan-list"><p><strong>发送账号</strong>：${esc(src.account)}</p><p><strong>目标群聊</strong>：${esc(src.title||src.chat)}${src.topic?` · 话题「${esc(src.topic)}」`:''}</p><p><strong>发送计划</strong>：${esc(modeDesc)}</p>${stopRow}<p><strong>预计完成</strong>：${esc(etaDesc)}</p><p><strong>今日已发</strong>：${todaySent} 条 · <strong>候选语料</strong>：${poolText}（${src.order==='sequential'?'按顺序循环':'随机洗牌 · 相邻不重复'}）</p></div>${winBypassHtml}${dirtySaveHtml}<div class="evidence-block draft-warning"><div class="eyebrow">Telegram 官方风控与慢速适配</div><p class="small-note">句间基础间隔 ≥3 秒；发送前后自动备份并无损恢复原会话草稿；遇群聊慢速模式会自动等待冷却后继续，遇每日签到自动避让或续接，若触发 Telegram 官方 FROZEN / PEER_FLOOD / 连续或长时 FLOOD_WAIT / 禁言则安全熔断。</p></div><div class="dialog-actions">${button('close-modal','返回检查')}${button('confirm-start-messager','确认启动',{primary:true,iconName:'play'})}</div>`;
+}
+
+function buildRemoteMobileUrl(rawUrl,includeToken,token){
+ const clean=String(rawUrl||'').trim().split('#')[0];
+ if(!clean)return '';
+ if(includeToken&&token)return `${clean}#token=${encodeURIComponent(token)}`;
+ return clean;
+}
+
+function remoteMobileModalHtml(info){
+ const urls=Array.isArray(info?.suggested_urls)&&info.suggested_urls.length?info.suggested_urls:[`${location.origin}/m`];
+ const preferred=urls.find(u=>!/^https?:\/\/(127\.0\.0\.1|localhost|\[::1\])[:/]/i.test(u))||urls[0];
+ const savedTok=getSavedToken();
+ const canAttachToken=Boolean(savedTok);
+ const includeToken=canAttachToken;
+ const initUrl=buildRemoteMobileUrl(preferred,includeToken,savedTok);
+ const loopbackWarn=info?.is_loopback
+  ?`<div class="evidence-block draft-warning"><div class="eyebrow">仅监听本机提示</div><p class="small-note">当前 Web 控制台监听在 <code>${esc(info.host||'127.0.0.1')}:${esc(info.port||8577)}</code>，同局域网手机无法直接访问。请在系统设置将监听地址改为 <code>0.0.0.0</code>（并建议设置访问令牌 <code>gui_token</code>）后重启服务。</p></div>`
+  :'';
+ const tokMissingTip=(info?.token_required&&!savedTok)
+  ?'<p class="small-note">服务端已开启访问令牌校验，请先在右上角锁图标验证令牌，即可勾选免密二维码扫码登录。</p>'
+  :'';
+ return `<h2>手机遥控 · 移动端控制台</h2>
+  <p class="muted">手机浏览器打开下方链接即可远程控制签到与群聊发言（无需安装 App，支持日/夜与 Liquid Glass 主题同步）。</p>
+  ${loopbackWarn}
+  <div class="remote-qr-box">
+   <div id="remote-qr-frame" class="qr-frame">${qrSvgMarkup(initUrl)}</div>
+   <div class="remote-qr-info">
+    ${urls.length>1?`<label class="field"><span>快速选择本机地址</span><select id="remote-url-select">${urls.map(u=>option(u,u,preferred)).join('')}</select></label>`:''}
+    <label class="field"><span>手机访问地址（可修改为反向代理或域名）</span><input id="remote-url-input" class="mono" type="url" value="${esc(preferred)}"></label>
+    ${(info?.token_required||canAttachToken)?`<label class="check-label"><input id="remote-include-token" type="checkbox" ${includeToken?'checked':''} ${canAttachToken?'':'disabled'}>二维码附带当前访问令牌（使用 <code>#token=</code> 本地片段，扫码免手输）</label>`:''}
+    ${tokMissingTip}
+    <p class="small-note">实际编码地址：<code id="remote-final-url" class="mono">${esc(initUrl)}</code></p>
+   </div>
+  </div>
+  <div class="dialog-actions">
+   <button type="button" id="remote-copy-btn" data-action="copy-text" data-copy="${esc(initUrl)}">${icon('copy')}<span>复制完整链接</span></button>
+   <a id="remote-open-link" class="btn-link" href="${esc(preferred)}" target="_blank" rel="noopener noreferrer">在当前设备预览 /m</a>
+   <button type="button" class="primary" data-action="close-modal">关闭</button>
+  </div>`;
+}
+
+function updateRemoteMobileModal(){
+ const frame=modal.querySelector('#remote-qr-frame');
+ if(!frame)return;
+ const baseUrl=modal.querySelector('#remote-url-input')?.value||'';
+ const includeTok=Boolean(modal.querySelector('#remote-include-token')?.checked);
+ const finalUrl=buildRemoteMobileUrl(baseUrl,includeTok,getSavedToken());
+ frame.innerHTML=finalUrl?qrSvgMarkup(finalUrl):'<div class="qr-placeholder">请输入有效访问地址以生成二维码。</div>';
+ const codeEl=modal.querySelector('#remote-final-url');
+ if(codeEl)codeEl.textContent=finalUrl||'—';
+ const copyBtn=modal.querySelector('#remote-copy-btn');
+ if(copyBtn)copyBtn.dataset.copy=finalUrl;
+ const openLink=modal.querySelector('#remote-open-link');
+ if(openLink&&baseUrl)openLink.href=baseUrl;
 }
 
 async function onAction(el){
  if(el.dataset.action==='set-theme'){
   const nextTheme=el.dataset.themeValue==='dark'?'dark':'light';
-  localStorage.setItem('theme',nextTheme);
-  applyTheme(nextTheme);
+  setTheme(nextTheme);
+  syncLiquidGlassLenses(true);
+  return;
+ }
+ if(el.dataset.action==='open-remote-mobile'){
+  const info=await api('/api/remote-info');
+  showModal(remoteMobileModalHtml(info),'手机遥控');
   return;
  }
  if(el.dataset.action==='copy-text'){
@@ -1922,6 +1986,7 @@ async function onAction(el){
    rest_max_seconds:Number(draft.rest_max_seconds),
    delete_after_enabled:Boolean(draft.delete_after_enabled),
    delete_after_seconds:Number(draft.delete_after_seconds),
+   stop_time:normalizeHmTime(draft.stop_time||''),
    show_browser:Boolean(draft.show_browser),
    resume:resumeAfter,
   };
@@ -2002,6 +2067,15 @@ async function onAction(el){
   state.messagerDraft.delete_after_seconds=sec;
   const input=main.querySelector('#messager-delete-seconds');
   if(input)input.value=String(sec);
+  syncMessagerPrecheck();
+  return;
+ }
+ if(el.dataset.action==='messager-stop-preset'){
+  const val=String(el.dataset.time||'23:00');
+  state.messagerDraft.stop_time=val;
+  const input=main.querySelector('#messager-stop-time');
+  if(input)input.value=val;
+  if(state.openPicker==='messager-stop')syncTimePickerDom(val,'messager-stop');
   syncMessagerPrecheck();
   return;
  }
@@ -2447,9 +2521,10 @@ async function onAction(el){
    if(win)win[winSpec.field]=el.dataset.time;
    syncTimePickerDom(el.dataset.time,pickerKind);closePickerDom();syncMessagerPrecheck();return;
   }
-  if(pickerKind==='messager-start'||pickerKind==='messager-end'){
+  if(pickerKind==='messager-start'||pickerKind==='messager-end'||pickerKind==='messager-stop'){
    if(pickerKind==='messager-start')state.messagerDraft.start_time=el.dataset.time;
-   else state.messagerDraft.end_time=el.dataset.time;
+   else if(pickerKind==='messager-end')state.messagerDraft.end_time=el.dataset.time;
+   else state.messagerDraft.stop_time=el.dataset.time;
    syncTimePickerDom(el.dataset.time,pickerKind);closePickerDom();syncMessagerPrecheck();return;
   }
   state.automationDraft.schedule.time=el.dataset.time;
@@ -2468,12 +2543,13 @@ async function onAction(el){
    }
    return;
   }
-  if(pickerKind==='messager-start'||pickerKind==='messager-end'){
-   const cur=pickerKind==='messager-start'?state.messagerDraft.start_time:state.messagerDraft.end_time;
+  if(pickerKind==='messager-start'||pickerKind==='messager-end'||pickerKind==='messager-stop'){
+   const cur=pickerKind==='messager-start'?state.messagerDraft.start_time:pickerKind==='messager-end'?state.messagerDraft.end_time:(state.messagerDraft.stop_time||'23:00');
    const parts=parseTimeParts(cur);
    const next=el.dataset.action==='pick-hour'?`${el.dataset.hour}:${parts.minute}`:`${parts.hour}:${el.dataset.minute}`;
    if(pickerKind==='messager-start')state.messagerDraft.start_time=next;
-   else state.messagerDraft.end_time=next;
+   else if(pickerKind==='messager-end')state.messagerDraft.end_time=next;
+   else state.messagerDraft.stop_time=next;
    syncTimePickerDom(next,pickerKind);syncMessagerPrecheck();return;
   }
   const parts=parseTimeParts(state.automationDraft.schedule.time);
@@ -2840,6 +2916,7 @@ document.addEventListener('click',event=>{
  if(state.openPicker&&!event.target.closest('.picker-wrap'))closePickerDom();
  if(event.target.id==='schedule-time'&&state.openPicker!=='time'){openPickerDom('time',false);return;}
  if(event.target.id==='schedule-timezone'&&state.openPicker!=='timezone'){openPickerDom('timezone',false);return;}
+ if(event.target.id==='messager-stop-time'&&!event.target.disabled&&state.openPicker!=='messager-stop'){openPickerDom('messager-stop',false);return;}
  const winSpecFocus=parseMessagerWinPicker(event.target.id);
  if(winSpecFocus&&!event.target.disabled&&state.openPicker!==event.target.id){openPickerDom(event.target.id,false);return;}
  const el=event.target.closest('button');if(!el||el.disabled)return;
@@ -3113,6 +3190,13 @@ document.addEventListener('input',event=>{
     syncMessagerPrecheck();
     return;
    }
+   if(key==='stop_time_enabled'){
+    const stopBody=main.querySelector('[data-messager-stop-body]');
+    if(stopBody)stopBody.hidden=!el.checked;
+    if(!el.checked&&state.openPicker==='messager-stop')closePickerDom();
+    syncMessagerPrecheck();
+    return;
+   }
   }else if(el.type==='radio'){
    if(el.checked)state.messagerDraft[key]=el.value;
   }else if(el.type==='number'){
@@ -3121,6 +3205,7 @@ document.addEventListener('input',event=>{
    return;
   }else{
    state.messagerDraft[key]=el.value;
+   if(key==='stop_time'&&state.openPicker==='messager-stop')syncTimePickerDom(el.value,'messager-stop');
    if(key==='chat'){
     state.messagerDraft.topic='';state.messagerDraft.topic_id='';state.messagerDraft.is_forum=false;
     state.messagerTopics=null;state.messagerTopicsError='';state.messagerTopicReq=null;state.messagerTopicsLoading=false;
@@ -3172,8 +3257,11 @@ document.addEventListener('input',event=>{
   }
   syncMessagerPrecheck();
  }
- if(el.closest('#messager-reserve-form')&&['start_time','end_time','stop_time','stop_enabled','schedule_mode','weekdays','random_start'].includes(el.name)){
+ if(el.closest('#messager-reserve-form')&&['start_time','end_time','schedule_mode','weekdays','random_start'].includes(el.name)){
   updateReserveModalPreview();
+ }
+ if(el.id==='remote-url-input'){
+  updateRemoteMobileModal();
  }
  if(el.dataset.adjustField){
   const slotKey=el.dataset.adjustSlot||'';
@@ -3247,8 +3335,18 @@ document.addEventListener('change',event=>{
   if(picked)showModal(messagerReserveModalHtml(tasks,picked.id),'预约发言任务');
   return;
  }
- if(el.closest('#messager-reserve-form')&&['schedule_mode','weekdays','random_start','start_time','end_time','stop_enabled','stop_time'].includes(el.name)){
+ if(el.closest('#messager-reserve-form')&&['schedule_mode','weekdays','random_start','start_time','end_time'].includes(el.name)){
   updateReserveModalPreview();
+  return;
+ }
+ if(el.id==='remote-url-select'){
+  const inp=modal.querySelector('#remote-url-input');
+  if(inp)inp.value=el.value;
+  updateRemoteMobileModal();
+  return;
+ }
+ if(el.id==='remote-include-token'||el.id==='remote-url-input'){
+  updateRemoteMobileModal();
   return;
  }
  if(el.dataset.messager==='account'&&state.messagerDraft){
@@ -3493,16 +3591,6 @@ document.addEventListener('submit',event=>{
    const weekdays=modeVal==='weekly'?[...form.querySelectorAll('input[name="weekdays"]:checked')].map(el=>Number(el.value)):[];
    if(modeVal==='weekly'&&!weekdays.length){return showErr('每周预约请至少选择一天（周一至周日）');}
    const randomStart=Boolean(form.querySelector('#reserve-random-start')?.checked);
-   const stopEnabled=Boolean(form.querySelector('#reserve-stop-enabled')?.checked);
-   const stopTime=stopEnabled?normalizeHmTime(fd.get('stop_time')):'';
-   if(stopEnabled){
-    if(!/^(?:[01]\d|2[0-3]):[0-5]\d$/.test(stopTime))return showErr('每日最晚停止时间须为 HH:MM 格式（00:00–23:59）');
-    if(stopTime===startTime)return showErr('每日最晚停止时间不能与预约开始时间相同');
-    const toMin=s=>{const [h,m]=s.split(':').map(Number);return h*60+m;};
-    const stM=toMin(startTime),etM=toMin(endTime),stopM=toMin(stopTime);
-    const winSpan=(etM-stM+1440)%1440,stopSpan=(stopM-stM+1440)%1440;
-    if(stopSpan<winSpan)return showErr(`每日最晚停止时间（${stopTime}）不能早于预约启动时间窗结束时间（${endTime}）`);
-   }
    const saveBefore=Boolean(form.querySelector('#reserve-save-before-submit')?.checked);
    let presetId=String(fd.get('preset_id')||'');
    try{
@@ -3517,7 +3605,6 @@ document.addEventListener('submit',event=>{
      schedule_mode:modeVal,
      start_time:startTime,
      end_time:endTime,
-     stop_time:stopTime,
      weekdays,
      random_start:randomStart,
     };
@@ -3529,7 +3616,8 @@ document.addEventListener('submit',event=>{
     }
     closeModal();await refreshStatus();if(state.page==='messager')render();
     const spanTxt=`${startTime}–${endTime}`;
-    const stopPart=stopTime?`，${stopTime} 后自动停止`:'';
+    const effStop=String(res.reserved_task?.stop_time||res.reserved_task?.reservation?.stop_time||'').trim();
+    const stopPart=effStop?`，${effStop} 后自动停止`:'';
     const msgMap={
      once:`已设置单次方案预约（${spanTxt} 启动${stopPart}），到点执行一次后自动复位`,
      daily:`已设置每日方案预约（每天 ${spanTxt} 启动${stopPart}）`,
@@ -3576,43 +3664,8 @@ modal.addEventListener('toggle',event=>{if(event.target.matches('.advanced-edito
 chooser.addEventListener('close',()=>{const wasScanning=Boolean(state.chooser?.loading||(state.status?.busy&&state.status?.job?.mode==='scan'));state.chooser.loading=false;if(state.chooserTarget==='accounts'&&state.editor?.standaloneBatch)state.editor=null;state.chooserTarget='accounts';if(wasScanning)api('/api/cancel',{}).catch(()=>{});});
 main.addEventListener('toggle',event=>{if(event.target.matches('.global-settings'))state.globalOpen=event.target.open;},true);
 window.addEventListener('beforeunload',event=>{if(state.dirty||state.automationDirty||isMessagerDirty()){event.preventDefault();event.returnValue='';}});
-function effectiveTheme(theme){
- if(theme==='light'||theme==='dark')return theme;
- return matchMedia('(prefers-color-scheme: dark)').matches?'dark':'light';
-}
-function applyTheme(theme){
- // Every token flips at once on a theme switch; pause transitions so controls never show half-blended colours.
- const root=document.documentElement;
- root.classList.add('theme-switching');
- requestAnimationFrame(()=>requestAnimationFrame(()=>root.classList.remove('theme-switching')));
- if(theme==='system')delete document.documentElement.dataset.theme;
- else document.documentElement.dataset.theme=theme;
- const eff=effectiveTheme(theme);
- const lightBtn=document.querySelector('#theme-light'),darkBtn=document.querySelector('#theme-dark');
- if(lightBtn)lightBtn.setAttribute('aria-pressed',eff==='light'?'true':'false');
- if(darkBtn)darkBtn.setAttribute('aria-pressed',eff==='dark'?'true':'false');
- const themeMetas=document.querySelectorAll('meta[name="theme-color"]');
- if(themeMetas.length){
-  themeMetas.forEach(m=>{
-   if(theme==='system'){
-    const isDarkMeta=String(m.getAttribute('media')||'').includes('dark');
-    m.setAttribute('content',isDarkMeta?'#0c0d12':'#eef2f7');
-   }else{
-    m.setAttribute('content',eff==='dark'?'#0c0d12':'#eef2f7');
-   }
-  });
- }
- syncLiquidGlassLenses(true);
-}
-const initialTheme=['system','light','dark'].includes(localStorage.getItem('theme'))?localStorage.getItem('theme'):'system';
-applyTheme(initialTheme);
-const themeMq=window.matchMedia('(prefers-color-scheme: dark)');
-if(themeMq?.addEventListener){
- themeMq.addEventListener('change',()=>{
-  const saved=localStorage.getItem('theme')||'system';
-  if(saved==='system')applyTheme('system');
- });
-}
+initTheme(()=>syncLiquidGlassLenses(true));
+syncLiquidGlassLenses(true);
 consumeHashToken();
 syncLockButton();
 state.page=pages[location.hash.slice(1)]?location.hash.slice(1):'overview';
@@ -3652,5 +3705,5 @@ async function poll(){
  schedulePoll();
 }
 document.addEventListener('visibilitychange',()=>{if(document.hidden)clearTimeout(pollTimer);else poll();});
-setInterval(()=>{if(!document.hidden&&state.page==='messager'&&state.status?.messager?.active&&(state.status?.messager?.next_send_at||(state.status?.messager?.runs||[]).some(r=>r?.next_send_at)))renderMessagerRuntimeCard();},1000);
+setInterval(()=>{if(!document.hidden&&state.page==='messager'&&(state.status?.messager?.active||(state.status?.messager?.runs||[]).some(r=>r?.next_send_at||r?.next_auto_retry_at)))renderMessagerRuntimeCard();},1000);
 schedulePoll(2000);

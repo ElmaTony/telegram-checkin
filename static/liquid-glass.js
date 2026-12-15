@@ -3,13 +3,13 @@
 // 原则：Free at rest（静止零 rAF 消耗）、Your DOM（不改变既有 DOM 语义）
 // ==========================================================================
 
-const LENS_SPECS = [
+const DEFAULT_LENS_SPECS = [
  {key:'nav',selector:'#navigation',activeSelector:'button[aria-current="page"]'},
  {key:'theme',selector:'.theme-switch',activeSelector:'button[aria-pressed="true"]'},
  {key:'filters',selector:'.task-surface > .filters',activeSelector:'button[aria-pressed="true"]'},
 ];
 
-const HIGHLIGHT_SELECTOR = [
+const DEFAULT_HIGHLIGHT_SELECTOR = [
  'button.primary',
  '#navigation button',
  '.metric-card',
@@ -24,6 +24,12 @@ const HIGHLIGHT_SELECTOR = [
  '.sidebar-footer',
  'dialog[open]',
 ].join(',');
+
+const DEFAULT_PRESS_SELECTOR = 'button,.metric-card,.messager-preset-card,.account-card';
+
+let activeLensSpecs = DEFAULT_LENS_SPECS;
+let activeHighlightSelector = DEFAULT_HIGHLIGHT_SELECTOR;
+let activePressSelector = DEFAULT_PRESS_SELECTOR;
 
 const SPRING_OMEGA = 18;
 const SPRING_ZETA = 0.64;
@@ -200,7 +206,7 @@ export function syncLiquidGlassLenses(immediate=false){
  const snap=Boolean(immediate||reduced);
  let needStart=false;
 
- for(const spec of LENS_SPECS){
+ for(const spec of activeLensSpecs){
   const container=document.querySelector(spec.selector);
   const btn=container?.querySelector(spec.activeSelector);
   let st=lensStates.get(spec.key);
@@ -265,7 +271,7 @@ function flushPointerGlow(){
  const pt=pendingPointer;
  pendingPointer=null;
  if(!pt)return;
- const target=pt.target instanceof Element?pt.target.closest(HIGHLIGHT_SELECTOR):null;
+ const target=pt.target instanceof Element?pt.target.closest(activeHighlightSelector):null;
  if(!target){
   clearGlowTarget();
   return;
@@ -299,7 +305,7 @@ function bindGlobalPointerPhysics(){
   if(!rawEl)return;
   const pressTarget=rawEl.matches('[data-action="manage-account"]')
    ?rawEl.closest('.account-card')
-   :rawEl.closest('button,.metric-card,.messager-preset-card,.account-card');
+   :rawEl.closest(activePressSelector);
   if(pressTarget&&!pressTarget.disabled)pressTarget.setAttribute('data-lg-pressed','1');
  },{passive:true});
  document.addEventListener('pointerup',clearPress,{passive:true});
@@ -313,8 +319,20 @@ function bindGlobalPointerPhysics(){
  },{passive:true});
 }
 
-export function initLiquidGlass(){
- if(initialized)return;
+export function initLiquidGlass(options={}){
+ if(Array.isArray(options?.lensSpecs)&&options.lensSpecs.length){
+  activeLensSpecs=options.lensSpecs;
+ }
+ if(typeof options?.highlightSelector==='string'&&options.highlightSelector.trim()){
+  activeHighlightSelector=options.highlightSelector;
+ }
+ if(typeof options?.pressSelector==='string'&&options.pressSelector.trim()){
+  activePressSelector=options.pressSelector;
+ }
+ if(initialized){
+  syncLiquidGlassLenses(true);
+  return;
+ }
  initialized=true;
  installOpticalSvgDefs();
  bindGlobalPointerPhysics();

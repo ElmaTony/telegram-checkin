@@ -181,6 +181,10 @@ async def main():
                     for k in ('batch_size', 'interval_min_seconds', 'interval_max_seconds', 'rest_min_seconds', 'rest_max_seconds', 'delete_after_seconds'):
                         if k in body and body[k] is not None:
                             slot[k] = int(body[k])
+                    if 'stop_time' in body:
+                        st_adj = str(body.get('stop_time') or '').strip()
+                        slot['stop_time'] = st_adj
+                        slot['hard_stop_time'] = st_adj
                     for bk in ('delete_after_enabled', 'show_browser'):
                         if bk in body and isinstance(body[bk], bool):
                             slot[bk] = body[bk]
@@ -287,12 +291,14 @@ async def main():
                                 }
                             else:
                                 weekdays = [int(d) for d in (body.get('weekdays') or [])] if mode == 'weekly' else []
+                                eff_stop = str(body.get('stop_time') if body.get('stop_time') is not None else (t.get('stop_time') or (t.get('reservation') or {}).get('stop_time') or '')).strip()
+                                t['stop_time'] = eff_stop
                                 t['reservation'] = {
                                     'enabled': True,
                                     'schedule_mode': mode,
                                     'start_time': body['start_time'],
                                     'end_time': body['end_time'],
-                                    'stop_time': str(body.get('stop_time') or '').strip(),
+                                    'stop_time': eff_stop,
                                     'weekdays': weekdays,
                                     'random_start': bool(body.get('random_start')),
                                     **({'once_anchor_date': '2026-12-01'} if mode == 'once' else {}),
@@ -320,7 +326,7 @@ async def main():
                             'random_start': bool(r.get('random_start')),
                             'start_time': r['start_time'],
                             'end_time': r['end_time'],
-                            'stop_time': str(r.get('stop_time') or ''),
+                            'stop_time': str(r.get('stop_time') or t.get('stop_time') or ''),
                             'count': int(t.get('total_count') or 0),
                             'anchor_date': r.get('once_anchor_date') or '2026-12-01',
                             'seconds_until_start': 3600,
@@ -544,6 +550,16 @@ async def main():
                 'is_forum': query.get('chat') == ['-201'],
                 'topics': [{'id': '31', 'title': '水群区'}, {'id': '32', 'title': '技术区'}] if query.get('chat') == ['-201'] else [],
             })
+        if url.path == '/api/remote-info':
+            return await route.fulfill(json={
+                'ok': True,
+                'host': '127.0.0.1',
+                'port': 8577,
+                'is_loopback': True,
+                'token_required': False,
+                'lan_ips': ['192.168.10.25'],
+                'suggested_urls': ['http://192.168.10.25:8577/m', 'http://127.0.0.1:8577/m'],
+            })
         raise AssertionError('Unexpected GET: ' + url.path)
 
     async with async_playwright() as p:
@@ -670,11 +686,15 @@ async def main():
         await page.locator('.messager-window-card').nth(1).get_by_role('checkbox', name='每日自动触发').check()
         assert await page.get_by_text('节奏与官方风控校验通过', exact=True).is_visible()
 
-        # Enable safe delayed auto-delete and pick 1 分钟 (60s) preset, and join check-in tasks
+        # Enable safe delayed auto-delete and scheme-level stop_time, and join check-in tasks
         await page.locator('#messager-delete-enabled').check()
         assert await page.locator('#messager-delete-seconds').is_visible()
         await page.locator('.messager-delete-box').get_by_role('button', name='1 分钟', exact=True).click()
         assert await page.locator('#messager-delete-seconds').input_value() == '60'
+        await page.locator('#messager-stop-enabled').check()
+        await page.locator('#messager-stop-time').wait_for(state='visible')
+        await page.locator('.messager-stop-box').get_by_role('button', name='23:30', exact=True).click()
+        assert await page.locator('#messager-stop-time').input_value() == '23:30'
         await page.locator('#messager-join-checkin').check()
 
         # Auto-name, save daily multi-window preset, rename/reserve/cancel, toggle daily auto off/on, duplicate, and verify overview linked card + default load
@@ -703,13 +723,14 @@ async def main():
 
         await page.get_by_role('button', name='预约发言任务', exact=True).click()
         assert await page.locator('#reserve-count').count() == 0
+        assert await page.locator('#reserve-stop-enabled').count() == 0
+        assert await page.locator('#reserve-stop-time').count() == 0
+        await page.locator('#messager-reserve-form').get_by_text('方案最晚停止时间（只读）', exact=False).wait_for()
+        await page.locator('#messager-reserve-form .evidence-block').get_by_text('23:30', exact=False).wait_for()
         await page.locator('#reserve-preset-meta').get_by_text('270 条', exact=False).wait_for()
         await page.locator('#reserve-preset-meta').get_by_text('预计', exact=False).wait_for()
         await page.locator('#reserve-start-time').fill('21:00')
         await page.locator('#reserve-end-time').fill('21:30')
-        await page.locator('#reserve-stop-enabled').check()
-        await page.locator('#reserve-stop-wrap').wait_for(state='visible')
-        await page.locator('#reserve-stop-time').fill('23:30')
         await page.locator('#messager-reserve-form input[name="schedule_mode"][value="weekly"]').check()
         await page.locator('#reserve-weekdays-wrap').wait_for(state='visible')
         for cb in await page.locator('#reserve-weekdays-wrap input[name="weekdays"]').all():
@@ -718,12 +739,12 @@ async def main():
         await page.locator('#reserve-weekdays-wrap input[name="weekdays"][value="5"]').check()
         await page.get_by_role('button', name='确认预约', exact=True).click()
         last_reserve = next(reversed([p['body'] for p in posts if p['path'] == '/api/messager/reserve']))
-        assert 'count' not in last_reserve and last_reserve['schedule_mode'] == 'weekly' and last_reserve['weekdays'] == [3, 5] and last_reserve.get('stop_time') == '23:30', last_reserve
+        assert 'count' not in last_reserve and 'stop_time' not in last_reserve and last_reserve['schedule_mode'] == 'weekly' and last_reserve['weekdays'] == [3, 5], last_reserve
         await page.locator('#messager-reservations-bar').wait_for(state='visible')
         await page.locator('#messager-reservations-bar').get_by_text('每周三、五', exact=False).wait_for()
         await page.locator('#messager-reservations-bar').get_by_text('21:00–21:30', exact=False).wait_for()
         await page.locator('#messager-reservations-bar').get_by_text('23:30 停止', exact=False).wait_for()
-        await page.locator('.messager-preset-card').filter(has_text='23:30停').wait_for()
+        await page.locator('.messager-preset-card').filter(has_text='23:30 停止').wait_for()
         await page.locator('.messager-res-item').filter(has_text='21:00–21:30').get_by_text('完成', exact=False).wait_for()
         # Sub-windows must remain completely untouched after setting whole-scheme reservation
         assert await page.locator('#messager-win-start-0').input_value() == '20:00'
@@ -784,6 +805,7 @@ async def main():
         await rem_inp.focus()
         await rem_inp.fill('280')
         await adjust_box.locator('[data-adjust-field="batch_size"]').fill('12')
+        await adjust_box.locator('[data-adjust-field="stop_time"]').fill('23:45')
         await rem_inp.focus()
         async with page.expect_response('**/api/status'):
             pass
@@ -791,7 +813,7 @@ async def main():
         assert await page.evaluate("document.activeElement?.dataset?.adjustField") == 'remaining_count'
         await adjust_box.get_by_role('button', name='应用调整', exact=True).click()
         adj_post1 = next(reversed([p['body'] for p in posts if p['path'] == '/api/messager/adjust']))
-        assert adj_post1['remaining_count'] == 280 and adj_post1['batch_size'] == 12 and adj_post1['resume'] is False, adj_post1
+        assert adj_post1['remaining_count'] == 280 and adj_post1['batch_size'] == 12 and adj_post1['stop_time'] == '23:45' and adj_post1['resume'] is False, adj_post1
         await page.locator('#messager-runtime-card .messager-progress-num').get_by_text('1 / 281', exact=False).wait_for()
         await adjust_box.locator('[data-adjust-field="remaining_count"]').fill('269')
         await page.screenshot(path=str(OUT / 'paused-adjust.png'))
@@ -948,6 +970,14 @@ async def main():
         await page.get_by_text('公开源码不含预置语料', exact=False).wait_for()
         assert await page.locator('#messager-corpus-category').count() == 0
         assert await page.locator('[data-action="messager-generate-corpus"]').count() == 0
+
+        # Verify topbar "手机遥控" modal opens, renders SVG QR code + loopback warning, and updates on URL change
+        await page.locator('#remote-mobile-btn').click()
+        await page.locator('#remote-qr-frame svg path').wait_for()
+        await page.locator('#modal').get_by_text('仅监听本机提示', exact=False).wait_for()
+        await page.locator('#remote-url-input').fill('https://example.invalid/m')
+        await page.locator('#remote-final-url').get_by_text('https://example.invalid/m', exact=False).wait_for()
+        await page.locator('#modal').get_by_role('button', name='关闭', exact=True).click()
         assert await page.locator('[data-action="messager-refresh-corpus"]').count() == 0
         assert await page.get_by_role('button', name='长文拆句', exact=True).is_visible()
         assert await page.get_by_role('button', name='导入 .txt', exact=True).is_visible()

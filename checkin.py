@@ -507,24 +507,12 @@ async def scheduled_main():
     except (Exception, SystemExit):
         boot_cfg = {}
     boot_sch = boot_cfg.get('schedule') if isinstance(boot_cfg.get('schedule'), dict) else {}
-    if boot_sch.get('auto_resume_messager', True):
-        loop = asyncio.get_running_loop()
-        vis_ok = _sched_visible_ok()
-        for run_item in msg_svc.summary(boot_cfg).get('runs') or []:
-            if run_item.get('status') == 'interrupted' and run_item.get('can_continue'):
-                acc_name = run_item.get('account') or None
-                try:
-                    msg_svc.continue_unfinished(
-                        boot_cfg,
-                        loop,
-                        visible_ok=vis_ok,
-                        show_browser=False if boot_sch.get('headless', True) else None,
-                        account=acc_name,
-                        auto_resume=True,
-                    )
-                    log.info('[断点自动恢复] 已自动接续中断的群聊发言任务（账号：%s）', acc_name or '默认')
-                except Exception as resume_err:
-                    log.warning('[断点自动恢复] 自动接续失败（账号：%s）：%s', acc_name or '默认', resume_err)
+    msg_svc.resume_boot_interrupted(
+        boot_cfg,
+        asyncio.get_running_loop(),
+        visible_ok=_sched_visible_ok(),
+        show_browser=False if boot_sch.get('headless', True) else None,
+    )
 
     async def submit(cfg, current):
         nonlocal checkin_busy

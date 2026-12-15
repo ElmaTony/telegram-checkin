@@ -1,0 +1,1310 @@
+import {
+ api,notify,copy,esc,icon,button,flatten,keyOf,option,field,empty,
+ statusInfo,badge,resultHint,methodLabel,conversationLabels,conversationKind,
+ formatTime,isRunnableTodo,getSavedToken,clearSavedToken,syncLockButton,
+ proxyCheckResultHtml,
+} from './core.js';
+import {
+ extractMessagerRuns,isMessagerSlotActive,messagerRuntimeCardHtml,
+ messagerReservationsBarHtml,messagerAdjustSlotKey,buildMessagerAdjustDraft,
+ validateMessagerAdjustDraft,normalizeSchemeReservation,normalizeWeekdays,
+ formatWeekdaysLabel,estimateMessagerCompletion,formatDuration,WEEKDAY_OPTIONS,
+ MESSAGER_MIN_INTERVAL,MESSAGER_MAX_INTERVAL,MESSAGER_MAX_TOTAL,MESSAGER_MAX_BATCH,
+ MESSAGER_REST_MIN_FLOOR,MESSAGER_MAX_REST_SECONDS,MESSAGER_MIN_DELETE_AFTER,
+ MESSAGER_MAX_DELETE_AFTER,MESSAGER_DEFAULT_DELETE_AFTER,
+} from './messager.js';
+import {findCheckinScheduleConflict} from './automation.js';
+import {initLiquidGlass,syncLiquidGlassLenses} from './liquid-glass.js';
+import {initTheme,setTheme} from './theme.js';
+
+const MOBILE_LENS_SPECS=[
+ {key:'tab',selector:'#m-tabbar',activeSelector:'button[aria-current="page"]'},
+ {key:'theme',selector:'#m-theme-switch',activeSelector:'button[aria-pressed="true"]'},
+ {key:'seg',selector:'.m-seg',activeSelector:'button[aria-pressed="true"]'},
+];
+const MOBILE_HIGHLIGHT_SELECTOR=[
+ 'button.primary',
+ '.m-kpi',
+ '.m-card',
+ '.m-row-card',
+ '.messager-preset-card',
+ '.messager-runtime-slot',
+ '#m-tabbar button',
+].join(', ');
+const MOBILE_PRESS_SELECTOR='button, .m-kpi, .m-row-card, #m-tabbar button';
+
+const VALID_TABS=new Set(['overview','checkin','messager','system']);
+
+const state={
+ tab:'overview',
+ status:null,
+ messager:null,
+ automation:null,
+ netCheck:null,
+ netChecking:false,
+ logsText:'',
+ logLevel:'',
+ logLoading:false,
+ accountFilter:'',
+ statusFilter:'all',
+ query:'',
+ adjustDrafts:{},
+ qrLogin:null,
+ checkingUpdate:false,
+ applyingUpdate:false,
+ updateStatus:null,
+ lastRenderSig:'',
+ messagerSig:'',
+};
+
+const main=document.querySelector('#m-main');
+const bannerEl=document.querySelector('#m-banner');
+const sheet=document.querySelector('#sheet');
+const tabbar=document.querySelector('#m-tabbar');
+
+let pollTimer=null;
+let qrPollTimer=null;
+let lastLoadedAt=0;
+
+function normalizeHmTime(v){
+ const raw=String(v||'').trim();
+ const m=/^(\d{1,2}):(\d{1,2})$/.exec(raw);
+ if(!m)return raw;
+ const h=Number(m[1]),min=Number(m[2]);
+ if(h<0||h>23||min<0||min>59)return raw;
+ return `${String(h).padStart(2,'0')}:${String(min).padStart(2,'0')}`;
+}
+
+function consumeHashToken(){
+ const rawHash=String(location.hash||'').replace(/^#/,'');
+ if(!rawHash)return false;
+ const tokMatch=/(?:^|[?&])token=([^&]+)/.exec(rawHash);
+ const cleanTab=rawHash.split(/[?&]/)[0];
+ const targetTab=VALID_TABS.has(cleanTab)?cleanTab:'overview';
+ state.tab=targetTab;
+ if(!tokMatch)return false;
+ const tok=decodeURIComponent(tokMatch[1]).trim();
+ if(tok){
+  sessionStorage.setItem('gui_token',tok);
+  syncLockButton();
+ }
+ try{
+  history.replaceState(null,'',`${location.pathname}${location.search}#${targetTab}`);
+ }catch{
+  location.hash=`#${targetTab}`;
+ }
+ return Boolean(tok);
+}
+
+function syncTabbarUi(){
+ if(!tabbar)return;
+ tabbar.querySelectorAll('button[data-tab]').forEach(btn=>{
+  const on=btn.dataset.tab===state.tab;
+  if(on)btn.setAttribute('aria-current','page');
+  else btn.removeAttribute('aria-current');
+ });
+}
+
+function setConnectionUi(online,label){
+ const dot=document.querySelector('.connection-dot');
+ const text=document.querySelector('#connection');
+ const pill=document.querySelector('#m-busy-pill');
+ if(dot)dot.classList.toggle('offline',!online);
+ if(text)text.textContent=label;
+ if(pill){
+  const activeMsg=extractMessagerRuns(state.messager,state.status?.messager).some(isMessagerSlotActive);
+  const activeRun=Boolean(state.status?.busy||activeMsg);
+  pill.hidden=!activeRun;
+  if(activeRun){
+   pill.textContent=state.status?.busy?'任务执行中':'发言进行中';
+  }
+ }
+}
+
+function renderBanner(){
+ if(!bannerEl)return;
+ const s=state.status;
+ if(!s){bannerEl.hidden=true;bannerEl.innerHTML='';return;}
+ const job=s.job||{};
+ const runs=extractMessagerRuns(state.messager,s.messager);
+ const activeRuns=runs.filter(isMessagerSlotActive);
+ if(s.busy){
+  const cur=job.progress?.current||0,tot=job.progress?.total||0;
+  const pct=tot>0?` (${cur}/${tot})`:'';
+  const modeMap={checkin:'正在执行每日签到',recheck:'正在只读补查',probe:'正在风控体检',scan:'正在扫描会话',qr_login:'正在扫码登录',login:'正在浏览器登录'};
+  const title=modeMap[job.mode]||'后台任务进行中';
+  const sub=`${job.account?`账号：${job.account} · `:''}${job.chat_name||job.phase||'处理中'}${pct}`;
+  bannerEl.innerHTML=`<div class="m-banner-text"><strong>${esc(title)}</strong><span>${esc(sub)}</span></div>${button('cancel-job','取消',{kind:'small danger'})}`;
+  bannerEl.hidden=false;
+  return;
+ }
+ if(activeRuns.length){
+  const first=activeRuns[0];
+  const sent=Number(first.sent_count||0),tot=Math.max(1,Number(first.total_count||1));
+  const stopTag=first.hard_stop_time?` · ${first.hard_stop_time} 停`:'';
+  bannerEl.innerHTML=`<div class="m-banner-text"><strong>群聊发言进行中（${activeRuns.length} 路）</strong><span>${esc(first.account)} → ${esc(first.target_name||first.chat)} · ${sent}/${tot}${esc(stopTag)}</span></div>${button('go-tab','查看',{kind:'small',extra:'data-tab="messager"'})}`;
+  bannerEl.hidden=false;
+  return;
+ }
+ const updProg=(state.updateStatus||s.update_status)?.progress;
+ if(updProg?.in_progress){
+  bannerEl.innerHTML=`<div class="m-banner-text"><strong>正在下载并更新系统 (${Number(updProg.percent||0)}%)</strong><span>${esc(updProg.phase_text||'处理中…')}</span></div>${button('cancel-update','取消',{kind:'small danger'})}`;
+  bannerEl.hidden=false;
+  return;
+ }
+ bannerEl.hidden=true;
+ bannerEl.innerHTML='';
+}
+
+function showSheet(html,label='操作面板'){
+ if(!sheet)return;
+ sheet.setAttribute('aria-label',label);
+ sheet.innerHTML=`<div class="m-sheet-grab" aria-hidden="true"></div>${html}`;
+ if(!sheet.open)sheet.showModal();
+}
+
+function closeSheet(){
+ stopQrPoll();
+ if(sheet?.open)sheet.close();
+}
+
+function isUserEditingInMain(){
+ const el=document.activeElement;
+ if(!el||!main?.contains(el))return false;
+ return ['INPUT','TEXTAREA','SELECT'].includes(el.tagName);
+}
+
+function overviewView(){
+ const s=state.status;
+ if(!s)return empty('正在加载概览数据…');
+ const rows=flatten(s);
+ const enabledRows=rows.filter(r=>r.enabled!==false&&r.account_enabled!==false);
+ const okCount=enabledRows.filter(r=>r.confirm==='success').length;
+ const todoRows=rows.filter(r=>isRunnableTodo(r,rows));
+ const issueRows=enabledRows.filter(r=>r.confirm==='failed'||r.confirm==='unconfirmed');
+ const accs=s.accounts||[];
+ const onlineAccs=accs.filter(a=>a.status==='上次已登录').length;
+ const pct=enabledRows.length?Math.round(okCount*100/enabledRows.length):0;
+ const busy=Boolean(s.busy);
+
+ const runs=extractMessagerRuns(state.messager,s.messager);
+ const activeRuns=runs.filter(isMessagerSlotActive);
+ const linkedTasks=(state.messager?.tasks||[]).filter(t=>t.join_checkin);
+
+ const kpiHtml=`<section class="m-kpi-grid" aria-label="今日总览指标">
+  <button type="button" class="m-kpi is-ok" data-action="filter-checkin" data-filter="success">
+   <span class="m-kpi-label">今日已完成</span>
+   <strong class="m-kpi-val">${okCount}/${enabledRows.length}</strong>
+   <span class="m-kpi-hint">达标率 ${pct}% · 点按筛选</span>
+  </button>
+  <button type="button" class="m-kpi ${todoRows.length?'is-warn':''}" data-action="filter-checkin" data-filter="todo">
+   <span class="m-kpi-label">待签 / 待核</span>
+   <strong class="m-kpi-val">${todoRows.length}</strong>
+   <span class="m-kpi-hint">剩余需执行会话</span>
+  </button>
+  <button type="button" class="m-kpi ${issueRows.length?'is-bad':''}" data-action="filter-checkin" data-filter="attention">
+   <span class="m-kpi-label">异常待排查</span>
+   <strong class="m-kpi-val">${issueRows.length}</strong>
+   <span class="m-kpi-hint">失败或未确认回执</span>
+  </button>
+  <div class="m-kpi">
+   <span class="m-kpi-label">在线账号</span>
+   <strong class="m-kpi-val">${onlineAccs}/${accs.length}</strong>
+   <span class="m-kpi-hint">${accs.length?'上次已登录会话':'尚未配置账号'}</span>
+  </div>
+ </section>`;
+
+ const quickHtml=`<section class="m-card">
+  <div class="m-card-head"><div><div class="eyebrow">一键远程调度</div><h2>快捷执行操作</h2></div><span class="small-note mono">${esc(s.today||'')}</span></div>
+  <div class="m-quick-actions">
+   ${button('run-todo',todoRows.length?`运行待办签到 (${todoRows.length})`:'全部签到检查',{primary:true,iconName:'play',disabled:busy||!accs.length})}
+   ${button('recheck-all','全部只读补查',{iconName:'refresh',disabled:busy||!accs.length})}
+   ${linkedTasks.length?button('run-checkin-messager',`执行签到联动发言 (${linkedTasks.length})`,{iconName:'send',disabled:busy,extra:'class="m-span-2"'}):''}
+  </div>
+ </section>`;
+
+ const activeMsgHtml=activeRuns.length?`<section class="m-card">
+  <div class="m-card-head"><div><div class="eyebrow">发言任务实时简报</div><h2>正在发送（${activeRuns.length} 个账号）</h2></div>${button('go-tab','前往管理',{kind:'small',extra:'data-tab="messager"'})}</div>
+  <div class="m-list">${activeRuns.map(r=>{
+   const sent=Number(r.sent_count||0),tot=Math.max(1,Number(r.total_count||1));
+   const pctR=Math.min(100,Math.round(sent*100/tot));
+   const stopStr=String(r.hard_stop_time||r.stop_time||'').trim();
+   return `<div class="m-row-card">
+    <div class="m-row-top">
+     <div class="m-row-main"><div class="m-row-title">${esc(r.account)} → ${esc(r.target_name||r.chat)}</div><div class="m-row-meta">${esc(r.phase||'运行中')}${stopStr?` · ${esc(stopStr)} 停`:''}</div></div>
+     <strong class="mono">${sent}/${tot}</strong>
+    </div>
+    <div class="messager-progress-track"><span class="messager-progress-fill" style="width:${pctR}%"></span></div>
+   </div>`;
+  }).join('')}</div>
+ </section>`:'';
+
+ const accHtml=`<section class="m-card">
+  <div class="m-card-head"><div><div class="eyebrow">账号与登录状态</div><h2>已配置账号（${accs.length}）</h2></div></div>
+  ${accs.length?`<div class="m-list">${accs.map(a=>{
+   const loggedIn=a.status==='上次已登录';
+   const totalG=(a.groups||[]).filter(g=>g.enabled!==false).length;
+   const okG=(a.groups||[]).filter(g=>g.enabled!==false&&g.confirm==='success').length;
+   return `<article class="m-row-card">
+    <div class="m-row-top">
+     <div class="m-row-main">
+      <div class="m-row-title">${esc(a.name)}</div>
+      <div class="m-row-meta"><span>今日 ${okG}/${totalG} 已成</span>${a.last_error?`<span>· ${esc(a.last_error)}</span>`:''}</div>
+     </div>
+     <span class="status-badge ${loggedIn?'success':'unconfirmed'}">${esc(a.status||'未登录')}</span>
+    </div>
+    <div class="m-row-actions">
+     <div class="actions">
+      ${button('run-account','签到此号',{kind:'small',iconName:'play',disabled:busy||!totalG,extra:`data-account="${esc(a.name)}"`})}
+      ${button('probe-account','只读体检',{kind:'small',iconName:'shield',disabled:busy,extra:`data-account="${esc(a.name)}"`})}
+     </div>
+     ${button('qr-login',loggedIn?'扫码重登':'扫码登录',{kind:'small',primary:!loggedIn,disabled:busy,extra:`data-account="${esc(a.name)}"`})}
+    </div>
+   </article>`;
+  }).join('')}</div>`:empty('尚未配置账号','请先在桌面端工作台「账号与规则」中添加账号。')}
+ </section>`;
+
+ return kpiHtml+quickHtml+activeMsgHtml+accHtml;
+}
+
+function checkinView(){
+ const s=state.status;
+ if(!s)return empty('正在加载签到列表…');
+ const rows=flatten(s);
+ const accs=(s.accounts||[]).map(a=>a.name).filter(Boolean);
+ const q=state.query.trim().toLowerCase();
+ const busy=Boolean(s.busy);
+
+ const filtered=rows.filter(r=>{
+  if(state.accountFilter&&r.account!==state.accountFilter)return false;
+  if(state.statusFilter==='todo'&&!isRunnableTodo(r,rows))return false;
+  if(state.statusFilter==='attention'&&(r.enabled===false||r.account_enabled===false||(r.confirm!=='failed'&&r.confirm!=='unconfirmed')))return false;
+  if(state.statusFilter==='success'&&r.confirm!=='success')return false;
+  if(q){
+   const hay=[r.name,r.chat,r.account,r.topic,r.share_group].map(x=>String(x||'').toLowerCase()).join(' ');
+   if(!hay.includes(q))return false;
+  }
+  return true;
+ });
+
+ const segItems=[
+  ['all','全部'],
+  ['todo','待办'],
+  ['attention','异常'],
+  ['success','已成'],
+ ];
+
+ const filterHtml=`<section class="m-card">
+  <div class="m-filter-bar">
+   <div class="m-filter-row">
+    <select id="m-account-filter" aria-label="按账号筛选">
+     ${option('',`全部账号 (${accs.length})`,state.accountFilter)}
+     ${accs.map(n=>option(n,n,state.accountFilter)).join('')}
+    </select>
+    <input id="m-checkin-query" type="search" value="${esc(state.query)}" placeholder="搜索群名、ID 或话题…" aria-label="搜索会话">
+   </div>
+   <div class="m-seg" role="group" aria-label="状态筛选">
+    ${segItems.map(([k,lbl])=>`<button type="button" data-action="set-status-filter" data-filter="${k}" aria-pressed="${state.statusFilter===k?'true':'false'}">${lbl}</button>`).join('')}
+   </div>
+  </div>
+ </section>`;
+
+ const listHtml=filtered.length
+  ?`<section class="m-list" aria-label="签到会话列表">${filtered.map(r=>{
+    const rk=keyOf(r);
+    const hint=resultHint(r);
+    const runnable=r.enabled!==false&&r.account_enabled!==false;
+    return `<article class="m-row-card" data-chat-key="${esc(rk)}">
+     <div class="m-row-top">
+      <div class="m-row-main">
+       <div class="m-row-title">${esc(r.name||r.chat)}${r.topic?` · ${esc(r.topic)}`:''}</div>
+       <div class="m-row-meta"><span class="tag">${esc(r.account)}</span><span>${esc(methodLabel(r))}</span><span>${esc(conversationKind(r))}</span></div>
+      </div>
+      ${badge(r)}
+     </div>
+     ${hint?`<div class="m-row-hint">${esc(hint)}</div>`:''}
+     <div class="m-row-actions">
+      ${button('inspect-chat','详情与证据',{kind:'small ghost',extra:`data-key="${esc(rk)}"`})}
+      <div class="actions">
+       ${button('recheck-chat','补查',{kind:'small',iconName:'refresh',disabled:busy||!runnable,extra:`data-key="${esc(rk)}"`})}
+       ${button('run-chat','立即签到',{kind:'small',primary:r.confirm!=='success',iconName:'play',disabled:busy||!runnable,extra:`data-key="${esc(rk)}"`})}
+      </div>
+     </div>
+    </article>`;
+   }).join('')}</section>`
+  :empty('没有匹配的会话','尝试切换上方状态筛选或清空搜索关键词。');
+
+ return filterHtml+listHtml;
+}
+
+function messagerPresetMobileCard(t,activeAccounts,todayTaskCounts,queuedIds,zone,nowMs){
+ const busyGlobal=Boolean(state.status?.busy&&!state.status?.scanning);
+ const accBusy=activeAccounts.has(t.account);
+ const cardBusy=busyGlobal||accBusy;
+ const resCfg=normalizeSchemeReservation(t.reservation);
+ const resEnabled=resCfg.enabled;
+ const taskStop=String(t.stop_time||resCfg.stop_time||'').trim();
+ const sentToday=Number((todayTaskCounts||{})[t.id]||0);
+ const tot=Number(t.total_count||0);
+ const remToday=Math.max(0,tot-sentToday);
+ const isQueued=queuedIds.has(t.id);
+ const etaObj=estimateMessagerCompletion(t,{nowMs,zone});
+ const etaText=`预计耗时 ${formatDuration(etaObj.totalSeconds)}${etaObj.clockText?` · ${etaObj.clockText} 完成`:''}`;
+ const resBadge=resEnabled
+  ?(resCfg.schedule_mode==='weekly'
+    ?`${formatWeekdaysLabel(resCfg.weekdays)} ${resCfg.start_time}–${resCfg.end_time}`
+    :resCfg.schedule_mode==='daily'
+     ?`每日 ${resCfg.start_time}–${resCfg.end_time}`
+     :`单次 ${resCfg.start_time}–${resCfg.end_time}`)
+  :'';
+ return `<article class="messager-preset-card" data-preset-id="${esc(t.id)}">
+  <div class="messager-preset-head">
+   <h3>${esc(t.name||t.title||t.chat)}</h3>
+   <div class="messager-preset-tags">
+    ${resEnabled?`<span class="tag tag-selected">${esc(resBadge)}</span>`:''}
+    ${taskStop?`<span class="tag">${esc(taskStop)} 停止</span>`:''}
+    ${t.join_checkin?'<span class="tag tag-checkin">已入签到</span>':''}
+    ${isQueued?'<span class="tag">排队中</span>':''}
+   </div>
+  </div>
+  <p class="small-note">${esc(t.account)} → ${esc(t.title||t.chat)}${t.topic?` (${esc(t.topic)})`:''}</p>
+  <p class="small-note">目标 ${tot} 条${sentToday>0?`（今日已发 ${sentToday} · 余 ${remToday}）`:''} · 每批 ${Number(t.batch_size||10)} 条 · 句间 ${t.interval_min_seconds}–${t.interval_max_seconds}s${t.delete_after_enabled?` · ${formatDuration(t.delete_after_seconds||MESSAGER_DEFAULT_DELETE_AFTER)}后删`:''}</p>
+  <p class="small-note messager-eta-line">${esc(etaText)}</p>
+  <div class="actions">
+   ${button('m-start-preset','立即启动',{kind:'small',primary:true,iconName:'play',disabled:cardBusy,extra:`data-id="${esc(t.id)}"`})}
+   ${button('m-edit-preset','快捷编辑',{kind:'small',disabled:cardBusy,extra:`data-id="${esc(t.id)}"`})}
+   ${button('messager-preset-reserve',resEnabled?'调整预约':'预约执行',{kind:'small',iconName:'clock',disabled:cardBusy,extra:`data-id="${esc(t.id)}"`})}
+   ${resEnabled?button('messager-preset-cancel-reserve','取消预约',{kind:'small ghost',disabled:cardBusy,extra:`data-id="${esc(t.id)}"`}):''}
+   ${button('toggle-messager-checkin',t.join_checkin?'移出签到':'加入签到',{kind:'small ghost',disabled:cardBusy,extra:`data-id="${esc(t.id)}"`})}
+  </div>
+ </article>`;
+}
+
+function renderMessagerRuntimeHtml(){
+ const s=state.status,m=state.messager;
+ const live=s?.messager;
+ const runs=extractMessagerRuns(m,live);
+ if(!runs.length)return '';
+ const zone=s?.automation?.settings?.timezone||'Asia/Hong_Kong';
+ const maxTotal=Number(m?.guardrails?.max_total_count)||MESSAGER_MAX_TOTAL;
+ const corpusFiles=Array.isArray(m?.corpus_files)?m.corpus_files:[];
+ const html=messagerRuntimeCardHtml(runs,zone,s?.server_time,{adjustDrafts:state.adjustDrafts,corpusFiles,visibleOk:false,maxTotal});
+ if(runs.length===1&&isMessagerSlotActive(runs[0])){
+  const r=runs[0];
+  const isPaused=r.status==='paused';
+  const isStopping=r.status==='stopping';
+  const pauseReq=Boolean(!isPaused&&!isStopping&&r.pause_requested);
+  const accAttr=`${r.account?` data-account="${esc(r.account)}"`:''}${r.run_id?` data-run-id="${esc(r.run_id)}"`:''}`;
+  const ctrls=isPaused
+   ?button('resume-messager','继续发言',{kind:'small',primary:true,iconName:'play',extra:accAttr})
+   :pauseReq
+    ?`${button('pause-messager','正在暂停…',{kind:'small',disabled:true,extra:accAttr})}${button('resume-messager','继续',{kind:'small',primary:true,iconName:'play',extra:accAttr})}`
+    :button('pause-messager','暂停发言',{kind:'small',disabled:isStopping,extra:accAttr});
+  return `${html}<div class="m-row-actions">${ctrls}${button('stop-messager','停止发言',{kind:'small danger',iconName:'stop',disabled:isStopping,extra:accAttr})}</div>`;
+ }
+ return html;
+}
+
+function messagerView(){
+ if(!state.messager&&!state.status?.messager)return empty('正在读取群聊发言方案…');
+ const m=state.messager||{};
+ const s=state.status||{};
+ const live=s.messager;
+ const runs=extractMessagerRuns(m,live);
+ const activeAccounts=new Set(runs.filter(isMessagerSlotActive).map(r=>r.account).filter(Boolean));
+ const zone=s?.automation?.settings?.timezone||'Asia/Hong_Kong';
+ const nowMs=s?.server_time?s.server_time*1000:Date.now();
+
+ const rtHtml=renderMessagerRuntimeHtml();
+ const upcoming=Array.isArray(m.upcoming_reservations)?m.upcoming_reservations:(Array.isArray(live?.upcoming_reservations)?live.upcoming_reservations:[]);
+ const resBarHtml=messagerReservationsBarHtml(upcoming,Boolean(s.busy&&!s.scanning),{zone,nowMs});
+ const tasks=Array.isArray(m.tasks)?m.tasks:[];
+ const queuedIds=new Set(Array.isArray(live?.queued_ids)?live.queued_ids:[]);
+
+ return `
+  <section id="m-messager-runtime" class="m-card messager-runtime-card" ${rtHtml?'':'hidden'}>${rtHtml}</section>
+  <section id="m-messager-reservations" class="m-card messager-reservations-bar" ${resBarHtml?'':'hidden'}>${resBarHtml}</section>
+  <section class="m-card">
+   <div class="m-card-head">
+    <div><div class="eyebrow">群聊定量发言遥控</div><h2>已保存方案（${tasks.length}）</h2></div>
+    ${button('refresh-messager','刷新',{kind:'small ghost',iconName:'refresh'})}
+   </div>
+   ${tasks.length
+    ?`<div class="messager-preset-grid">${tasks.map(t=>messagerPresetMobileCard(t,activeAccounts,m.today_task_counts||{},queuedIds,zone,nowMs)).join('')}</div>`
+    :empty('暂无已保存发言方案','请在桌面工作台创建并保存发言方案，保存后可在此随时远程启动、调整参数、设置停止时间与预约。')}
+  </section>`;
+}
+
+function systemView(){
+ const a=state.automation;
+ const s=state.status;
+ const sch=a?.settings||{};
+ const noti=a?.notifications||{};
+ const upd=state.updateStatus||a?.update_status||s?.update_status||{};
+ const prog=upd.progress||{};
+ const busy=Boolean(s?.busy||extractMessagerRuns(state.messager,s?.messager).some(isMessagerSlotActive));
+
+ const schHtml=`<section class="m-card">
+  <div class="m-card-head"><div><div class="eyebrow">自动调度与手机通知</div><h2>定时签到与推送</h2></div><span class="tag">${esc(sch.timezone||'Asia/Hong_Kong')}</span></div>
+  ${a?`<form id="m-automation-form" class="m-list">
+   <label class="m-switch-row"><span>启用每日定时签到</span><input id="m-sch-enabled" type="checkbox" ${sch.enabled?'checked':''}></label>
+   ${field('每日签到触发时间（HH:MM）',`<input id="m-sch-time" class="mono" type="text" inputmode="numeric" maxlength="5" value="${esc(sch.time||'09:00')}" required>`)}
+   <label class="m-switch-row"><span>启用 Server酱 推送通知</span><input id="m-noti-enabled" type="checkbox" ${noti.enabled?'checked':''} ${a.key?.configured?'':'disabled'}></label>
+   <label class="m-switch-row"><span>仅存在失败或待确认时推送</span><input id="m-noti-issues" type="checkbox" ${noti.only_on_issues?'checked':''} ${a.key?.configured?'':'disabled'}></label>
+   ${a.key?.configured?'':`<p class="small-note">尚未配置 SendKey，请在桌面版工作台填写并保存密钥后再启用推送。</p>`}
+   <div class="actions">
+    <button type="submit" class="primary small" ${busy?'disabled':''}>保存设置</button>
+    ${button('test-notification','测试推送',{kind:'small',disabled:!a.key?.configured})}
+   </div>
+  </form>`:empty('正在读取定时与通知配置…')}
+ </section>`;
+
+ const updateHtml=`<section class="m-card">
+  <div class="m-card-head"><div><div class="eyebrow">网络连通性与版本升级</div><h2>服务自检与更新</h2></div><span class="tag mono">v${esc(s?.version||upd.current_version||'?')}</span></div>
+  <div class="actions">
+   ${button('test-proxy',state.netChecking?'正在检测…':'网络与代理体检',{kind:'small',iconName:'globe',disabled:state.netChecking})}
+   ${button('check-update',state.checkingUpdate?'检查中…':'检查版本更新',{kind:'small',iconName:'refresh',disabled:state.checkingUpdate||prog.in_progress})}
+  </div>
+  ${state.netCheck?proxyCheckResultHtml(state.netCheck):''}
+  ${prog.in_progress?`<div class="update-progress-box">
+   <div class="update-progress-head"><strong>${esc(prog.phase_text||'正在更新…')}</strong><span class="mono">${Number(prog.percent||0)}%</span></div>
+   <div class="update-progress-track"><span style="width:${Number(prog.percent||0)}%"></span></div>
+   <div class="actions">${button('cancel-update','取消更新',{kind:'small danger'})}</div>
+  </div>`:''}
+  ${upd.restart_required?`<div class="update-progress-box">
+   <div class="update-progress-head"><strong>新版本 v${esc(upd.applied_version||upd.latest_version||'')} 已就绪</strong></div>
+   <div class="actions">${button('restart-service','立即平滑重启启用',{kind:'small',primary:true})}</div>
+  </div>`:(upd.update_available?`<div class="update-progress-box">
+   <div class="update-progress-head"><strong>发现新版本 v${esc(upd.latest_version||'')}</strong>${button('apply-update','下载并重启更新',{kind:'small',primary:true,disabled:state.applyingUpdate||busy})}</div>
+  </div>`:'')}
+ </section>`;
+
+ const logHtml=`<section class="m-card">
+  <div class="m-card-head">
+   <div><div class="eyebrow">服务运行日志</div><h2>最近运行日志</h2></div>
+   <div class="actions">
+    <select id="m-log-level" aria-label="日志级别" style="min-height:30px;font-size:12px">
+     ${option('','全部级别',state.logLevel)}
+     ${option('INFO','INFO',state.logLevel)}
+     ${option('WARNING','WARNING',state.logLevel)}
+     ${option('ERROR','ERROR',state.logLevel)}
+    </select>
+    ${button('refresh-logs',state.logLoading?'加载中':'刷新',{kind:'small ghost',iconName:'refresh'})}
+   </div>
+  </div>
+  <pre id="m-log-output" class="m-log-box">${esc(state.logsText||'暂无日志或尚未点击加载…')}</pre>
+ </section>`;
+
+ const desktopCard=`<section class="m-card">
+  <div class="m-card-head"><div><div class="eyebrow">完整桌面配置</div><h2>桌面工作台与多端一致性</h2></div></div>
+  <p class="small-note">管理账号规则、上传超大 TXT 语料或导出云端迁移包，可随时切换至桌面工作台（共享同一 Liquid Glass 主题配置）。</p>
+  <div class="actions"><a class="btn-link" href="/">打开桌面工作台 (/)</a></div>
+ </section>`;
+
+ return schHtml+updateHtml+logHtml+desktopCard;
+}
+
+function render({force=false}={}){
+ if(!main)return;
+ syncTabbarUi();
+ renderBanner();
+ if(!force&&isUserEditingInMain())return;
+ let html='';
+ if(state.tab==='overview')html=overviewView();
+ else if(state.tab==='checkin')html=checkinView();
+ else if(state.tab==='messager')html=messagerView();
+ else if(state.tab==='system')html=systemView();
+ main.innerHTML=html;
+ syncLiquidGlassLenses(false);
+}
+
+function renderMessagerRuntimeOnly(){
+ if(state.tab!=='messager'||!main)return;
+ const editingAdjust=document.activeElement?.closest('.messager-adjust-box');
+ if(editingAdjust)return;
+ const box=main.querySelector('#m-messager-runtime');
+ if(!box)return;
+ const rtHtml=renderMessagerRuntimeHtml();
+ box.innerHTML=rtHtml;
+ box.hidden=!rtHtml;
+}
+
+function computeStatusSig(s,m){
+ const runs=extractMessagerRuns(m,s?.messager);
+ return JSON.stringify([
+  s?.today,
+  s?.busy,
+  s?.job?.status,
+  s?.job?.phase,
+  s?.job?.progress?.current,
+  (s?.accounts||[]).map(a=>[a.name,a.status,(a.groups||[]).map(g=>[g.chat,g.confirm,g.date,g.error])]),
+  runs.map(r=>[r.account,r.run_id,r.status,r.sent_count,r.total_count,r.pause_requested,r.stop_time,r.hard_stop_time,r.recoverable_failure,r.auto_retry_count,String(r.next_auto_retry_at||'')]),
+  (m?.tasks||[]).map(t=>[t.id,t.name,t.stop_time,t.join_checkin,t.total_count,t.reservation]),
+  m?.upcoming_reservations?.length||0,
+  (state.updateStatus||s?.update_status)?.progress?.percent||0,
+  (state.updateStatus||s?.update_status)?.restart_required,
+ ]);
+}
+
+async function refreshAll(silent=false){
+ try{
+  const [st,msg]=await Promise.all([api('/api/status'),api('/api/messager').catch(()=>state.messager)]);
+  state.status=st;
+  if(msg)state.messager=msg;
+  if(st?.update_status)state.updateStatus=st.update_status;
+  lastLoadedAt=Date.now();
+  const ts=new Date().toLocaleTimeString('zh-CN',{hour12:false});
+  setConnectionUi(true,`已同步 · ${ts}`);
+  const nextSig=computeStatusSig(state.status,state.messager);
+  if(nextSig!==state.lastRenderSig){
+   state.lastRenderSig=nextSig;
+   if(!isUserEditingInMain())render({force:true});
+   else renderBanner();
+  }else{
+   renderBanner();
+  }
+ }catch(err){
+  setConnectionUi(false,'连接中断 · 请重试');
+  if(!silent)notify(err.message,true);
+ }
+}
+
+async function ensureTabData(tab){
+ if(tab==='system'){
+  const tasks=[];
+  if(!state.automation)tasks.push(api('/api/automation').then(d=>{state.automation=d;}));
+  if(!state.logsText)tasks.push(loadLogs(true));
+  if(tasks.length)await Promise.allSettled(tasks);
+ }else if(tab==='messager'){
+  const d=await api('/api/messager').catch(()=>null);
+  if(d)state.messager=d;
+ }
+}
+
+async function loadLogs(silent=false){
+ state.logLoading=true;
+ if(state.tab==='system'){
+  const btn=main?.querySelector('[data-action="refresh-logs"]');
+  if(btn)btn.textContent='加载中';
+ }
+ try{
+  const q=state.logLevel?`?level=${encodeURIComponent(state.logLevel)}`:'';
+  const res=await api(`/api/logs${q}`);
+  const lines=String(res?.text||'').trim().split(/\r?\n/);
+  state.logsText=lines.slice(-120).join('\n');
+  const box=main?.querySelector('#m-log-output');
+  if(box){
+   box.textContent=state.logsText||'暂无日志记录';
+   box.scrollTop=box.scrollHeight;
+  }
+ }catch(err){
+  if(!silent)notify(err.message,true);
+ }finally{
+  state.logLoading=false;
+  const btn=main?.querySelector('[data-action="refresh-logs"]');
+  if(btn)btn.textContent='刷新';
+ }
+}
+
+async function switchTab(tab){
+ if(!VALID_TABS.has(tab))tab='overview';
+ state.tab=tab;
+ try{history.replaceState(null,'',`${location.pathname}${location.search}#${tab}`);}catch{location.hash=`#${tab}`;}
+ await ensureTabData(tab);
+ render({force:true});
+}
+
+function openChatSheet(row){
+ const busy=Boolean(state.status?.busy);
+ const runnable=row.enabled!==false&&row.account_enabled!==false;
+ const ev=(row.evidence||[]).slice(-5).reverse();
+ showSheet(`
+  <div class="dialog-heading"><h2>${esc(row.name||row.chat)}</h2>${button('close-sheet','关闭',{kind:'small ghost',iconName:'close'})}</div>
+  <div class="m-detail-grid">
+   <div class="m-detail-item"><span>所属账号</span><span>${esc(row.account)}</span></div>
+   <div class="m-detail-item"><span>会话 ID</span><span class="mono">${esc(row.chat)}${row.topic?` · ${esc(row.topic)}`:''}</span></div>
+   <div class="m-detail-item"><span>签到方式</span><span>${esc(methodLabel(row))}</span></div>
+   <div class="m-detail-item"><span>今日状态</span><span>${esc(statusInfo(row).label)}</span></div>
+  </div>
+  ${row.feedback_hint?`<div class="evidence-block"><div class="eyebrow">判定说明</div><p class="small-note">${esc(row.feedback_hint)}</p></div>`:''}
+  ${ev.length?`<div class="evidence-block"><div class="eyebrow">最近回复证据</div>${ev.map(item=>`<p class="small-note">${esc(item.t||'')}</p>`).join('')}</div>`:''}
+  <div class="dialog-actions">
+   ${button('recheck-chat','只读补查此群',{iconName:'refresh',disabled:busy||!runnable,extra:`data-key="${esc(keyOf(row))}"`})}
+   ${button('run-chat','立即签到此群',{primary:true,iconName:'play',disabled:busy||!runnable,extra:`data-key="${esc(keyOf(row))}"`})}
+  </div>
+ `,'会话详情');
+}
+
+function stopQrPoll(){
+ clearTimeout(qrPollTimer);
+ qrPollTimer=null;
+}
+
+function renderQrSheetBody(snap){
+ const st=snap?.status||'starting';
+ const isDone=st==='completed';
+ const isErr=st==='failed'||st==='cancelled'||st==='timeout';
+ const needPwd=st==='awaiting_password';
+ const qrBox=snap?.qr_image
+  ?`<div class="qr-frame"><img class="qr-img" src="${esc(snap.qr_image)}" alt="Telegram 登录二维码"></div>`
+  :`<div class="qr-frame"><div class="qr-placeholder">${isDone?'登录成功！':'正在生成二维码…'}</div></div>`;
+ const pwdForm=needPwd?`<form id="m-qr-pwd-form" class="m-list" style="width:100%">
+  ${snap.password_hint?`<p class="small-note">密码提示：${esc(snap.password_hint)}</p>`:''}
+  ${snap.password_error?`<div class="dialog-error">${esc(snap.password_error)}</div>`:''}
+  <label class="field"><span>两步验证密码</span><input id="m-qr-pwd-input" type="password" autocomplete="current-password" required placeholder="请输入 Telegram 两步验证密码"></label>
+  <button type="submit" class="primary">验证密码</button>
+ </form>`:'';
+ showSheet(`
+  <div class="dialog-heading"><h2>扫码登录 · ${esc(snap?.account||state.qrLogin?.account||'')}</h2>${button('close-sheet','关闭',{kind:'small ghost',iconName:'close'})}</div>
+  <div class="qr-login-box">
+   ${!needPwd&&!isDone&&!isErr?qrBox:''}
+   <p class="qr-steps">${esc(snap?.phase||(isDone?'会话已保存':'请打开手机 Telegram → 设置 → 设备 → 链接桌面设备 扫描二维码'))}</p>
+   ${snap?.remaining_seconds?`<div class="qr-meta"><span>剩余有效时间 ${Number(snap.remaining_seconds)} 秒</span></div>`:''}
+   ${snap?.error&&isErr?`<div class="dialog-error">${esc(snap.error)}</div>`:''}
+   ${pwdForm}
+  </div>
+  <div class="dialog-actions">${isErr||isDone?button('close-sheet','完成',{primary:true}):button('cancel-qr-login','取消扫码',{kind:'danger'})}</div>
+ `,'远程扫码登录');
+}
+
+async function pollQrLogin(){
+ if(!sheet?.open)return;
+ try{
+  const snap=await api('/api/web_login/state');
+  state.qrLogin=snap;
+  renderQrSheetBody(snap);
+  if(['starting','waiting_qr','awaiting_password'].includes(snap.status)){
+   qrPollTimer=setTimeout(()=>pollQrLogin().catch(()=>{}),1000);
+  }else{
+   await refreshAll(true);
+  }
+ }catch{}
+}
+
+function openPresetEditSheet(task){
+ const stopVal=String(task.stop_time||task.reservation?.stop_time||'').trim();
+ const hasStop=Boolean(stopVal);
+ showSheet(`<form id="m-preset-edit-form" data-preset-id="${esc(task.id)}">
+  <div class="dialog-heading"><h2>快捷编辑 · ${esc(task.name||task.title||task.chat)}</h2>${button('close-sheet','关闭',{kind:'small ghost',iconName:'close'})}</div>
+  <div class="fields">
+   <label class="field span-full"><span>方案名称</span><input name="name" maxlength="80" value="${esc(task.name||task.title||task.chat)}" required></label>
+   <label class="field"><span>计划总条数（1–${MESSAGER_MAX_TOTAL}）</span><input name="total_count" type="number" min="1" max="${MESSAGER_MAX_TOTAL}" value="${Number(task.total_count||30)}" required></label>
+   <label class="field"><span>每批连续条数（1–${MESSAGER_MAX_BATCH}）</span><input name="batch_size" type="number" min="1" max="${MESSAGER_MAX_BATCH}" value="${Number(task.batch_size||10)}" required></label>
+   <label class="field"><span>句间最短（秒 ≥${MESSAGER_MIN_INTERVAL}）</span><input name="interval_min_seconds" type="number" min="${MESSAGER_MIN_INTERVAL}" max="${MESSAGER_MAX_INTERVAL}" value="${Number(task.interval_min_seconds||5)}" required></label>
+   <label class="field"><span>句间最长（秒）</span><input name="interval_max_seconds" type="number" min="${MESSAGER_MIN_INTERVAL}" max="${MESSAGER_MAX_INTERVAL}" value="${Number(task.interval_max_seconds||15)}" required></label>
+   <label class="field"><span>批间最短休息（秒）</span><input name="rest_min_seconds" type="number" min="${MESSAGER_REST_MIN_FLOOR}" max="${MESSAGER_MAX_REST_SECONDS}" value="${Number(task.rest_min_seconds||300)}" required></label>
+   <label class="field"><span>批间最长休息（秒）</span><input name="rest_max_seconds" type="number" min="${MESSAGER_REST_MIN_FLOOR}" max="${MESSAGER_MAX_REST_SECONDS}" value="${Number(task.rest_max_seconds||600)}" required></label>
+   <div class="span-full messager-stop-box">
+    <label class="check-label"><input id="m-edit-stop-enabled" name="stop_time_enabled" type="checkbox" ${hasStop?'checked':''}>设定方案最晚停止时间（手动/预约/签到联动均生效）</label>
+    <div id="m-edit-stop-body" class="messager-stop-body" ${hasStop?'':'hidden'}>
+     <label class="field"><span>最晚停止时间（HH:MM）</span><input id="m-edit-stop-time" name="stop_time" class="mono" type="text" inputmode="numeric" maxlength="5" placeholder="23:00" value="${esc(stopVal||'23:00')}"></label>
+    </div>
+   </div>
+   <div class="span-full messager-delete-box">
+    <label class="check-label"><input id="m-edit-del-enabled" name="delete_after_enabled" type="checkbox" ${task.delete_after_enabled?'checked':''}>发送后定时自动撤回（仅删本人匹配消息）</label>
+    <div id="m-edit-del-body" class="messager-delete-body" ${task.delete_after_enabled?'':'hidden'}>
+     <label class="field"><span>保留秒数（${MESSAGER_MIN_DELETE_AFTER}–${MESSAGER_MAX_DELETE_AFTER}）</span><input name="delete_after_seconds" type="number" min="${MESSAGER_MIN_DELETE_AFTER}" max="${MESSAGER_MAX_DELETE_AFTER}" value="${Number(task.delete_after_seconds||MESSAGER_DEFAULT_DELETE_AFTER)}"></label>
+    </div>
+   </div>
+   <label class="check-label span-full"><input name="join_checkin" type="checkbox" ${task.join_checkin?'checked':''}>加入签到任务（随签到自动接续）</label>
+  </div>
+  <div id="m-preset-edit-err" class="dialog-error" role="alert" hidden></div>
+  <div class="dialog-actions">${button('close-sheet','取消')}<button type="submit" class="primary">保存方案</button></div>
+ </form>`,'快捷编辑发言方案');
+}
+
+function openReserveSheet(task){
+ const resCfg=normalizeSchemeReservation(task.reservation);
+ const curMode=resCfg.enabled?resCfg.schedule_mode:'once';
+ const curWeekdays=new Set(resCfg.weekdays?.length?resCfg.weekdays:[1,2,3,4,5]);
+ const effStop=String(task.stop_time||resCfg.stop_time||'').trim();
+ showSheet(`<form id="m-reserve-form" data-preset-id="${esc(task.id)}">
+  <div class="dialog-heading"><h2>预约执行 · ${esc(task.name||task.title||task.chat)}</h2>${button('close-sheet','关闭',{kind:'small ghost',iconName:'close'})}</div>
+  <div id="m-reserve-err" class="dialog-error" role="alert" hidden></div>
+  <div class="fields">
+   <label class="field"><span>启动窗开始（HH:MM）</span><input name="start_time" class="mono" type="text" inputmode="numeric" maxlength="5" value="${esc(resCfg.start_time||'20:00')}" required></label>
+   <label class="field"><span>启动窗结束（HH:MM）</span><input name="end_time" class="mono" type="text" inputmode="numeric" maxlength="5" value="${esc(resCfg.end_time||'20:30')}" required></label>
+   <fieldset class="account-scope span-full"><legend>预约周期模式</legend><div class="actions">
+    <label class="check-label"><input type="radio" name="schedule_mode" value="once" ${curMode==='once'?'checked':''}>单次预约</label>
+    <label class="check-label"><input type="radio" name="schedule_mode" value="daily" ${curMode==='daily'?'checked':''}>每日预约</label>
+    <label class="check-label"><input type="radio" name="schedule_mode" value="weekly" ${curMode==='weekly'?'checked':''}>每周预约</label>
+   </div></fieldset>
+   <div id="m-reserve-weekdays" class="field span-full" ${curMode==='weekly'?'':'hidden'}>
+    <span>选择周几启动</span>
+    <div class="messager-weekdays-picker">${WEEKDAY_OPTIONS.map(([d,lbl])=>`<label class="weekday-chip"><input type="checkbox" name="weekdays" value="${d}" ${curWeekdays.has(d)?'checked':''}><span>${lbl}</span></label>`).join('')}</div>
+   </div>
+   <label class="check-label span-full"><input type="checkbox" name="random_start" ${resCfg.random_start?'checked':''}>启动窗内随机延迟起跑</label>
+   <div class="evidence-block span-full"><div class="eyebrow">方案最晚停止时间（只读）</div><p class="small-note">${effStop?`当前方案已设定最晚停止时间 <strong class="mono">${esc(effStop)}</strong>（如需修改请使用方案「快捷编辑」）。`:'当前方案未设定最晚停止时间（如需限制停发时间请到方案「快捷编辑」开启）。'}</p></div>
+  </div>
+  <div class="dialog-actions">${button('close-sheet','取消')}<button type="submit" class="primary">确认预约</button></div>
+ </form>`,'预约发言任务');
+}
+
+function openStartSheet(task){
+ const zone=state.status?.automation?.settings?.timezone||'Asia/Hong_Kong';
+ const nowMs=state.status?.server_time?state.status.server_time*1000:Date.now();
+ const eta=estimateMessagerCompletion(task,{nowMs,zone,startMsOverride:nowMs});
+ const stopTime=String(task.stop_time||task.reservation?.stop_time||'').trim();
+ const hasWins=Boolean(task.windows_enabled&&Array.isArray(task.windows)&&task.windows.length);
+ showSheet(`
+  <div class="dialog-heading"><h2>确认启动「${esc(task.name||task.title||task.chat)}」？</h2>${button('close-sheet','关闭',{kind:'small ghost',iconName:'close'})}</div>
+  <div class="m-detail-grid">
+   <div class="m-detail-item"><span>发送账号</span><span>${esc(task.account)}</span></div>
+   <div class="m-detail-item"><span>目标群聊</span><span>${esc(task.title||task.chat)}</span></div>
+   <div class="m-detail-item"><span>发送数量</span><span>${Number(task.total_count||0)} 条（每批 ${Number(task.batch_size||10)} 条）</span></div>
+   ${stopTime?`<div class="m-detail-item"><span>最晚停止</span><span class="mono">${esc(stopTime)}</span></div>`:''}
+   <div class="m-detail-item"><span>预计完成</span><span>${esc(formatDuration(eta.totalSeconds))}${eta.clockText?`（约 ${esc(eta.clockText)}）`:''}</span></div>
+  </div>
+  ${hasWins?`<label class="check-label"><input id="m-start-ignore-wins" type="checkbox">跳过子时段等待，立即按分批间隔发送全部</label>`:''}
+  <div class="dialog-actions">${button('close-sheet','取消')}${button('m-confirm-start','确认启动',{primary:true,iconName:'play',extra:`data-id="${esc(task.id)}"`})}</div>
+ `,'确认启动发言');
+}
+
+function findAdjustContext(slotKey){
+ const runs=extractMessagerRuns(state.messager,state.status?.messager);
+ const runtime=runs.find(r=>messagerAdjustSlotKey(r)===slotKey)||runs.find(r=>r.status==='paused')||null;
+ if(!runtime)return null;
+ const key=messagerAdjustSlotKey(runtime);
+ const base=buildMessagerAdjustDraft(runtime);
+ const cur=state.adjustDrafts[key];
+ const draft=(cur&&cur.run_id===base.run_id)?cur:(state.adjustDrafts[key]=base);
+ return {slotKey:key,runtime,draft};
+}
+
+function syncAdjustBoxDom(box,draft,runtime){
+ if(!box||!runtime)return;
+ const maxTotal=Number(state.messager?.guardrails?.max_total_count)||MESSAGER_MAX_TOTAL;
+ const check=validateMessagerAdjustDraft(draft,runtime,maxTotal);
+ const sent=Math.max(0,Number(runtime.sent_count||0));
+ const tag=box.querySelector('.messager-adjust-total-tag');
+ if(tag)tag.textContent=`调整后共 ${check.nextTotal} 条（已发 ${sent} + 剩余 ${check.rem}）`;
+ const err=box.querySelector('.messager-adjust-error');
+ if(err){err.hidden=check.ok;err.textContent=check.error||'';}
+ box.querySelectorAll('[data-action="apply-messager-adjust"],[data-action="apply-resume-messager-adjust"]').forEach(btn=>{btn.disabled=!check.ok;});
+ const delInp=box.querySelector('input[data-adjust-field="delete_after_seconds"]');
+ if(delInp)delInp.disabled=!draft.delete_after_enabled;
+}
+
+function rowByKey(k){
+ const rows=flatten(state.status);
+ return rows.find(r=>keyOf(r)===k)||null;
+}
+
+function scopeFromBtn(el){
+ const out={};
+ if(el.dataset.account)out.account=el.dataset.account;
+ if(el.dataset.runId)out.run_id=el.dataset.runId;
+ return out;
+}
+
+async function handleAction(el){
+ const act=el.dataset.action;
+ if(act==='set-theme'){
+  setTheme(el.dataset.themeValue==='dark'?'dark':'light');
+  syncLiquidGlassLenses(true);
+  return;
+ }
+ if(act==='refresh'||act==='refresh-messager'){
+  await refreshAll(false);
+  notify('状态已同步');
+  return;
+ }
+ if(act==='close-sheet'){closeSheet();return;}
+ if(act==='go-tab'){await switchTab(el.dataset.tab||'overview');return;}
+ if(act==='filter-checkin'){
+  state.statusFilter=el.dataset.filter||'all';
+  await switchTab('checkin');
+  return;
+ }
+ if(act==='set-status-filter'){
+  state.statusFilter=el.dataset.filter||'all';
+  render({force:true});
+  return;
+ }
+ if(act==='logout-token'){
+  clearSavedToken();syncLockButton();
+  const dlg=document.querySelector('#token-dialog');
+  if(dlg&&!dlg.open)dlg.showModal();
+  notify('已清除本地访问令牌');
+  return;
+ }
+ if(act==='cancel-job'){
+  await api('/api/cancel',{});
+  await refreshAll(true);
+  notify('已请求取消后台任务');
+  return;
+ }
+ if(act==='run-todo'){
+  await api('/api/checkin_now',{show_browser:false});
+  await refreshAll(true);
+  notify('已启动签到任务');
+  return;
+ }
+ if(act==='recheck-all'){
+  await api('/api/recheck',{show_browser:false});
+  await refreshAll(true);
+  notify('已启动全量只读补查');
+  return;
+ }
+ if(act==='run-account'){
+  await api('/api/checkin_now',{account:el.dataset.account,show_browser:false});
+  await refreshAll(true);
+  notify(`已启动账号「${el.dataset.account}」签到`);
+  return;
+ }
+ if(act==='probe-account'){
+  await api('/api/probe',{account:el.dataset.account,show_browser:false});
+  await refreshAll(true);
+  notify(`已启动账号「${el.dataset.account}」只读风控体检`);
+  return;
+ }
+ if(act==='inspect-chat'){
+  const row=rowByKey(el.dataset.key);
+  if(row)openChatSheet(row);
+  return;
+ }
+ if(act==='run-chat'){
+  const row=rowByKey(el.dataset.key);
+  if(!row)throw new Error('找不到目标会话');
+  closeSheet();
+  await api('/api/checkin_now',{account:row.account,chats:[String(row.chat)],show_browser:false});
+  await refreshAll(true);
+  notify(`已启动签到「${row.name||row.chat}」`);
+  return;
+ }
+ if(act==='recheck-chat'){
+  const row=rowByKey(el.dataset.key);
+  if(!row)throw new Error('找不到目标会话');
+  closeSheet();
+  await api('/api/recheck',{account:row.account,chats:[String(row.chat)],show_browser:false});
+  await refreshAll(true);
+  notify(`已启动只读补查「${row.name||row.chat}」`);
+  return;
+ }
+ if(act==='qr-login'){
+  const account=el.dataset.account;
+  const res=await api('/api/web_login',{account,mode:'qr'});
+  state.qrLogin={account,...res};
+  renderQrSheetBody(state.qrLogin);
+  pollQrLogin().catch(()=>{});
+  return;
+ }
+ if(act==='cancel-qr-login'){
+  await api('/api/cancel',{}).catch(()=>{});
+  closeSheet();
+  return;
+ }
+ if(act==='run-checkin-messager'){
+  const res=await api('/api/messager/run_checkin_linked',{});
+  await refreshAll(true);
+  notify(`已启动关联发言队列（${Number(res?.queued||0)} 个预设）`);
+  return;
+ }
+ if(act==='m-start-preset'){
+  const t=(state.messager?.tasks||[]).find(x=>x.id===el.dataset.id);
+  if(!t)throw new Error('找不到该发言方案');
+  openStartSheet(t);
+  return;
+ }
+ if(act==='m-confirm-start'){
+  const pid=el.dataset.id;
+  const ign=Boolean(sheet?.querySelector('#m-start-ignore-wins')?.checked);
+  closeSheet();
+  await api('/api/messager/start',{preset_id:pid,...(ign?{ignore_windows:true}:{})});
+  await refreshAll(true);
+  notify('群聊发言任务已启动');
+  return;
+ }
+ if(act==='m-edit-preset'){
+  const t=(state.messager?.tasks||[]).find(x=>x.id===el.dataset.id);
+  if(!t)throw new Error('找不到该发言方案');
+  openPresetEditSheet(t);
+  return;
+ }
+ if(act==='messager-preset-reserve'){
+  const t=(state.messager?.tasks||[]).find(x=>x.id===el.dataset.id);
+  if(!t)throw new Error('找不到该发言方案');
+  openReserveSheet(t);
+  return;
+ }
+ if(act==='messager-preset-cancel-reserve'){
+  const res=await api('/api/messager/reserve',{preset_id:el.dataset.id,action:'cancel',...(el.dataset.winId?{window_id:el.dataset.winId}:{})});
+  state.messager=res;
+  await refreshAll(true);
+  render({force:true});
+  notify('已取消该预约');
+  return;
+ }
+ if(act==='toggle-messager-checkin'){
+  const list=copy(state.messager?.tasks||[]);
+  const target=list.find(t=>t.id===el.dataset.id);
+  if(!target)throw new Error('找不到该预设');
+  target.join_checkin=!target.join_checkin;
+  state.messager=await api('/api/messager/tasks',{tasks:list});
+  await refreshAll(true);
+  render({force:true});
+  notify(target.join_checkin?'已加入签到联动任务':'已移出签到联动');
+  return;
+ }
+ if(act==='pause-messager'){
+  await api('/api/messager/pause',scopeFromBtn(el));
+  await refreshAll(true);
+  render({force:true});
+  notify('已请求暂停');
+  return;
+ }
+ if(act==='resume-messager'){
+  await api('/api/messager/resume',scopeFromBtn(el));
+  await refreshAll(true);
+  render({force:true});
+  notify('已恢复发言');
+  return;
+ }
+ if(act==='stop-messager'){
+  await api('/api/messager/stop',scopeFromBtn(el));
+  await refreshAll(true);
+  render({force:true});
+  notify('已请求停止发言任务');
+  return;
+ }
+ if(act==='continue-messager'){
+  await api('/api/messager/continue',{...scopeFromBtn(el),show_browser:false});
+  await refreshAll(true);
+  render({force:true});
+  notify('已从断点接续发送');
+  return;
+ }
+ if(act==='dismiss-messager-run'){
+  await api('/api/messager/dismiss',scopeFromBtn(el));
+  await refreshAll(true);
+  render({force:true});
+  notify('已清除该执行卡');
+  return;
+ }
+ if(act==='cleanup-messager-deletes'){
+  await api('/api/messager/cleanup',{});
+  await refreshAll(true);
+  notify('已启动待删消息安全清理');
+  return;
+ }
+ if(act==='clear-messager-deletes'){
+  await api('/api/messager/clear_deletes',{});
+  await refreshAll(true);
+  render({force:true});
+  notify('已忽略待删记录');
+  return;
+ }
+ if(act==='messager-adjust-step'){
+  const ctx=findAdjustContext(el.dataset.adjustSlot||'');
+  if(!ctx)return;
+  const maxTotal=Number(state.messager?.guardrails?.max_total_count)||MESSAGER_MAX_TOTAL;
+  const maxRem=Math.max(1,maxTotal-Math.max(0,Number(ctx.runtime.sent_count||0)));
+  const next=Math.max(1,Math.min(maxRem,(Number(ctx.draft.remaining_count)||1)+Number(el.dataset.delta||0)));
+  ctx.draft.remaining_count=next;ctx.draft.dirty=true;
+  const box=el.closest('.messager-adjust-box');
+  const inp=box?.querySelector('input[data-adjust-field="remaining_count"]');
+  if(inp)inp.value=String(next);
+  syncAdjustBoxDom(box,ctx.draft,ctx.runtime);
+  return;
+ }
+ if(act==='reset-messager-adjust'){
+  const slotKey=el.dataset.adjustSlot||'';
+  if(slotKey)delete state.adjustDrafts[slotKey];
+  render({force:true});
+  notify('已重置调整参数');
+  return;
+ }
+ if(act==='apply-messager-adjust'||act==='apply-resume-messager-adjust'){
+  const resumeAfter=act==='apply-resume-messager-adjust';
+  const ctx=findAdjustContext(el.dataset.adjustSlot||'');
+  if(!ctx)throw new Error('找不到暂停中的发言槽位');
+  const maxTotal=Number(state.messager?.guardrails?.max_total_count)||MESSAGER_MAX_TOTAL;
+  const check=validateMessagerAdjustDraft(ctx.draft,ctx.runtime,maxTotal);
+  if(!check.ok)throw new Error(check.error);
+  const body={
+   ...scopeFromBtn(el),
+   remaining_count:Number(ctx.draft.remaining_count),
+   batch_size:Number(ctx.draft.batch_size),
+   interval_min_seconds:Number(ctx.draft.interval_min_seconds),
+   interval_max_seconds:Number(ctx.draft.interval_max_seconds),
+   rest_min_seconds:Number(ctx.draft.rest_min_seconds),
+   rest_max_seconds:Number(ctx.draft.rest_max_seconds),
+   delete_after_enabled:Boolean(ctx.draft.delete_after_enabled),
+   delete_after_seconds:Number(ctx.draft.delete_after_seconds),
+   stop_time:normalizeHmTime(ctx.draft.stop_time||''),
+   show_browser:Boolean(ctx.draft.show_browser),
+   resume:resumeAfter,
+  };
+  await api('/api/messager/adjust',body);
+  delete state.adjustDrafts[ctx.slotKey];
+  await refreshAll(true);
+  render({force:true});
+  notify(resumeAfter?'已应用调整并继续发送':'已更新暂停任务参数');
+  return;
+ }
+ if(act==='test-notification'){
+  const res=await api('/api/notifications/test',{});
+  notify(res.message||'测试推送已发送');
+  return;
+ }
+ if(act==='test-proxy'){
+  state.netChecking=true;render({force:true});
+  try{
+   state.netCheck=await api('/api/network/check',{include_github:true},{allowSoftFail:true});
+   notify(state.netCheck.ok?'网络与代理通道畅通':'网络检测存在异常，请查看详情',!state.netCheck.ok);
+  }finally{state.netChecking=false;render({force:true});}
+  return;
+ }
+ if(act==='check-update'){
+  state.checkingUpdate=true;render({force:true});
+  try{
+   const res=await api('/api/update/check',{},{allowSoftFail:true});
+   state.updateStatus=res;
+   notify(res.update_available?`发现新版本 v${res.latest_version}`:(res.last_error||`已是最新版本 v${res.current_version||''}`),Boolean(res.last_error));
+  }finally{state.checkingUpdate=false;render({force:true});}
+  return;
+ }
+ if(act==='apply-update'){
+  state.applyingUpdate=true;
+  const res=await api('/api/update/apply',{async:true,auto_restart:true});
+  if(res.progress)state.updateStatus={...(state.updateStatus||{}),progress:res.progress};
+  await refreshAll(true);
+  notify('已开始后台下载新版本');
+  return;
+ }
+ if(act==='cancel-update'){
+  const res=await api('/api/update/cancel',{},{allowSoftFail:true});
+  await refreshAll(true);
+  notify(res.message||'已请求取消更新');
+  return;
+ }
+ if(act==='restart-service'){
+  await api('/api/update/restart',{});
+  notify('服务正在平滑重启，稍后将自动重连');
+  return;
+ }
+ if(act==='refresh-logs'){await loadLogs(false);return;}
+}
+
+document.addEventListener('click',ev=>{
+ if(ev.target===sheet){closeSheet();return;}
+ const btn=ev.target.closest('button');
+ if(!btn||btn.disabled)return;
+ if(btn.dataset.tab){
+  switchTab(btn.dataset.tab).catch(e=>notify(e.message,true));
+  return;
+ }
+ if(btn.dataset.action){
+  handleAction(btn).catch(e=>notify(e.message,true));
+ }
+});
+
+document.addEventListener('input',ev=>{
+ const el=ev.target;
+ if(el.id==='m-checkin-query'){state.query=el.value;render({force:true});return;}
+ if(el.dataset.adjustField){
+  const ctx=findAdjustContext(el.dataset.adjustSlot||'');
+  if(!ctx)return;
+  const k=el.dataset.adjustField;
+  if(el.type==='checkbox')ctx.draft[k]=el.checked;
+  else if(el.type==='number')ctx.draft[k]=el.value===''?'':Number(el.value);
+  else ctx.draft[k]=el.value;
+  ctx.draft.dirty=true;
+  syncAdjustBoxDom(el.closest('.messager-adjust-box'),ctx.draft,ctx.runtime);
+ }
+});
+
+document.addEventListener('change',ev=>{
+ const el=ev.target;
+ if(el.id==='m-account-filter'){state.accountFilter=el.value;render({force:true});return;}
+ if(el.id==='m-log-level'){state.logLevel=el.value;loadLogs(false).catch(()=>{});return;}
+ if(el.id==='m-edit-stop-enabled'){const b=sheet?.querySelector('#m-edit-stop-body');if(b)b.hidden=!el.checked;return;}
+ if(el.id==='m-edit-del-enabled'){const b=sheet?.querySelector('#m-edit-del-body');if(b)b.hidden=!el.checked;return;}
+ if(el.closest('#m-reserve-form')&&el.name==='schedule_mode'){
+  const w=sheet?.querySelector('#m-reserve-weekdays');
+  if(w)w.hidden=el.value!=='weekly';
+  return;
+ }
+ if(el.dataset.adjustField){
+  const ctx=findAdjustContext(el.dataset.adjustSlot||'');
+  if(!ctx)return;
+  const k=el.dataset.adjustField;
+  if(el.type==='checkbox')ctx.draft[k]=el.checked;
+  else if(el.type==='number')ctx.draft[k]=el.value===''?'':Number(el.value);
+  else ctx.draft[k]=el.value;
+  ctx.draft.dirty=true;
+  syncAdjustBoxDom(el.closest('.messager-adjust-box'),ctx.draft,ctx.runtime);
+ }
+});
+
+document.addEventListener('submit',ev=>{
+ const form=ev.target;
+ const fid=form.id;
+ if(!['token-form','m-preset-edit-form','m-reserve-form','m-automation-form','m-qr-pwd-form'].includes(fid))return;
+ ev.preventDefault();
+ (async()=>{
+  if(fid==='token-form'){
+   const tok=document.querySelector('#token-input').value.trim();
+   const errEl=document.querySelector('#token-error');
+   if(errEl){errEl.hidden=true;errEl.textContent='';}
+   if(!tok){if(errEl){errEl.textContent='请输入访问令牌';errEl.hidden=false;}return;}
+   try{
+    await api('/api/status',undefined,{tokenOverride:tok});
+   }catch{
+    if(errEl){errEl.textContent='访问令牌不正确或无法连接';errEl.hidden=false;}
+    return;
+   }
+   const rem=Boolean(document.querySelector('#token-remember')?.checked);
+   sessionStorage.setItem('gui_token',tok);
+   if(rem)localStorage.setItem('gui_token',tok);
+   else localStorage.removeItem('gui_token');
+   syncLockButton();
+   document.querySelector('#token-dialog').close();
+   await Promise.allSettled([refreshAll(true),ensureTabData(state.tab)]);
+   render({force:true});
+   return;
+  }
+  if(fid==='m-preset-edit-form'){
+   const fd=new FormData(form);
+   const pid=form.dataset.presetId;
+   const errBox=form.querySelector('#m-preset-edit-err');
+   const showErr=msg=>{if(errBox){errBox.hidden=false;errBox.textContent=msg;}else throw new Error(msg);};
+   const stopOn=Boolean(form.querySelector('#m-edit-stop-enabled')?.checked);
+   const stopVal=stopOn?normalizeHmTime(fd.get('stop_time')):'';
+   if(stopOn&&!/^(?:[01]\d|2[0-3]):[0-5]\d$/.test(stopVal))return showErr('最晚停止时间须为 HH:MM（00:00–23:59）');
+   const list=copy(state.messager?.tasks||[]);
+   const idx=list.findIndex(t=>t.id===pid);
+   if(idx<0)return showErr('找不到目标方案');
+   const delOn=Boolean(form.querySelector('#m-edit-del-enabled')?.checked);
+   const updated={
+    ...list[idx],
+    name:String(fd.get('name')||'').trim()||list[idx].name,
+    total_count:Number(fd.get('total_count')),
+    batch_size:Number(fd.get('batch_size')),
+    interval_min_seconds:Number(fd.get('interval_min_seconds')),
+    interval_max_seconds:Number(fd.get('interval_max_seconds')),
+    rest_min_seconds:Number(fd.get('rest_min_seconds')),
+    rest_max_seconds:Number(fd.get('rest_max_seconds')),
+    stop_time_enabled:stopOn,
+    stop_time:stopVal,
+    delete_after_enabled:delOn,
+    delete_after_seconds:delOn?Number(fd.get('delete_after_seconds')||MESSAGER_DEFAULT_DELETE_AFTER):list[idx].delete_after_seconds,
+    join_checkin:Boolean(form.querySelector('input[name="join_checkin"]')?.checked),
+   };
+   if(updated.reservation&&typeof updated.reservation==='object')updated.reservation={...updated.reservation,stop_time:stopVal};
+   list[idx]=updated;
+   try{
+    state.messager=await api('/api/messager/tasks',{tasks:list});
+    closeSheet();
+    await refreshAll(true);
+    render({force:true});
+    notify('方案参数已保存');
+   }catch(err){showErr(err.message);}
+   return;
+  }
+  if(fid==='m-reserve-form'){
+   const fd=new FormData(form);
+   const pid=form.dataset.presetId;
+   const errBox=form.querySelector('#m-reserve-err');
+   const showErr=msg=>{if(errBox){errBox.hidden=false;errBox.textContent=msg;}else throw new Error(msg);};
+   const startTime=normalizeHmTime(fd.get('start_time'));
+   const endTime=normalizeHmTime(fd.get('end_time'));
+   if(!/^(?:[01]\d|2[0-3]):[0-5]\d$/.test(startTime)||!/^(?:[01]\d|2[0-3]):[0-5]\d$/.test(endTime)){
+    return showErr('启动时间窗须为 HH:MM（00:00–23:59）');
+   }
+   const mode=String(fd.get('schedule_mode')||'once');
+   const weekdays=mode==='weekly'?[...form.querySelectorAll('input[name="weekdays"]:checked')].map(el=>Number(el.value)):[];
+   if(mode==='weekly'&&!weekdays.length)return showErr('每周预约请至少选择一天');
+   try{
+    state.messager=await api('/api/messager/reserve',{
+     preset_id:pid,
+     schedule_mode:mode,
+     start_time:startTime,
+     end_time:endTime,
+     weekdays,
+     random_start:Boolean(form.querySelector('input[name="random_start"]')?.checked),
+    });
+    closeSheet();
+    await refreshAll(true);
+    render({force:true});
+    notify(`已设置预约（${startTime}–${endTime}）`);
+   }catch(err){showErr(err.message);}
+   return;
+  }
+  if(fid==='m-automation-form'){
+   const a=state.automation;if(!a)return;
+   const schEnabled=Boolean(form.querySelector('#m-sch-enabled')?.checked);
+   const schTime=normalizeHmTime(form.querySelector('#m-sch-time')?.value);
+   if(!/^(?:[01]\d|2[0-3]):[0-5]\d$/.test(schTime))throw new Error('每日签到时间须为 HH:MM');
+   if(schEnabled){
+    const conflict=findCheckinScheduleConflict(schTime,a.messager_windows,30);
+    if(conflict)throw new Error(`定时签到时间（${schTime}）与发言时间段（${conflict.start_time}–${conflict.end_time}）间隔不足 30 分钟`);
+   }
+   const payload={
+    schedule:{...a.settings,enabled:schEnabled,time:schTime},
+    notifications:{...a.notifications,enabled:Boolean(form.querySelector('#m-noti-enabled')?.checked),only_on_issues:Boolean(form.querySelector('#m-noti-issues')?.checked)},
+    revision:a.revision,
+   };
+   await api('/api/automation',payload);
+   state.automation=await api('/api/automation');
+   await refreshAll(true);
+   render({force:true});
+   notify('定时与通知设置已保存');
+   return;
+  }
+  if(fid==='m-qr-pwd-form'){
+   const pwd=form.querySelector('#m-qr-pwd-input')?.value||'';
+   const snap=await api('/api/web_login/password',{password:pwd});
+   state.qrLogin=snap;
+   renderQrSheetBody(snap);
+   if(['starting','waiting_qr','awaiting_password'].includes(snap.status))pollQrLogin().catch(()=>{});
+   else await refreshAll(true);
+  }
+ })().catch(err=>notify(err.message,true));
+});
+
+if(sheet)sheet.addEventListener('close',()=>{
+ const activeQr=state.qrLogin&&['starting','waiting_qr','awaiting_password'].includes(state.qrLogin.status);
+ stopQrPoll();
+ state.qrLogin=null;
+ if(activeQr)api('/api/cancel',{}).catch(()=>{});
+});
+
+function scheduleNextPoll(){
+ clearTimeout(pollTimer);
+ if(document.hidden)return;
+ const active=Boolean(state.status?.busy||extractMessagerRuns(state.messager,state.status?.messager).some(isMessagerSlotActive)||state.updateStatus?.progress?.in_progress);
+ const ms=active?2500:10000;
+ pollTimer=setTimeout(async()=>{
+  if(!document.hidden){
+   if(!(document.querySelector('#token-dialog')?.open&&!getSavedToken())){
+    await refreshAll(true);
+   }
+   scheduleNextPoll();
+  }
+ },ms);
+}
+
+document.addEventListener('visibilitychange',()=>{
+ if(document.hidden){
+  clearTimeout(pollTimer);
+ }else{
+  if(Date.now()-lastLoadedAt>1500)refreshAll(true).catch(()=>{});
+  scheduleNextPoll();
+ }
+});
+
+setInterval(()=>{
+ if(!document.hidden&&state.tab==='messager'&&(state.status?.messager?.active||extractMessagerRuns(state.messager,state.status?.messager).some(r=>r?.next_send_at||r?.next_auto_retry_at))){
+  renderMessagerRuntimeOnly();
+ }
+},1000);
+
+initTheme(()=>syncLiquidGlassLenses(true));
+consumeHashToken();
+syncLockButton();
+await Promise.allSettled([refreshAll(true),ensureTabData(state.tab)]);
+render({force:true});
+initLiquidGlass({lensSpecs:MOBILE_LENS_SPECS,highlightSelector:MOBILE_HIGHLIGHT_SELECTOR,pressSelector:MOBILE_PRESS_SELECTOR});
+syncLiquidGlassLenses(true);
+scheduleNextPoll();

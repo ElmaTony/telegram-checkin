@@ -7,7 +7,7 @@ from zipfile import ZipFile, ZipInfo, ZIP_DEFLATED
 
 ROOT = Path(__file__).resolve().parents[1]
 FILES = ('VERSION', 'CHANGELOG.md', 'README.md', 'README_EN.md', 'LICENSE', '.gitignore', '.gitattributes',
-         'app.py', 'telegram-checkin.spec', 'checkin.py', 'gui.py', 'gui.html', 'web_engine.py', 'requirements.txt', 'requirements-build.txt',
+         'app.py', 'telegram-checkin.spec', 'checkin.py', 'gui.py', 'gui.html', 'mobile.html', 'web_engine.py', 'requirements.txt', 'requirements-build.txt',
          'requirements.lock.txt', 'config.example.yaml', 'start_gui.bat', 'start_checkin.bat',
          'docs/CLOUD.md', 'docs/CONFIGURATION.md',
          'docs/assets/icon.svg', 'docs/assets/workbench.png', 'docs/assets/automation.png', 'docs/assets/topic-picker.png', 'docs/assets/manifest.json')

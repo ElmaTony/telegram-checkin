@@ -1509,10 +1509,13 @@ class AuditFixRegression20261204Tests(unittest.TestCase):
         self.assertNotIn('const padTime=', app_js)
         self.assertIn("data.boot_id", app_js)
         self.assertIn("allowSoftFail", (ROOT / 'static' / 'core.js').read_text(encoding='utf-8'))
+        tokens_css = (ROOT / 'static' / 'design-tokens.css').read_text(encoding='utf-8')
         app_css = (ROOT / 'static' / 'app.css').read_text(encoding='utf-8')
-        self.assertNotIn('var(--border)', app_css)
-        self.assertNotIn('var(--ink)', app_css)
-        self.assertIn('--mono:', app_css)
+        mobile_css = (ROOT / 'static' / 'mobile.css').read_text(encoding='utf-8')
+        for css_text in (tokens_css, app_css, mobile_css):
+            self.assertNotIn('var(--border)', css_text)
+            self.assertNotIn('var(--ink)', css_text)
+        self.assertIn('--mono:', tokens_css)
 
     def test_v168_config_messager_runner_security_and_scheduling(self):
         import io

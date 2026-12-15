@@ -6,6 +6,7 @@ import copy
 import csv
 import hashlib
 import io
+import ipaddress
 import json
 import logging
 import mimetypes
@@ -13,6 +14,7 @@ import os
 import re
 import secrets
 import shutil
+import socket
 import subprocess
 import tempfile
 import threading
@@ -27,7 +29,7 @@ from datetime import datetime, timedelta
 from pathlib import Path
 
 import yaml
-from flask import Flask, Response, jsonify, request
+from flask import Flask, Response, jsonify, redirect, request
 from werkzeug.exceptions import HTTPException
 
 from core import BASE_DIR
@@ -48,6 +50,7 @@ from core import scheduler, notifications, messager, updater, migration
 
 HOST = '127.0.0.1'
 GUI_HTML = RESOURCE_DIR / 'gui.html'
+MOBILE_HTML = RESOURCE_DIR / 'mobile.html'
 app = Flask(__name__, static_folder=str(RESOURCE_DIR/'static'))
 app.config['MAX_CONTENT_LENGTH'] = 32 * 1024 * 1024
 app.json.ensure_ascii = False
@@ -464,15 +467,52 @@ def _app_version():
     return updater.BOOT_VERSION
 
 
-@app.get('/')
-def index():
-    html = GUI_HTML.read_text(encoding='utf-8')
+def _render_shell_html(html_path):
+    html = html_path.read_text(encoding='utf-8')
     ver = _app_version()
     if ver:
         qver = urllib.parse.quote(ver, safe='')
-        html = html.replace('href="/static/app.css"', f'href="/static/app.css?v={qver}"')
-        html = html.replace('src="/static/app.js"', f'src="/static/app.js?v={qver}"')
+        for asset in ('design-tokens.css', 'app.css', 'app.js', 'mobile.css', 'mobile.js'):
+            html = html.replace(f'"/static/{asset}"', f'"/static/{asset}?v={qver}"')
     return Response(html, mimetype='text/html')
+
+
+@app.get('/')
+def index():
+    return _render_shell_html(GUI_HTML)
+
+
+@app.get('/m')
+def mobile_index():
+    return _render_shell_html(MOBILE_HTML)
+
+
+@app.get('/mobile')
+def mobile_redirect():
+    return redirect('/m', code=302)
+
+
+@app.get('/manifest.webmanifest')
+def web_manifest():
+    payload = {
+        'name': 'Telegram 签到 · 远程控制',
+        'short_name': 'TG 签到',
+        'description': 'Telegram Web 多账号自动化签到与发言远程控制工作台',
+        'start_url': '/m',
+        'scope': '/',
+        'display': 'standalone',
+        'background_color': '#eef2f7',
+        'theme_color': '#007AFF',
+        'icons': [
+            {
+                'src': '/static/icon.svg',
+                'sizes': 'any',
+                'type': 'image/svg+xml',
+                'purpose': 'any maskable',
+            }
+        ],
+    }
+    return Response(json.dumps(payload, ensure_ascii=False), mimetype='application/manifest+json')
 
 
 @app.get('/favicon.ico')
@@ -2295,6 +2335,77 @@ def api_messager_clear_deletes():
     return jsonify(ok=True, **MESSAGER.clear_pending_deletes(cfg))
 
 
+def _discover_lan_ips():
+    ips = []
+    seen = set()
+
+    def _add(ip_str):
+        try:
+            addr = ipaddress.ip_address(str(ip_str or '').strip())
+        except ValueError:
+            return
+        if addr.version != 4 or addr.is_loopback or addr.is_link_local or addr.is_unspecified or addr.is_multicast:
+            return
+        text = str(addr)
+        if text not in seen:
+            seen.add(text)
+            ips.append(text)
+
+    sock = None
+    try:
+        sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        sock.connect(('192.0.2.1', 80))  # 仅利用系统路由表定位本机出口私网 IP，不发出实际流量
+        _add(sock.getsockname()[0])
+    except OSError:
+        pass
+    finally:
+        if sock is not None:
+            try:
+                sock.close()
+            except OSError:
+                pass
+    try:
+        for info in socket.getaddrinfo(socket.gethostname(), None, socket.AF_INET):
+            if info and len(info) >= 5 and info[4]:
+                _add(info[4][0])
+    except OSError:
+        pass
+    return ips
+
+
+@app.get('/api/remote-info')
+def api_remote_info():
+    host, port, token = _gui_listen()
+    eff_host = str(_RUNTIME_LISTEN.get('host') or host or HOST).strip()
+    eff_token = str(_current_token() or token or '').strip()
+    low_host = eff_host.lower().strip('[]')
+    is_loopback = low_host in ('127.0.0.1', 'localhost', '::1', '')
+    lan_ips = _discover_lan_ips()
+    urls = []
+    if is_loopback:
+        urls.append(f'http://127.0.0.1:{port}/m')
+    elif low_host in ('0.0.0.0', '::', '::0'):
+        for ip in lan_ips:
+            urls.append(f'http://{ip}:{port}/m')
+        urls.append(f'http://127.0.0.1:{port}/m')
+    else:
+        host_fmt = f'[{low_host}]' if ':' in low_host and not low_host.startswith('[') else eff_host
+        urls.append(f'http://{host_fmt}:{port}/m')
+        for ip in lan_ips:
+            cand = f'http://{ip}:{port}/m'
+            if cand not in urls:
+                urls.append(cand)
+    return jsonify(
+        ok=True,
+        host=eff_host,
+        port=port,
+        is_loopback=is_loopback,
+        token_required=bool(eff_token),
+        lan_ips=lan_ips,
+        suggested_urls=urls,
+    )
+
+
 def _gui_listen():
     cfg = read_cfg()
     return str(os.environ.get('CHECKIN_GUI_HOST') or cfg.get('gui_host') or HOST).strip(), int(os.environ.get('CHECKIN_GUI_PORT') or cfg.get('gui_port') or 8577), str(os.environ.get('CHECKIN_GUI_TOKEN') or cfg.get('gui_token') or '').strip()
@@ -2327,7 +2438,7 @@ def _security_headers(response):
     response.headers.setdefault('X-Content-Type-Options', 'nosniff')
     response.headers.setdefault('X-Frame-Options', 'DENY')
     response.headers.setdefault('Referrer-Policy', 'no-referrer')
-    if request.path.startswith('/api/') or request.path.startswith('/static/') or request.path == '/':
+    if request.path.startswith('/api/') or request.path.startswith('/static/') or request.path in ('/', '/m', '/mobile', '/manifest.webmanifest'):
         response.headers['Cache-Control'] = 'no-store'
     if _RESTART_STATE.get('closing'):
         response.headers['Connection'] = 'close'
@@ -2518,24 +2629,13 @@ def run():
         boot_sch = boot_cfg.get('schedule') if isinstance(boot_cfg.get('schedule'), dict) else {}
 
         def _resume_interrupted_messager():
-            if not boot_sch.get('auto_resume_messager', True):
-                return
             vis_ok = visible_browser_available()
-            for run_item in MESSAGER.summary(boot_cfg).get('runs') or []:
-                if run_item.get('status') == 'interrupted' and run_item.get('can_continue'):
-                    acc_name = run_item.get('account') or None
-                    try:
-                        MESSAGER.continue_unfinished(
-                            boot_cfg,
-                            BOT['loop'],
-                            visible_ok=vis_ok and not bool(boot_cfg.get('web_headless', False)),
-                            show_browser=False if boot_sch.get('headless', True) else None,
-                            account=acc_name,
-                            auto_resume=True,
-                        )
-                        log.info('[断点自动恢复] 已自动接续中断的群聊发言任务（账号：%s）', acc_name or '默认')
-                    except Exception as resume_err:
-                        log.warning('[断点自动恢复] 自动接续失败（账号：%s）：%s', acc_name or '默认', resume_err)
+            MESSAGER.resume_boot_interrupted(
+                boot_cfg,
+                BOT['loop'],
+                visible_ok=vis_ok and not bool(boot_cfg.get('web_headless', False)),
+                show_browser=False if boot_sch.get('headless', True) else None,
+            )
 
         def _gui_sched_visible_ok():
             try:

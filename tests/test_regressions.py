@@ -4,6 +4,7 @@ from contextlib import asynccontextmanager
 import copy
 import csv
 import json
+import os
 import tempfile
 import time
 import unittest
@@ -872,6 +873,54 @@ class RunnerTests(unittest.IsolatedAsyncioTestCase):
             with patch.object(runner,'BASE_DIR',Path(directory)),patch.object(runner,'load_state',return_value={}),patch.object(runner,'prune_state'),patch.object(runner,'save_capture'),patch.object(runner,'_web_account_worker',worker):
                 await runner.run_web_round(cfg,{})
         self.assertGreaterEqual(started[1]-started[0],.025)
+
+
+class MobileAndRemoteRoutesTests(unittest.TestCase):
+    def test_mobile_routes_manifest_and_remote_info_auth(self):
+        with tempfile.TemporaryDirectory(prefix='mobile-routes-') as directory:
+            root = Path(directory)
+            (root / 'data' / 'locks').mkdir(parents=True)
+            cfg = copy.deepcopy(FIXTURE)
+            with patch.object(config, 'BASE_DIR', root), \
+                 patch.object(config, 'CONFIG_PATH', root / 'config.yaml'), \
+                 patch.object(gui, 'BASE_DIR', root), \
+                 patch.object(gui, 'CONFIG_PATH', root / 'config.yaml'), \
+                 patch.dict(gui._RUNTIME_LISTEN, {'host': '127.0.0.1', 'port': 8577, 'token': ''}):
+                config.save_config(cfg)
+                client = gui.app.test_client()
+
+                res_m = client.get('/m')
+                self.assertEqual(res_m.status_code, 200)
+                body_m = res_m.get_data(as_text=True)
+                self.assertIn('id="m-tabbar"', body_m)
+                self.assertIn('/static/design-tokens.css', body_m)
+                self.assertIn('/static/mobile.js', body_m)
+                self.assertEqual(res_m.headers.get('Cache-Control'), 'no-store')
+
+                res_red = client.get('/mobile')
+                self.assertEqual(res_red.status_code, 302)
+                self.assertTrue(res_red.headers.get('Location', '').endswith('/m'))
+
+                res_mf = client.get('/manifest.webmanifest')
+                self.assertEqual(res_mf.status_code, 200)
+                manifest = json.loads(res_mf.get_data(as_text=True))
+                self.assertEqual(manifest['start_url'], '/m')
+                self.assertEqual(manifest['display'], 'standalone')
+
+                res_info = client.get('/api/remote-info')
+                self.assertEqual(res_info.status_code, 200)
+                info = res_info.get_json()
+                self.assertTrue(info['ok'])
+                self.assertTrue(info['is_loopback'])
+                self.assertFalse(info['token_required'])
+                self.assertIn('http://127.0.0.1:8577/m', info['suggested_urls'])
+
+                with patch.dict(os.environ, {'CHECKIN_GUI_TOKEN': 'demo-secret-tok'}):
+                    denied = client.get('/api/remote-info')
+                    self.assertEqual(denied.status_code, 401)
+                    allowed = client.get('/api/remote-info', headers={'X-Token': 'demo-secret-tok'})
+                    self.assertEqual(allowed.status_code, 200)
+                    self.assertTrue(allowed.get_json()['token_required'])
 
 
 if __name__=='__main__': unittest.main()
