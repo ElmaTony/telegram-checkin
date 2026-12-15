@@ -1724,5 +1724,75 @@ class AuditFixRegression20261204Tests(unittest.TestCase):
         self.assertIn('telegram.me', app_js)
 
 
+class AuditV1100FixesUnitTests(unittest.TestCase):
+    def test_security_headers_and_global_500_json_and_proxy_redaction(self):
+        from core import proxy as proxy_mod
+
+        # 1) URL credential redaction handles user:pass and special characters
+        raw_err = 'connect socks5://alice:p@ssword!@127.0.0.1:1080 failed via http://bob:secret123@proxy.example:8080/tunnel'
+        sanitized = proxy_mod._sanitize_err_text(raw_err)
+        self.assertNotIn('p@ssword!', sanitized)
+        self.assertNotIn('secret123', sanitized)
+        self.assertIn('socks5://***@127.0.0.1:1080', sanitized)
+        self.assertIn('http://***@proxy.example:8080', sanitized)
+
+        # 2) gui._security_headers forces no-store on static/api while allowing preview cache, and 500 handler returns JSON
+        client = gui.app.test_client()
+        r_static = client.get('/static/core.js')
+        self.assertEqual(r_static.status_code, 200)
+        self.assertEqual(r_static.headers.get('Cache-Control'), 'no-store')
+
+        prev_prop = gui.app.config.get('PROPAGATE_EXCEPTIONS')
+        gui.app.config['PROPAGATE_EXCEPTIONS'] = False
+        try:
+            with patch.object(gui.MESSAGER, 'get_payload', side_effect=ZeroDivisionError('unexpected test crash')):
+                r_err = client.get('/api/automation')
+            self.assertEqual(r_err.status_code, 500)
+            body = r_err.get_json()
+            self.assertIsInstance(body, dict)
+            self.assertFalse(body.get('ok'))
+            self.assertIn('服务器内部错误', body.get('error', ''))
+        finally:
+            gui.app.config['PROPAGATE_EXCEPTIONS'] = prev_prop
+
+    def test_web_engine_login_strictness_and_recheck_grouping(self):
+        from core import migration
+
+        # Bare dcId no longer triggers authenticated state in web_engine, while migration helper checks real auth keys
+        self.assertNotIn('|| Boolean(ls.dcId)', web_engine._HAS_TELEGRAM_AUTH_JS)
+        self.assertFalse(migration.has_telegram_auth_storage({'dcId': '2'}))
+        self.assertTrue(migration.has_telegram_auth_storage({'dc1_auth_key': 'auth-key-fixture'}))
+
+        # recheck=True groups only today's unconfirmed & eligible chats
+        cfg_recheck = {
+            'accounts': [{
+                'name': 'TesterR',
+                'groups': [
+                    {'chat': '-101', 'title': 'SuccessGrp', 'method': 'text', 'message': 'hi'},
+                    {'chat': '-102', 'title': 'UnconfGrp', 'method': 'text', 'message': 'hi'},
+                    {'chat': '-103', 'title': 'IneligibleGrp', 'method': 'text', 'message': 'hi'},
+                ],
+            }]
+        }
+        st_recheck = {
+            'TesterR': {'-101': '2026-12-15'},
+            '_last': {
+                'TesterR': {
+                    '-101': {'date': '2026-12-15', 'confirm': 'success', 'sent': True},
+                    '-102': {
+                        'date': '2026-12-15', 'confirm': 'unconfirmed', 'sent': True,
+                        'actions': [{'confirm': 'unconfirmed', 'sent': True, 'boundary': {'peer': '-102', 'cutoff': 1000}}],
+                    },
+                    '-103': {'date': '2026-12-15', 'confirm': 'unconfirmed', 'sent': False, 'actions': []},
+                }
+            },
+        }
+        selected = [
+            str(g['chat']) for g in cfg_recheck['accounts'][0]['groups']
+            if runner._group_selected_for_web_round(g, 'TesterR', st_recheck, '2026-12-15', set(), None, True)
+        ]
+        self.assertEqual(selected, ['-102'])
+
+
 if __name__ == '__main__':
     unittest.main()

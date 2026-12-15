@@ -1,5 +1,5 @@
 // ==========================================================================
-// 轻量零外链纯前端 SVG 二维码生成器（Byte Mode, ECC Level M, Version 1–10）
+// 轻量零外链纯前端 SVG 二维码生成器（Byte Mode, ECC Level M, Version 1–15）
 // ==========================================================================
 
 const ALIGN_COORDS = {
@@ -13,6 +13,11 @@ const ALIGN_COORDS = {
  8: [6, 24, 42],
  9: [6, 26, 46],
  10: [6, 28, 50],
+ 11: [6, 30, 54],
+ 12: [6, 32, 58],
+ 13: [6, 34, 62],
+ 14: [6, 26, 46, 66],
+ 15: [6, 26, 48, 70],
 };
 
 // [version, capacityBytes, ecPerBlock, [[groupCount, groupDataCw], ...]]
@@ -27,6 +32,11 @@ const VERSION_M_SPECS = [
  [8, 152, 22, [[2, 38], [2, 39]]],
  [9, 180, 22, [[3, 36], [2, 37]]],
  [10, 213, 26, [[4, 43], [1, 44]]],
+ [11, 251, 20, [[1, 50], [4, 51]]],
+ [12, 287, 22, [[6, 36], [2, 37]]],
+ [13, 331, 22, [[8, 37], [1, 38]]],
+ [14, 362, 24, [[4, 40], [5, 41]]],
+ [15, 412, 24, [[5, 41], [5, 42]]],
 ];
 
 const GF_EXP = new Uint8Array(512);
@@ -326,6 +336,10 @@ export function encodeQrMatrix(text){
  return bestGrid;
 }
 
+function escapeXmlAttr(v){
+ return String(v ?? '').replace(/[&<>"']/g, ch => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[ch]));
+}
+
 export function qrSvgMarkup(text, {margin = 4, fg = '#111318', bg = '#ffffff', label = '扫码打开手机控制端'} = {}){
  const grid = encodeQrMatrix(text);
  if (!grid) return '<div class="qr-placeholder">链接过长，请直接使用下方复制链接功能在手机浏览器打开。</div>';
@@ -341,5 +355,5 @@ export function qrSvgMarkup(text, {margin = 4, fg = '#111318', bg = '#ffffff', l
    d += `M${start + margin},${r + margin}h${c - start}v1h-${c - start}z`;
   }
  }
- return `<svg viewBox="0 0 ${total} ${total}" role="img" aria-label="${String(label).replace(/"/g, '&quot;')}" shape-rendering="crispEdges" xmlns="http://www.w3.org/2000/svg"><rect width="${total}" height="${total}" fill="${bg}"/><path d="${d}" fill="${fg}"/></svg>`;
+ return `<svg viewBox="0 0 ${total} ${total}" role="img" aria-label="${escapeXmlAttr(label)}" shape-rendering="crispEdges" xmlns="http://www.w3.org/2000/svg"><rect width="${total}" height="${total}" fill="${escapeXmlAttr(bg)}"/><path d="${d}" fill="${escapeXmlAttr(fg)}"/></svg>`;
 }

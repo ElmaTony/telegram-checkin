@@ -3428,5 +3428,161 @@ class MessagerV190ReliabilityAndStopTimeTests(unittest.TestCase):
         self.assertEqual(self.svc.summary(self.cfg)['sent_count'], 2)
 
 
+class MessagerV1100RateLimitAndAuditTests(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory(prefix='messager-v1100-')
+        self.root = Path(self._tmp.name)
+        (self.root / 'data' / 'locks').mkdir(parents=True)
+        (self.root / 'history').mkdir()
+        (self.root / 'logs').mkdir()
+        self.cfg = copy.deepcopy(CFG_BASE)
+        self.busy = False
+        self.patchers = [
+            patch.object(config, 'BASE_DIR', self.root),
+            patch.object(config, 'CONFIG_PATH', self.root / 'config.yaml'),
+            patch.object(state, 'STATE_PATH', self.root / 'state.json'),
+            patch.object(history_mod, 'HISTORY_DIR', self.root / 'history'),
+            patch.object(log_mod, 'LOG_PATH', self.root / 'logs' / 'checkin.log'),
+            patch.object(runner, 'BASE_DIR', self.root),
+            patch.object(messager, 'BASE_DIR', self.root),
+            patch.object(messager, 'TASKS_PATH', self.root / 'data' / 'messager.json'),
+            patch.object(messager, 'STATE_PATH', self.root / 'data' / 'messager-state.json'),
+        ]
+        for p in self.patchers:
+            p.start()
+        config.save_config(self.cfg)
+
+    def tearDown(self):
+        for p in reversed(self.patchers):
+            p.stop()
+        self._tmp.cleanup()
+
+    def test_validate_and_estimate_max_per_minute(self):
+        ok_unlim, _ = messager.validate_messager_task(_valid_task(max_per_minute=0), self.cfg)
+        self.assertEqual(ok_unlim['max_per_minute'], 0)
+        ok_lim, _ = messager.validate_messager_task(_valid_task(max_per_minute=2), self.cfg)
+        self.assertEqual(ok_lim['max_per_minute'], 2)
+        for bad in (-1, 61, '2.5', True):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                messager.validate_messager_task(_valid_task(max_per_minute=bad), self.cfg)
+        est_unlim = messager.estimate_segment_seconds(5, _valid_task(total_count=5, interval_min_seconds=3, interval_max_seconds=3, max_per_minute=0))
+        est_lim = messager.estimate_segment_seconds(5, _valid_task(total_count=5, interval_min_seconds=3, interval_max_seconds=3, max_per_minute=2))
+        self.assertGreaterEqual(est_lim, 120)
+        self.assertGreater(est_lim, est_unlim)
+
+    async def test_max_per_minute_sliding_window_across_pause_and_restart(self):
+        tz = ZoneInfo('Asia/Hong_Kong')
+        base_dt = datetime(2026, 12, 15, 20, 0, 0, tzinfo=tz)
+        script = {'calls': [], 'sent': [], 'events': [], 'timestamps': []}
+
+        class _RateTrackEngine(FakeEngine):
+            def __init__(self, scr, svc_ref, cfg_ref):
+                super().__init__(scr)
+                self._svc_ref = svc_ref
+                self._cfg_ref = cfg_ref
+
+            async def send_text(self, text):
+                await super().send_text(text)
+                self.script['timestamps'].append(self._svc_ref._rate_clock_ts(self._cfg_ref))
+
+        async def _fast_sleep(_):
+            await asyncio.sleep(0)
+
+        with patch.object(messager, 'local_now', return_value=base_dt):
+            svc = messager.MessagerService(
+                lambda: self.cfg,
+                lambda: self.busy,
+                base_dir=self.root,
+                engine_factory=lambda acc, cfg: _RateTrackEngine(script, svc, cfg),
+                sleep_fn=_fast_sleep,
+                post_send_settle=0.0,
+                pre_send_settle=(0.0, 0.0),
+                rng=random.Random(42),
+            )
+            svc.start(
+                _valid_task(total_count=4, batch_size=10, interval_min_seconds=3, interval_max_seconds=3, max_per_minute=2, order='sequential'),
+                self.cfg,
+                asyncio.get_running_loop(),
+                visible_ok=False,
+            )
+            for _ in range(300):
+                if not svc.active:
+                    break
+                await asyncio.sleep(0.01)
+            snap = svc.summary(self.cfg)
+            self.assertEqual(snap['status'], 'completed')
+            self.assertEqual(len(script['timestamps']), 4)
+            # Every 3rd message (index i and i+2 for limit=2) must respect >= 60s window
+            self.assertGreaterEqual(script['timestamps'][2] - script['timestamps'][0], 60.0)
+            self.assertGreaterEqual(script['timestamps'][3] - script['timestamps'][1], 60.0)
+
+            # Simulate process restart loading persisted recent_send_timestamps from disk
+            svc_restarted = messager.MessagerService(
+                lambda: self.cfg,
+                lambda: self.busy,
+                base_dir=self.root,
+                engine_factory=lambda acc, cfg: _RateTrackEngine(script, svc_restarted, cfg),
+                sleep_fn=_fast_sleep,
+                post_send_settle=0.0,
+                pre_send_settle=(0.0, 0.0),
+                rng=random.Random(7),
+            )
+            # Within the same 60s window (two most recent sends were around t=60+), wait_needed > 0
+            wait_sec = svc_restarted._minute_rate_wait_needed(
+                'TesterA', '-100101', 2, now_ts=script['timestamps'][3] + 10.0, cfg=self.cfg,
+            )
+            self.assertGreater(wait_sec, 40.0)
+            # Advance clock before restarting task: remaining cooldown enforces deadline seamlessly
+            svc_restarted._sim_clock_offset = svc._sim_clock_offset + 5.0
+            svc_restarted.start(
+                _valid_task(total_count=2, batch_size=10, interval_min_seconds=3, interval_max_seconds=3, max_per_minute=2, order='sequential'),
+                self.cfg,
+                asyncio.get_running_loop(),
+                visible_ok=False,
+            )
+            for _ in range(300):
+                if not svc_restarted.active:
+                    break
+                await asyncio.sleep(0.01)
+            self.assertEqual(svc_restarted.summary(self.cfg)['status'], 'completed')
+            self.assertEqual(len(script['timestamps']), 6)
+            self.assertGreaterEqual(script['timestamps'][4] - script['timestamps'][2], 60.0)
+            self.assertGreaterEqual(script['timestamps'][5] - script['timestamps'][3], 60.0)
+
+    def test_adjust_paused_blocks_sending_finished_and_validates_max_per_minute(self):
+        svc = messager.MessagerService(lambda: self.cfg, lambda: False, base_dir=self.root)
+        with svc._lock:
+            svc._state['runs']['TesterA'] = {
+                'run_id': 'run-adj-1',
+                'account': 'TesterA',
+                'chat': '-100101',
+                'status': 'paused',
+                'paused': True,
+                'sent_count': 2,
+                'total_count': 5,
+                'task': _valid_task(total_count=5, max_per_minute=2),
+            }
+            svc._state['active'] = True
+            svc._state['paused'] = True
+            svc._state['status'] = 'paused'
+            svc._ctxs['TesterA'] = {
+                'sending_finished': True,
+                'segments': [{'count': 5, 'start_time': '', 'end_time': ''}],
+                'cur_seg_idx': 0,
+                'cur_seg_sent': 2,
+            }
+        with self.assertRaisesRegex(RuntimeError, '已全部发送完毕'):
+            svc.adjust_paused({'remaining_count': 2}, cfg=self.cfg, account='TesterA')
+
+        with svc._lock:
+            svc._ctxs['TesterA']['sending_finished'] = False
+        with self.assertRaises(ValueError):
+            svc.adjust_paused({'max_per_minute': 61}, cfg=self.cfg, account='TesterA')
+        res = svc.adjust_paused({'remaining_count': 4, 'max_per_minute': 5}, cfg=self.cfg, account='TesterA')
+        self.assertTrue(res['ok'])
+        self.assertEqual(res['run']['max_per_minute'], 5)
+        self.assertEqual(res['run']['total_count'], 6)
+
+
 if __name__ == '__main__':
     unittest.main()

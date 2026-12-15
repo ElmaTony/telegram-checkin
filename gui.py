@@ -61,7 +61,7 @@ TRIGGER = {'event': threading.Event(), 'only': None, 'chats': None, 'chats_by_ac
 _lock = threading.RLock()
 _test_push_lock = threading.Lock()
 SCHEDULER = None
-_RUNTIME_LISTEN = {'host': None, 'token': ''}
+_RUNTIME_LISTEN = {'host': None, 'port': None, 'token': ''}
 _RESTART_STATE = {'closing': False, 'pending': False}
 _ORIGINAL_LOAD_STATE = load_state
 _CACHE_LOCK = threading.RLock()
@@ -159,7 +159,31 @@ def _fast_load_state():
     return loaded
 
 
-MESSAGER = messager.MessagerService(read_cfg, lambda: bool(BOT['busy'] and not BOT['scanning']), recover_on_init=False)
+def _is_account_busy_for_messager(account_name):
+    """Return True when the given account is occupied by web scanning, QR login, or interactive login."""
+    acc = str(account_name or '').strip()
+    if not acc:
+        return False
+    with _lock:
+        _refresh_login()
+        job = BOT.get('job') or {}
+        if BOT.get('scanning'):
+            scan_acc = str(job.get('scan_account') or '').strip()
+            if not scan_acc or scan_acc == acc:
+                return True
+        if BOT.get('qr_session') is not None or BOT.get('login_process') is not None:
+            login_acc = str(job.get('scan_account') or job.get('account') or '').strip()
+            if not login_acc or login_acc == acc:
+                return True
+    return False
+
+
+MESSAGER = messager.MessagerService(
+    read_cfg,
+    lambda: bool(BOT['busy'] and not BOT['scanning']),
+    recover_on_init=False,
+    is_account_busy=_is_account_busy_for_messager,
+)
 
 
 def revision(cfg):
@@ -205,6 +229,16 @@ def _assert_not_restarting():
         raise RuntimeError('服务即将重启以应用更新，请稍候片刻再操作')
 
 
+def _assert_not_updating():
+    try:
+        if updater.read_update_status(base_dir=BASE_DIR).get('in_progress'):
+            raise RuntimeError('正在下载或安装版本更新，请等待完成后再启动新任务')
+    except RuntimeError:
+        raise
+    except Exception:
+        pass
+
+
 def _schedule_graceful_restart(cb, payload, delay_sec, target_ver):
     with _lock:
         if _RESTART_STATE.get('pending') or _RESTART_STATE.get('closing'):
@@ -241,6 +275,7 @@ def _schedule_graceful_restart(cb, payload, delay_sec, target_ver):
 
 def _reserve(mode, scanning=False, show_browser=True, scan_account=''):
     _assert_not_restarting()
+    _assert_not_updating()
     _refresh_login()
     if BOT['busy'] or BOT['scanning']:
         raise RuntimeError(_busy_msg())
@@ -463,6 +498,16 @@ def http_error(error):
     return error
 
 
+@app.errorhandler(Exception)
+def internal_error(error):
+    if isinstance(error, HTTPException):
+        return http_error(error)
+    log.exception('接口请求发生未捕获异常：%s', request.path)
+    if request.path.startswith('/api/'):
+        return jsonify(ok=False, error='服务器内部错误，请查看日志'), 500
+    return Response('Internal Server Error', status=500, mimetype='text/plain')
+
+
 def _app_version():
     return updater.BOOT_VERSION
 
@@ -552,7 +597,16 @@ def _slim_evidence(items):
 def api_status():
     with _lock:
         _refresh_login()
-    cfg, state = read_cfg(), _fast_load_state()
+    cfg_read_err = None
+    try:
+        cfg = read_cfg()
+    except ValueError as err:
+        cfg = {'accounts': []}
+        cfg_read_err = str(err)
+    try:
+        state = _fast_load_state()
+    except Exception:
+        state = {}
     today = f'{local_now(cfg):%Y-%m-%d}'
     profiles_dir = BASE_DIR / 'data' / 'web_profiles'
     accounts = []
@@ -602,7 +656,7 @@ def api_status():
         busy = BOT['busy']
         scanning = bool(BOT['scanning'])
         job_snapshot = copy.deepcopy(BOT['job'])
-        cfg_error = BOT['cfg_error']
+        cfg_error = BOT['cfg_error'] or cfg_read_err
     progress_snapshot, probe_snapshot, activity_act = ui_snapshot()
     can_restart = bool(_UPDATE_RESTART_CALLBACK)
     return jsonify(accounts=accounts, today=today, busy=busy, scanning=scanning, activity=activity_act,
@@ -876,11 +930,11 @@ def api_images_preview():
     try:
         resolved.relative_to(images_root)
     except ValueError:
-        return jsonify(error='仅支持预览 images 目录内的图片'), 403
+        return jsonify(ok=False, error='仅支持预览 images 目录内的图片'), 403
     if resolved.suffix.lower() not in _ALLOWED_IMAGE_EXTS:
-        return jsonify(error='不支持的图片格式'), 403
+        return jsonify(ok=False, error='不支持的图片格式'), 403
     if not resolved.is_file():
-        return jsonify(error='图片文件不存在'), 404
+        return jsonify(ok=False, error='图片文件不存在'), 404
     mimetype, _ = mimetypes.guess_type(str(resolved))
     return Response(
         resolved.read_bytes(),
@@ -1222,7 +1276,7 @@ def api_web_login():
         if not isinstance(account, str) or not acc_obj:
             raise ValueError('找不到指定账号，请先保存配置')
         if not use_qr:
-            job_id = _reserve('login')
+            job_id = _reserve('login', scan_account=account)
             try:
                 process = subprocess.Popen(login_command(account),
                                            cwd=BASE_DIR, creationflags=0x08000000 if os.name == 'nt' else 0)
@@ -1236,7 +1290,7 @@ def api_web_login():
         if not BOT['loop'] or not BOT['loop'].is_running():
             raise _LoopNotReadyError('后台尚未就绪，请稍后重试')
         from web_engine import HeadlessQrLoginSession
-        job_id = _reserve('qr_login', scanning=True, show_browser=False)
+        job_id = _reserve('qr_login', scanning=True, show_browser=False, scan_account=account)
 
         def _on_qr_done(session):
             with _lock:
@@ -1336,16 +1390,17 @@ def _scan(account_name, folder='', refresh=False, folders_only=False, topic_chat
             await engine.launch()
             if topic_chat is not None:
                 result = await engine.list_topics(topic_chat, title, folder or None)
-                state = load_state()
-                saved = {**result, 'chat':topic_chat, 'checked_at':local_now().timestamp()}
-                cache = state.setdefault('_chat_cache', {}).setdefault(account_name, {})
-                cache.setdefault('topics', {})[topic_chat] = saved
-                for dialogs in cache.get('lists', {}).values():
-                    for dialog in dialogs:
-                        if str(dialog.get('id')) == topic_chat:
-                            dialog['is_forum'] = result['is_forum']
-                            if result['is_forum']:dialog['type'] = '论坛群 · 含话题'
-                save_state(state)
+                with FileLock(BASE_DIR / 'data' / 'locks' / 'round.lock'):
+                    state = load_state()
+                    saved = {**result, 'chat':topic_chat, 'checked_at':local_now().timestamp()}
+                    cache = state.setdefault('_chat_cache', {}).setdefault(account_name, {})
+                    cache.setdefault('topics', {})[topic_chat] = saved
+                    for dialogs in cache.get('lists', {}).values():
+                        for dialog in dialogs:
+                            if str(dialog.get('id')) == topic_chat:
+                                dialog['is_forum'] = result['is_forum']
+                                if result['is_forum']:dialog['type'] = '论坛群 · 含话题'
+                    save_state(state)
                 _invalidate_state_cache()
                 return {'ok':True, **saved, 'cached':False}
             if folders_only:
@@ -1354,14 +1409,15 @@ def _scan(account_name, folder='', refresh=False, folders_only=False, topic_chat
             folders = await engine.list_folders()
             if not dialogs:
                 return {'ok': True, 'dialogs': [], 'folders': folders, 'cached': False}
-            state = load_state()  # Do not overwrite with the snapshot from before scanning.
-            cache = state.setdefault('_chat_cache', {}).setdefault(account_name, {})
-            cache.setdefault('lists', {})[folder] = dialogs
-            cache.update(folders=folders, updated=f'{local_now(read_cfg()):%Y-%m-%d %H:%M}')
-            for dialog in dialogs:
-                if dialog.get('id') and dialog.get('title'):
-                    state.setdefault('_titles', {})[str(dialog['id'])] = dialog['title']
-            save_state(state)
+            with FileLock(BASE_DIR / 'data' / 'locks' / 'round.lock'):
+                state = load_state()  # Do not overwrite with the snapshot from before scanning.
+                cache = state.setdefault('_chat_cache', {}).setdefault(account_name, {})
+                cache.setdefault('lists', {})[folder] = dialogs
+                cache.update(folders=folders, updated=f'{local_now(read_cfg()):%Y-%m-%d %H:%M}')
+                for dialog in dialogs:
+                    if dialog.get('id') and dialog.get('title'):
+                        state.setdefault('_titles', {})[str(dialog['id'])] = dialog['title']
+                save_state(state)
             _invalidate_state_cache()
             return {'ok': True, 'dialogs': dialogs, 'folders': folders, 'cached': False, 'updated': cache['updated']}
         except BaseException as error:
@@ -1785,6 +1841,7 @@ def api_messager_start():
     data = body()
     with _lock:
         _assert_not_restarting()
+        _assert_not_updating()
         _refresh_login()
         if BOT['busy'] and not BOT['scanning']:
             raise RuntimeError('当前正在执行签到或体检任务，请等待完成后再启动群聊发言')
@@ -1840,6 +1897,7 @@ def api_messager_continue():
         raise ValueError('show_browser 必须是布尔值')
     with _lock:
         _assert_not_restarting()
+        _assert_not_updating()
         _refresh_login()
         if BOT['busy'] and not BOT['scanning']:
             raise RuntimeError('当前正在执行签到或体检任务，请等待完成后再继续群聊发言')
@@ -1873,6 +1931,7 @@ def api_messager_run_checkin_linked():
         raise ValueError('show_browser 必须是布尔值')
     with _lock:
         _assert_not_restarting()
+        _assert_not_updating()
         _refresh_login()
         if BOT['busy'] and not BOT['scanning']:
             raise RuntimeError('当前正在执行签到或体检任务，请等待完成后再启动群聊发言')
@@ -2036,6 +2095,7 @@ def api_update_apply():
     auto_restart = bool(data.get('auto_restart', True))
     with _lock:
         _assert_not_restarting()
+        _assert_not_updating()
         _refresh_login()
         if BOT['busy'] or BOT['scanning'] or MESSAGER.active:
             raise RuntimeError('当前有正在执行的签到或群聊发言任务，请等待完成后再更新')
@@ -2116,6 +2176,7 @@ def api_update_restart():
     body()
     with _lock:
         _assert_not_restarting()
+        _assert_not_updating()
         _refresh_login()
         if BOT['busy'] or BOT['scanning'] or MESSAGER.active:
             raise RuntimeError('当前有正在执行的签到或群聊发言任务，请等待完成后再重启服务')
@@ -2274,6 +2335,8 @@ def api_network_check():
 def api_messager_probe():
     data = body()
     with _lock:
+        _assert_not_restarting()
+        _assert_not_updating()
         _refresh_login()
         if BOT['busy'] or BOT['scanning']:
             raise RuntimeError('当前正在执行签到、体检或扫描任务，请等待完成后再检查目标群')
@@ -2284,7 +2347,10 @@ def api_messager_probe():
         normalize_config(cfg)
         job_id = _reserve('scan', scanning=True, show_browser=False, scan_account=str(data.get('account') or '').strip())
 
+    probe_entered = threading.Event()
+
     async def _probe_target():
+        probe_entered.set()
         failed = None
         with _lock:
             BOT['task'] = asyncio.current_task()
@@ -2308,6 +2374,14 @@ def api_messager_probe():
     except (asyncio.CancelledError, concurrent.futures.CancelledError):
         _release(job_id, 'cancelled')
         raise RuntimeError('已取消目标检查') from None
+    except TimeoutError:
+        if not probe_entered.is_set():
+            _release(job_id, 'failed', '检查目标超时')
+        raise
+    except BaseException as err:
+        if not probe_entered.is_set():
+            _release(job_id, 'failed', str(err) or '检查目标失败')
+        raise
 
 
 @app.post('/api/messager/cleanup')
@@ -2315,6 +2389,7 @@ def api_messager_cleanup():
     body()
     with _lock:
         _assert_not_restarting()
+        _assert_not_updating()
         _refresh_login()
         if BOT['busy'] or BOT['scanning']:
             raise RuntimeError('当前正在执行签到、体检或扫描任务，请等待完成后再清理待删消息')
@@ -2377,28 +2452,25 @@ def _discover_lan_ips():
 def api_remote_info():
     host, port, token = _gui_listen()
     eff_host = str(_RUNTIME_LISTEN.get('host') or host or HOST).strip()
+    eff_port = int(_RUNTIME_LISTEN.get('port') or port)
     eff_token = str(_current_token() or token or '').strip()
     low_host = eff_host.lower().strip('[]')
     is_loopback = low_host in ('127.0.0.1', 'localhost', '::1', '')
     lan_ips = _discover_lan_ips()
     urls = []
     if is_loopback:
-        urls.append(f'http://127.0.0.1:{port}/m')
+        urls.append(f'http://127.0.0.1:{eff_port}/m')
     elif low_host in ('0.0.0.0', '::', '::0'):
         for ip in lan_ips:
-            urls.append(f'http://{ip}:{port}/m')
-        urls.append(f'http://127.0.0.1:{port}/m')
+            urls.append(f'http://{ip}:{eff_port}/m')
+        urls.append(f'http://127.0.0.1:{eff_port}/m')
     else:
         host_fmt = f'[{low_host}]' if ':' in low_host and not low_host.startswith('[') else eff_host
-        urls.append(f'http://{host_fmt}:{port}/m')
-        for ip in lan_ips:
-            cand = f'http://{ip}:{port}/m'
-            if cand not in urls:
-                urls.append(cand)
+        urls.append(f'http://{host_fmt}:{eff_port}/m')
     return jsonify(
         ok=True,
         host=eff_host,
-        port=port,
+        port=eff_port,
         is_loopback=is_loopback,
         token_required=bool(eff_token),
         lan_ips=lan_ips,
@@ -2419,9 +2491,13 @@ def _current_token():
         cfg_token = _cached_gui_token()
         if cfg_token:
             _RUNTIME_LISTEN['token'] = cfg_token
-        return cfg_token
+            return cfg_token
     except ValueError:
         return _RUNTIME_LISTEN.get('token', '')
+    listen_host = str(_RUNTIME_LISTEN.get('host') or '').strip().lower().strip('[]')
+    if listen_host and listen_host not in ('127.0.0.1', 'localhost', '::1') and _RUNTIME_LISTEN.get('token'):
+        return _RUNTIME_LISTEN['token']
+    return ''
 
 
 @app.before_request
@@ -2438,7 +2514,9 @@ def _security_headers(response):
     response.headers.setdefault('X-Content-Type-Options', 'nosniff')
     response.headers.setdefault('X-Frame-Options', 'DENY')
     response.headers.setdefault('Referrer-Policy', 'no-referrer')
-    if request.path.startswith('/api/') or request.path.startswith('/static/') or request.path in ('/', '/m', '/mobile', '/manifest.webmanifest'):
+    if request.path == '/api/images/preview' and response.status_code == 200:
+        response.headers.setdefault('Cache-Control', 'private, max-age=300')
+    elif request.path.startswith('/api/') or request.path.startswith('/static/') or request.path in ('/', '/m', '/mobile', '/manifest.webmanifest'):
         response.headers['Cache-Control'] = 'no-store'
     if _RESTART_STATE.get('closing'):
         response.headers['Connection'] = 'close'
@@ -2548,11 +2626,13 @@ def run():
     host_norm = host.lower().strip('[]')
     if host_norm not in ('127.0.0.1', 'localhost', '::1') and not token:
         raise ValueError('监听非本机地址前必须设置 CHECKIN_GUI_TOKEN 或 gui_token')
-    _RUNTIME_LISTEN.update(host=host, token=token)
+    _RUNTIME_LISTEN.update(host=host, port=port, token=token)
     with _lock:
         _RESTART_STATE.update(closing=False, pending=False)
     url_host = f'[{host_norm}]' if ':' in host_norm else host
-    url = f'http://{url_host}:{port}'
+    browser_host = '127.0.0.1' if host_norm in ('0.0.0.0', '::', '::0', '') else url_host
+    url = f'http://{browser_host}:{port}'
+    listen_url = f'http://{url_host}:{port}'
     from waitress import create_server
     restart_wait = os.environ.pop('CHECKIN_RESTART_WAIT', '').strip() == '1'
     gui_lock = FileLock(BASE_DIR / 'data' / 'locks' / 'gui.lock', busy_message='控制台服务已在运行')
@@ -2653,7 +2733,7 @@ def run():
         BOT['loop'].call_soon(_resume_interrupted_messager)
         BOT['loop'].run_forever()
     threading.Thread(target=background, daemon=True).start()
-    log.info('控制台地址：%s', url)
+    log.info('控制台地址：%s（监听：%s）', url, listen_url)
     if os.environ.get('CHECKIN_NO_BROWSER') != '1':
         threading.Timer(1, lambda: webbrowser.open(url)).start()
     try:

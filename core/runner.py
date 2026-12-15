@@ -601,6 +601,23 @@ def _sync_completed_systems(members, state, name, today):
             share_result_to_members(state, name, today, system, active_members, winner_chat)
 
 
+def _group_selected_for_web_round(group, name, state, today, blocked, selected, recheck):
+    chat = str(group['chat'])
+    if selected is not None:
+        return chat in selected
+    if state.get(name, {}).get(chat) == today:
+        return False
+    if recheck:
+        last_rec = state.get('_last', {}).get(name, {}).get(chat, {})
+        return (
+            isinstance(last_rec, dict)
+            and last_rec.get('date') == today
+            and last_rec.get('confirm') != 'success'
+            and recheck_eligible(last_rec, today)
+        )
+    return group.get('enabled') is not False and group.get('share_group') not in blocked
+
+
 async def _web_account_worker(account, cfg, state, today, lo, hi, wait_seconds, chats, recheck=False):
     from web_engine import AccountFrozenError, WebEngine
     name = account['name']
@@ -608,11 +625,7 @@ async def _web_account_worker(account, cfg, state, today, lo, hi, wait_seconds, 
     blocked = set() if (chats is not None or recheck) else _blocked_systems(members, state, name, today)
     selected = [
         group for group in members
-        if (str(group['chat']) in chats if chats is not None else (
-            (recheck or group.get('enabled') is not False)
-            and state.get(name, {}).get(str(group['chat'])) != today
-            and group.get('share_group') not in blocked
-        ))
+        if _group_selected_for_web_round(group, name, state, today, blocked, chats, recheck)
     ]
     if not selected:
         return {}
@@ -840,11 +853,7 @@ async def run_web_round(cfg, state, only=None, chats=None, chats_by_account=None
                 _sync_completed_systems(account.get('groups', []), state, account['name'], today)
             blocked = set() if (selected is not None or recheck) else _blocked_systems(account.get('groups', []), state, account['name'], today)
             todo = any(
-                (str(g['chat']) in selected if selected is not None else (
-                    (recheck or g.get('enabled') is not False)
-                    and state.get(account['name'], {}).get(str(g['chat'])) != today
-                    and g.get('share_group') not in blocked
-                ))
+                _group_selected_for_web_round(g, account['name'], state, today, blocked, selected, recheck)
                 for g in account.get('groups', [])
             )
             if not todo:

@@ -23,7 +23,7 @@
 .m-topbar {
   position: sticky;
   top: 0;
-  z-index: 40;
+  z-index: 85;
   display: flex;
   align-items: center;
   justify-content: space-between;
@@ -33,7 +33,7 @@
   background: var(--glass);
   backdrop-filter: blur(var(--glass-blur)) saturate(var(--glass-sat));
   -webkit-backdrop-filter: blur(var(--glass-blur)) saturate(var(--glass-sat));
-  box-shadow: var(--glass-rim);
+  box-shadow: var(--glass-rim), 0 4px 16px rgba(15, 23, 42, 0.04);
 }
 
 .m-brand {
@@ -98,12 +98,14 @@
   flex-shrink: 0;
 }
 
+button.icon-only,
 .icon-only {
   min-width: 32px;
   width: 32px;
   height: 32px;
   min-height: 32px;
   padding: 0;
+  flex-shrink: 0;
 }
 
 /* 实时任务横幅 */
@@ -181,6 +183,7 @@
 
 .m-kpi {
   position: relative;
+  overflow: hidden;
   display: grid;
   justify-items: start;
   align-content: space-between;
@@ -195,6 +198,11 @@
   box-shadow: var(--glass-rim), var(--shadow-xs);
   text-align: left;
   font-weight: 500;
+  transition: transform 0.16s cubic-bezier(0.22, 1, 0.36, 1), box-shadow 0.16s ease, border-color 0.16s ease;
+}
+.m-kpi[data-lg-pressed="1"],
+.m-row-card[data-lg-pressed="1"] {
+  transform: scale(0.985);
 }
 .m-kpi-label {
   color: var(--muted);
@@ -246,9 +254,12 @@
   padding: 12px 13px;
   border: 1px solid var(--glass-border);
   border-radius: var(--r-lg);
-  background: var(--panel);
+  background: var(--glass);
+  backdrop-filter: blur(var(--glass-blur-sm)) saturate(var(--glass-sat));
+  -webkit-backdrop-filter: blur(var(--glass-blur-sm)) saturate(var(--glass-sat));
   box-shadow: var(--glass-rim), var(--shadow-xs);
   overflow-wrap: anywhere;
+  transition: transform 0.16s cubic-bezier(0.22, 1, 0.36, 1), border-color 0.16s ease, box-shadow 0.16s ease;
 }
 
 .m-row-top {
@@ -461,6 +472,31 @@ dialog.m-sheet {
 }
 .m-switch-row:last-of-type { border-bottom: 0; }
 
+.m-2fa-panel {
+  display: grid;
+  gap: 10px;
+  margin-top: 10px;
+  padding: 12px;
+  border: 1px solid var(--accent-line);
+  border-radius: var(--r-lg);
+  background: color-mix(in srgb, var(--accent-fill) 32%, var(--glass));
+  box-shadow: var(--glass-rim), var(--shadow-xs);
+}
+.m-2fa-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  align-items: center;
+}
+.m-2fa-row input {
+  flex: 1 1 160px;
+}
+
+body.m-body .notifications {
+  inset: auto 14px calc(82px + env(safe-area-inset-bottom, 0px)) auto;
+  max-width: calc(100% - 28px);
+}
+
 /* 移动端内适配共享发言卡片与 320px 小屏 */
 @media (max-width: 650px) {
   .messager-preset-grid { grid-template-columns: 1fr; }
@@ -472,9 +508,11 @@ dialog.m-sheet {
   .messager-runtime-head { align-items: flex-start; }
   .messager-runtime-actions { flex-direction: column; align-items: stretch; }
   .messager-delete-row,
-  .messager-stop-row { grid-template-columns: 1fr; }
+  .messager-stop-row,
+  .messager-rate-limit-row { grid-template-columns: 1fr; }
   .fields { grid-template-columns: 1fr; }
   .span-full { grid-column: auto; }
+  body.m-body .notifications,
   .notifications { inset: auto 10px calc(76px + env(safe-area-inset-bottom, 0px)) auto; max-width: calc(100% - 20px); }
 }
 

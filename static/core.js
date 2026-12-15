@@ -81,25 +81,85 @@ export function statusInfo(row){
 export const badge = row => {const s=statusInfo(row);return `<span class="status-badge ${s.code}${s.legacy?' legacy':''}"><span aria-hidden="true">${s.symbol}</span>${s.label}</span>`;};
 export function notify(message,error=false){const el=document.createElement('div');const cls=error==='warn'?' warn':(error?' error':'');el.className='toast'+cls;el.textContent=message;const host=document.querySelector('#notifications');while(host.children.length>=2)host.firstElementChild.remove();host.append(el);if(typeof host.showPopover==='function'){try{host.hidePopover();host.showPopover();}catch{}}setTimeout(()=>{el.remove();if(!host.children.length&&typeof host.hidePopover==='function'){try{host.hidePopover();}catch{}}},error?8000:4000);}
 export function getSavedToken(){return sessionStorage.getItem('gui_token')||localStorage.getItem('gui_token')||'';}
-export function clearSavedToken(){try{sessionStorage.removeItem('gui_token');localStorage.removeItem('gui_token');}catch{}}
+export function saveToken(token,remember=true){
+ const clean=String(token||'').trim();
+ if(!clean)return;
+ try{
+  sessionStorage.setItem('gui_token',clean);
+  if(remember)localStorage.setItem('gui_token',clean);
+  else localStorage.removeItem('gui_token');
+ }catch{}
+ syncLockButton();
+}
+export function clearSavedToken(){try{sessionStorage.removeItem('gui_token');localStorage.removeItem('gui_token');}catch{}syncLockButton();}
+export function consumeHashToken(){
+ let hash='';
+ try{hash=String(window.location.hash||'');}catch{return '';}
+ if(!hash.startsWith('#'))return '';
+ const m=hash.match(/(?:^|[#&?])token=([^&]*)/);
+ if(!m)return '';
+ let decoded='';
+ try{
+  decoded=decodeURIComponent(m[1]).trim();
+ }catch{
+  decoded=String(m[1]||'').trim();
+ }
+ if(decoded)saveToken(decoded,true);
+ try{
+  const nextHash=hash.replace(/([#&?])token=[^&]*&?/g,'$1').replace(/[#&?]+$/,'');
+  const cleanUrl=window.location.pathname+window.location.search+(nextHash&&nextHash!=='#'?nextHash:'');
+  history.replaceState(null,'',cleanUrl);
+ }catch{}
+ return decoded;
+}
 export function syncLockButton(){const btn=document.querySelector('#logout-token-btn');if(btn)btn.hidden=!getSavedToken();}
 export function handleUnauthorized(sentToken=''){
  if(String(sentToken||'')!==getSavedToken())return;
- clearSavedToken();syncLockButton();
+ clearSavedToken();
  const errBox=document.querySelector('#token-error');if(errBox){errBox.hidden=true;errBox.textContent='';}
  const dialog=document.querySelector('#token-dialog');if(dialog&&!dialog.open)dialog.showModal();
 }
 export async function api(path,body,options={}){
  const tok=options.tokenOverride!==undefined?options.tokenOverride:getSavedToken();
- const fetchOpts={...options};delete fetchOpts.tokenOverride;delete fetchOpts.allowSoftFail;
- const response=await fetch(path,{...fetchOpts,method:body===undefined?'GET':'POST',headers:{'X-Token':tok,...(body===undefined?{}:{'Content-Type':'application/json'}),...options.headers},...(body===undefined?{}:{body:JSON.stringify(body)})});
+ const timeoutMs=options.timeoutMs===undefined?25000:Number(options.timeoutMs);
+ const fetchOpts={...options};
+ delete fetchOpts.tokenOverride;
+ delete fetchOpts.allowSoftFail;
+ delete fetchOpts.timeoutMs;
+ const ctrl=typeof AbortController!=='undefined'&&Number.isFinite(timeoutMs)&&timeoutMs>0?new AbortController():null;
+ let timer=0;
+ let timedOut=false;
+ if(ctrl){
+  if(options.signal){
+   if(options.signal.aborted)ctrl.abort(options.signal.reason);
+   else options.signal.addEventListener('abort',()=>ctrl.abort(options.signal.reason),{once:true});
+  }
+  fetchOpts.signal=ctrl.signal;
+  timer=setTimeout(()=>{timedOut=true;ctrl.abort();},timeoutMs);
+ }
+ let response;
+ try{
+  response=await fetch(path,{...fetchOpts,method:body===undefined?'GET':'POST',headers:{'X-Token':tok,...(body===undefined?{}:{'Content-Type':'application/json'}),...options.headers},...(body===undefined?{}:{body:JSON.stringify(body)})});
+ }catch(err){
+  if(timedOut)throw new Error('请求超时，请检查网络连接或服务状态');
+  if(err?.name==='AbortError')throw err;
+  throw new Error('无法连接服务，请确认控制台正在运行且网络畅通');
+ }finally{
+  if(timer)clearTimeout(timer);
+ }
  if(response.status===401){
   if(options.tokenOverride===undefined)handleUnauthorized(tok);
   throw new Error('请输入有效访问令牌');
  }
- const result=await response.json().catch(()=>({error:'服务响应异常，请查看运行日志'}));
- if(!response.ok||(!options.allowSoftFail&&result.ok===false))throw new Error(result.error||`请求失败 (${response.status})`);
- return result;
+ const rawText=await response.text().catch(()=>'');
+ let result=null;
+ try{
+  result=rawText?JSON.parse(rawText):{};
+ }catch{
+  result={error:response.ok?'服务响应格式异常，请稍后重试':`服务响应异常 (${response.status})`};
+ }
+ if(!response.ok||(!options.allowSoftFail&&result?.ok===false))throw new Error(result?.error||`请求失败 (${response.status})`);
+ return result||{};
 }
 export async function download(path,filename){
  const tok=getSavedToken();

@@ -3,6 +3,7 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="color-scheme" content="light dark">
   <meta name="theme-color" media="(prefers-color-scheme: light)" content="#eef2f7">
   <meta name="theme-color" media="(prefers-color-scheme: dark)" content="#0c0d12">
   <meta name="apple-mobile-web-app-capable" content="yes">
@@ -10,6 +11,7 @@
   <title>Telegram 签到 · 手机遥控</title>
   <link rel="manifest" href="/manifest.webmanifest">
   <link rel="icon" href="/static/icon.svg" type="image/svg+xml">
+  <script>(function(){try{var t=localStorage.getItem('theme');if(t==='light'||t==='dark')document.documentElement.dataset.theme=t;}catch(e){}})();</script>
   <link rel="stylesheet" href="/static/design-tokens.css">
   <link rel="stylesheet" href="/static/mobile.css">
   <script type="module" src="/static/mobile.js"></script>

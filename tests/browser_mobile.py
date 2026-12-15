@@ -133,6 +133,9 @@ async def main():
         'update_status': {'current_version': '1.9.0', 'update_available': False, 'progress': {}},
     }
 
+    qr_state = {'account': '示例账号乙', 'status': 'awaiting_password', 'phase': '请输入两步验证密码', 'password_hint': '4位数字', 'remaining_seconds': 240}
+    messager_data['corpus_files'] = [{'id': 'cf_a', 'name': '默认语料包.txt', 'line_count': 20}, {'id': 'cf_b', 'name': '备用语料包.txt', 'line_count': 50}]
+
     async def intercept(route):
         req = route.request
         url = urlparse(req.url)
@@ -142,6 +145,17 @@ async def main():
         if req.method != 'GET':
             body = req.post_data_json or {}
             posts.append({'path': url.path, 'body': copy.deepcopy(body)})
+            if url.path == '/api/web_login':
+                qr_state['status'] = 'awaiting_password'
+                return await route.fulfill(json=qr_state)
+            if url.path == '/api/web_login/password':
+                if body.get('password') == 'bad':
+                    qr_state['password_error'] = '密码错误，请重试'
+                    return await route.fulfill(json=qr_state)
+                qr_state['status'] = 'completed'
+                qr_state['phase'] = '登录成功'
+                qr_state.pop('password_error', None)
+                return await route.fulfill(json=qr_state)
             if url.path == '/api/messager/tasks':
                 messager_data['tasks'] = copy.deepcopy(body.get('tasks', []))
                 return await route.fulfill(json=messager_data)
@@ -152,6 +166,10 @@ async def main():
                         if 'stop_time' in body:
                             r['stop_time'] = body['stop_time']
                             r['hard_stop_time'] = body['stop_time']
+                        if 'max_per_minute' in body:
+                            r['max_per_minute'] = int(body['max_per_minute'] or 0)
+                        if 'corpus_file' in body:
+                            r['corpus_file'] = str(body['corpus_file'] or '')
                 status['messager']['runs'] = copy.deepcopy(messager_data['runs'])
                 return await route.fulfill(json={'ok': True, 'active': True})
             if url.path == '/api/messager/stop':
@@ -198,6 +216,8 @@ async def main():
             return await route.fulfill(json=messager_data)
         if url.path == '/api/automation':
             return await route.fulfill(json=automation_data)
+        if url.path == '/api/web_login/state':
+            return await route.fulfill(json=qr_state)
         if url.path == '/api/logs':
             return await route.fulfill(json={'ok': True, 'text': '2026-12-15 09:00:01 INFO 示例运行日志正常\n'})
         raise AssertionError('Unexpected GET: ' + url.path)
@@ -343,6 +363,83 @@ async def main():
             return {ok: darkMod===1 && val1===val2 && rem===0, n, darkMod, eq:val1===val2, rem};
         }''')
         assert qr_check['ok'], qr_check
+
+        # 6) v1.10.0 mobile stability & max_per_minute regressions:
+        await page.locator('#tab-checkin').click()
+        await page.locator('[data-action="set-status-filter"][data-filter="all"]').click()
+        await page.locator('.m-row-card').first.wait_for()
+        first_meta = await page.locator('.m-row-card .m-row-meta').first.inner_text()
+        assert 'group' not in first_meta and 'channel' not in first_meta, first_meta
+        await page.locator('#m-checkin-query').focus()
+        await page.evaluate("window.__qNode = document.querySelector('#m-checkin-query')")
+        await page.locator('#m-checkin-query').type('技术')
+        assert await page.evaluate("document.querySelector('#m-checkin-query') === window.__qNode && document.activeElement?.id === 'm-checkin-query'")
+        await page.locator('#m-checkin-query').fill('')
+        status['accounts'][0]['groups'][0]['feedback_hint'] = {'message': '对象形式回执说明'}
+        async with page.expect_response('**/api/status'):
+            await page.locator('#m-refresh-btn').click()
+        await page.locator('.m-row-card').first.get_by_role('button', name='详情与证据', exact=True).click()
+        sheet_txt = await page.locator('#sheet').inner_text()
+        assert '[object Object]' not in sheet_txt and '对象形式回执说明' in sheet_txt, sheet_txt
+        await page.locator('#sheet').get_by_role('button', name='关闭', exact=True).click()
+
+        await page.locator('#tab-messager').click()
+        await page.get_by_role('button', name='快捷编辑', exact=True).click()
+        await page.locator('#m-edit-mpm-enabled').check()
+        await page.locator('#m-edit-mpm-value').fill('4')
+        await page.locator('#m-preset-edit-form').get_by_role('button', name='保存方案', exact=True).click()
+        mpm_task_post = next(reversed([p['body'] for p in posts if p['path'] == '/api/messager/tasks']))
+        assert mpm_task_post['tasks'][0].get('max_per_minute') == 4, mpm_task_post
+        await page.locator('.messager-preset-card').get_by_text('≤4 条/分', exact=False).wait_for()
+
+        messager_data['runs'] = [{
+            'run_id': 'm-paused-2',
+            'account': '示例账号甲',
+            'chat': '-100101',
+            'target_name': '日常交流群',
+            'status': 'paused',
+            'sent_count': 4,
+            'total_count': 20,
+            'batch_size': 5,
+            'interval_min_seconds': 5,
+            'interval_max_seconds': 10,
+            'rest_min_seconds': 120,
+            'rest_max_seconds': 240,
+            'max_per_minute': 4,
+            'corpus_file': 'cf_a',
+            'can_adjust': True,
+            'adjustable_remaining': 16,
+            'task': {**messager_data['tasks'][0], 'corpus_file': 'cf_a'},
+            'logs': [],
+        }]
+        status['messager']['runs'] = copy.deepcopy(messager_data['runs'])
+        status['messager']['active'] = True
+        await page.locator('#m-refresh-btn').click()
+        await page.locator('.messager-adjust-box').wait_for(state='visible')
+        await page.locator('.messager-adjust-box select[data-adjust-field="corpus_file"]').select_option('cf_b')
+        await page.locator('.messager-adjust-box input[data-adjust-field="max_per_minute"]').fill('6')
+        status['messager']['runs'][0]['phase'] = '轮询保护中'
+        async with page.expect_response('**/api/status'):
+            await page.locator('#m-refresh-btn').click()
+        assert await page.locator('.messager-adjust-box input[data-adjust-field="max_per_minute"]').input_value() == '6'
+        await page.locator('.messager-adjust-box').get_by_role('button', name='应用调整', exact=True).click()
+        adj_mpm_post = next(reversed([p['body'] for p in posts if p['path'] == '/api/messager/adjust']))
+        assert adj_mpm_post.get('max_per_minute') == 6 and adj_mpm_post.get('corpus_file') == 'cf_b', adj_mpm_post
+        messager_data['runs'] = []
+        status['messager']['runs'] = []
+        status['messager']['active'] = False
+
+        await page.locator('#tab-overview').click()
+        await page.locator('.m-row-card').filter(has_text='示例账号乙').get_by_role('button', name='扫码登录', exact=True).click()
+        await page.locator('#m-qr-pwd-input').wait_for(state='visible')
+        await page.evaluate("window.__pwdNode = document.querySelector('#m-qr-pwd-input')")
+        await page.locator('#m-qr-pwd-input').type('pass12')
+        await page.wait_for_timeout(1300)
+        assert await page.evaluate("document.querySelector('#m-qr-pwd-input') === window.__pwdNode && document.querySelector('#m-qr-pwd-input').value === 'pass12'")
+        await page.locator('#sheet').get_by_role('button', name='关闭', exact=True).click()
+        await page.goto('about:blank')
+        await page.goto(BASE_URL + '/m#messager?token=%E0%A4%A')
+        await page.locator('.messager-preset-card').wait_for(state='visible')
 
         assert not errors, errors
         await browser.close()

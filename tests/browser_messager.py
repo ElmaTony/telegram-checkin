@@ -1002,6 +1002,32 @@ async def main():
         }""")
         assert corpus_check == {'singleMulti': False, 'multiMulti': True}, corpus_check
 
+        # Verify max_per_minute rate limit toggle, preset button, save payload, start modal and picker popover bounds
+        messager_data['local_corpus'] = {'available': False, 'count': 0, 'categories': {}}
+        await page.locator('#messager-rate-limit-enabled').check()
+        await page.locator('[data-action="messager-mpm-preset"][data-mpm="5"]').click()
+        assert await page.locator('#messager-max-per-minute').input_value() == '5'
+        await page.locator('#messager-max-per-minute').fill('3')
+        await page.get_by_role('button', name='保存为常用预设', exact=True).click()
+        saved_tasks_post = next(reversed([p['body'] for p in posts if p['path'] == '/api/messager/tasks']))
+        assert any(t.get('max_per_minute') == 3 for t in saved_tasks_post.get('tasks', [])), saved_tasks_post
+        await page.locator('.messager-preset-card').get_by_text('≤3 条/分', exact=False).wait_for()
+        await main_action(page, '立即启动发送')
+        await page.locator('#modal').get_by_text('每分钟限速 ≤3 条/60秒', exact=False).wait_for()
+        await page.locator('#modal').get_by_role('button', name='返回检查', exact=True).click()
+        await page.locator('#messager-stop-enabled').check()
+        await page.locator('[data-action="toggle-messager-picker"][data-picker-target="messager-stop"]').click()
+        pop_bounds = await page.evaluate('''() => {
+            const p = document.querySelector('.picker-popover');
+            const tb = document.querySelector('.topbar');
+            if (!p) return null;
+            const r = p.getBoundingClientRect();
+            const tr = tb ? tb.getBoundingClientRect() : {bottom: 0};
+            return {top: r.top, right: r.right, innerWidth, topbarBottom: tr.bottom, width: r.width};
+        }''')
+        assert pop_bounds and pop_bounds['width'] >= 260 and pop_bounds['top'] >= 0 and pop_bounds['right'] <= pop_bounds['innerWidth'] + 1 and pop_bounds['top'] >= pop_bounds['topbarBottom'] - 1, pop_bounds
+        await page.keyboard.press('Escape')
+
         await browser.close()
 
     assert not errors, errors

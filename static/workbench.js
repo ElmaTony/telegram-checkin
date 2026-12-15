@@ -31,6 +31,13 @@ export function syncLinkedMessagerDom(mainEl,linked,mSummary,mActive,queuedIds,b
    if(!hasSelFn(a))a.replaceWith(b.cloneNode(true));
    return;
   }
+  if(a.tagName==='BUTTON'&&b.tagName==='BUTTON'){
+   if(hasSelFn(a))return;
+   for(const {name,value} of [...b.attributes])if(a.getAttribute(name)!==value)a.setAttribute(name,value);
+   for(const {name} of [...a.attributes])if(!b.hasAttribute(name))a.removeAttribute(name);
+   if(a.innerHTML!==b.innerHTML)a.innerHTML=b.innerHTML;
+   return;
+  }
   if(a.tagName===b.tagName&&a.children.length===b.children.length&&a.children.length>0){
    for(const {name,value} of [...b.attributes])if(a.getAttribute(name)!==value)a.setAttribute(name,value);
    for(const {name} of [...a.attributes])if(!b.hasAttribute(name))a.removeAttribute(name);

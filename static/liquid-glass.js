@@ -22,10 +22,13 @@ const DEFAULT_HIGHLIGHT_SELECTOR = [
  '.task-surface',
  '.inspector',
  '.sidebar-footer',
+ '.m-kpi',
+ '.m-row-card',
+ '.m-panel',
  'dialog[open]',
 ].join(',');
 
-const DEFAULT_PRESS_SELECTOR = 'button,.metric-card,.messager-preset-card,.account-card';
+const DEFAULT_PRESS_SELECTOR = 'button,.metric-card,.messager-preset-card,.account-card,.m-kpi,.m-row-card';
 
 let activeLensSpecs = DEFAULT_LENS_SPECS;
 let activeHighlightSelector = DEFAULT_HIGHLIGHT_SELECTOR;
@@ -81,10 +84,11 @@ function buildDisplacementDataUrl(width,height,radius,bezelPx){
     const sdf=outDist+inDist-r; // < 0 在圆角矩形内部
 
     let dx=0,dy=0;
-    if(sdf<=0&&sdf>-bezelPx){
-     // 计算内向法线近似并叠加四次衰减曲线 (bendCurve)
-     const u=Math.max(0,Math.min(1,(-sdf)/bezelPx));
-     const strength=Math.pow(1-u,3.2);
+    if(sdf<=-1.2&&sdf>-bezelPx){
+     // 计算内向法线近似并叠加边缘羽化 + 四次折射曲线，防止贴边采样产生暗边伪影
+     const u=Math.max(0,Math.min(1,(-sdf-1.2)/Math.max(1,bezelPx-1.2)));
+     const edgeFeather=Math.min(1,(-sdf-1.2)/2.5);
+     const strength=Math.pow(1-u,3.0)*edgeFeather;
      let nx=0,ny=0;
      if(outDist>0.001){
       nx=(px>=0?ox:-ox)/outDist;
@@ -94,7 +98,6 @@ function buildDisplacementDataUrl(width,height,radius,bezelPx){
      }else{
       ny=py>=0?1:-1;
      }
-     // 光线向边缘法线轻度折射偏移
      dx=nx*strength;
      dy=ny*strength;
     }
@@ -125,9 +128,10 @@ function installOpticalSvgDefs(){
  svg.setAttribute('aria-hidden','true');
  svg.style.cssText='position:fixed;width:0;height:0;overflow:hidden;pointer-events:none;';
  svg.innerHTML=`<defs>
-  <filter id="lg-refract-pill" x="-10%" y="-10%" width="120%" height="120%" color-interpolation-filters="sRGB">
+  <filter id="lg-refract-pill" x="-6%" y="-6%" width="112%" height="112%" color-interpolation-filters="sRGB">
    <feImage href="${pillUrl}" x="0" y="0" width="100%" height="100%" preserveAspectRatio="none" result="map"/>
-   <feDisplacementMap in="SourceGraphic" in2="map" scale="6" xChannelSelector="R" yChannelSelector="G"/>
+   <feDisplacementMap in="SourceGraphic" in2="map" scale="4.5" xChannelSelector="R" yChannelSelector="G" result="disp"/>
+   <feComposite in="disp" in2="SourceAlpha" operator="in"/>
   </filter>
  </defs>`;
  document.body.appendChild(svg);
@@ -148,10 +152,10 @@ function applyLensTransform(st){
   st.el.style.opacity='0';
   return;
  }
- st.el.style.opacity='1';
  st.el.style.width=`${st.w.toFixed(2)}px`;
  st.el.style.height=`${st.h.toFixed(2)}px`;
  st.el.style.transform=`translate3d(${st.x.toFixed(2)}px, ${st.y.toFixed(2)}px, 0)`;
+ st.el.style.opacity='1';
 }
 
 function tickLenses(nowMs){
@@ -211,9 +215,11 @@ export function syncLiquidGlassLenses(immediate=false){
   const btn=container?.querySelector(spec.activeSelector);
   let st=lensStates.get(spec.key);
   if(!st){
-   st={hasInit:false,x:0,y:0,w:0,h:0,vx:0,vy:0,vw:0,vh:0,tx:0,ty:0,tw:0,th:0,visible:false,animating:false,el:null};
+   st={hasInit:false,x:0,y:0,w:0,h:0,vx:0,vy:0,vw:0,vh:0,tx:0,ty:0,tw:0,th:0,visible:false,animating:false,el:null,lastContainer:null};
    lensStates.set(spec.key,st);
   }
+  const wasVisible=st.visible;
+  const sameContainer=!st.lastContainer||st.lastContainer===container;
   if(!container||!btn||btn.offsetWidth<=0||btn.offsetHeight<=0){
    st.visible=false;
    st.animating=false;
@@ -222,6 +228,7 @@ export function syncLiquidGlassLenses(immediate=false){
   }
 
   let lensEl=container.querySelector(':scope > .lg-lens');
+  const hadEl=Boolean(lensEl);
   if(!lensEl){
    lensEl=document.createElement('span');
    lensEl.className='lg-lens';
@@ -229,17 +236,19 @@ export function syncLiquidGlassLenses(immediate=false){
    container.prepend(lensEl);
   }
   st.el=lensEl;
+  st.lastContainer=container;
 
   const tx=btn.offsetLeft;
   const ty=btn.offsetTop;
   const tw=btn.offsetWidth;
   const th=btn.offsetHeight;
   const largeJump=st.hasInit&&(Math.abs(tw-st.tw)>tw*1.4||Math.abs(ty-st.ty)>400);
+  const shouldSnap=!st.hasInit||!wasVisible||snap||largeJump||(!hadEl&&!sameContainer);
 
   st.tx=tx;st.ty=ty;st.tw=tw;st.th=th;
   st.visible=true;
 
-  if(!st.hasInit||snap||largeJump){
+  if(shouldSnap){
    st.hasInit=true;
    st.x=tx;st.y=ty;st.w=tw;st.h=th;
    st.vx=0;st.vy=0;st.vw=0;st.vh=0;
@@ -297,7 +306,13 @@ function bindGlobalPointerPhysics(){
  document.addEventListener('pointerleave',()=>{
   pendingPointer=null;
   clearGlowTarget();
- },true);
+ });
+ document.addEventListener('pointerout',ev=>{
+  if(!ev.relatedTarget){
+   pendingPointer=null;
+   clearGlowTarget();
+  }
+ });
 
  const clearPress=()=>document.querySelectorAll('[data-lg-pressed="1"]').forEach(el=>el.removeAttribute('data-lg-pressed'));
  document.addEventListener('pointerdown',ev=>{

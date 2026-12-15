@@ -13,6 +13,7 @@
 import asyncio
 import base64
 import hashlib
+import inspect
 import json
 import logging
 import os
@@ -49,7 +50,7 @@ _HAS_TELEGRAM_AUTH_JS = r"""(store) => {
         try {
             const obj = JSON.parse(raw);
             if (obj && typeof obj === 'object' && (
-                obj.userId || obj.dcId || obj.auth_key ||
+                obj.userId || obj.auth_key ||
                 obj.dc1_auth_key || obj.dc2_auth_key || obj.dc3_auth_key || obj.dc4_auth_key || obj.dc5_auth_key
             )) return true;
         } catch {}
@@ -65,6 +66,20 @@ _ALLOWED_IMAGE_EXTS = {'.png', '.jpg', '.jpeg', '.webp', '.gif', '.bmp', '.avif'
 
 def _is_int_peer(value):
     return bool(re.fullmatch(r'-?[0-9]+', str(value or '').strip()))
+
+
+async def _call_is_logged_in(engine, allow_relogin=False):
+    """Invoke engine.is_logged_in compatibly with fake/mock engines lacking optional parameters."""
+    fn = getattr(engine, 'is_logged_in', None)
+    if not callable(fn):
+        return False
+    try:
+        params = inspect.signature(fn).parameters
+        if 'allow_relogin' in params or any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()):
+            return await fn(allow_relogin=allow_relogin)
+    except (TypeError, ValueError):
+        pass
+    return await fn()
 
 log = logging.getLogger("checkin.web")
 
@@ -528,7 +543,7 @@ class WebEngine:
                 continue
         return False
 
-    async def is_logged_in(self):
+    async def is_logged_in(self, allow_relogin=False):
         for attempt in range(3):
             try:
                 await self.page.goto(BASE_URL, wait_until="domcontentloaded", timeout=15000)
@@ -640,6 +655,9 @@ class WebEngine:
                             auth_seen_since = None
                             deadline = max(deadline, time.monotonic() + 15.0)
                             continue
+                        if allow_relogin:
+                            saw_login_form = True
+                            break
                         raise RuntimeError(
                             "本地 Telegram 登录凭证仍存在，但网页版未能完成会话同步（可能是代理未转发 WebSocket、页面版本刚切换或网络缓慢）；"
                             "已保留既有登录态，本次未发送，请检查代理节点或稍后重试"
@@ -652,14 +670,17 @@ class WebEngine:
                 auth_seen_since = None
             await asyncio.sleep(.25)
         if not saw_login_form:
-            if last_has_user_auth:
+            if last_has_user_auth and allow_relogin:
+                saw_login_form = True
+            elif last_has_user_auth:
                 raise RuntimeError(
                     "本地 Telegram 登录凭证仍存在，但网页版会话同步超时；"
                     "已保留既有登录态，本次未发送，请检查代理节点或稍后重试"
                 )
-            raise RuntimeError(
-                "Telegram 网页版加载超时，未能确认登录态；请检查网络或代理（已保留既有登录标记，本次未发送）"
-            )
+            else:
+                raise RuntimeError(
+                    "Telegram 网页版加载超时，未能确认登录态；请检查网络或代理（已保留既有登录标记，本次未发送）"
+                )
         self.marker().unlink(missing_ok=True)
         bak_file = self._session_backup_file()
         if bak_file.is_file():
@@ -699,7 +720,7 @@ class WebEngine:
         self.headless = False
         await self.launch()
         try:
-            if await self.is_logged_in():
+            if await _call_is_logged_in(self, allow_relogin=True):
                 print("✅ 该账号已是登录状态，无需扫码")
                 self.marker().write_text("ok", encoding="utf-8")
                 self._cleanup_staged_session_files()
@@ -4590,7 +4611,7 @@ class HeadlessQrLoginSession:
                 await self.engine.preflight_network()
             await self.engine.launch()
             self.phase = '无头浏览器已就绪，正在打开 Telegram Web 登录页…'
-            if await self.engine.is_logged_in():
+            if await _call_is_logged_in(self.engine, allow_relogin=True):
                 await self._confirm_logged_in()
                 return self.snapshot()
 

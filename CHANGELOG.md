@@ -1,5 +1,20 @@
 # 更新记录
 
+## 1.10.0 — 2026-12-15
+
+- **群聊发言新增「每分钟（60 秒）内发言数量上限（`max_per_minute`）」配额及持久化滑窗保护**（`core/messager.py`、`gui.py`、`static/messager.js`、`static/app.js`、`static/mobile.js`、`static/design-tokens.css`、`static/app.css`）：
+  - 在方案配置与暂停微调新增每分钟上限开关及上限设置（关闭为不限，开启为 `1–60` 条/60 秒，提供常用快捷预设），实时计入预计完成耗时与风控/时间段可达性预检，并在启动确认弹窗及预设卡片直观标注。
+  - 在运行状态持久化每目标群的 `recent_send_timestamps` 滑窗账本，发送批前等待循环、批内冷却与发前最后一道原子闸门同步核验 60 秒滚动计数；无论经历暂停恢复、停止重开还是重启进程从磁盘接续，均严格遵守每分钟发言数量死线；`adjust_paused()` 拦截已发完等待删除的误操作、按分段余量重算总条数并校验 `max_per_minute`。
+- **全面强化 `/m` 手机端远程控制全链路稳定性**（`mobile.html`、`static/mobile.js`、`static/mobile.css`、`static/core.js`、`static/qrcode.js`）：
+  - `consumeHashToken()` 与 `saveToken()` 安全解码并持久保存访问令牌（畸形 `#token=` 不抛出异常或白屏）；升级 `api()` 超时控制、非 JSON 错误兜底、轮询互斥与网络断连指数退避重连，支持服务升级/重启检测后自动恢复与清晰状态提示。
+  - 拆分签到列表局部渲染容器使搜索过滤期间保持焦点与输入法不收键盘；消除对象形态 `feedback_hint` 引起的 `[object Object]` 展示并用中文标签显示会话类型；2FA 提交与状态轮询互斥并增量刷新，避免打断输入密码；快捷编辑与暂停微调补全 `max_per_minute`、`corpus_file` 切换与 `dirty` 防覆盖保护；全局互斥锁防止手机触屏连点并发重入；内置 QR 编码器扩展至 Version 15-M 并补充 XML 属性转义以承载完整含令牌访问链接。
+- **继续深化双端 Apple Liquid Glass 设计系统与交互体验修复**（`static/liquid-glass.js`、`static/design-tokens.css`、`static/app.css`、`static/mobile.css`、`mobile.html`）：
+  - 按 Apple Liquid Glass 光学层次补全明暗主题 `--glass` 与 `--brand-shadow` 令牌及无 `backdrop-filter` 回退策略；修复 `pointerleave` 捕获误清高亮、优化切页透镜首帧防闪烁与先布局后显影、调整羽化与 SVG 滤镜避免边缘伪影，并为移动端卡片、底栏、分段控件补齐动态高光与按压缩放质感，消除 `mobile.html` 深色模式首绘闪烁（FOUC）。
+  - 修复桌面端 `.picker-popover` 右界挤扁越界与向上翻折穿入 `.topbar` 的问题；修复桌面/手机升级进度条回退及空阶段滞留、`syncLinkedMessagerDom` 丢失按钮焦点、日志非自动跟随时跳顶、选择器重绘丢滚焦、`tz-search` 输入卡顿、语料长按 Unicode 码点拆分保护多行段子完整性，以及远程链接 `http(s)` 协议校验与防剪贴板 Toast 泄露令牌。
+- **修复多处后端潜伏缺陷**（`core/messager.py`、`core/proxy.py`、`core/runner.py`、`web_engine.py`、`gui.py`）：
+  - 修复 `core/messager.py` `_browser_slot(..., ignore_hard_stop=True)` 异常退出生成器协议违反、多时段分段续发边界与跨零点放行、单次预约仅在最终入队成功后消费、`scheduler_tick` 账号占用/保护期退避及重命名/删号清理限速时间戳账本。
+  - 统一 `core/runner.py` `_group_selected_for_web_round()` 确保 `recheck=True` 只筛当日未确认且可补查群聊；收紧 `web_engine.py` `is_logged_in(allow_relogin=False)` 对裸 `dcId` 的误判；升级 `core/proxy.py` 正则完整脱敏含 `@` 特殊字符的代理凭据日志；增强 `gui.py` 全局 500 JSON 异常处理、静态资源 `Cache-Control: no-store`、扫描写盘 `round.lock` 加锁、探针异常释放浏览器槽、配置重命名并发传参及仅输出真实监听端口建议。
+
 ## 1.9.0 — 2026-12-15
 
 - **新增 Apple Liquid Glass 手机端远程控制界面 `/m` 与桌面顶栏扫码联动**（`mobile.html`、`static/mobile.css`、`static/mobile.js`、`static/design-tokens.css`、`static/theme.js`、`static/liquid-glass.js`、`static/qrcode.js`、`gui.py`、`gui.html`、`static/app.js`）：

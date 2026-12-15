@@ -262,7 +262,10 @@ export function updateLiveCardHtml(state,savedZone){
  const canSelfRestart=upd.can_self_restart!==false;
  const checkedText=upd.checked_at?formatTime(upd.checked_at,savedZone)||upd.checked_at:'尚未检查';
  const modeText=`${upd.mode==='portable'?'独立运行包':'源码部署'}${upd.target?` · ${upd.target}`:''}`;
- const pct=isReconnecting?100:Math.round(Math.max(5,Math.min(100,Number(prog.percent||(state.applyingUpdate?15:0)))));
+ const rawPct=isReconnecting?100:Math.round(Math.max(5,Math.min(100,Number(prog.percent||(state.applyingUpdate?5:0)))));
+ if(!inProg){state.maxUpdatePct=0;}
+ else{state.maxUpdatePct=Math.max(Number(state.maxUpdatePct||0),rawPct);}
+ const pct=isReconnecting?100:(inProg?Math.max(rawPct,Number(state.maxUpdatePct||5)):rawPct);
  const isSwappingPhase=phase==='swapping'||phase==='deferred_swap';
  const isDeferred=isReconnecting&&(isSwappingPhase||Boolean(upd.deferred_swap));
  const phaseMsg=isReconnecting

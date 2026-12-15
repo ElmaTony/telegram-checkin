@@ -103,7 +103,8 @@ function normalizeCategoryBlocks(rawBlocks) {
     blocks.push([item.trim()]);
    }
   }
-  if (blocks.length) clean[key] = blocks;
+  if (!blocks.length) continue;
+  clean[String(key).trim().toLowerCase()] = blocks;
  }
  return clean;
 }
@@ -170,19 +171,35 @@ export function generateMessagerCorpus(existingText = '', targetCount = 60, pool
   };
  }
 
- const base = replaceExisting ? [] : existingLines;
- const seen = new Set(base);
- const seenNorm = new Set(base.map(normCorpusKey).filter(Boolean));
+ const base = [];
+ const seen = new Set();
+ const seenNorm = new Set();
+ for (const line of (replaceExisting ? [] : existingLines)) {
+  const clean = String(line || '').trim();
+  if (!clean) continue;
+  const nk = normCorpusKey(clean);
+  if (seen.has(clean) || (nk && seenNorm.has(nk))) continue;
+  seen.add(clean);
+  if (nk) seenNorm.add(nk);
+  base.push(clean);
+ }
  const avoidSet = new Set(replaceExisting ? existingLines : []);
  const avoidNorm = new Set(replaceExisting ? existingLines.map(normCorpusKey).filter(Boolean) : []);
  const out = [...base];
 
- const pushUnique = (line, allowAvoid = false) => {
+ const canUseLine = (line, allowAvoid = false) => {
   const clean = String(line || '').trim();
   if (!clean || seen.has(clean)) return false;
   const nk = normCorpusKey(clean);
   if (nk && seenNorm.has(nk)) return false;
   if (!allowAvoid && (avoidSet.has(clean) || (nk && avoidNorm.has(nk)))) return false;
+  return true;
+ };
+
+ const pushUnique = (line, allowAvoid = false) => {
+  const clean = String(line || '').trim();
+  if (!canUseLine(clean, allowAvoid)) return false;
+  const nk = normCorpusKey(clean);
   seen.add(clean);
   if (nk) seenNorm.add(nk);
   out.push(clean);
@@ -191,13 +208,21 @@ export function generateMessagerCorpus(existingText = '', targetCount = 60, pool
 
  if (Object.keys(categorizedBlocks).length > 0) {
   const blocks = buildInterleavedBlocks(category, categorizedBlocks);
+  const usedBlockIndices = new Set();
   for (const allowAvoid of [false, true]) {
-   for (const block of blocks) {
+   for (let bi = 0; bi < blocks.length; bi++) {
     if (out.length >= want) break;
+    if (usedBlockIndices.has(bi)) continue;
+    const block = blocks[bi];
+    if (block.length > 1 && !allowAvoid && block.some(line => !canUseLine(line, false))) {
+     continue;
+    }
+    let addedHere = 0;
     for (const line of block) {
      if (out.length >= want) break;
-     pushUnique(line, allowAvoid);
+     if (pushUnique(line, allowAvoid)) addedHere += 1;
     }
+    if (addedHere > 0) usedBlockIndices.add(bi);
    }
   }
  }
@@ -243,11 +268,12 @@ function splitLongClause(clause, idealMax, hardMax) {
  }
  const finalParts = [];
  for (const item of grouped) {
-  if (item.length <= hardMax) {
+  const codepoints = Array.from(item);
+  if (codepoints.length <= hardMax) {
    finalParts.push(item);
   } else {
-   for (let i = 0; i < item.length; i += hardMax) {
-    finalParts.push(item.slice(i, i + hardMax).trim());
+   for (let i = 0; i < codepoints.length; i += hardMax) {
+    finalParts.push(codepoints.slice(i, i + hardMax).join('').trim());
    }
   }
  }

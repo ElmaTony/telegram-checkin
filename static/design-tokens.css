@@ -10,6 +10,7 @@
   /* 空间画布与玻璃材质层次：canvas → ambient → paper → panel → soft */
   --canvas: #eef2f7;
   --paper: rgba(255, 255, 255, 0.64);
+  --glass: rgba(255, 255, 255, 0.72);
   --panel: rgba(255, 255, 255, 0.78);
   --panel-solid: #ffffff;
   --rail: rgba(247, 249, 253, 0.62);
@@ -17,16 +18,16 @@
   --soft-hover: rgba(230, 236, 246, 0.90);
   --raised: rgba(255, 255, 255, 0.96);
   --seg-active: rgba(255, 255, 255, 0.94);
-  --lens-bg: linear-gradient(155deg, rgba(255, 255, 255, 0.92) 0%, rgba(241, 246, 255, 0.78) 100%);
+  --lens-bg: linear-gradient(155deg, rgba(255, 255, 255, 0.94) 0%, rgba(238, 244, 255, 0.80) 100%);
 
   /* 玻璃光学与边缘高光棱线 */
-  --glass-blur: 22px;
-  --glass-blur-sm: 14px;
-  --glass-sat: 180%;
+  --glass-blur: 24px;
+  --glass-blur-sm: 15px;
+  --glass-sat: 185%;
   --glass-border: rgba(255, 255, 255, 0.78);
   --glass-border-strong: rgba(255, 255, 255, 0.94);
-  --glass-rim: inset 0 1px 0 rgba(255, 255, 255, 0.90), inset 0 -1px 0 rgba(15, 23, 42, 0.04);
-  --glass-specular: radial-gradient(280px circle at var(--lg-x, 50%) var(--lg-y, 50%), rgba(255, 255, 255, 0.56), transparent 62%);
+  --glass-rim: inset 0 1px 0 rgba(255, 255, 255, 0.92), inset 0 -1px 0 rgba(15, 23, 42, 0.05);
+  --glass-specular: radial-gradient(280px circle at var(--lg-x, 50%) var(--lg-y, 50%), rgba(255, 255, 255, 0.58), transparent 62%);
 
   /* 排版色系 & 发丝分隔线 (WCAG AA >= 4.5:1) */
   --text: #1d1d1f;
@@ -45,6 +46,7 @@
   --accent-ink: #ffffff;
   --brand-bg: linear-gradient(150deg, #3898ff 0%, #007aff 56%, #005ec4 100%);
   --brand-ring: rgba(0, 122, 255, 0.28);
+  --brand-shadow: 0 6px 18px rgba(0, 122, 255, 0.26), inset 0 1px 0 rgba(255, 255, 255, 0.36);
 
   --ok: #157f3c;
   --ok-fill: rgba(21, 128, 61, 0.10);
@@ -97,6 +99,7 @@
 
   --canvas: #0c0d12;
   --paper: rgba(20, 22, 29, 0.72);
+  --glass: rgba(22, 24, 33, 0.74);
   --panel: rgba(34, 36, 46, 0.66);
   --panel-solid: #1e2028;
   --rail: rgba(22, 24, 32, 0.68);
@@ -104,15 +107,15 @@
   --soft-hover: rgba(58, 62, 78, 0.74);
   --raised: rgba(28, 31, 42, 0.96);
   --seg-active: rgba(68, 73, 90, 0.84);
-  --lens-bg: linear-gradient(155deg, rgba(255, 255, 255, 0.16) 0%, rgba(255, 255, 255, 0.06) 100%);
+  --lens-bg: linear-gradient(155deg, rgba(255, 255, 255, 0.18) 0%, rgba(255, 255, 255, 0.07) 100%);
 
-  --glass-blur: 24px;
-  --glass-blur-sm: 14px;
-  --glass-sat: 165%;
-  --glass-border: rgba(255, 255, 255, 0.12);
-  --glass-border-strong: rgba(255, 255, 255, 0.22);
-  --glass-rim: inset 0 1px 0 rgba(255, 255, 255, 0.17), inset 0 -1px 0 rgba(0, 0, 0, 0.35);
-  --glass-specular: radial-gradient(280px circle at var(--lg-x, 50%) var(--lg-y, 50%), rgba(255, 255, 255, 0.16), transparent 62%);
+  --glass-blur: 26px;
+  --glass-blur-sm: 15px;
+  --glass-sat: 170%;
+  --glass-border: rgba(255, 255, 255, 0.13);
+  --glass-border-strong: rgba(255, 255, 255, 0.23);
+  --glass-rim: inset 0 1px 0 rgba(255, 255, 255, 0.18), inset 0 -1px 0 rgba(0, 0, 0, 0.36);
+  --glass-specular: radial-gradient(280px circle at var(--lg-x, 50%) var(--lg-y, 50%), rgba(255, 255, 255, 0.17), transparent 62%);
 
   --text: #f5f5f7;
   --text-2: #d3d3db;
@@ -129,6 +132,7 @@
   --accent-ink: #ffffff;
   --brand-bg: linear-gradient(150deg, #52a4ff 0%, #3291ff 55%, #006be6 100%);
   --brand-ring: rgba(50, 145, 255, 0.34);
+  --brand-shadow: 0 6px 20px rgba(50, 145, 255, 0.34), inset 0 1px 0 rgba(255, 255, 255, 0.28);
 
   --ok: #4ade80;
   --ok-fill: rgba(34, 197, 94, 0.14);
@@ -161,6 +165,7 @@
     color-scheme: dark;
     --canvas: #0c0d12;
     --paper: rgba(20, 22, 29, 0.72);
+    --glass: rgba(22, 24, 33, 0.74);
     --panel: rgba(34, 36, 46, 0.66);
     --panel-solid: #1e2028;
     --rail: rgba(22, 24, 32, 0.68);
@@ -168,14 +173,14 @@
     --soft-hover: rgba(58, 62, 78, 0.74);
     --raised: rgba(28, 31, 42, 0.96);
     --seg-active: rgba(68, 73, 90, 0.84);
-    --lens-bg: linear-gradient(155deg, rgba(255, 255, 255, 0.16) 0%, rgba(255, 255, 255, 0.06) 100%);
-    --glass-blur: 24px;
-    --glass-blur-sm: 14px;
-    --glass-sat: 165%;
-    --glass-border: rgba(255, 255, 255, 0.12);
-    --glass-border-strong: rgba(255, 255, 255, 0.22);
-    --glass-rim: inset 0 1px 0 rgba(255, 255, 255, 0.17), inset 0 -1px 0 rgba(0, 0, 0, 0.35);
-    --glass-specular: radial-gradient(280px circle at var(--lg-x, 50%) var(--lg-y, 50%), rgba(255, 255, 255, 0.16), transparent 62%);
+    --lens-bg: linear-gradient(155deg, rgba(255, 255, 255, 0.18) 0%, rgba(255, 255, 255, 0.07) 100%);
+    --glass-blur: 26px;
+    --glass-blur-sm: 15px;
+    --glass-sat: 170%;
+    --glass-border: rgba(255, 255, 255, 0.13);
+    --glass-border-strong: rgba(255, 255, 255, 0.23);
+    --glass-rim: inset 0 1px 0 rgba(255, 255, 255, 0.18), inset 0 -1px 0 rgba(0, 0, 0, 0.36);
+    --glass-specular: radial-gradient(280px circle at var(--lg-x, 50%) var(--lg-y, 50%), rgba(255, 255, 255, 0.17), transparent 62%);
     --text: #f5f5f7;
     --text-2: #d3d3db;
     --muted: #a1a2ad;
@@ -190,6 +195,7 @@
     --accent-ink: #ffffff;
     --brand-bg: linear-gradient(150deg, #52a4ff 0%, #3291ff 55%, #006be6 100%);
     --brand-ring: rgba(50, 145, 255, 0.34);
+    --brand-shadow: 0 6px 20px rgba(50, 145, 255, 0.34), inset 0 1px 0 rgba(255, 255, 255, 0.28);
     --ok: #4ade80;
     --ok-fill: rgba(34, 197, 94, 0.14);
     --warn: #fbbf24;
@@ -1003,8 +1009,9 @@ dialog > p, dialog form > p { margin-bottom: 18px; }
   position: absolute;
   top: calc(100% + 6px);
   left: 0;
-  z-index: 40;
-  width: min(352px, 100%);
+  z-index: 80;
+  width: min(352px, calc(100vw - 24px));
+  min-width: 272px;
   padding: 12px;
   border: 1px solid var(--glass-border-strong);
   border-radius: var(--r-xl);
@@ -1015,14 +1022,16 @@ dialog > p, dialog form > p { margin-bottom: 18px; }
   color: var(--text);
 }
 .picker-popover.is-flipped { top: auto; bottom: calc(100% + 6px); }
-.picker-popover.tz-popover { width: min(440px, 100%); padding: 10px; }
+.picker-popover.is-right-aligned { left: auto; right: 0; }
+.picker-popover.tz-popover { width: min(440px, calc(100vw - 24px)); min-width: min(300px, calc(100vw - 24px)); padding: 10px; }
 .panel:has(.picker-popover:not([hidden])),
 .global-settings:has(.picker-popover:not([hidden])),
 .messager-window-card:has(.picker-popover:not([hidden])),
 .messager-stop-box:has(.picker-popover:not([hidden])),
+.messager-rate-limit-box:has(.picker-popover:not([hidden])),
 .picker-wrap:has(.picker-popover:not([hidden])) {
   position: relative;
-  z-index: 45;
+  z-index: 75;
 }
 .picker-header {
   display: flex;
@@ -1138,22 +1147,27 @@ dialog > p, dialog form > p { margin-bottom: 18px; }
 /* 发言共享组件：停止时间配置盒、运行槽位、调整盒、预约条、预设卡 */
 .messager-windows-box,
 .messager-delete-box,
-.messager-stop-box {
+.messager-stop-box,
+.messager-rate-limit-box {
   display: grid;
   gap: 10px;
   padding: 13px 14px;
-  border: 1px solid var(--line);
+  border: 1px solid var(--glass-border);
   border-radius: var(--r-lg);
   background: var(--soft);
+  box-shadow: var(--glass-rim);
 }
 .messager-windows-body,
 .messager-delete-body,
-.messager-stop-body { display: grid; gap: 10px; }
+.messager-stop-body,
+.messager-rate-limit-body { display: grid; gap: 10px; }
 .messager-windows-body[hidden],
 .messager-delete-body[hidden],
-.messager-stop-body[hidden] { display: none; }
+.messager-stop-body[hidden],
+.messager-rate-limit-body[hidden] { display: none; }
 .messager-delete-row,
-.messager-stop-row {
+.messager-stop-row,
+.messager-rate-limit-row {
   display: grid;
   grid-template-columns: minmax(150px, 220px) minmax(0, 1fr);
   align-items: end;
@@ -1288,6 +1302,14 @@ dialog > p, dialog form > p { margin-bottom: 18px; }
 .field.messager-adjust-toggles input[type="number"] {
   width: 88px;
   flex: 0 0 auto;
+}
+.messager-adjust-toggles .messager-adjust-mpm-wrap {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+.messager-adjust-toggles .messager-adjust-mpm-wrap input[type="number"] {
+  width: 74px;
 }
 .messager-adjust-error { margin-bottom: 0; }
 .messager-adjust-actions {
@@ -1434,4 +1456,10 @@ dialog > p, dialog form > p { margin-bottom: 18px; }
 @keyframes toast-in {
   from { opacity: 0; transform: translateY(10px) scale(0.98); }
   to { opacity: 1; transform: none; }
+}
+
+@supports not ((backdrop-filter: blur(1px)) or (-webkit-backdrop-filter: blur(1px))) {
+  .panel, .lg-lens, .toast, dialog, .picker-popover, .m-topbar, .m-tabbar, .m-kpi, .m-row-card {
+    background: var(--panel-solid);
+  }
 }

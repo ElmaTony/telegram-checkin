@@ -864,7 +864,7 @@ def _is_github_rate_limit_http(url, http_err):
 
 def _sanitize_err_text(err):
     txt = str(err)
-    return txt.replace("@", "[at]") if "://" in txt and "@" in txt else txt
+    return re.sub(r'([a-zA-Z][a-zA-Z0-9+.-]*://)([^\s/]+)@', r'\1***@', txt)
 
 
 def open_url_with_proxy(url, *, cfg=None, candidates=None, timeout=20, headers=None):

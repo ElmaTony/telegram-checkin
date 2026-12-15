@@ -28,6 +28,41 @@ export const MESSAGER_MAX_WINDOWS = 12;
 export const MESSAGER_MIN_DELETE_AFTER = 5;
 export const MESSAGER_MAX_DELETE_AFTER = 86400;
 export const MESSAGER_DEFAULT_DELETE_AFTER = 60;
+export const MESSAGER_MIN_MAX_PER_MINUTE = 1;
+export const MESSAGER_MAX_PER_MINUTE = 60;
+export const MESSAGER_DEFAULT_MAX_PER_MINUTE = 0;
+
+const MAX_PER_MINUTE_PRESETS = [
+ ['1','1 条/分'],
+ ['3','3 条/分'],
+ ['5','5 条/分'],
+ ['10','10 条/分'],
+ ['20','20 条/分'],
+];
+
+export function normalizeHhmmInput(val){
+ const s=String(val||'').trim();
+ if(!s)return '';
+ const m=s.match(/^(\d{1,2}):(\d{2})$/);
+ if(m)return `${m[1].padStart(2,'0')}:${m[2]}`;
+ return s;
+}
+
+export function maxMessagesForDuration(durSec,minGapSec,maxPerMin=0){
+ const d=Number(durSec||0);
+ if(!(d>=5))return 0;
+ const gap=Math.max(0,Number(minGapSec)||0);
+ const gapCap=gap>0?(Math.floor(d/gap)+1):1000000;
+ const mpm=Math.floor(Number(maxPerMin)||0);
+ if(mpm>0){
+  const fullMin=Math.floor(d/60);
+  const rem=d-fullMin*60;
+  const remCap=rem>=0?(Math.floor(rem/(gap>0?gap:0.001))+1):0;
+  const rateCap=fullMin*mpm+Math.min(mpm,remCap);
+  return Math.min(gapCap,rateCap);
+ }
+ return gapCap;
+}
 
 const DELETE_AFTER_PRESETS = [
  ['15','15 秒'],
@@ -191,13 +226,17 @@ function canonicalMessagerTask(src,fromDraft=false){
   ?[]
   :(fromDraft?parseMessagerMessages(src?.messagesText):(Array.isArray(src?.messages)?src.messages.map(s=>String(s).trim()).filter(Boolean):parseMessagerMessages(src?.messagesText)));
  const rawWins=Array.isArray(src?.windows)&&src.windows.length?src.windows:[{start_time:src?.start_time||'20:00',end_time:src?.end_time||'22:00',count:Number(src?.total_count),min_count:Number(src?.min_count||0),daily_enabled:Boolean(src?.daily_enabled),once_enabled:Boolean(src?.once_enabled)}];
- const stopTime=fromDraft
+ const stopTime=normalizeHhmmInput(fromDraft
   ?(src?.stop_time_enabled?String(src?.stop_time||'').trim():'')
   :(src?.stop_time_enabled===false
     ?''
-    :(String(src?.stop_time||'').trim()||String(src?.reservation?.stop_time||'').trim()));
+    :(String(src?.stop_time||'').trim()||String(src?.reservation?.stop_time||'').trim())));
  const normRes=normalizeSchemeReservation(src?.reservation);
  normRes.stop_time=stopTime;
+ const rawMpm=fromDraft
+  ?(src?.max_per_minute_enabled?Number(src?.max_per_minute||0):0)
+  :Number(src?.max_per_minute||0);
+ const maxPerMin=Number.isFinite(rawMpm)&&rawMpm>0?Math.max(MESSAGER_MIN_MAX_PER_MINUTE,Math.min(MESSAGER_MAX_PER_MINUTE,Math.floor(rawMpm))):0;
  return {
   name:String(src?.name||'').trim()||String(src?.title||src?.chat||'').trim(),
   account:String(src?.account||'').trim(),
@@ -233,6 +272,7 @@ function canonicalMessagerTask(src,fromDraft=false){
   batch_size:Number(src?.batch_size||MESSAGER_DEFAULT_BATCH),
   rest_min_seconds:Number(src?.rest_min_seconds||MESSAGER_DEFAULT_REST_MIN),
   rest_max_seconds:Number(src?.rest_max_seconds||MESSAGER_DEFAULT_REST_MAX),
+  max_per_minute:maxPerMin,
   delete_after_enabled:Boolean(src?.delete_after_enabled),
   delete_after_seconds:Number(src?.delete_after_seconds||MESSAGER_DEFAULT_DELETE_AFTER),
   join_checkin:Boolean(src?.join_checkin),
@@ -250,6 +290,7 @@ export function isMessagerDraftDirty(draft,savedTasks){
    ||String(draft.messagesText||'').trim()
    ||draft.windows_enabled
    ||draft.stop_time_enabled
+   ||draft.max_per_minute_enabled
    ||draft.delete_after_enabled
    ||draft.join_checkin
    ||draft.reservation?.enabled
@@ -365,6 +406,8 @@ export function createMessagerDraft(cfg,status,preset=null){
   batch_size:MESSAGER_DEFAULT_BATCH,
   rest_min_seconds:MESSAGER_DEFAULT_REST_MIN,
   rest_max_seconds:MESSAGER_DEFAULT_REST_MAX,
+  max_per_minute_enabled:false,
+  max_per_minute:5,
   start_time:'20:00',
   end_time:'22:00',
   daily_enabled:false,
@@ -383,7 +426,8 @@ export function createMessagerDraft(cfg,status,preset=null){
  const batchSize=preset.batch_size??(Number(preset.rest_every||0)>0?Math.min(MESSAGER_MAX_BATCH,Number(preset.rest_every)):MESSAGER_DEFAULT_BATCH);
  const winEnabled=preset.windows_enabled!==undefined?Boolean(preset.windows_enabled):Boolean(preset.mode==='window');
  const windows=normalizeDraftWindows(preset,total);
- const taskStop=String(preset.stop_time||preset.reservation?.stop_time||'').trim();
+ const taskStop=normalizeHhmmInput(preset.stop_time||preset.reservation?.stop_time||'');
+ const rawMpm=Math.max(0,Math.floor(Number(preset.max_per_minute||0)||0));
  return {
   ...base,
   ...preset,
@@ -397,6 +441,8 @@ export function createMessagerDraft(cfg,status,preset=null){
   batch_size:batchSize,
   rest_min_seconds:restMin,
   rest_max_seconds:preset.rest_max_seconds??Math.max(MESSAGER_DEFAULT_REST_MAX,Number(restMin)||MESSAGER_DEFAULT_REST_MIN),
+  max_per_minute_enabled:rawMpm>0,
+  max_per_minute:rawMpm>0?Math.min(MESSAGER_MAX_PER_MINUTE,rawMpm):5,
   windows_enabled:winEnabled,
   windows,
   mode:winEnabled?'window':'interval',
@@ -500,7 +546,15 @@ export function estimateSegmentSeconds(count,src){
  const intraGaps=Math.max(0,cnt-batches);
  const interBreaks=Math.max(0,batches-1);
  const overhead=batches*6+cnt*2.5;
- return Math.round((intraGaps*avgMsg+interBreaks*avgRest+overhead)*10)/10;
+ let totalSec=intraGaps*avgMsg+interBreaks*avgRest+overhead;
+ const rawMpm=src?.max_per_minute_enabled===false?0:Math.floor(Number(src?.max_per_minute)||0);
+ if(rawMpm>0&&cnt>rawMpm){
+  const fullCycles=Math.floor((cnt-1)/rawMpm);
+  const remInCycle=(cnt-1)%rawMpm;
+  const rateFloor=fullCycles*60+remInCycle*avgMsg+overhead;
+  totalSec=Math.max(totalSec,rateFloor);
+ }
+ return Math.round(totalSec*10)/10;
 }
 
 function nextStartMsForReservation(res,nowMs,zone){
@@ -703,6 +757,13 @@ export function evaluateMessagerRisk(draft,messagerPayload=null,cfg=null,status=
   }
  }
 
+ const rateLimitEnabled=Boolean(draft?.max_per_minute_enabled);
+ const rawMpmVal=rateLimitEnabled?numVal(draft?.max_per_minute):0;
+ if(rateLimitEnabled&&(!Number.isInteger(rawMpmVal)||rawMpmVal<MESSAGER_MIN_MAX_PER_MINUTE||rawMpmVal>MESSAGER_MAX_PER_MINUTE)){
+  violations.push(`每分钟发言数量上限必须为 ${MESSAGER_MIN_MAX_PER_MINUTE}–${MESSAGER_MAX_PER_MINUTE} 之间的整数`);
+ }
+ const effectiveMpm=(rateLimitEnabled&&Number.isInteger(rawMpmVal))?rawMpmVal:0;
+
  const tkey=messagerTargetKey(draft?.account,chat);
  const todaySent=Number((messagerPayload?.today_counts||{})[tkey]||0);
  const checkinSchedule=resolveCheckinSchedule(messagerPayload,cfg,status);
@@ -751,12 +812,13 @@ export function evaluateMessagerRisk(draft,messagerPayload=null,cfg=null,status=
      const [sh,sm]=s.split(':').map(Number),[eh,em]=e.split(':').map(Number);
      const sSec=sh*3600+sm*60,eSec=eh*3600+em*60;
      const winSec=eSec>sSec?(eSec-sSec):(86400-(sSec-eSec));
-     const maxSafe=Math.floor(winSec/lo)+1;
-     if(hasMin&&Number.isInteger(minCnt)&&minCnt>1&&(minCnt-1)*lo>winSec){
-      violations.push(`时间段 ${s}–${e} 在句间 ≥${lo} 秒间隔下最多支持 ${maxSafe} 条，无法满足「不少于 ${minCnt} 条」条件`);
+     const maxSafe=maxMessagesForDuration(winSec,lo,effectiveMpm);
+     const limitDesc=effectiveMpm>0?`句间 ≥${lo} 秒且每分钟 ≤${effectiveMpm} 条限制下`:`句间 ≥${lo} 秒间隔下`;
+     if(hasMin&&Number.isInteger(minCnt)&&minCnt>maxSafe){
+      violations.push(`时间段 ${s}–${e} 在${limitDesc}最多支持 ${maxSafe} 条，无法满足「不少于 ${minCnt} 条」条件`);
      }
-     if(Number.isInteger(cnt)&&cnt>1&&(cnt-1)*lo>winSec){
-      violations.push(`时间段 ${s}–${e} 在句间 ≥${lo} 秒间隔下最多支持 ${maxSafe} 条（当前设 ${cnt} 条），请调短间隔或减少该时段条数`);
+     if(Number.isInteger(cnt)&&cnt>maxSafe){
+      violations.push(`时间段 ${s}–${e} 在${limitDesc}最多支持 ${maxSafe} 条（当前设 ${cnt} 条），请调宽限制或减少该时段条数`);
      }
     }
    }
@@ -782,7 +844,7 @@ export function evaluateMessagerRisk(draft,messagerPayload=null,cfg=null,status=
  }
 
  const stopTimeEnabled=Boolean(draft?.stop_time_enabled);
- const stopTime=stopTimeEnabled?String(draft?.stop_time||'').trim():'';
+ const stopTime=stopTimeEnabled?normalizeHhmmInput(draft?.stop_time||''):'';
  if(stopTimeEnabled&&!timeRe.test(stopTime)){
   violations.push('最晚停止时间必须为 HH:MM 格式（00:00–23:59）');
  }
@@ -796,17 +858,18 @@ export function evaluateMessagerRisk(draft,messagerPayload=null,cfg=null,status=
   const etaNow=estimateMessagerCompletion(draft,{nowMs,zone,startMsOverride:nowMs});
   const estSec=etaNow.totalSeconds;
   const etaFinishTag=etaNow.clockText?` · 若现在启动预计 ${etaNow.clockText} 完成`:'';
+  const ratePart=effectiveMpm>0?` · 每分钟最多 ${effectiveMpm} 条`:'';
   const delPart=deleteAfterEnabled?` · 发出约 ${formatDuration(deleteSec)} 后自动删除`:'';
   if(!windowsEnabled){
    estimateText=total===1
     ?`共发送 1 条（单次发送约需 5–10 秒）${delPart}${etaFinishTag}`
-    :`预计分 ${batches} 批发完（总耗时约 ${formatDuration(estSec)}）· 句间 ${lo===hi?`${lo} 秒起 + 随机抖动`:`${lo}–${hi} 秒随机`}${interBreaks>0?` · 每批最多 ${batch} 条，批间休息 ${formatDuration(rLo)}–${formatDuration(rHi)}`:''}${delPart}${etaFinishTag}`;
+    :`预计分 ${batches} 批发完（总耗时约 ${formatDuration(estSec)}）· 句间 ${lo===hi?`${lo} 秒起 + 随机抖动`:`${lo}–${hi} 秒随机`}${ratePart}${interBreaks>0?` · 每批最多 ${batch} 条，批间休息 ${formatDuration(rLo)}–${formatDuration(rHi)}`:''}${delPart}${etaFinishTag}`;
   }else{
    const dailyCount=windows.filter(w=>normalizeWindowScheduleMode(w)==='daily').length;
    const minCountNum=windows.filter(w=>Number(w?.min_count)>0).length;
    const schedNotes=[dailyCount?`${dailyCount} 个每日独立时段`:'',minCountNum?`${minCountNum} 个设最低条数`:''].filter(Boolean).join('、');
    const remainderNote=immediateCount>0?`其余 ${immediateCount} 条按分批间隔立即发送`:'全部在指定时间段内按批发送';
-   estimateText=`已配置 ${windows.length} 个特定时段${schedNotes?`（${schedNotes}）`:''} · 时段合计 ${windowSum} / ${total} 条（${remainderNote}）· 每批最多 ${batch} 条 · 句间 ${lo}–${hi} 秒${needRest?` · 批间休息 ${formatDuration(rLo)}–${formatDuration(rHi)}`:''}${delPart}${etaFinishTag}`;
+   estimateText=`已配置 ${windows.length} 个特定时段${schedNotes?`（${schedNotes}）`:''} · 时段合计 ${windowSum} / ${total} 条（${remainderNote}）· 每批最多 ${batch} 条 · 句间 ${lo}–${hi} 秒${ratePart}${needRest?` · 批间休息 ${formatDuration(rLo)}–${formatDuration(rHi)}`:''}${delPart}${etaFinishTag}`;
   }
  }
  if(checkinSchedule.enabled&&(!windowsEnabled||immediateCount>0)){
@@ -814,7 +877,7 @@ export function evaluateMessagerRisk(draft,messagerPayload=null,cfg=null,status=
  }
  const errors=[...violations,...missing];
  const joinCheckin=Boolean(draft?.join_checkin);
- return {ok:errors.length===0,hasViolations:violations.length>0,errors,violations,missing,warnings,estimateText,messageCount,uniqueCount,corpusFileId,corpusFileEntry,maxCorpusLines,todaySent,checkinSchedule,needRest,windowsEnabled,windowSum,immediateCount,windowsCount:windows.length,deleteAfterEnabled,deleteSec,stopTimeEnabled,stopTime,joinCheckin,maxTotal,maxBatch,maxPool};
+ return {ok:errors.length===0,hasViolations:violations.length>0,errors,violations,missing,warnings,estimateText,messageCount,uniqueCount,corpusFileId,corpusFileEntry,maxCorpusLines,todaySent,checkinSchedule,needRest,windowsEnabled,windowSum,immediateCount,windowsCount:windows.length,rateLimitEnabled,maxPerMin:effectiveMpm,deleteAfterEnabled,deleteSec,stopTimeEnabled,stopTime,joinCheckin,maxTotal,maxBatch,maxPool};
 }
 
 export function messagerPrecheckHtml(draft,visibleAvailable=true,messagerPayload=null,cfg=null,status=null){
@@ -980,6 +1043,7 @@ export function buildMessagerAdjustDraft(runtime){
  const iMax=Math.max(iMin,Number(runtime?.interval_max_seconds??task?.interval_max_seconds??MESSAGER_DEFAULT_INTERVAL_MAX));
  const rMin=Math.max(MESSAGER_REST_MIN_FLOOR,Number(runtime?.rest_min_seconds??task?.rest_min_seconds??MESSAGER_DEFAULT_REST_MIN));
  const rMax=Math.max(rMin,Number(runtime?.rest_max_seconds??task?.rest_max_seconds??MESSAGER_DEFAULT_REST_MAX));
+ const rawMpm=Math.max(0,Math.floor(Number(runtime?.max_per_minute??task?.max_per_minute??0)||0));
  return {
   run_id:String(runtime?.run_id||''),
   account:String(runtime?.account||task?.account||''),
@@ -989,9 +1053,11 @@ export function buildMessagerAdjustDraft(runtime){
   interval_max_seconds:iMax,
   rest_min_seconds:rMin,
   rest_max_seconds:rMax,
+  max_per_minute_enabled:rawMpm>0,
+  max_per_minute:rawMpm>0?Math.min(MESSAGER_MAX_PER_MINUTE,rawMpm):5,
   delete_after_enabled:Boolean(runtime?.delete_after_enabled??task?.delete_after_enabled),
   delete_after_seconds:Math.max(MESSAGER_MIN_DELETE_AFTER,Math.min(MESSAGER_MAX_DELETE_AFTER,Number(runtime?.delete_after_seconds??task?.delete_after_seconds??MESSAGER_DEFAULT_DELETE_AFTER))),
-  stop_time:String(runtime?.stop_time??task?.stop_time??'').trim(),
+  stop_time:normalizeHhmmInput(runtime?.stop_time??task?.stop_time??''),
   show_browser:Boolean(runtime?.show_browser??task?.show_browser),
   corpus_file:String(runtime?.corpus_file??task?.corpus_file??'').trim(),
   dirty:false,
@@ -1020,13 +1086,19 @@ export function validateMessagerAdjustDraft(draft,runtime,maxTotal=MESSAGER_MAX_
  if(!Number.isInteger(rMin)||rMin<MESSAGER_REST_MIN_FLOOR||rMin>MESSAGER_MAX_REST_SECONDS)return {ok:false,error:`批间休息最短时长必须为 ${MESSAGER_REST_MIN_FLOOR}–${MESSAGER_MAX_REST_SECONDS} 秒整数`,nextTotal,rem};
  if(!Number.isInteger(rMax)||rMax<MESSAGER_REST_MIN_FLOOR||rMax>MESSAGER_MAX_REST_SECONDS)return {ok:false,error:`批间休息最长时长必须为 ${MESSAGER_REST_MIN_FLOOR}–${MESSAGER_MAX_REST_SECONDS} 秒整数`,nextTotal,rem};
  if(rMax<rMin)return {ok:false,error:'批间休息最长时长不能小于最短时长',nextTotal,rem};
+ if(Boolean(draft?.max_per_minute_enabled)){
+  const mpm=intVal(draft?.max_per_minute);
+  if(!Number.isInteger(mpm)||mpm<MESSAGER_MIN_MAX_PER_MINUTE||mpm>MESSAGER_MAX_PER_MINUTE){
+   return {ok:false,error:`每分钟发言上限须为 ${MESSAGER_MIN_MAX_PER_MINUTE}–${MESSAGER_MAX_PER_MINUTE} 之间的整数`,nextTotal,rem};
+  }
+ }
  if(Boolean(draft?.delete_after_enabled)){
   const delSec=intVal(draft?.delete_after_seconds);
   if(!Number.isInteger(delSec)||delSec<MESSAGER_MIN_DELETE_AFTER||delSec>MESSAGER_MAX_DELETE_AFTER){
    return {ok:false,error:`发后自动撤回秒数必须为 ${MESSAGER_MIN_DELETE_AFTER}–${MESSAGER_MAX_DELETE_AFTER} 秒整数`,nextTotal,rem};
   }
  }
- const stopStr=String(draft?.stop_time||'').trim();
+ const stopStr=normalizeHhmmInput(draft?.stop_time||'');
  if(stopStr&&!/^(?:[01]\d|2[0-3]):[0-5]\d$/.test(stopStr)){
   return {ok:false,error:'最晚停止时间须留空（不限）或填 HH:MM（00:00–23:59）',nextTotal,rem};
  }
@@ -1059,6 +1131,7 @@ function messagerAdjustBoxHtml(runtime,{adjustDrafts=null,corpusFiles=[],visible
   corpusSelectHtml=`<label class="field span-2"><span>切换语料 TXT</span><select data-adjust-field="corpus_file" ${slotAttr} aria-label="暂停中切换语料 TXT">${cfOptions}</select></label>`;
  }
  const delOn=Boolean(draft.delete_after_enabled);
+ const mpmOn=Boolean(draft.max_per_minute_enabled);
  const showCheck=visibleOk!==false
   ?`<label class="check-label"><input type="checkbox" data-adjust-field="show_browser" ${slotAttr} ${draft.show_browser?'checked':''}>显示发送窗口</label>`
   :'';
@@ -1086,6 +1159,10 @@ function messagerAdjustBoxHtml(runtime,{adjustDrafts=null,corpusFiles=[],visible
    <label class="field"><span>最晚停止（HH:MM）</span><input type="text" inputmode="numeric" maxlength="5" placeholder="不限，如 23:00" data-adjust-field="stop_time" ${slotAttr} value="${esc(draft.stop_time||'')}" aria-label="调整最晚停止时间" class="mono"></label>
    ${corpusSelectHtml}
    <div class="field messager-adjust-toggles">
+    <span class="messager-adjust-mpm-wrap">
+     <label class="check-label"><input type="checkbox" data-adjust-field="max_per_minute_enabled" ${slotAttr} ${mpmOn?'checked':''}>每分钟上限</label>
+     <input type="number" min="${MESSAGER_MIN_MAX_PER_MINUTE}" max="${MESSAGER_MAX_PER_MINUTE}" data-adjust-field="max_per_minute" ${slotAttr} value="${esc(draft.max_per_minute??5)}" aria-label="调整每分钟发言上限" ${mpmOn?'':'disabled'}>
+    </span>
     <label class="check-label"><input type="checkbox" data-adjust-field="delete_after_enabled" ${slotAttr} ${delOn?'checked':''}>发后自动撤回</label>
     <input type="number" min="${MESSAGER_MIN_DELETE_AFTER}" max="${MESSAGER_MAX_DELETE_AFTER}" data-adjust-field="delete_after_seconds" ${slotAttr} value="${esc(draft.delete_after_seconds)}" aria-label="发后自动撤回秒数" ${delOn?'':'disabled'}>
     ${showCheck}
@@ -1289,8 +1366,10 @@ export function messagerPresetsHtml(tasks,active,currentDraftId='',todayTaskCoun
   const tagText=winEnabled
    ?(wins.length>1?`${anyDaily?'每日定时 · ':''}${wins.length} 个特定时段`:`${anyDaily?'每日定时 · ':''}${wins[0].start_time}–${wins[0].end_time}`)
    :`每批 ${Number(t.batch_size||10)} 条 · 句间 ${t.interval_min_seconds}s`;
+  const mpmVal=Math.max(0,Math.floor(Number(t.max_per_minute||0)||0));
+  const mpmTag=mpmVal>0?`<span class="tag">≤${mpmVal} 条/分</span>`:'';
   const delText=t.delete_after_enabled?` · ${formatDuration(t.delete_after_seconds||MESSAGER_DEFAULT_DELETE_AFTER)}后删`:'';
-  const batchInfo=`每批 ${Number(t.batch_size||10)} 条 · 句间 ${t.interval_min_seconds}–${t.interval_max_seconds}s · 批休 ${formatDuration(t.rest_min_seconds||300)}–${formatDuration(t.rest_max_seconds||600)}${delText}`;
+  const batchInfo=`每批 ${Number(t.batch_size||10)} 条 · 句间 ${t.interval_min_seconds}–${t.interval_max_seconds}s · 批休 ${formatDuration(t.rest_min_seconds||300)}–${formatDuration(t.rest_max_seconds||600)}${mpmVal>0?` · ≤${mpmVal}条/分`:''}${delText}`;
   const winSummary=winEnabled?`<p class="small-note">特定子时段：${wins.map(w=>{const sm=normalizeWindowScheduleMode(w);const mc=Number(w.min_count||0);return `${esc(w.start_time)}–${esc(w.end_time)} (${Number(w.count||0)}条${mc>0?`·不少于${mc}条`:''}${sm==='daily'?'·每日':''})`;}).join('，')}</p>`:'';
   const sumItem=summaryMap?.get(t.id);
   const srvFin=sumItem?.estimate?.finish_at||sumItem?.next_reservation?.estimated_finish_at;
@@ -1306,7 +1385,7 @@ export function messagerPresetsHtml(tasks,active,currentDraftId='',todayTaskCoun
   const reserveBtn=button('messager-preset-reserve',resEnabled?'调整预约':'预约执行',{kind:'small',disabled:cardBusy,extra:`data-id="${esc(t.id)}"`});
   const cancelResBtn=resEnabled?button('messager-preset-cancel-reserve','取消预约',{kind:'small ghost',disabled:cardBusy,extra:`data-id="${esc(t.id)}"`}):'';
   return `<article class="messager-preset-card${isSelected?' is-selected':''}" data-preset-id="${esc(t.id)}">
-   <div class="messager-preset-head"><h3>${esc(t.name||t.title||t.chat)}</h3><div class="messager-preset-tags">${isSelected?'<span class="tag tag-selected">当前编辑</span>':''}${resEnabled?`<span class="tag tag-selected">${esc(resBadge)}</span>`:''}${stopTag}${t.join_checkin?'<span class="tag tag-checkin">已入签到</span>':''}${isQueued?'<span class="tag">待执行队列</span>':''}<span class="tag">${esc(tagText)}</span></div></div>
+   <div class="messager-preset-head"><h3>${esc(t.name||t.title||t.chat)}</h3><div class="messager-preset-tags">${isSelected?'<span class="tag tag-selected">当前编辑</span>':''}${resEnabled?`<span class="tag tag-selected">${esc(resBadge)}</span>`:''}${mpmTag}${stopTag}${t.join_checkin?'<span class="tag tag-checkin">已入签到</span>':''}${isQueued?'<span class="tag">待执行队列</span>':''}<span class="tag">${esc(tagText)}</span></div></div>
    <p class="small-note">${esc(t.account)} → ${esc(t.title||t.chat)}${t.topic?` (${esc(t.topic)})`:''}</p>
    <p class="small-note">目标 ${Number(t.total_count||0)} 条${sentToday>0?`（今日已发 ${sentToday} · 余 ${remToday} 条）`:''} · ${esc(batchInfo)} · ${t.corpus_file?`语料 TXT：${esc(t.corpus_file_name||t.corpus_file)}（${Number(t.corpus_file_count||0)} 句）`:`候选 ${(t.messages||[]).length} 句`}</p>
    <p class="small-note messager-eta-line">${esc(etaLine)}</p>
@@ -1437,7 +1516,7 @@ export function messagerView(state){
       const cfLines = Number(selectedCf?.line_count ?? draft.corpus_file_count ?? 0);
       const cfUniq = Number(selectedCf?.unique_count ?? cfLines);
       const cfBytes = Number(selectedCf?.bytes || 0);
-      const sizeStr = cfBytes >= 1048576 ? `${(cfBytes / 1048576).toFixed(2)} MB` : cfBytes > 0 ? `${Math.max(1, Math.round(cfBytes / 1024))} KB` : '';
+      const sizeStr = cfBytes >= 1048576 ? `${(cfBytes / 1048576).toFixed(2)} MB` : cfBytes >= 1024 ? `${(cfBytes / 1024).toFixed(1).replace(/\.0$/, '')} KB` : cfBytes > 0 ? `${cfBytes} B` : '';
       const previewItems = Array.isArray(selectedCf?.preview) ? selectedCf.preview.slice(0, 5) : [];
       const cfActions = `${selectedCf ? button('messager-corpus-file-rename', '改名', {kind:'small ghost', disabled:msgActive, extra:`data-file-id="${esc(selectedCfId)}"`}) + button('messager-corpus-file-delete', '删除', {kind:'small danger ghost', disabled:msgActive, extra:`data-file-id="${esc(selectedCfId)}"`}) : ''}${button('messager-corpus-file-manual', '切回手动编辑', {kind:'small', disabled:msgActive})}`;
       const previewHtml = previewItems.length
@@ -1485,6 +1564,16 @@ export function messagerView(state){
       </div>
       <div id="messager-windows-list" class="messager-windows-list">${messagerWindowsListHtml(draft,state.openPicker,msgActive,risk.maxTotal)}</div>
       <p class="small-note">${esc(checkinHint)}</p>
+     </div>
+    </div>
+
+    <div class="span-full messager-rate-limit-box">
+     <label class="check-label"><input id="messager-rate-limit-enabled" type="checkbox" data-messager="max_per_minute_enabled" ${draft.max_per_minute_enabled?'checked':''} ${msgActive?'disabled':''}>限制每分钟（60 秒）内最多发言数量（平滑防频控，暂停、续发或重启后依然严格遵守）</label>
+     <div class="messager-rate-limit-body" data-messager-rate-limit-body ${draft.max_per_minute_enabled?'':'hidden'}>
+      <div class="messager-rate-limit-row">
+       ${field(`每分钟最多发送条数（${MESSAGER_MIN_MAX_PER_MINUTE}–${MESSAGER_MAX_PER_MINUTE}）`,`<input id="messager-max-per-minute" type="number" min="${MESSAGER_MIN_MAX_PER_MINUTE}" max="${MESSAGER_MAX_PER_MINUTE}" data-messager="max_per_minute" value="${esc(draft.max_per_minute??5)}" aria-label="每分钟最多发送条数" ${msgActive?'disabled':''}>`,'按连续 60 秒滑动窗口计数；达到上限后自动冷却释放再继续')}
+       <div class="field"><span>常用每分钟上限快捷设置</span><div class="actions">${MAX_PER_MINUTE_PRESETS.map(([cnt,label])=>button('messager-mpm-preset',label,{kind:'small',disabled:msgActive,extra:`data-mpm="${cnt}"`})).join('')}</div></div>
+      </div>
      </div>
     </div>
 
