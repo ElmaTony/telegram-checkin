@@ -952,9 +952,11 @@ class V1110AuditRegressionTests(unittest.TestCase):
                  auth_helpers.public_key_patcher():
                 config.save_config(cfg)
                 gui._invalidate_cfg_cache()
-                (profiles / 'accta.loggedin').write_text('1', encoding='utf-8')
-                (profiles / 'accta.uid.json').write_text('{"uid":"711111111"}', encoding='utf-8')
-                (profiles / 'acctb.uid.json').write_text('{"uid":"722222222"}', encoding='utf-8')
+                sa = config.safe_name('AcctA')
+                sb = config.safe_name('AcctB')
+                (profiles / f'{sa}.loggedin').write_text('1', encoding='utf-8')
+                (profiles / f'{sa}.uid.json').write_text('{"uid":"711111111"}', encoding='utf-8')
+                (profiles / f'{sb}.uid.json').write_text('{"uid":"722222222"}', encoding='utf-8')
                 imsg = messager.MessagerService(gui.read_cfg, lambda: False, base_dir=root, recover_on_init=False)
                 client = gui.app.test_client()
                 with patch.object(gui, 'MESSAGER', imsg):
@@ -964,18 +966,18 @@ class V1110AuditRegressionTests(unittest.TestCase):
                         self.assertEqual(r_fail.status_code, 409)
                         rmtree_mock.assert_not_called()
                     # Rollback must have restored session marker AND .uid.json
-                    self.assertTrue((profiles / 'accta.loggedin').is_file())
-                    self.assertTrue((profiles / 'accta.uid.json').is_file())
+                    self.assertTrue((profiles / f'{sa}.loggedin').is_file())
+                    self.assertTrue((profiles / f'{sa}.uid.json').is_file())
 
-                    # Removing AcctB via /api/config failure rolls back acctb.uid.json, then success deletes it
+                    # Removing AcctB via /api/config failure rolls back .uid.json, then success deletes it
                     with patch.object(imsg, 'apply_account_changes', side_effect=RuntimeError('apply fail')):
                         r_cfg_fail = client.post('/api/config', json={'accounts': [cfg['accounts'][0]], 'revision': gui.revision(gui.read_cfg())})
                         self.assertEqual(r_cfg_fail.status_code, 409)
-                        self.assertTrue((profiles / 'acctb.uid.json').is_file())
+                        self.assertTrue((profiles / f'{sb}.uid.json').is_file())
 
                     r_cfg_ok = client.post('/api/config', json={'accounts': [cfg['accounts'][0]], 'revision': gui.revision(gui.read_cfg())})
                     self.assertEqual(r_cfg_ok.status_code, 200)
-                    self.assertFalse((profiles / 'acctb.uid.json').exists())
+                    self.assertFalse((profiles / f'{sb}.uid.json').exists())
 
     def test_api_cloud_import_invalidates_auth_caches_and_upload_enforces_byte_limit(self):
         import io
