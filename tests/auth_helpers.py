@@ -154,9 +154,34 @@ def grant_test_messager_auth(
     return {'token': token, 'uids': resolved_uids}
 
 
+class _CompositePatcher:
+    """Apply public test key override plus background-sync suppression uniformly."""
+
+    def __init__(self):
+        self._patchers = [
+            patch.dict(messager_auth.OFFICIAL_PUBLIC_KEYS, TEST_PUBLIC_KEYS, clear=True),
+            patch.object(messager_auth.MessagerAuthService, 'maybe_schedule_background_sync', return_value=False),
+        ]
+
+    def start(self):
+        for p in self._patchers:
+            p.start()
+        return self
+
+    def stop(self):
+        for p in reversed(self._patchers):
+            p.stop()
+
+    def __enter__(self):
+        return self.start()
+
+    def __exit__(self, *args):
+        self.stop()
+
+
 def public_key_patcher():
-    """Return an unstarted mock patcher overriding OFFICIAL_PUBLIC_KEYS with TEST_PUBLIC_KEYS."""
-    return patch.dict(messager_auth.OFFICIAL_PUBLIC_KEYS, TEST_PUBLIC_KEYS, clear=True)
+    """Return an unstarted patcher overriding OFFICIAL_PUBLIC_KEYS and suppressing wild test network syncs."""
+    return _CompositePatcher()
 
 
 @contextmanager

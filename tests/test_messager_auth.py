@@ -770,5 +770,53 @@ class AuthConfigMigrationCliAndStatusTests(unittest.TestCase):
             self.assertFalse(status_json['messager_auth']['accounts']['StatusUser']['authorized'])
 
 
+class MessagerAuthLifecycleTests(unittest.TestCase):
+    def test_shutdown_blocks_post_close_revocation_writes(self):
+        rev_doc = auth_helpers.make_test_revocation(seq=2, issued_at=1_750_000_000)
+        request_entered = threading.Event()
+        release_response = threading.Event()
+
+        class _SlowRevHandler(BaseHTTPRequestHandler):
+            def do_GET(self):
+                request_entered.set()
+                release_response.wait(timeout=2.0)
+                body = json.dumps(rev_doc).encode('utf-8')
+                self.send_response(200)
+                self.send_header('Content-Type', 'application/json')
+                self.end_headers()
+                self.wfile.write(body)
+
+            def log_message(self, *args):
+                pass
+
+        server = ThreadingHTTPServer(('127.0.0.1', 0), _SlowRevHandler)
+        srv_thread = threading.Thread(target=server.serve_forever, daemon=True)
+        srv_thread.start()
+        try:
+            with patch.dict(messager_auth.OFFICIAL_PUBLIC_KEYS, auth_helpers.TEST_PUBLIC_KEYS, clear=True):
+                with tempfile.TemporaryDirectory(prefix='auth-shutdown-') as tmp:
+                    root = Path(tmp)
+                    (root / 'data').mkdir(parents=True)
+                    auth_svc = messager_auth.MessagerAuthService(
+                        base_dir=root,
+                        wall_ts=lambda: 1_750_000_000,
+                        sync_enabled=True,
+                    )
+                    cfg = {'messager_auth_revocation_url': f'http://127.0.0.1:{server.server_port}/rev.json'}
+                    started = auth_svc.maybe_schedule_background_sync(cfg)
+                    self.assertTrue(started)
+                    self.assertTrue(request_entered.wait(timeout=2.0))
+                    # Release server right as shutdown begins so worker resumes after _closed=True
+                    release_response.set()
+                    auth_svc.shutdown(timeout=2.0)
+                    self.assertFalse((root / 'data' / 'messager-revocation-cache.json').exists())
+                    self.assertFalse((root / 'data' / 'messager-revocation-cache.json.bak').exists())
+        finally:
+            release_response.set()
+            server.shutdown()
+            server.server_close()
+            srv_thread.join(timeout=2)
+
+
 if __name__ == '__main__':
     unittest.main()

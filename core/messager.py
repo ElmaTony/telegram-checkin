@@ -6496,6 +6496,7 @@ class MessagerService:
                 self._save_state()
         if not tasks:
             self._release_all_run_locks()
+            self._auth.shutdown(timeout=1.5)
             return
         try:
             await asyncio.wait_for(asyncio.gather(*[asyncio.shield(t) for t in tasks], return_exceptions=True), timeout=float(timeout))
@@ -6508,6 +6509,7 @@ class MessagerService:
             pass
         finally:
             self._release_all_run_locks()
+            self._auth.shutdown(timeout=1.5)
 
     async def _wait_if_paused(self, account=None):
         acc = str(account or self._primary_account or '')

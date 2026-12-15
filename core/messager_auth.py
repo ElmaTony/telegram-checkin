@@ -401,6 +401,8 @@ class MessagerAuthService:
         self._lock = threading.RLock()
         self._sync_lock = threading.Lock()
         self._bg_sync_running = False
+        self._bg_thread = None
+        self._closed = False
         self._lic_cache = {
             'sig': None,
             'entries': [],
@@ -550,6 +552,8 @@ class MessagerAuthService:
         return self._rev_cache
 
     def _persist_revocation_state_locked(self, *, signed_list=..., etag=None, synced_at=None, max_seen_utc=None, last_error=None):
+        if self._closed or not self._base_dir.is_dir():
+            return
         path = self._revocation_cache_file()
         existing, _ = self._read_json_with_backup(path)
         doc = dict(existing) if isinstance(existing, dict) else {}
@@ -926,12 +930,16 @@ class MessagerAuthService:
 
     def sync_revocation(self, cfg=None, *, force=False, timeout=SYNC_HTTP_TIMEOUT):
         """Fetch signed revocation list with proxy fallback and ETag; fail-open on transient network issues."""
+        if self._closed:
+            return {'ok': True, 'skipped': True, 'reason': 'closed'}
         if not self._sync_enabled and not force:
             return {'ok': True, 'skipped': True, 'reason': 'sync_disabled'}
         if not self._sync_lock.acquire(blocking=force):
             return {'ok': True, 'skipped': True, 'reason': 'already_syncing'}
         try:
             with self._lock:
+                if self._closed:
+                    return {'ok': True, 'skipped': True, 'reason': 'closed'}
                 rev = self._load_revocation_locked()
                 now_ts = int(self._wall_ts())
                 if not force and rev['synced_at'] > 0 and (now_ts - rev['synced_at']) < SYNC_INTERVAL_SECONDS:
@@ -1026,28 +1034,40 @@ class MessagerAuthService:
 
     def maybe_schedule_background_sync(self, cfg=None):
         """Trigger a non-blocking daemon sync at most once per SYNC_INTERVAL_SECONDS."""
-        if not self._sync_enabled:
+        if not self._sync_enabled or self._closed:
             return False
         with self._lock:
-            if self._bg_sync_running:
+            if self._closed or self._bg_sync_running:
                 return False
             rev = self._load_revocation_locked()
             now_ts = int(self._wall_ts())
             if rev['synced_at'] > 0 and (now_ts - rev['synced_at']) < SYNC_INTERVAL_SECONDS:
                 return False
             self._bg_sync_running = True
-        cfg_copy = copy.deepcopy(cfg) if isinstance(cfg, dict) else None
+            cfg_copy = copy.deepcopy(cfg) if isinstance(cfg, dict) else None
 
-        def _worker():
-            try:
-                self.sync_revocation(cfg_copy, force=False)
-            finally:
-                with self._lock:
-                    self._bg_sync_running = False
+            def _worker():
+                try:
+                    self.sync_revocation(cfg_copy, force=False)
+                finally:
+                    with self._lock:
+                        self._bg_sync_running = False
+                        if self._bg_thread is threading.current_thread():
+                            self._bg_thread = None
 
-        t = threading.Thread(target=_worker, name='messager-auth-sync', daemon=True)
-        t.start()
+            t = threading.Thread(target=_worker, name='messager-auth-sync', daemon=True)
+            self._bg_thread = t
+            t.start()
         return True
+
+    def shutdown(self, timeout=2.0):
+        """Disable further background syncs and wait cleanly for any in-flight sync thread."""
+        with self._lock:
+            self._closed = True
+            self._sync_enabled = False
+            t = self._bg_thread
+        if t is not None and t.is_alive() and t is not threading.current_thread():
+            t.join(timeout=max(0.0, float(timeout)))
 
     def get_status_summary(self, cfg=None, *, now_ts=None):
         """Return O(1) authorization summary for UI, mobile console, and CLI --status."""
