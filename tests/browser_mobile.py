@@ -537,8 +537,9 @@ async def main():
         await page.locator('#sheet [data-action="close-sheet"]').first.click()
 
         # 8) v1.11.0 regression checks: mobile.css 390px 2-col layout + m-span-2 button, V1-V15 QR (incl. V11-M 230B URL), live busy banner, and preset card auth badge sync
-        await page.locator('#tab-overview').click()
         await page.set_viewport_size({'width': 390, 'height': 844})
+        await page.locator('#tab-overview').click()
+        await page.locator('.m-quick-actions [data-action="run-checkin-messager"]').wait_for(state='visible', timeout=6000)
         overview_layout = await page.evaluate('''() => {
             const qa = document.querySelector('.m-quick-actions');
             const spanBtn = document.querySelector('[data-action="run-checkin-messager"]');
@@ -554,6 +555,7 @@ async def main():
         assert overview_layout['cols'] == 2 and overview_layout['hasSpanClass'] and overview_layout['spansFull'], overview_layout
 
         await page.locator('#tab-checkin').click()
+        await page.locator('.m-filter-row').wait_for(state='visible', timeout=6000)
         filter_cols = await page.evaluate('''() => {
             const fr = document.querySelector('.m-filter-row');
             return fr ? getComputedStyle(fr).gridTemplateColumns.trim().split(/\\s+/).length : 0;
@@ -565,15 +567,15 @@ async def main():
         status['activity'] = '正在读取会话进度'
         status['job'] = {'mode': 'checkin', 'status': 'running'}
         status['progress'] = {'示例账号甲': {'chat': '-100102', 'name': '技术讨论群', 'stage': '等待机器人回复'}}
-        async with page.expect_response('**/api/status'):
-            await page.locator('#m-refresh-btn').click()
+        await page.locator('#m-refresh-btn').click()
+        await page.locator('#m-banner').get_by_text('等待机器人回复', exact=False).wait_for(timeout=6000)
         banner_txt = await page.locator('#m-banner').inner_text()
         assert '示例账号甲' in banner_txt and '技术讨论群' in banner_txt and '等待机器人回复' in banner_txt, banner_txt
         status['busy'] = False
         status['job'] = None
         status['progress'] = {}
-        async with page.expect_response('**/api/status'):
-            await page.locator('#m-refresh-btn').click()
+        await page.locator('#m-refresh-btn').click()
+        await page.locator('#m-banner').wait_for(state='hidden', timeout=6000)
 
         # Verify V1-V15 QR matrix encoding including V11-M (230 bytes) produces valid matrices & format BCH
         v11_check = await page.evaluate('''async () => {
