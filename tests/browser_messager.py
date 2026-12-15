@@ -59,6 +59,41 @@ async def main():
         'today_task_counts': {},
         'upcoming_reservations': [],
         'scheduler': {'active': True, 'error': ''},
+        'auth': {
+            'enforced': True,
+            'account_count': 2,
+            'authorized_count': 1,
+            'known_uid_count': 1,
+            'has_any_active_license': True,
+            'license_count': 1,
+            'corrupted_license_file': False,
+            'clock_rollback_detected': False,
+            'accounts': {
+                '示例账号甲': {
+                    'account': '示例账号甲', 'uid': '711111111', 'uid_known': True,
+                    'uid_source': 'test', 'authorized': True, 'status': 'active',
+                    'jti': 'demo_1', 'expires_at': 0, 'expires_label': '永久有效',
+                    'permanent': True, 'note': '示例授权', 'reason': '',
+                },
+                '示例账号乙': {
+                    'account': '示例账号乙', 'uid': '', 'uid_known': False,
+                    'uid_source': '', 'authorized': False, 'status': 'uid_unknown',
+                    'jti': '', 'expires_at': 0, 'expires_label': '待识别真实 UID',
+                    'permanent': False, 'note': '', 'reason': '尚未缓存 UID',
+                },
+            },
+            'licenses': [
+                {
+                    'jti': 'demo_1', 'kid': 'k1', 'uids': ['711111111'],
+                    'iat': 1760000000, 'nbf': 0, 'exp': 0, 'permanent': True,
+                    'expires_label': '永久有效', 'note': '示例授权', 'status': 'active',
+                }
+            ],
+            'revocation': {
+                'seq': 1, 'synced_at': 1760000000, 'synced_label': '2026-12-01 09:00 UTC',
+                'revoked_jti_count': 0, 'revoked_uid_count': 0, 'last_error': '',
+            },
+        },
         'state': {
             'run_id': None,
             'status': 'idle',
@@ -526,6 +561,42 @@ async def main():
                 messager_data['state'].update(pending_delete_count=0, pending_deletes=[])
                 status['messager'].update(pending_delete_count=0)
                 return await route.fulfill(json=messager_data)
+            if url.path == '/api/messager/auth/import':
+                auth_obj = messager_data['auth']
+                if not any(x.get('jti') == 'demo_2' for x in auth_obj['licenses']):
+                    auth_obj['licenses'].append({
+                        'jti': 'demo_2', 'kid': 'k1', 'uids': ['722222222'],
+                        'iat': 1765000000, 'nbf': 0, 'exp': 0, 'permanent': True,
+                        'expires_label': '永久有效', 'note': '新增示例授权', 'status': 'active',
+                    })
+                    auth_obj['license_count'] = len(auth_obj['licenses'])
+                if auth_obj['accounts'].get('示例账号乙', {}).get('uid') == '722222222':
+                    auth_obj['accounts']['示例账号乙'].update(authorized=True, status='active', jti='demo_2', expires_label='永久有效', permanent=True)
+                    auth_obj['authorized_count'] = 2
+                return await route.fulfill(json={'ok': True, 'imported_count': 1, 'rejected': [], 'auth': copy.deepcopy(auth_obj)})
+            if url.path == '/api/messager/auth/remove':
+                jti = str((body or {}).get('jti') or '')
+                auth_obj = messager_data['auth']
+                auth_obj['licenses'] = [x for x in auth_obj['licenses'] if x.get('jti') != jti]
+                auth_obj['license_count'] = len(auth_obj['licenses'])
+                return await route.fulfill(json={'ok': True, 'removed': True, 'auth': copy.deepcopy(auth_obj)})
+            if url.path == '/api/messager/auth/sync':
+                auth_obj = messager_data['auth']
+                auth_obj['revocation']['seq'] = 2
+                return await route.fulfill(json={'ok': True, 'sync': {'ok': True, 'updated': True, 'seq': 2}, 'auth': copy.deepcopy(auth_obj)})
+            if url.path == '/api/messager/auth/detect_uid':
+                acc = str((body or {}).get('account') or '示例账号乙')
+                auth_obj = messager_data['auth']
+                has_lic2 = any(x.get('jti') == 'demo_2' for x in auth_obj['licenses'])
+                auth_obj['accounts'][acc] = {
+                    'account': acc, 'uid': '722222222', 'uid_known': True, 'uid_source': 'test',
+                    'authorized': has_lic2, 'status': 'active' if has_lic2 else 'unauthorized',
+                    'jti': 'demo_2' if has_lic2 else '', 'expires_at': 0,
+                    'expires_label': '永久有效' if has_lic2 else '未获授权', 'permanent': has_lic2, 'note': '', 'reason': '',
+                }
+                auth_obj['known_uid_count'] = 2
+                auth_obj['authorized_count'] = sum(1 for v in auth_obj['accounts'].values() if v.get('authorized'))
+                return await route.fulfill(json={'ok': True, 'uid': '722222222', 'auth': copy.deepcopy(auth_obj)})
             raise AssertionError('Unexpected POST: ' + url.path)
 
         if url.path == '/api/config':
@@ -534,6 +605,8 @@ async def main():
             return await route.fulfill(json=status)
         if url.path == '/api/messager':
             return await route.fulfill(json=messager_data)
+        if url.path == '/api/messager/auth':
+            return await route.fulfill(json={'ok': True, 'auth': copy.deepcopy(messager_data['auth'])})
         if url.path == '/api/dialogs':
             return await route.fulfill(json={
                 'ok': True,
@@ -1027,6 +1100,21 @@ async def main():
         }''')
         assert pop_bounds and pop_bounds['width'] >= 260 and pop_bounds['top'] >= 0 and pop_bounds['right'] <= pop_bounds['innerWidth'] + 1 and pop_bounds['top'] >= pop_bounds['topbarBottom'] - 1, pop_bounds
         await page.keyboard.press('Escape')
+
+        # Verify messager authorization bar + modal (detect UID, import token, sync revocation, remove token)
+        await page.locator('#messager-auth-bar').wait_for(state='visible')
+        await page.locator('#messager-auth-bar').get_by_text('UID 711111111', exact=False).wait_for()
+        await page.locator('#messager-auth-bar [data-action="messager-open-auth-modal"]').click()
+        await page.locator('#messager-auth-import-form').wait_for(state='visible')
+        await page.locator('#messager-auth-import-form [data-action="messager-detect-uid"]').click()
+        await page.locator('#messager-auth-import-form').get_by_text('UID 722222222', exact=False).wait_for()
+        await page.locator('#messager-auth-tokens-input').fill('TCML1.demo2.sig')
+        await page.locator('#messager-auth-import-form').get_by_role('button', name='验证并激活授权码', exact=True).click()
+        await page.locator('#messager-auth-import-form').get_by_text('demo_2', exact=False).wait_for()
+        await page.locator('#messager-auth-import-form [data-action="messager-sync-auth"]').click()
+        await page.locator('#messager-auth-import-form .messager-auth-rev-foot').get_by_text('seq 2', exact=False).wait_for()
+        await page.locator('#messager-auth-import-form [data-action="messager-remove-auth"][data-jti="demo_2"]').click()
+        await page.locator('#messager-auth-import-form [data-action="close-modal"]').first.click()
 
         await browser.close()
 

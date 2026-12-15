@@ -112,13 +112,23 @@ def private_values(root=ROOT):
                                 break
             except OSError:
                 continue
+    issuer_key = root / 'data' / 'auth-issuer' / 'issuer.key.json'
+    if issuer_key.is_file():
+        try:
+            kdoc = json.loads(issuer_key.read_text(encoding='utf-8'))
+            if isinstance(kdoc, dict):
+                seed_b64 = str(kdoc.get('private_seed_b64') or '').strip()
+                if len(seed_b64) >= 16:
+                    values.add(seed_b64)
+        except (OSError, ValueError):
+            pass
     return [value.encode() for value in values if len(value)>=4]
 
 
 def findings(data, name, values):
     # The public repository URL and its existing author attribution are intentional;
     # they are not Telegram account configuration or a sample account identity.
-    scrubbed=re.sub(rb'https://(?:api\.)?github\.com/[^\s)\]"<>]+',b'PUBLIC_REPOSITORY_URL',data)
+    scrubbed=re.sub(rb"https://(?:(?:api\.)?github\.com|raw\.githubusercontent\.com)/[^\s)\]'\"<>]+",b'PUBLIC_REPOSITORY_URL',data)
     if name.endswith('LICENSE'):
         scrubbed=re.sub(rb'Copyright[^\n]*',b'PUBLIC_ATTRIBUTION',scrubbed)
     return bool(SECRETS.search(data) or any(value in scrubbed for value in values))

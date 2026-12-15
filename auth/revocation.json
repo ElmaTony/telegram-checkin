@@ -1,0 +1,10 @@
+{
+  "v": 1,
+  "kid": "k1",
+  "seq": 1,
+  "issued_at": 1797342132,
+  "valid_until": 2112702132,
+  "revoked_jti": [],
+  "revoked_uid_hashes": [],
+  "sig": "KgEcIHQOS4kwaXWVmEF5llIOJjrW-4ZBZG9wCYWbskSOdaloAFoxx-3M4vJXwbcviBWvjTgkcSoDd9l9VD4YBQ"
+}

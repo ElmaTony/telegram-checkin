@@ -21,6 +21,7 @@ from . import BASE_DIR
 from .config import normalize_config, safe_name, validate_config
 from .diagnostics import _memory_snapshot_mb
 from .locks import FileLock
+from .messager_auth import extract_uid_from_local_storage, try_normalize_uid
 from .paths import RESOURCE_DIR, account_lock_path, configure_browser_path, resolve_image_path, visible_browser_available
 from .storage import atomic_write
 
@@ -106,6 +107,7 @@ _ROOT_IMPORT_ALLOWED_FILES = (
 _DATA_JSON_FILES = (
     'data/messager.json',
     'data/messager-state.json',
+    'data/messager-license.json',
     'data/secrets.json',
     'data/schedule-state.json',
     'data/notification-status.json',
@@ -673,6 +675,7 @@ async def _export_single_account_session(sname, profiles_root, root, channel, se
     if not storage:
         storage = _read_staged_storage()
     has_auth = has_telegram_auth_storage(storage)
+    extracted_uid, _ = extract_uid_from_local_storage(storage)
     topics_data = None
     topics_path = pdir / 'checkin-topics.json'
     if topics_path.is_file() and not topics_path.is_symlink():
@@ -692,6 +695,7 @@ async def _export_single_account_session(sname, profiles_root, root, channel, se
     if storage or has_marker or topics_data is not None or drafts or pdir.is_dir():
         return {
             'account_safe_name': sname,
+            'uid': extracted_uid,
             'local_storage': storage,
             'has_user_auth': has_auth,
             'loggedin_marker': has_marker,
@@ -1298,6 +1302,17 @@ def import_cloud_bundle(bundle_path, *, base_dir=None, cloud_adapt=True, force_h
                     if not marker.exists():
                         created_profile_artifacts.append(marker)
                     atomic_write(marker, 'ok')
+                uid_val = try_normalize_uid(sess.get('uid')) or extract_uid_from_local_storage(storage)[0]
+                uid_cache_file = profiles_root / f'{sname}.uid.json'
+                if uid_val:
+                    if not uid_cache_file.exists():
+                        created_profile_artifacts.append(uid_cache_file)
+                    atomic_write(
+                        uid_cache_file,
+                        json.dumps({'uid': uid_val, 'source': 'migration_bundle', 'updated_at': datetime.now(timezone.utc).isoformat(timespec='seconds')}, ensure_ascii=False, indent=2),
+                    )
+                elif has_fresh_auth and uid_cache_file.is_file():
+                    uid_cache_file.unlink(missing_ok=True)
                 if sess.get('topics') is not None:
                     atomic_write(pdir / 'checkin-topics.json', json.dumps(sess['topics'], ensure_ascii=False, indent=2))
                 drafts = sess.get('drafts')

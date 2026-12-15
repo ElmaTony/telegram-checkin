@@ -16,7 +16,8 @@ from zipfile import ZipFile
 import urllib.request
 
 from core import paths
-from tools import maintenance, privacy_check, publish_release, package_release, stage_release
+from core import messager_auth
+from tools import maintenance, privacy_check, publish_release, package_release, stage_release, prune_old_releases
 from tools.build_portable import validate_artifact, copy_deployment_files, DEPLOY_FILES
 
 ROOT=Path(__file__).resolve().parents[1]
@@ -293,6 +294,7 @@ class DistributionTests(unittest.TestCase):
         self.assertTrue(privacy_check.findings(b'account=private-example','demo.py',[b'private-example']))
         self.assertTrue(privacy_check.findings(('SCT'+'x'*24).encode(),'demo.py',[]))
         self.assertFalse(privacy_check.findings(b'https://github.com/example/project','README.md',[b'example']))
+        self.assertFalse(privacy_check.findings(b"url = 'https://raw.githubusercontent.com/example/project/main/auth/revocation.json'",'core/messager_auth.py',[b'example']))
 
     def test_native_package_must_match_clean_exact_source_commit(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -359,6 +361,81 @@ class DistributionTests(unittest.TestCase):
             git('add','README.md');git('commit','-m','cleanup attempt without rewrite')
             with self.assertRaisesRegex(RuntimeError,'private identifier or key detected'):
                 privacy_check.check(root,history=True)
+
+    def test_license_cc_by_nc_revocation_manifest_and_issuer_key_protection(self):
+        license_text=(ROOT/'LICENSE').read_text(encoding='utf-8')
+        self.assertIn('Attribution-NonCommercial 4.0 International', license_text)
+        self.assertIn('by-nc/4.0', license_text)
+        self.assertNotIn('Permission is hereby granted, free of charge', license_text)
+
+        rev_path=ROOT/'auth'/'revocation.json'
+        self.assertTrue(rev_path.is_file())
+        rev_doc=json.loads(rev_path.read_text(encoding='utf-8'))
+        verified=messager_auth.verify_revocation_payload(rev_doc)
+        self.assertGreaterEqual(verified['seq'], 1)
+        self.assertIn(verified['kid'], messager_auth.OFFICIAL_PUBLIC_KEYS)
+
+        # Release source zip includes auth/revocation.json and core auth modules, never auth-issuer keys
+        with tempfile.TemporaryDirectory() as directory:
+            out_dir=Path(directory)
+            pkg_root=out_dir/'pkg_root'
+            pkg_root.mkdir()
+            (pkg_root/'VERSION').write_text((ROOT/'VERSION').read_text(encoding='utf-8'), encoding='utf-8')
+            names={p.relative_to(ROOT).as_posix() for p in package_release.source_files(ROOT)}
+            self.assertIn('auth/revocation.json', names)
+            self.assertIn('core/ed25519.py', names)
+            self.assertIn('core/messager_auth.py', names)
+            self.assertFalse(any('auth-issuer' in n or 'messager-license' in n for n in names))
+
+            # Simulate private issuer seed leak in temp worktree -> privacy_check must reject
+            leak_root=out_dir/'leak_check'
+            leak_root.mkdir()
+            subprocess.run(['git','init',str(leak_root)],check=True,capture_output=True)
+            fake_key_dir=leak_root/'data'/'auth-issuer'
+            fake_key_dir.mkdir(parents=True)
+            fake_seed='A'*43
+            (fake_key_dir/'issuer.key.json').write_text(json.dumps({'private_seed_b64': fake_seed}), encoding='utf-8')
+            (leak_root/'README.md').write_text(f'leak test "{fake_seed}"', encoding='utf-8')
+            with self.assertRaisesRegex(RuntimeError, 'private identifier or key detected'):
+                privacy_check.check(leak_root, history=False)
+
+    def test_prune_old_releases_keeps_release_notes_and_selected_tags(self):
+        releases=[
+            {'id':1,'tag_name':'v1.9.0','draft':False,'body':'Note v1.9.0','created_at':'2026-11-01T00:00:00Z',
+             'assets':[{'id':101,'name':'telegram-checkin-v1.9.0.zip','size':10},{'id':102,'name':'telegram-checkin-v1.9.0-windows-x64.zip','size':20}]},
+            {'id':2,'tag_name':'v1.11.0','draft':False,'body':'Note v1.11.0','created_at':'2026-12-15T00:00:00Z',
+             'assets':[{'id':201,'name':'telegram-checkin-v1.11.0.zip','size':30}]},
+            {'id':3,'tag_name':'v1.12.0-draft','draft':True,'body':'Draft body','created_at':'2026-12-16T00:00:00Z',
+             'assets':[{'id':301,'name':'draft.zip','size':40}]},
+        ]
+        # Missing keep tag must fail before any deletion
+        with self.assertRaisesRegex(RuntimeError, '不存在或仍为草稿'):
+            prune_old_releases.plan_prune(releases, keep_tags={'v9.9.9'})
+
+        plan=prune_old_releases.plan_prune(releases, keep_tags={'v1.11.0'})
+        self.assertEqual(plan['target_tags'], ['v1.9.0'])
+        self.assertEqual([a['asset_id'] for a in plan['delete_assets']], [101, 102])
+        self.assertEqual(plan['preserved'][0]['tag'], 'v1.11.0')
+
+        deleted_ids=[]
+        def fake_api(method, url, data=None, content_type=None):
+            if method=='GET':
+                return releases
+            if method=='DELETE':
+                aid=int(url.rsplit('/',1)[-1])
+                deleted_ids.append(aid)
+                for rel in releases:
+                    rel['assets']=[a for a in rel['assets'] if a['id']!=aid]
+                return {}
+            raise AssertionError(method)
+
+        res=prune_old_releases.prune_releases(fake_api, 'https://api.github.com/repos/example/project', keep_tags={'v1.11.0'}, apply=True)
+        self.assertEqual(sorted(deleted_ids), [101, 102])
+        self.assertEqual(res['deleted_count'], 2)
+        self.assertEqual(releases[0]['assets'], [])
+        self.assertEqual(releases[0]['body'], 'Note v1.9.0')
+        self.assertEqual(len(releases[1]['assets']), 1)
+        self.assertEqual(len(releases[2]['assets']), 1)
 
 
 if __name__=='__main__':unittest.main()

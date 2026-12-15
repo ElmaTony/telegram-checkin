@@ -21,6 +21,7 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 from . import BASE_DIR as CORE_BASE_DIR
 from .config import clean_title, normalize_config, safe_name, validate_config
 from .locks import FileLock
+from .messager_auth import MessagerAuthError, MessagerAuthService, read_account_uid_cache
 from .migration import resolve_max_concurrency
 from .notifications import notify_messager_event
 from .paths import visible_browser_available
@@ -2421,6 +2422,7 @@ class MessagerService:
         pre_send_settle=None,
         rng=None,
         recover_on_init=True,
+        auth_service=None,
     ):
         self._read_cfg = read_cfg
         self._raw_is_checkin_busy = is_checkin_busy
@@ -2453,6 +2455,46 @@ class MessagerService:
         self._cfg_cache = None
         self.scheduler_active = False
         self.scheduler_error = ''
+        self._auth = auth_service if auth_service is not None else MessagerAuthService(base_dir=self._base_dir)
+        self._auth_skip_log_at = {}
+
+    @property
+    def auth_service(self):
+        return self._auth
+
+    def _assert_account_authorized_prelaunch(self, account, cfg):
+        return self._auth.assert_prelaunch(account, cfg=cfg)
+
+    def _log_auth_skip_throttled(self, prefix, account, key_id, reason):
+        now_m = time.monotonic()
+        t_key = f'{prefix}:{account}:{key_id}'
+        with self._lock:
+            prev = self._auth_skip_log_at.get(t_key, 0.0)
+            if now_m - prev < 3600.0:
+                return
+            self._auth_skip_log_at[t_key] = now_m
+        log.info('%s 跳过未授权账号「%s」：%s', prefix, account, reason)
+
+    async def _verify_runtime_account_auth(self, engine, account, cfg):
+        """Gate B: verify real Telegram UID from runtime engine (or test fixture cache) before opening chat."""
+        real_uid = None
+        source = 'runtime'
+        if hasattr(engine, 'resolve_self_user_id'):
+            real_uid = await engine.resolve_self_user_id(persist=True, retries=3)
+            source = 'runtime:web'
+        elif is_real_web_engine(engine, cfg):
+            if hasattr(engine, 'current_user_peer'):
+                real_uid = await engine.current_user_peer()
+                source = 'runtime:peer'
+        else:
+            cached = read_account_uid_cache(account, base_dir=self._base_dir)
+            if cached and cached.get('uid'):
+                real_uid = cached['uid']
+                source = 'cache_test'
+            elif getattr(engine, '_self_peer', None):
+                real_uid = getattr(engine, '_self_peer')
+                source = 'fake:self_peer'
+        return self._auth.check_runtime_uid(account, real_uid, source=source)
 
     def _ctx_for(self, account):
         key = str(account or '')
@@ -3263,6 +3305,7 @@ class MessagerService:
                 'checkin_schedule': checkin_schedule_info(eff_cfg),
                 'local_corpus': load_local_corpus(self._base_dir),
                 'corpus_files': list_corpus_files(self._base_dir),
+                'auth': self._auth.get_status_summary(eff_cfg),
                 'scheduler': {'active': self.scheduler_active, 'error': self.scheduler_error},
                 'guardrails': {
                     'min_interval_seconds': MIN_INTERVAL_SECONDS,
@@ -3532,6 +3575,8 @@ class MessagerService:
             if idx is None:
                 raise ValueError('找不到指定的已保存发言方案')
             target = copy.deepcopy(tasks[idx])
+            if smode != 'manual':
+                self._assert_account_authorized_prelaunch(target.get('account'), cfg)
             if isinstance(name, str) and name.strip():
                 target['name'] = clean_title(name)[:80] or target.get('name')
             if show_browser is not None:
@@ -3848,6 +3893,7 @@ class MessagerService:
             if state_changed:
                 self._sync_primary_state_locked()
                 self._save_state()
+            self._auth.invalidate_uid_cache()
             return snapshot
 
     def rename_account(self, old_name, new_name):
@@ -3932,6 +3978,7 @@ class MessagerService:
                         state_changed = True
             if state_changed:
                 self._save_state()
+        self._auth.invalidate_uid_cache()
 
     def remove_account(self, name):
         self._sync_external_state()
@@ -4011,6 +4058,7 @@ class MessagerService:
             if state_changed:
                 self._sync_primary_state_locked()
                 self._save_state()
+        self._auth.invalidate_uid_cache(name)
 
     def _append_log(self, entry, *, account=None):
         if account:
@@ -4231,6 +4279,7 @@ class MessagerService:
         account_obj = next((a for a in cfg.get('accounts', []) if a.get('name') == acc_name), None)
         if account_obj is None:
             raise ValueError('找不到指定的发送账号')
+        self._assert_account_authorized_prelaunch(acc_name, cfg)
         is_sched = bool(scheduled_anchor or triggered_by_reservation or triggered_by_checkin) if scheduled_run is None else bool(scheduled_run)
         hard_stop_dt = None
         hard_stop_time = ''
@@ -4571,6 +4620,7 @@ class MessagerService:
             account_obj = next((a for a in cfg.get('accounts', []) if a.get('name') == validated_task['account']), None)
             if account_obj is None:
                 raise ValueError('找不到指定的发送账号')
+            self._assert_account_authorized_prelaunch(acc_name, cfg)
             new_run_id = uuid.uuid4().hex[:12]
             self._pending_queues.pop(acc_name, None)
             ledger = self._ledger_copy(today_str=today_str)
@@ -4823,6 +4873,17 @@ class MessagerService:
                 )
                 resumed.append(acc_name or '')
                 log.info('[断点自动恢复] 已自动接续中断的群聊发言任务（账号：%s，run_id=%s）', acc_name or '默认', rid)
+            except MessagerAuthError as auth_err:
+                log.warning('[断点自动恢复] 账号「%s」暂未通过发言授权校验，停止自动接续：%s', acc_name or '默认', auth_err)
+                if not auth_err.retryable:
+                    with self._lock:
+                        s_drop = (self._state.get('runs') or {}).get(acc_name or '')
+                        if isinstance(s_drop, dict):
+                            s_drop['recoverable_failure'] = False
+                            s_drop['next_auto_retry_at'] = None
+                            s_drop['auto_retry_count'] = MAX_AUTO_RESUME_RETRIES
+                            self._sync_primary_state_locked()
+                            self._save_state()
             except ValueError as resume_err:
                 if _is_non_retryable_resume_error(resume_err):
                     log.warning('[断点自动恢复] 跳过自动接续（账号：%s）：%s', acc_name or '默认', resume_err)
@@ -4951,6 +5012,7 @@ class MessagerService:
             acc_task_ids = {}
             all_ids = []
             deferred_ids = []
+            auth_skipped_reasons = []
             for raw_t in tasks:
                 if not isinstance(raw_t, dict) or not raw_t.get('join_checkin'):
                     continue
@@ -4962,6 +5024,12 @@ class MessagerService:
                     log.warning('[群聊发言] 跳过无效的签到关联预设「%s」：%s', raw_t.get('name') or raw_t.get('chat'), err)
                     continue
                 if clean['id'] in existing_ids:
+                    continue
+                auth_res = self._auth.check_account_prelaunch(clean['account'], cfg=cfg)
+                if not auth_res.get('authorized'):
+                    auth_reason = auth_res.get('reason') or f"账号「{clean['account']}」未获得自动发言授权"
+                    auth_skipped_reasons.append(auth_reason)
+                    self._log_auth_skip_throttled('[签到联动发言]', clean['account'], clean['id'], auth_reason)
                     continue
                 sent_today = int(task_daily.get(clean['id']) or 0)
                 scheme_res = clean.get('reservation') if isinstance(clean.get('reservation'), dict) else {}
@@ -5118,6 +5186,8 @@ class MessagerService:
                     'task_ids': [],
                     'deferred': len(deferred_ids),
                     'deferred_ids': deferred_ids,
+                    'auth_skipped': len(auth_skipped_reasons),
+                    'auth_skipped_reasons': auth_skipped_reasons,
                 }
 
             started_ids = []
@@ -5176,6 +5246,8 @@ class MessagerService:
             'task_ids': all_ids,
             'deferred': len(deferred_ids),
             'deferred_ids': deferred_ids,
+            'auth_skipped': len(auth_skipped_reasons),
+            'auth_skipped_reasons': auth_skipped_reasons,
         }
 
     def _mark_once_scheme_consumed(self, task_id):
@@ -5323,6 +5395,11 @@ class MessagerService:
             # 若仅因处于签到保护期暂缓，且保护期结束时预约启动窗依然宽裕（剩余 >60 秒），则等保护期过后再准点启动；
             # 若同账号正在执行其他发言任务、或签到正在执行、或启动窗即将结束，立即认领并加入该账号待执行队列防漏发！
             if in_buffer and not checkin_or_cleanup_busy and (win_end - now_dt).total_seconds() > (buf_wait + 60.0):
+                continue
+
+            auth_pre = self._auth.check_account_prelaunch(task['account'], cfg=cfg)
+            if not auth_pre.get('authorized'):
+                self._log_auth_skip_throttled('[群聊预约]', task['account'], task['id'], auth_pre.get('reason') or '未授权')
                 continue
 
             should_queue = False
@@ -5503,6 +5580,10 @@ class MessagerService:
                     continue
                 if in_buffer and not checkin_or_cleanup_busy and (win_end - now_dt).total_seconds() > (buf_wait + 60.0):
                     continue
+                auth_win = self._auth.check_account_prelaunch(task['account'], cfg=cfg)
+                if not auth_win.get('authorized'):
+                    self._log_auth_skip_throttled('[群聊定时发言]', task['account'], f"{task['id']}::{win['id']}", auth_win.get('reason') or '未授权')
+                    continue
                 win_spec = {**win, 'count': target_here}
                 queued_sub = False
                 with self._lock:
@@ -5608,6 +5689,17 @@ class MessagerService:
                     )
                     log.info('[群聊发言] [%s] 自动重试续发已拉起（第 %d/%d 次）', acc_k, cur_retry + 1, MAX_AUTO_RESUME_RETRIES)
                     triggered_any = True
+                except MessagerAuthError as auth_err:
+                    log.warning('[群聊发言] [%s] 授权未通过，跳过自动重试续发：%s', acc_k, auth_err)
+                    if not auth_err.retryable:
+                        with self._lock:
+                            s_drop = (self._state.get('runs') or {}).get(acc_k)
+                            if isinstance(s_drop, dict):
+                                s_drop['recoverable_failure'] = False
+                                s_drop['next_auto_retry_at'] = None
+                                s_drop['auto_retry_count'] = MAX_AUTO_RESUME_RETRIES
+                                self._sync_primary_state_locked()
+                                self._save_state()
                 except ValueError as err:
                     if _is_non_retryable_resume_error(err):
                         log.info('[群聊发言] [%s] 跳过自动重试续发：%s', acc_k, err)
@@ -5752,6 +5844,8 @@ class MessagerService:
             if not resumable:
                 raise RuntimeError('当前发言任务未处于暂停状态')
             eff_cfg = cfg if cfg is not None else self._safe_cfg()
+            for acc, _sl in resumable:
+                self._assert_account_authorized_prelaunch(acc, eff_cfg)
             now_dt = local_now(eff_cfg)
             for acc, slot in resumable:
                 ctx = self._ctx_for(acc)
@@ -5814,6 +5908,8 @@ class MessagerService:
                 if ctx.get('pause_requested') or slot.get('pause_requested'):
                     raise RuntimeError('任务正在安全完成本步后进入暂停，请稍候片刻再调整')
                 raise RuntimeError('仅支持在发言任务已暂停时调整运行参数')
+            if resume_after:
+                self._assert_account_authorized_prelaunch(acc, eff_cfg)
 
             task_slot = slot.get('task')
             if not isinstance(task_slot, dict):
@@ -6245,6 +6341,17 @@ class MessagerService:
                     }
             elif hasattr(engine, 'ensure_login'):
                 await engine.ensure_login()
+            probed_uid = ''
+            if hasattr(engine, 'resolve_self_user_id'):
+                try:
+                    probed_uid = await engine.resolve_self_user_id(persist=True, retries=2) or ''
+                except Exception:
+                    probed_uid = ''
+            auth_info = (
+                self._auth.verify_uid(probed_uid)
+                if probed_uid
+                else self._auth.check_account_prelaunch(account_name, cfg=cfg)
+            )
             await engine.open_chat(
                 chat,
                 title or None,
@@ -6259,12 +6366,16 @@ class MessagerService:
                     return {
                         'ok': False, 'account': account_name, 'chat': chat,
                         'name': title or chat, 'topic': topic, 'composer': False,
+                        'uid': probed_uid,
+                        'auth': auth_info,
                         'error': risk['reason'],
                         'elapsed': round(time.monotonic() - started, 2),
                     }
             return {
                 'ok': True, 'account': account_name, 'chat': chat,
                 'name': title or chat, 'topic': topic, 'composer': True,
+                'uid': probed_uid,
+                'auth': auth_info,
                 'error': '',
                 'elapsed': round(time.monotonic() - started, 2),
             }
@@ -7402,6 +7513,8 @@ class MessagerService:
                 async with self._launch_slot(gate):
                     await engine.launch()
                 await engine.ensure_login()
+                auth_ver = await self._verify_runtime_account_auth(engine, acc_name, run_cfg)
+                verified_uid = auth_ver['uid']
                 await engine.open_chat(
                     task['chat'],
                     task.get('title') or None,
@@ -7551,6 +7664,16 @@ class MessagerService:
                                 stop_after_batch_reason = '已到达设定时间段结束边界，已安全停止剩余发送'
                                 break
                             early_result = {'sent': sent_in_batch, 'rate_limit_wait': atom_wait}
+                            break
+
+                        mid_auth = self._auth.verify_uid(verified_uid)
+                        if not mid_auth.get('authorized'):
+                            stop_after_batch_reason = mid_auth.get('reason') or '自动发言授权已到期或被吊销，已停止后续发送'
+                            early_result = {
+                                'sent': sent_in_batch,
+                                'auth_expired_stop': True,
+                                'auth_stop_reason': stop_after_batch_reason,
+                            }
                             break
 
                         await _snapshot_for_send(engine, scroll=False)
@@ -7858,7 +7981,7 @@ class MessagerService:
                     raise
                 log.warning('[群聊发言] [%s] 网络或代理预检暂未通过，将自动退避重试（已保留 %d 条）：%s', acc_name, sent_in_batch, err)
                 return {'sent': sent_in_batch, 'network_error': str(err), 'transient_error': str(err)}
-            except (ValueError, RiskHaltError, LoginRequiredError) as err:
+            except (ValueError, RiskHaltError, LoginRequiredError, MessagerAuthError) as err:
                 draft_warn = _record_draft_warning()
                 if draft_warn and draft_warn not in str(err):
                     raise RiskHaltError(f'{err}（原草稿告警：{draft_warn}）') from err
@@ -7995,6 +8118,7 @@ class MessagerService:
             hard_stop_ts = hard_stop_dt.timestamp() if hard_stop_dt is not None else bounds.get('hard_stop_ts')
             hard_stop_time = str(bounds.get('hard_stop_time') or '')
             hit_hard_stop = False
+            hit_auth_stop = ''
 
             def _min_ts(*vals):
                 nums = [float(v) for v in vals if v is not None]
@@ -8183,6 +8307,11 @@ class MessagerService:
                         window_stop_notes.append(batch_res.get('window_stop_reason') or f'已到达设定的每日最晚停止时间（{hard_stop_time}）')
                         log.info('[群聊发言] [%s] %s（已完成 %d / %d）', account, window_stop_notes[-1], sent, planned_total)
                         break
+                    if batch_res.get('auth_expired_stop'):
+                        hit_auth_stop = str(batch_res.get('auth_stop_reason') or '自动发言授权已到期或被吊销')
+                        window_stop_notes.append(hit_auth_stop)
+                        log.warning('[群聊发言] [%s] %s，已停止后续发送（已完成 %d / %d）', account, hit_auth_stop, sent, planned_total)
+                        break
                     if batch_res.get('window_stop_reason'):
                         window_stop_notes.append(batch_res['window_stop_reason'])
                         log.info('[群聊发言] [%s] %s（已完成 %d / %d）', account, batch_res['window_stop_reason'], sent, planned_total)
@@ -8333,7 +8462,7 @@ class MessagerService:
                         }, account=account)
                         self._sync_primary_state_locked()
                         self._save_state()
-                if hit_hard_stop:
+                if hit_hard_stop or hit_auth_stop:
                     break
 
             with self._lock:
@@ -8394,7 +8523,9 @@ class MessagerService:
                 del_total = int(slot.get('deleted_count') or self._state.get('deleted_count') or 0)
             with self._lock:
                 planned_total = int(ctx.get('planned_total') or planned_total)
-            if hit_hard_stop:
+            if hit_auth_stop:
+                done_msg = f'自动发言授权已失效并安全停止：{hit_auth_stop}（已完成 {sent} / {planned_total} 条）'
+            elif hit_hard_stop:
                 cutoff_base = f'已到达每日最晚停止时间（{hard_stop_time}），安全停止（已完成 {sent} / {planned_total} 条）'
                 done_msg = f"{cutoff_base} · {'；'.join(unmet_conditions)}" if unmet_conditions else cutoff_base
             elif unmet_conditions:
@@ -8497,8 +8628,10 @@ class MessagerService:
             now_fail = local_now(cfg_fail)
             snap = None
             is_uncertain_err = bool(getattr(err, 'uncertain', False))
+            is_non_retryable_auth = isinstance(err, MessagerAuthError) and not getattr(err, 'retryable', False)
             is_non_recoverable = (
                 isinstance(err, (LoginRequiredError, ValueError, RiskHaltError))
+                or is_non_retryable_auth
                 or is_uncertain_err
                 or '未登录' in reason
                 or '登录态' in reason

@@ -47,6 +47,7 @@ from core.state import load_state, save_state
 from core.storage import atomic_write
 from core.timeutil import now as local_now
 from core import scheduler, notifications, messager, updater, migration
+from core.messager_auth import MessagerAuthError, extract_uid_from_local_storage, write_account_uid_cache
 
 HOST = '127.0.0.1'
 GUI_HTML = RESOURCE_DIR / 'gui.html'
@@ -473,6 +474,18 @@ async def _notify_job(cfg, **kwargs):
 @app.errorhandler(ValueError)
 def invalid_input(error):
     return jsonify(ok=False, error=str(error)), 400
+
+
+@app.errorhandler(MessagerAuthError)
+def messager_auth_error(error):
+    return jsonify(
+        ok=False,
+        error=str(error),
+        auth_code=getattr(error, 'code', 'unauthorized'),
+        uid=getattr(error, 'uid', ''),
+        account=getattr(error, 'account', ''),
+        jti=getattr(error, 'jti', ''),
+    ), 403
 
 
 @app.errorhandler(RuntimeError)
@@ -1028,14 +1041,15 @@ def api_config_save():
                     dst_marker = PROFILES_DIR / (new_profile + '.loggedin')
                     dst_session = PROFILES_DIR / (new_profile + '.session.json')
                     dst_bak = PROFILES_DIR / (new_profile + '.session.applied.bak')
-                    if (dst.exists() or dst_marker.exists() or dst_session.exists() or dst_bak.exists()) and new_profile.casefold() not in moving_sources and old_profile.casefold() != new_profile.casefold():
+                    dst_uid = PROFILES_DIR / (new_profile + '.uid.json')
+                    if (dst.exists() or dst_marker.exists() or dst_session.exists() or dst_bak.exists() or dst_uid.exists()) and new_profile.casefold() not in moving_sources and old_profile.casefold() != new_profile.casefold():
                         raise RuntimeError('新账号名对应的登录会话已存在，请更换名称')
                     pairs.append((old_profile, new_profile))
                 staging_root = PROFILES_DIR.parent / 'session-rename'
                 staging_dir = staging_root / uuid.uuid4().hex
                 staging_dir.mkdir(parents=True, exist_ok=True)
                 for idx, (old_profile, new_profile) in enumerate(pairs):
-                    for suffix in ('', '.loggedin', '.session.json', '.session.applied.bak'):
+                    for suffix in ('', '.loggedin', '.session.json', '.session.applied.bak', '.uid.json'):
                         source = PROFILES_DIR / (old_profile + suffix)
                         target = PROFILES_DIR / (new_profile + suffix)
                         if source.exists() and old_profile != new_profile:
@@ -1467,6 +1481,7 @@ def _delete_session(name):
     from web_engine import PROFILES_DIR
     profile, marker, session_file = _session_paths(name)
     bak_file = (PROFILES_DIR.resolve() / (safe_name(name) + '.session.applied.bak')).resolve()
+    uid_file = (PROFILES_DIR.resolve() / (safe_name(name) + '.uid.json')).resolve()
     with FileLock(account_lock_path(PROFILES_DIR.parent.parent, safe_name(name))):
         if profile.exists():
             shutil.rmtree(profile)
@@ -1474,6 +1489,9 @@ def _delete_session(name):
         session_file.unlink(missing_ok=True)
         if bak_file.parent == PROFILES_DIR.resolve():
             bak_file.unlink(missing_ok=True)
+        if uid_file.parent == PROFILES_DIR.resolve():
+            uid_file.unlink(missing_ok=True)
+    MESSAGER.auth_service.invalidate_uid_cache(name)
 
 
 @app.post('/api/delete_session')
@@ -1552,9 +1570,12 @@ def api_delete_account():
                 if error:
                     raise ValueError(error)
                 bak_file = (PROFILES_DIR.resolve() / (safe_name(name) + '.session.applied.bak')).resolve()
+                uid_file = (PROFILES_DIR.resolve() / (safe_name(name) + '.uid.json')).resolve()
                 session_sources = [profile, marker, session_file]
                 if bak_file.parent == PROFILES_DIR.resolve():
                     session_sources.append(bak_file)
+                if uid_file.parent == PROFILES_DIR.resolve():
+                    session_sources.append(uid_file)
                 for source in session_sources:
                     if source.exists():
                         target = trash / source.name
@@ -1957,6 +1978,10 @@ def api_messager_run_checkin_linked():
         if not res.get('queued'):
             if res.get('deferred'):
                 raise ValueError(f"关联发言方案已配置预约时间（共 {res['deferred']} 个），将在预约时间自动执行；如需破例立即运行请在对应方案行点击「立即发言」")
+            if res.get('auth_skipped'):
+                reasons = res.get('auth_skipped_reasons') or []
+                msg = reasons[0] if len(reasons) == 1 else f"当前范围内 {res['auth_skipped']} 个签到关联发言方案均未通过账号授权：{reasons[0] if reasons else '请先导入授权码'}"
+                raise MessagerAuthError(msg, code='unauthorized', account=account or '')
             raise ValueError('当前范围内没有待执行的签到关联发言任务（或今日配额已完成）')
     return jsonify(ok=True, **res), 202
 
@@ -2408,6 +2433,138 @@ def api_messager_clear_deletes():
     cfg = read_cfg()
     normalize_config(cfg)
     return jsonify(ok=True, **MESSAGER.clear_pending_deletes(cfg))
+
+
+@app.get('/api/messager/auth')
+def api_messager_auth_get():
+    cfg = read_cfg()
+    normalize_config(cfg)
+    return jsonify(ok=True, auth=MESSAGER.auth_service.get_status_summary(cfg))
+
+
+@app.post('/api/messager/auth/import')
+def api_messager_auth_import():
+    data = body()
+    tokens = data.get('tokens')
+    if tokens is None and isinstance(data.get('token'), str):
+        tokens = data.get('token')
+    res = MESSAGER.auth_service.import_tokens(tokens)
+    if res.get('imported_count', 0) == 0 and not res.get('skipped_duplicates') and res.get('rejected'):
+        first_reason = res['rejected'][0].get('reason') or '授权码无效'
+        return jsonify(ok=False, error=f'未导入任何授权码：{first_reason}', **res), 400
+    cfg = read_cfg()
+    normalize_config(cfg)
+    return jsonify(ok=True, **res, auth=MESSAGER.auth_service.get_status_summary(cfg))
+
+
+@app.post('/api/messager/auth/remove')
+def api_messager_auth_remove():
+    data = body()
+    res = MESSAGER.auth_service.remove_token(data.get('jti'))
+    cfg = read_cfg()
+    normalize_config(cfg)
+    return jsonify(ok=True, **res, auth=MESSAGER.auth_service.get_status_summary(cfg))
+
+
+@app.post('/api/messager/auth/sync')
+def api_messager_auth_sync():
+    cfg = read_cfg()
+    normalize_config(cfg)
+    sync_res = MESSAGER.auth_service.sync_revocation(cfg, force=True)
+    return jsonify(ok=True, sync=sync_res, auth=MESSAGER.auth_service.get_status_summary(cfg))
+
+
+@app.post('/api/messager/auth/detect_uid')
+def api_messager_auth_detect_uid():
+    data = body()
+    account = data.get('account')
+    if not isinstance(account, str) or not account.strip():
+        raise ValueError('请指定要识别 UID 的账号名称')
+    acc_name = account.strip()
+    from web_engine import PROFILES_DIR
+    with _lock:
+        _assert_not_restarting()
+        _assert_not_updating()
+        _refresh_login()
+        if BOT['busy'] or BOT['scanning']:
+            raise RuntimeError('当前正在执行签到、体检或扫描任务，请等待完成后再识别 UID')
+        cfg = read_cfg()
+        error = validate_config(cfg)
+        if error:
+            raise ValueError(error)
+        normalize_config(cfg)
+        if acc_name not in {a.get('name') for a in cfg.get('accounts', []) if isinstance(a, dict)}:
+            raise ValueError(f'找不到账号「{acc_name}」')
+        if MESSAGER.uses_account(acc_name):
+            raise RuntimeError(f'账号「{acc_name}」正在执行群聊发言任务，请稍候再识别 UID')
+        sname = safe_name(acc_name)
+        profiles_root = PROFILES_DIR.resolve()
+        profile_dir = (profiles_root / sname).resolve()
+        if profile_dir.parent != profiles_root:
+            raise ValueError('会话目录路径无效')
+        for cand_name in (f'{sname}.session.json', f'{sname}.session.applied.bak'):
+            cand = profiles_root / cand_name
+            if cand.is_file() and not cand.is_symlink():
+                try:
+                    staged = json.loads(cand.read_text(encoding='utf-8'))
+                    if isinstance(staged, dict) and isinstance(staged.get('local_storage'), dict):
+                        uid, src = extract_uid_from_local_storage(staged['local_storage'])
+                        if uid:
+                            write_account_uid_cache(acc_name, uid, source=src, base_dir=PROFILES_DIR.parent.parent)
+                            MESSAGER.auth_service.invalidate_uid_cache(acc_name)
+                            return jsonify(ok=True, uid=uid, source=src, auth=MESSAGER.auth_service.get_status_summary(cfg))
+                except (OSError, ValueError):
+                    pass
+        if not profile_dir.is_dir():
+            raise ValueError(f'账号「{acc_name}」尚未扫码登录或无本地会话，请先登录账号')
+        job_id = _reserve('scan', scanning=True, show_browser=False, scan_account=acc_name)
+
+    detect_entered = threading.Event()
+
+    async def _extract():
+        detect_entered.set()
+        failed = None
+        with _lock:
+            BOT['task'] = asyncio.current_task()
+            if BOT['cancel_requested']:
+                raise asyncio.CancelledError()
+        try:
+            return await migration.extract_profile_local_storage(
+                profile_dir,
+                lock_base_dir=PROFILES_DIR.parent.parent,
+                channel=cfg.get('web_browser_channel'),
+            )
+        except BaseException as err:
+            failed = err
+            raise
+        finally:
+            cancelled = isinstance(failed, asyncio.CancelledError)
+            _release(job_id, 'cancelled' if cancelled else ('failed' if failed else 'completed'), '' if cancelled else str(failed or ''))
+
+    try:
+        storage = call(_extract(), timeout=60)
+    except _LoopNotReadyError:
+        _release(job_id, 'failed', '后台尚未就绪')
+        raise
+    except (asyncio.CancelledError, concurrent.futures.CancelledError):
+        _release(job_id, 'cancelled')
+        raise RuntimeError('已取消识别 UID') from None
+    except TimeoutError:
+        if not detect_entered.is_set():
+            _release(job_id, 'failed', '识别 UID 超时')
+        raise
+    except BaseException as err:
+        if not detect_entered.is_set():
+            _release(job_id, 'failed', str(err) or '识别 UID 失败')
+        raise
+    uid, src = extract_uid_from_local_storage(storage or {})
+    if not uid:
+        if src == 'ambiguous':
+            raise ValueError('该账号浏览器目录内存在多个活跃会话且无法离线唯一识别，请在群聊发言面板点击一次「检查目标群」只读核验以自动提取真实 UID')
+        raise ValueError('暂未在本地会话中检测到已登录的 Telegram UID（请先扫码登录，或在群聊发言面板点击一次「检查目标群」自动读取）')
+    write_account_uid_cache(acc_name, uid, source=src, base_dir=PROFILES_DIR.parent.parent)
+    MESSAGER.auth_service.invalidate_uid_cache(acc_name)
+    return jsonify(ok=True, uid=uid, source=src, auth=MESSAGER.auth_service.get_status_summary(cfg))
 
 
 def _discover_lan_ips():

@@ -14,6 +14,7 @@ from zipfile import ZipFile
 import gui
 from core import config, history as history_mod, log as log_mod, scheduler, notifications, state, runner, timeutil, messager
 from tools import package_release, maintenance
+from tests import auth_helpers
 
 ROOT = Path(__file__).resolve().parents[1]
 CFG = {'accounts': [{'name': 'A', 'groups': [{'chat': '-101', 'title': '示例群', 'message': '签到'}]},
@@ -50,6 +51,10 @@ class AutomationTests(unittest.TestCase):
                         patch.dict(os.environ, {'SERVERCHAN_SENDKEY': ''})]
         for item in self.patches:
             item.start()
+        pk_patch = auth_helpers.public_key_patcher()
+        pk_patch.start()
+        self.patches.append(pk_patch)
+        auth_helpers.grant_test_messager_auth(self.root, ['A', 'B'])
         self.original_bot = gui.BOT.copy()
         self.original_trigger = gui.TRIGGER.copy()
         gui.BOT.update(busy=False, scanning=False, job=None, login_process=None, task=None, cancel_requested=False)

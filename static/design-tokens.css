@@ -1463,3 +1463,87 @@ dialog > p, dialog form > p { margin-bottom: 18px; }
     background: var(--panel-solid);
   }
 }
+
+.messager-auth-bar {
+  margin-bottom: 14px;
+  padding: 13px 16px;
+}
+.messager-auth-wrap { display: grid; gap: 8px; }
+.messager-auth-title-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px 14px;
+}
+.messager-auth-summary-line {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  margin-top: 4px;
+}
+.messager-auth-summary-line .small-note { margin: 0; }
+.messager-auth-account-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  padding-top: 8px;
+  border-top: 1px dashed var(--line-strong);
+  font-size: 13px;
+}
+.messager-auth-uid {
+  padding: 2px 8px;
+  border-radius: var(--r-sm);
+  border: 1px solid var(--line);
+  background: var(--soft);
+  font-size: 12px;
+  color: var(--text);
+}
+.tag-auth-success {
+  color: var(--ok);
+  border-color: color-mix(in srgb, var(--ok) 35%, var(--line));
+  background: var(--ok-fill);
+}
+.tag-auth-warn {
+  color: var(--warn);
+  border-color: color-mix(in srgb, var(--warn) 35%, var(--line));
+  background: var(--warn-fill);
+}
+.tag-auth-failed {
+  color: var(--bad);
+  border-color: color-mix(in srgb, var(--bad) 35%, var(--line));
+  background: var(--bad-fill);
+}
+.tag-auth-pending { color: var(--muted); }
+.messager-auth-modal-section {
+  display: grid;
+  gap: 8px;
+  margin-top: 14px;
+  padding-top: 12px;
+  border-top: 1px solid var(--line);
+}
+.messager-auth-list { display: grid; gap: 8px; max-height: 220px; overflow: auto; }
+.messager-auth-item {
+  display: grid;
+  gap: 5px;
+  padding: 9px 11px;
+  border: 1px solid var(--line);
+  border-radius: var(--r-md);
+  background: var(--soft);
+}
+.messager-auth-item-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+.messager-auth-item-meta {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+.messager-auth-rev-foot { padding-top: 10px; }

@@ -126,9 +126,17 @@ def validate_config(cfg):
         if isinstance(conc, bool) or not isinstance(conc, int) or not 1 <= conc <= 10:
             return 'messager_max_concurrency 必须是 1–10 的整数'
 
-    for key in ('web_proxy', 'web_proxy_host', 'gui_host', 'gui_token'):
+    for key in ('web_proxy', 'web_proxy_host', 'gui_host', 'gui_token', 'messager_auth_revocation_url'):
         if key in cfg and not isinstance(cfg[key], str):
             return f'{key} 必须是字符串'
+    if 'messager_auth_revocation_url' in cfg:
+        rev_url = cfg['messager_auth_revocation_url'].strip()
+        if rev_url:
+            if any(c in rev_url for c in ('\r', '\n', '\t', ' ')):
+                return 'messager_auth_revocation_url 不能包含空白或换行符'
+            low_rev = rev_url.lower()
+            if not (low_rev.startswith('https://') or low_rev.startswith(('http://127.0.0.1:', 'http://127.0.0.1/', 'http://localhost:', 'http://localhost/'))):
+                return 'messager_auth_revocation_url 必须是 https:// 或本机回环地址'
     if 'web_proxy' in cfg:
         proxy_err = _validate_proxy_text(cfg['web_proxy'], 'web_proxy')
         if proxy_err:

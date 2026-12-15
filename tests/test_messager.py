@@ -17,6 +17,7 @@ from zoneinfo import ZoneInfo
 
 import gui
 from core import config, history as history_mod, log as log_mod, messager, migration, runner, state
+from tests import auth_helpers
 from web_engine import AccountFrozenError, ChatRestrictedError, LoginRequiredError, ProxyConnectivityError
 
 
@@ -475,6 +476,10 @@ class MessagerServiceTests(unittest.IsolatedAsyncioTestCase):
         ]
         for p in self.patchers:
             p.start()
+        pk_patch = auth_helpers.public_key_patcher()
+        pk_patch.start()
+        self.patchers.append(pk_patch)
+        auth_helpers.grant_test_messager_auth(self.root, ['TesterA', 'TesterB'])
         config.save_config(self.cfg)
 
     def tearDown(self):
@@ -1127,6 +1132,7 @@ class MessagerServiceTests(unittest.IsolatedAsyncioTestCase):
             'calls': [], 'sent': [], 'events': [],
             'send_exc_seq': [None, _transient_send_err],
         }
+        auth_helpers.grant_test_messager_auth(self.root / 'align', ['TesterA'])
         svc_align = messager.MessagerService(
             lambda: self.cfg, lambda: False,
             base_dir=self.root / 'align',
@@ -1171,6 +1177,7 @@ class MessagerServiceTests(unittest.IsolatedAsyncioTestCase):
             return {'ok': True, 'status': 'deleted', 'reason': ''}
 
         del_opt_script = {'calls': [], 'sent': [], 'events': [], 'deleted': [], 'delete_handler': _del_handler}
+        auth_helpers.grant_test_messager_auth(self.root / 'delopt', ['TesterA'])
         svc_opt = messager.MessagerService(
             lambda: self.cfg, lambda: False,
             base_dir=self.root / 'delopt',
@@ -1249,6 +1256,10 @@ class MessagerApiAndRunnerTests(unittest.TestCase):
         ]
         for p in self.patchers:
             p.start()
+        pk_patch = auth_helpers.public_key_patcher()
+        pk_patch.start()
+        self.patchers.append(pk_patch)
+        auth_helpers.grant_test_messager_auth(self.root, ['TesterA', 'TesterB'])
         config.save_config(self.cfg)
         self.orig_loop = gui.BOT.get('loop')
         gui.BOT['loop'] = self.loop
@@ -1503,6 +1514,7 @@ class MessagerApiAndRunnerTests(unittest.TestCase):
             await asyncio.sleep(0)
 
         async def _async_checks():
+            auth_helpers.grant_test_messager_auth(self.root / 'cross_night', ['TesterA'])
             svc = messager.MessagerService(
                 lambda: self.cfg, lambda: False,
                 base_dir=self.root / 'cross_night',
@@ -1557,6 +1569,7 @@ class MessagerApiAndRunnerTests(unittest.TestCase):
             with patch.object(messager, 'local_now', return_value=datetime(2026, 12, 3, 20, 5, 0, tzinfo=tz_hk)):
                 self.assertGreater(messager.checkin_buffer_wait_seconds(cfg_linked, now_dt=datetime(2026, 12, 3, 20, 5, 0, tzinfo=tz_hk), base_dir=self.root / 'linked'), 0)
                 self.assertEqual(messager.checkin_buffer_wait_seconds(cfg_linked, now_dt=datetime(2026, 12, 3, 20, 5, 0, tzinfo=tz_hk), triggered_by_checkin=True, base_dir=self.root / 'linked'), 0.0)
+                auth_helpers.grant_test_messager_auth(self.root / 'linked', ['TesterA', 'TesterB'])
                 svc_q = messager.MessagerService(
                     lambda: cfg_linked, lambda: False,
                     base_dir=self.root / 'linked',
@@ -1764,6 +1777,7 @@ class MessagerApiAndRunnerTests(unittest.TestCase):
             async def fast_sleep(_):
                 await asyncio.sleep(0)
 
+            auth_helpers.grant_test_messager_auth(root2, ['TesterA'])
             svc2 = messager.MessagerService(
                 lambda: self.cfg, lambda: False,
                 base_dir=root2,
@@ -1821,6 +1835,7 @@ class MessagerApiAndRunnerTests(unittest.TestCase):
                 clock[0] = clock[0] + messager.timedelta(seconds=max(0.0, float(sec)))
                 await asyncio.sleep(0)
 
+            auth_helpers.grant_test_messager_auth(root2 / 'cap', ['TesterA'])
             svc_cap = messager.MessagerService(
                 lambda: self.cfg, lambda: False,
                 base_dir=root2 / 'cap',
@@ -1974,6 +1989,7 @@ class MessagerApiAndRunnerTests(unittest.TestCase):
                 clock[0] = clock[0] + messager.timedelta(seconds=max(0.0, float(sec)))
                 await asyncio.sleep(0)
 
+            auth_helpers.grant_test_messager_auth(root3, ['TesterA'])
             svc3 = messager.MessagerService(
                 lambda: self.cfg, lambda: False,
                 base_dir=root3,
@@ -2044,6 +2060,7 @@ class MessagerApiAndRunnerTests(unittest.TestCase):
                 clock_unmet[0] = clock_unmet[0] + messager.timedelta(seconds=max(0.0, float(sec)))
                 await asyncio.sleep(0)
 
+            auth_helpers.grant_test_messager_auth(root3 / 'unmet', ['TesterA'])
             svc_unmet = messager.MessagerService(
                 lambda: self.cfg, lambda: False,
                 base_dir=root3 / 'unmet',
@@ -2093,6 +2110,7 @@ class MessagerApiAndRunnerTests(unittest.TestCase):
         async def _run():
             script = {'calls': [], 'sent': [], 'events': []}
             eng = PostSlowEngine(script)
+            auth_helpers.grant_test_messager_auth(self.root / 'batchfix', ['TesterA'])
             svc = messager.MessagerService(
                 lambda: self.cfg, lambda: False, base_dir=self.root / 'batchfix',
                 engine_factory=lambda acc, cfg: eng, sleep_fn=asyncio.sleep, post_send_settle=0.0, pre_send_settle=(0.0, 0.0),
@@ -2131,6 +2149,7 @@ class MessagerApiAndRunnerTests(unittest.TestCase):
                     else:
                         await asyncio.wait_for(gate_b.wait(), timeout=2.0)
 
+            auth_helpers.grant_test_messager_auth(self.root / 'multi', ['TesterA', 'TesterB'])
             svc = messager.MessagerService(
                 lambda: {**CFG_BASE, 'messager_max_concurrency': 3},
                 lambda: False,
@@ -2196,6 +2215,7 @@ class MessagerApiAndRunnerTests(unittest.TestCase):
                 **CFG_BASE,
                 'notifications': {'enabled': True, 'only_on_issues': True, 'messager_alerts': True},
             }
+            auth_helpers.grant_test_messager_auth(self.root / 'notify_halt', ['TesterA'])
             svc = messager.MessagerService(
                 lambda: cfg_noti, lambda: False,
                 base_dir=self.root / 'notify_halt',
@@ -2222,6 +2242,7 @@ class MessagerApiAndRunnerTests(unittest.TestCase):
                 'TesterA': {'calls': [], 'sent': [], 'events': []},
                 'TesterB': {'calls': [], 'sent': [], 'events': []},
             }
+            auth_helpers.grant_test_messager_auth(self.root / 'v164_sched', ['TesterA', 'TesterB'])
             svc = messager.MessagerService(
                 lambda: self.cfg, lambda: False,
                 base_dir=self.root / 'v164_sched',
@@ -2290,6 +2311,7 @@ class MessagerApiAndRunnerTests(unittest.TestCase):
                 'TesterA': {'calls': [], 'sent': [], 'events': []},
                 'TesterB': {'calls': [], 'sent': [], 'events': []},
             }
+            auth_helpers.grant_test_messager_auth(self.root / 'v164_overlap', ['TesterA', 'TesterB'])
             svc2 = messager.MessagerService(
                 lambda: self.cfg, lambda: False,
                 base_dir=self.root / 'v164_overlap',
@@ -2432,6 +2454,7 @@ class MessagerApiAndRunnerTests(unittest.TestCase):
                 await asyncio.sleep(0)
 
             async def _check_resume():
+                auth_helpers.grant_test_messager_auth(root / 'res_test', ['TesterA'])
                 svc_res = messager.MessagerService(
                     lambda: cfg, lambda: False, base_dir=root / 'res_test',
                     engine_factory=lambda *a: _NoopEngine(), sleep_fn=_fast_sleep,
@@ -2538,6 +2561,7 @@ class MessagerApiAndRunnerTests(unittest.TestCase):
                     @asynccontextmanager
                     async def preserve_draft(self): yield
 
+                auth_helpers.grant_test_messager_auth(root, ['TesterA'])
                 svc = messager.MessagerService(
                     lambda: cfg, lambda: False, base_dir=root,
                     engine_factory=lambda *a: _DeleteFakeEngine(),
@@ -2653,6 +2677,7 @@ class MessagerApiAndRunnerTests(unittest.TestCase):
 
         async def _run():
             script = {'calls': [], 'sent': [], 'events': []}
+            auth_helpers.grant_test_messager_auth(self.root / 'login_req', ['TesterA'])
             svc = messager.MessagerService(
                 lambda: self.cfg, lambda: False,
                 base_dir=self.root / 'login_req',
@@ -2776,6 +2801,10 @@ class MessagerV180FeaturesTests(unittest.TestCase):
         ]
         for p in self.patchers:
             p.start()
+        pk_patch = auth_helpers.public_key_patcher()
+        pk_patch.start()
+        self.patchers.append(pk_patch)
+        auth_helpers.grant_test_messager_auth(self.root, ['TesterA', 'TesterB'])
         config.save_config(self.cfg)
         self.orig_loop = gui.BOT.get('loop')
         gui.BOT['loop'] = self.loop
@@ -2821,6 +2850,7 @@ class MessagerV180FeaturesTests(unittest.TestCase):
             async def _zero_sleep(_):
                 await asyncio.sleep(0)
 
+            auth_helpers.grant_test_messager_auth(self.root / 'adj_svc', ['TesterA', 'TesterB'])
             svc = messager.MessagerService(
                 lambda: {**self.cfg, 'messager_max_concurrency': 3},
                 lambda: False,
@@ -3211,6 +3241,10 @@ class MessagerV190ReliabilityAndStopTimeTests(unittest.TestCase):
         ]
         for p in self.patchers:
             p.start()
+        pk_patch = auth_helpers.public_key_patcher()
+        pk_patch.start()
+        self.patchers.append(pk_patch)
+        auth_helpers.grant_test_messager_auth(self.root, ['TesterA', 'TesterB'])
         config.save_config(self.cfg)
         self.orig_loop = gui.BOT.get('loop')
         gui.BOT['loop'] = self.loop
@@ -3450,6 +3484,10 @@ class MessagerV1100RateLimitAndAuditTests(unittest.IsolatedAsyncioTestCase):
         ]
         for p in self.patchers:
             p.start()
+        pk_patch = auth_helpers.public_key_patcher()
+        pk_patch.start()
+        self.patchers.append(pk_patch)
+        auth_helpers.grant_test_messager_auth(self.root, ['TesterA', 'TesterB'])
         config.save_config(self.cfg)
 
     def tearDown(self):

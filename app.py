@@ -169,6 +169,7 @@ def main():
                     confirm = 'pending'
                 counts[confirm] += 1
         msg_svc = messager.MessagerService(lambda: cfg, lambda: False, recover_on_init=False)
+        auth_summary = msg_svc.auth_service.get_status_summary(cfg)
         from core.migration import detect_installed_browsers, is_low_resource_mode
         b_info = detect_installed_browsers(BASE_DIR)
         if b_info['full_chromium'] and b_info['headless_shell']:
@@ -204,6 +205,21 @@ def main():
             'today_counts': counts,
             'schedule': scheduler.describe(cfg),
             'messager': msg_svc.summary(cfg),
+            'messager_auth': {
+                **{
+                    key: val for key, val in auth_summary.items()
+                    if key in ('enforced', 'account_count', 'authorized_count', 'known_uid_count', 'license_count', 'revocation')
+                },
+                'accounts': {
+                    name: {
+                        'uid': info.get('uid', ''),
+                        'authorized': bool(info.get('authorized')),
+                        'status': info.get('status', ''),
+                        'expires_label': info.get('expires_label', ''),
+                    }
+                    for name, info in (auth_summary.get('accounts') or {}).items()
+                },
+            },
             'notification': notifications.last_status(),
             'update': updater.read_update_status(),
         }, ensure_ascii=False, indent=2))

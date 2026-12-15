@@ -32,6 +32,170 @@ export const MESSAGER_MIN_MAX_PER_MINUTE = 1;
 export const MESSAGER_MAX_PER_MINUTE = 60;
 export const MESSAGER_DEFAULT_MAX_PER_MINUTE = 0;
 
+export function messagerAuthSummary(messagerPayload){
+ const raw=messagerPayload?.auth;
+ if(!raw||typeof raw!=='object'||!raw.enforced){
+  return {available:false,accounts:{},account_count:0,authorized_count:0,known_uid_count:0,has_any_active_license:false,license_count:0,licenses:[],revocation:{}};
+ }
+ return {
+  available:true,
+  accounts:(raw.accounts&&typeof raw.accounts==='object')?raw.accounts:{},
+  account_count:Number(raw.account_count||0),
+  authorized_count:Number(raw.authorized_count||0),
+  known_uid_count:Number(raw.known_uid_count||0),
+  has_any_active_license:Boolean(raw.has_any_active_license),
+  license_count:Number(raw.license_count||0),
+  licenses:Array.isArray(raw.licenses)?raw.licenses:[],
+  revocation:(raw.revocation&&typeof raw.revocation==='object')?raw.revocation:{},
+  corrupted_license_file:Boolean(raw.corrupted_license_file),
+  clock_rollback_detected:Boolean(raw.clock_rollback_detected),
+ };
+}
+
+export function messagerAccountAuthInfo(messagerPayload,accountName){
+ const sum=messagerAuthSummary(messagerPayload);
+ const acc=String(accountName||'').trim();
+ if(!sum.available){
+  return {available:false,account:acc,uid:'',uid_known:false,authorized:true,status:'disabled',expires_label:'',reason:''};
+ }
+ const rec=(acc&&sum.accounts[acc])?sum.accounts[acc]:null;
+ if(!rec){
+  return {
+   available:true,account:acc,uid:'',uid_known:false,
+   authorized:false,status:sum.has_any_active_license?'uid_unknown':'no_license',
+   expires_label:sum.has_any_active_license?'待识别 UID':'未导入授权码',
+   reason:acc?`账号「${acc}」尚未获得自动发言授权`:'请选择发送账号',
+  };
+ }
+ return {available:true,...rec};
+}
+
+export function messagerAuthStatusMeta(info){
+ if(!info||!info.available)return {cls:'pending',label:'未启用'};
+ if(info.authorized)return {cls:'success',label:`已授权 · ${info.expires_label||'有效'}`};
+ if(info.status==='uid_unknown')return {cls:'pending',label:'待识别真实 UID'};
+ if(info.status==='no_license')return {cls:'warn',label:'未导入授权码'};
+ if(info.status==='expired')return {cls:'failed',label:info.expires_label||'授权已过期'};
+ if(info.status==='revoked')return {cls:'failed',label:'授权已吊销'};
+ if(info.status==='not_yet_valid')return {cls:'warn',label:info.expires_label||'尚未生效'};
+ return {cls:'failed',label:'未授权发言'};
+}
+
+export function messagerAuthBarHtml(messagerPayload,selectedAccount='',{compact=false,busy=false,syncing=false,detectingAcc=''}={}){
+ const sum=messagerAuthSummary(messagerPayload);
+ if(!sum.available)return '';
+ const curAcc=String(selectedAccount||'').trim()||Object.keys(sum.accounts)[0]||'';
+ const info=curAcc?messagerAccountAuthInfo(messagerPayload,curAcc):null;
+ const meta=info?messagerAuthStatusMeta(info):null;
+ const allOk=sum.account_count>0&&sum.authorized_count===sum.account_count;
+ const summaryTagCls=allOk?'tag-selected':'';
+ const summaryText=sum.account_count>0
+  ?`已授权 ${sum.authorized_count} / ${sum.account_count} 个账号`
+  :(sum.license_count>0?`已导入 ${sum.license_count} 张授权码`:'暂未授权发言账号');
+ const isDetecting=Boolean(curAcc&&detectingAcc===curAcc);
+
+ let accountDetail='';
+ if(curAcc&&info&&meta){
+  const uidPart=info.uid_known
+   ?`<span class="mono messager-auth-uid">UID ${esc(info.uid)}</span>${button('messager-copy-uid','复制 UID',{kind:'small ghost',extra:`data-uid="${esc(info.uid)}"`})}`
+   :`<span class="small-note">尚未缓存真实 UID</span>${button('messager-detect-uid',isDetecting?'识别中…':'识别 UID',{kind:'small',disabled:busy||isDetecting,extra:`data-account="${esc(curAcc)}"`})}`;
+  accountDetail=`<div class="messager-auth-account-row">
+   <span class="messager-auth-acc-name"><strong>${esc(curAcc)}</strong></span>
+   <span class="tag tag-auth-${esc(meta.cls)}">${esc(meta.label)}</span>
+   ${uidPart}
+  </div>`;
+ }
+ return `<div class="messager-auth-wrap${compact?' is-compact':''}">
+  <div class="messager-auth-main">
+   <div class="messager-auth-title-row">
+    <div>
+     <div class="eyebrow">自动发言账号授权（Ed25519 + 真实 UID 核验）</div>
+     <div class="messager-auth-summary-line">
+      <span class="tag ${summaryTagCls}">${esc(summaryText)}</span>
+      ${compact?'':'<span class="small-note">仅授权账号可执行自动发言，每日签到与补查永久免费不受限</span>'}
+     </div>
+    </div>
+    <div class="actions">
+     ${button('messager-open-auth-modal','授权管理 / 导入授权码',{kind:'small',primary:!sum.has_any_active_license||!allOk})}
+     ${button('messager-sync-auth',syncing?'同步中…':'同步状态',{kind:'small ghost',disabled:syncing})}
+    </div>
+   </div>
+   ${accountDetail}
+   ${sum.corrupted_license_file?'<p class="small-note messager-precheck-warn">检测到本地授权文件存在异常格式，已自动安全降级；建议重新导入有效授权码。</p>':''}
+   ${sum.clock_rollback_detected?'<p class="small-note messager-precheck-warn">检测到本机时间疑似回拨，授权过期判定已按单调防回拨时间校验。</p>':''}
+  </div>
+ </div>`;
+}
+
+export function messagerAuthModalHtml(messagerPayload,{closeAction='close-modal',busy=false,syncing=false,detectingAcc='',error=''}={}){
+ const sum=messagerAuthSummary(messagerPayload);
+ const accList=Object.values(sum.accounts||{});
+ const rev=sum.revocation||{};
+ const accRows=accList.length
+  ?accList.map(info=>{
+   const meta=messagerAuthStatusMeta(info);
+   const isDet=detectingAcc===info.account;
+   const uidBlock=info.uid_known
+    ?`<span class="mono messager-auth-uid">UID ${esc(info.uid)}</span>${button('messager-copy-uid','复制 UID',{kind:'small ghost',extra:`data-uid="${esc(info.uid)}"`})}`
+    :`<span class="small-note">未缓存 UID</span>${button('messager-detect-uid',isDet?'识别中…':'识别 UID',{kind:'small',disabled:busy||isDet,extra:`data-account="${esc(info.account)}"`})}`;
+   return `<div class="messager-auth-item">
+    <div class="messager-auth-item-head">
+     <strong>${esc(info.account)}</strong>
+     <span class="tag tag-auth-${esc(meta.cls)}">${esc(meta.label)}</span>
+    </div>
+    <div class="messager-auth-item-meta">${uidBlock}</div>
+    ${!info.authorized&&info.reason?`<p class="small-note">${esc(info.reason)}</p>`:''}
+   </div>`;
+  }).join('')
+  :'<p class="small-note">暂无已配置账号；请先添加账号并登录后识别 UID。</p>';
+
+ const licRows=sum.licenses.length
+  ?sum.licenses.map(lic=>{
+   const stMap={active:['success','有效'],expired:['failed','已过期'],revoked:['failed','已吊销'],not_yet_valid:['warn','未生效']};
+   const [stCls,stLbl]=stMap[lic.status]||['pending',lic.status||'未知'];
+   return `<div class="messager-auth-item">
+    <div class="messager-auth-item-head">
+     <strong class="mono">${esc(lic.jti)}</strong>
+     <div class="actions">
+      <span class="tag tag-auth-${stCls}">${esc(stLbl)} · ${esc(lic.expires_label||'')}</span>
+      ${button('messager-remove-auth','移除',{kind:'small danger ghost',extra:`data-jti="${esc(lic.jti)}"`})}
+     </div>
+    </div>
+    <div class="small-note">绑定 UID：<span class="mono">${esc((lic.uids||[]).join(', '))}</span>${lic.note?` · 备注：${esc(lic.note)}`:''}</div>
+   </div>`;
+  }).join('')
+  :'<p class="small-note">尚未导入任何自动发言授权码（TCML1）。可先复制上方账号 UID 向作者申请签发后粘贴导入。</p>';
+
+ return `<form id="messager-auth-import-form">
+  <div class="dialog-heading"><h2>自动发言账号授权管理</h2>${button(closeAction,'关闭',{kind:'dialog-close',iconName:'close'})}</div>
+  <p class="muted">自动发言任务需验证作者签发的 Ed25519 授权码（绑定真实 Telegram 数字 UID）；每日签到与只读补查永久不受限制。</p>
+  <div id="messager-auth-err" class="dialog-error" role="alert" ${error?'':'hidden'}>${esc(error)}</div>
+  <div class="fields">
+   <label class="field span-full">
+    <span>导入授权码（支持单条或每行一条批量粘贴）</span>
+    <textarea id="messager-auth-tokens-input" name="tokens" rows="3" placeholder="TCML1.eyJ..." required></textarea>
+   </label>
+  </div>
+  <div class="actions" style="margin-top:8px">
+   <button type="submit" class="primary">验证并激活授权码</button>
+   ${button('messager-sync-auth',syncing?'正在同步吊销表…':'立即同步在线吊销状态',{kind:'small',disabled:syncing})}
+  </div>
+  <div class="messager-auth-modal-section">
+   <div class="eyebrow">账号授权状态一览（${accList.length}）</div>
+   <div class="messager-auth-list">${accRows}</div>
+  </div>
+  <div class="messager-auth-modal-section">
+   <div class="eyebrow">已导入授权码（${sum.licenses.length}）</div>
+   <div class="messager-auth-list">${licRows}</div>
+  </div>
+  <div class="messager-auth-modal-section messager-auth-rev-foot">
+   <span class="small-note">离线验签优先 · 吊销清单版本 <span class="mono">seq ${Number(rev.seq||0)}</span> · 最近同步：${esc(rev.synced_label||'尚未同步')}</span>
+   ${rev.last_error?`<span class="small-note messager-precheck-warn">上次同步提示：${esc(rev.last_error)}（已自动保留离线缓存）</span>`:''}
+  </div>
+  <div class="dialog-actions">${button(closeAction,'完成关闭')}</div>
+ </form>`;
+}
+
 const MAX_PER_MINUTE_PRESETS = [
  ['1','1 条/分'],
  ['3','3 条/分'],
@@ -905,11 +1069,15 @@ export function messagerPrecheckHtml(draft,visibleAvailable=true,messagerPayload
  const poolHeadText=risk.corpusFileId
   ?`语料 TXT「${esc(cfLabelName)}」${risk.messageCount} 条（唯一 ${risk.uniqueCount} 条）`
   :`候选文案 ${risk.messageCount} 条（唯一 ${risk.uniqueCount} 条）`;
- return `<div class="messager-precheck ${boxClass}" role="${risk.hasViolations?'alert':'status'}">
+  const accAuth=messagerAccountAuthInfo(messagerPayload,draft?.account);
+  const authWarn=(accAuth.available&&!accAuth.authorized&&accAuth.status!=='uid_unknown')
+   ?`<p class="small-note messager-precheck-warn">发言授权提醒：${esc(accAuth.reason||'当前账号尚未授权使用自动发言')}</p>`:'';
+  return `<div class="messager-precheck ${boxClass}" role="${risk.hasViolations?'alert':'status'}">
   <div class="messager-precheck-head"><strong>${heading}</strong><span>${poolHeadText}${esc(countTag)}</span></div>
   ${risk.errors.length?`<ul class="messager-precheck-list">${risk.errors.map(err=>`<li>${esc(err)}</li>`).join('')}</ul>`:''}
   ${!risk.hasViolations&&risk.estimateText?`<p>${esc(risk.estimateText)}</p>`:''}
   ${risk.warnings.length?`<p class="small-note messager-precheck-warn">${esc(risk.warnings.join('；'))}</p>`:''}
+  ${authWarn}
   ${canExpandToTarget?`<div class="messager-precheck-actions">${button('messager-expand-to-total',`补齐不重复语料至 ${expandTargetCount} 条`,{kind:'small',iconName:'spark'})}</div>`:''}
   <ul class="messager-guardrails">
    <li>句间基础间隔下限 <strong>≥ ${MESSAGER_MIN_INTERVAL} 秒</strong>，批内复用单一浏览器并保持发完即走，批间自动释放浏览器与执行锁</li>
@@ -1341,12 +1509,15 @@ export function messagerReservationsBarHtml(reservations,active=false,{zone='Asi
  return `<div class="messager-res-head"><span class="eyebrow">近期方案预约与定时子时段（${items.length}）</span><span class="small-note">整套方案按预约启动时间窗触发并完整跑完；特定子时段按各自起止时间执行与收口</span></div><div class="messager-res-list">${rows}</div>`;
 }
 
-export function messagerPresetsHtml(tasks,active,currentDraftId='',todayTaskCounts={},queuedIds=null,{zone='Asia/Hong_Kong',nowMs=Date.now(),summaryMap=null,activeAccounts=null}={}){
+export function messagerPresetsHtml(tasks,active,currentDraftId='',todayTaskCounts={},queuedIds=null,{zone='Asia/Hong_Kong',nowMs=Date.now(),summaryMap=null,activeAccounts=null,messagerPayload=null}={}){
  if(!tasks?.length)return empty('暂无已保存的发言预设','在下方表单填写目标群聊与语料后可保存为常用预设，保存后将置顶展示并支持默认载入或预约执行。');
  const qSet=queuedIds instanceof Set?queuedIds:new Set(Array.isArray(queuedIds)?queuedIds:[]);
  const actAccSet=activeAccounts instanceof Set?activeAccounts:(Array.isArray(activeAccounts)?new Set(activeAccounts):null);
  const globalBusy=typeof active==='boolean'?active:Boolean(active);
  return `<div class="messager-preset-grid">${tasks.map(t=>{
+  const accAuth=messagerPayload?messagerAccountAuthInfo(messagerPayload,t.account):null;
+  const authBadTag=(accAuth?.available&&!accAuth.authorized&&accAuth.status!=='uid_unknown')
+   ?`<span class="tag tag-auth-failed">${esc(messagerAuthStatusMeta(accAuth).label)}</span>`:'';
   const accBusy=actAccSet?actAccSet.has(t.account):globalBusy;
   const cardBusy=Boolean(globalBusy||accBusy);
   const winEnabled=t.windows_enabled!==undefined?Boolean(t.windows_enabled):(t.mode==='window');
@@ -1385,7 +1556,7 @@ export function messagerPresetsHtml(tasks,active,currentDraftId='',todayTaskCoun
   const reserveBtn=button('messager-preset-reserve',resEnabled?'调整预约':'预约执行',{kind:'small',disabled:cardBusy,extra:`data-id="${esc(t.id)}"`});
   const cancelResBtn=resEnabled?button('messager-preset-cancel-reserve','取消预约',{kind:'small ghost',disabled:cardBusy,extra:`data-id="${esc(t.id)}"`}):'';
   return `<article class="messager-preset-card${isSelected?' is-selected':''}" data-preset-id="${esc(t.id)}">
-   <div class="messager-preset-head"><h3>${esc(t.name||t.title||t.chat)}</h3><div class="messager-preset-tags">${isSelected?'<span class="tag tag-selected">当前编辑</span>':''}${resEnabled?`<span class="tag tag-selected">${esc(resBadge)}</span>`:''}${mpmTag}${stopTag}${t.join_checkin?'<span class="tag tag-checkin">已入签到</span>':''}${isQueued?'<span class="tag">待执行队列</span>':''}<span class="tag">${esc(tagText)}</span></div></div>
+   <div class="messager-preset-head"><h3>${esc(t.name||t.title||t.chat)}</h3><div class="messager-preset-tags">${isSelected?'<span class="tag tag-selected">当前编辑</span>':''}${authBadTag}${resEnabled?`<span class="tag tag-selected">${esc(resBadge)}</span>`:''}${mpmTag}${stopTag}${t.join_checkin?'<span class="tag tag-checkin">已入签到</span>':''}${isQueued?'<span class="tag">待执行队列</span>':''}<span class="tag">${esc(tagText)}</span></div></div>
    <p class="small-note">${esc(t.account)} → ${esc(t.title||t.chat)}${t.topic?` (${esc(t.topic)})`:''}</p>
    <p class="small-note">目标 ${Number(t.total_count||0)} 条${sentToday>0?`（今日已发 ${sentToday} · 余 ${remToday} 条）`:''} · ${esc(batchInfo)} · ${t.corpus_file?`语料 TXT：${esc(t.corpus_file_name||t.corpus_file)}（${Number(t.corpus_file_count||0)} 句）`:`候选 ${(t.messages||[]).length} 句`}</p>
    <p class="small-note messager-eta-line">${esc(etaLine)}</p>
@@ -1483,18 +1654,20 @@ export function messagerView(state){
  const hasReservations=Boolean(reservationsHtml);
  const draftAccAttr=draft.account?`data-account="${esc(draft.account)}"`:'';
  const corpusFiles=Array.isArray(state.messager.corpus_files)?state.messager.corpus_files:[];
+ const authBarHtml=messagerAuthBarHtml(state.messager,draft.account,{busy,syncing:Boolean(state.messagerAuthSyncing),detectingAcc:state.messagerAuthDetecting||''});
  const runtimeCardHtml=hasRuntime?messagerRuntimeCardHtml(runs,zone,state.status?.server_time,{adjustDrafts:state.messagerAdjustDrafts,corpusFiles,visibleOk,maxTotal:risk.maxTotal}):'';
  const hasVisibleRuntime=Boolean(runtimeCardHtml);
 
  return `<div class="page-heading"><div><h1>群聊定量发言</h1><p class="subtitle">支持多账号并行独立发言（同账号自动排队防冲突）；已保存方案置顶显示并默认载入，支持预约启动时段、特定子时段最低条数及预计完成时间。</p></div><div class="actions"><span id="messager-dirty-tag" class="tag" ${draftDirty?'':'hidden'}>修改未保存</span>${(draft.id||msgActive)?button('new-messager-draft','新建草稿',{disabled:cleanupBusy}):''}${draft.id&&!msgActive?button('messager-save-new-preset','另存为新方案',{disabled:msgActive||busy||risk.hasViolations}):''}${button('save-messager-preset','保存为常用预设',{disabled:msgActive||busy||risk.hasViolations})}${button('messager-open-reserve','预约发言任务',{iconName:'clock',disabled:msgActive||busy})}${msgActive?`${isPaused?button('resume-messager','继续发言',{primary:true,iconName:'play',disabled:busy,extra:draftAccAttr}):pauseRequested?`${button('pause-messager','正在暂停…',{disabled:true,extra:draftAccAttr})}${button('resume-messager','继续发言',{primary:true,iconName:'play',disabled:busy,extra:draftAccAttr})}`:button('pause-messager','暂停发言',{disabled:isStopping||busy,extra:draftAccAttr})}${button('stop-messager','停止发言任务',{kind:'danger',iconName:'stop',disabled:isStopping,extra:draftAccAttr})}`:button('start-messager','立即启动发送',{primary:true,iconName:'play',disabled:busy||!risk.ok||state.messagerTopicsLoading})}</div></div>
+ <section id="messager-auth-bar" class="panel messager-auth-bar" ${authBarHtml?'':'hidden'}>${authBarHtml}</section>
  <section id="messager-runtime-card" class="panel messager-runtime-card" ${hasVisibleRuntime?'':'hidden'}>${runtimeCardHtml}</section>
  <section id="messager-reservations-bar" class="panel messager-reservations-bar" ${hasReservations?'':'hidden'}>${reservationsHtml}</section>
- <section id="messager-presets-panel" class="panel messager-presets-panel"><div class="panel-heading"><div><div class="eyebrow">常用任务预设与预约调度</div><h2>已保存的群聊发言方案（${(state.messager.tasks||[]).length}）</h2></div><div class="actions"><span class="small-note">打开页面默认载入已保存方案；不同账号可同时并发运行</span>${(draft.id||msgActive)?button('new-messager-draft','新建空白预设',{kind:'small ghost',disabled:cleanupBusy}):''}</div></div><div id="messager-presets">${messagerPresetsHtml(state.messager.tasks||[],Boolean(state.status?.busy&&!state.status?.scanning),draft.id||'',state.messager.today_task_counts||{},liveSummary?.queued_ids||[],{zone,nowMs,summaryMap,activeAccounts})}</div></section>
+ <section id="messager-presets-panel" class="panel messager-presets-panel"><div class="panel-heading"><div><div class="eyebrow">常用任务预设与预约调度</div><h2>已保存的群聊发言方案（${(state.messager.tasks||[]).length}）</h2></div><div class="actions"><span class="small-note">打开页面默认载入已保存方案；不同账号可同时并发运行</span>${(draft.id||msgActive)?button('new-messager-draft','新建空白预设',{kind:'small ghost',disabled:cleanupBusy}):''}</div></div><div id="messager-presets">${messagerPresetsHtml(state.messager.tasks||[],Boolean(state.status?.busy&&!state.status?.scanning),draft.id||'',state.messager.today_task_counts||{},liveSummary?.queued_ids||[],{zone,nowMs,summaryMap,activeAccounts,messagerPayload:state.messager})}</div></section>
  <div class="automation-grid">
   <section class="panel">
    <div class="panel-heading"><div><div class="eyebrow">目标会话与语料池</div><h2>发送账号与群聊内容</h2></div></div>
    <div class="fields">
-    ${field('发送账号',`<select id="messager-account" data-messager="account" aria-label="发送账号" ${cleanupBusy?'disabled':''}>${accounts.length?accounts.map(a=>option(a.name,`${a.name}${statusMap.get(a.name)?` (${statusMap.get(a.name)})`:''}`,draft.account)).join(''):option('','请先在「账号与规则」添加账号','')}</select>`)}
+    ${field('发送账号',`<select id="messager-account" data-messager="account" aria-label="发送账号" ${cleanupBusy?'disabled':''}>${accounts.length?accounts.map(a=>{const st=statusMap.get(a.name);const aInfo=messagerAccountAuthInfo(state.messager,a.name);const authTag=aInfo.available?(aInfo.authorized?' · 已授权':aInfo.status==='uid_unknown'?' · 待识别UID':' · 未授权'):'';return option(a.name,`${a.name}${st?` (${st})`:''}${authTag}`,draft.account);}).join(''):option('','请先在「账号与规则」添加账号','')}</select>`)}
     ${field('方案名称（可选）',`<div class="messager-name-row"><input id="messager-name" data-messager="name" value="${esc(draft.name||'')}" placeholder="例如：晚间水群方案" aria-label="方案名称" ${msgActive?'disabled':''}>${button('messager-auto-name','自动命名',{kind:'small ghost',disabled:msgActive})}</div>`)}
     ${quickGroups.length?field('快速填入已配置群聊',`<select id="messager-quick-group" data-messager-quick aria-label="快速填入已配置群聊" ${msgActive?'disabled':''}>${option('','手动输入或从会话列表选择',selectedQuick)}${quickGroups.map(g=>{const val=`${g.chat}::${g.topic_id||''}`;return option(val,`${g.title||g.chat}${g.topic?` / ${g.topic}`:''} (${g.chat})`,selectedQuick);}).join('')}</select>`,'一键复用已配置群组及论坛话题'):''}
     <div class="field span-full"><span>目标群聊 ID 或 @用户名</span><div class="actions"><input id="messager-chat" data-messager="chat" value="${esc(draft.chat||'')}" placeholder="例如：-1001234567890" aria-label="目标群聊 ID 或 @用户名" style="flex:1 1 160px;min-width:0" ${msgActive?'disabled':''}>${button('messager-open-chooser','从会话列表选择',{disabled:msgActive||busy||!draft.account})}${button('messager-probe-target',state.messagerProbe?.loading?'正在检查…':'只读检查此群',{kind:'small',iconName:'shield',disabled:msgActive||busy||state.messagerProbe?.loading||!draft.account||!String(draft.chat||'').trim()})}</div><div id="messager-probe-result">${messagerTargetProbeHtml(state.messagerProbe)}</div></div>

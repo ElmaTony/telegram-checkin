@@ -9,6 +9,7 @@ import {
  messagerReservationsBarHtml,messagerAdjustSlotKey,buildMessagerAdjustDraft,
  validateMessagerAdjustDraft,normalizeSchemeReservation,normalizeWeekdays,
  formatWeekdaysLabel,estimateMessagerCompletion,formatDuration,normalizeHhmmInput,WEEKDAY_OPTIONS,
+ messagerAuthBarHtml,messagerAuthModalHtml,messagerAccountAuthInfo,messagerAuthStatusMeta,
  MESSAGER_MIN_INTERVAL,MESSAGER_MAX_INTERVAL,MESSAGER_MAX_TOTAL,MESSAGER_MAX_BATCH,
  MESSAGER_REST_MIN_FLOOR,MESSAGER_MAX_REST_SECONDS,MESSAGER_MIN_DELETE_AFTER,
  MESSAGER_MAX_DELETE_AFTER,MESSAGER_DEFAULT_DELETE_AFTER,
@@ -63,6 +64,10 @@ const state={
  reconnectingTargetVer:'',
  lastRenderSig:'',
  messagerSig:'',
+ messagerAuthSyncing:false,
+ messagerAuthDetecting:'',
+ messagerAuthOpen:false,
+ messagerAuthErr:'',
 };
 
 const main=document.querySelector('#m-main');
@@ -83,6 +88,39 @@ const activeActionLocks=new Set();
 
 function normalizeHmTime(v){
  return normalizeHhmmInput(v);
+}
+
+async function copyToClipboard(text){
+ const val=String(text||'');
+ if(!val)return false;
+ try{if(navigator.clipboard?.writeText){await navigator.clipboard.writeText(val);return true;}}catch{}
+ const ta=document.createElement('textarea');
+ ta.value=val;ta.setAttribute('readonly','');
+ ta.style.cssText='position:fixed;top:-9999px;left:-9999px;opacity:0;';
+ document.body.appendChild(ta);ta.select();
+ let ok=false;
+ try{ok=document.execCommand('copy');}catch{}
+ ta.remove();
+ return ok;
+}
+
+function renderMessagerAuthUi(){
+ const m=state.messager;
+ const box=main?.querySelector('#m-messager-auth');
+ if(box&&m){
+  const busy=Boolean(state.status?.busy&&!state.status?.scanning);
+  const firstAcc=state.accountFilter||(state.status?.accounts?.[0]?.name)||'';
+  const html=messagerAuthBarHtml(m,firstAcc,{compact:true,busy,syncing:Boolean(state.messagerAuthSyncing),detectingAcc:state.messagerAuthDetecting||''});
+  box.hidden=!html;
+  box.innerHTML=html;
+ }
+ if(sheet?.open&&state.messagerAuthOpen&&m){
+  const savedDraft=sheet.querySelector('#messager-auth-tokens-input')?.value||'';
+  const busy=Boolean(state.status?.busy&&!state.status?.scanning);
+  showSheet(messagerAuthModalHtml(m,{closeAction:'close-sheet',busy,syncing:Boolean(state.messagerAuthSyncing),detectingAcc:state.messagerAuthDetecting||'',error:state.messagerAuthErr||''}),'自动发言账号授权管理');
+  const nextInp=sheet.querySelector('#messager-auth-tokens-input');
+  if(nextInp&&savedDraft)nextInp.value=savedDraft;
+ }
 }
 
 function applyHashTabFromLocation(){
@@ -371,10 +409,14 @@ function messagerPresetMobileCard(t,activeAccounts,todayTaskCounts,queuedIds,zon
      ?`每日 ${resCfg.start_time}–${resCfg.end_time}`
      :`单次 ${resCfg.start_time}–${resCfg.end_time}`)
   :'';
+ const accAuth=messagerAccountAuthInfo(state.messager,t.account);
+ const authBadTag=(accAuth.available&&!accAuth.authorized&&accAuth.status!=='uid_unknown')
+  ?`<span class="tag tag-auth-failed">${esc(messagerAuthStatusMeta(accAuth).label)}</span>`:'';
  return `<article class="messager-preset-card" data-preset-id="${esc(t.id)}">
   <div class="messager-preset-head">
    <h3>${esc(t.name||t.title||t.chat)}</h3>
    <div class="messager-preset-tags">
+    ${authBadTag}
     ${resEnabled?`<span class="tag tag-selected">${esc(resBadge)}</span>`:''}
     ${Number(t.max_per_minute||0)>0?`<span class="tag tag-selected">≤${Number(t.max_per_minute)} 条/分</span>`:''}
     ${taskStop?`<span class="tag">${esc(taskStop)} 停止</span>`:''}
@@ -435,8 +477,11 @@ function messagerView(){
  const resBarHtml=messagerReservationsBarHtml(upcoming,Boolean(s.busy&&!s.scanning),{zone,nowMs});
  const tasks=Array.isArray(m.tasks)?m.tasks:[];
  const queuedIds=new Set(Array.isArray(live?.queued_ids)?live.queued_ids:[]);
+ const firstAcc=state.accountFilter||(s.accounts?.[0]?.name)||'';
+ const authBarHtml=messagerAuthBarHtml(m,firstAcc,{compact:true,busy:Boolean(s.busy&&!s.scanning),syncing:Boolean(state.messagerAuthSyncing),detectingAcc:state.messagerAuthDetecting||''});
 
  return `
+  <section id="m-messager-auth" class="m-card messager-auth-bar messager-auth-mobile" ${authBarHtml?'':'hidden'}>${authBarHtml}</section>
   <section id="m-messager-runtime" class="m-card messager-runtime-card" ${rtHtml?'':'hidden'}>${rtHtml}</section>
   <section id="m-messager-reservations" class="m-card messager-reservations-bar" ${resBarHtml?'':'hidden'}>${resBarHtml}</section>
   <section class="m-card">
@@ -1007,6 +1052,69 @@ async function handleAction(el){
   closeSheet();
   return;
  }
+ if(act==='messager-open-auth-modal'){
+  if(!state.messager?.auth){state.messager=await api('/api/messager');}
+  state.messagerAuthOpen=true;
+  state.messagerAuthErr='';
+  const busy=Boolean(state.status?.busy&&!state.status?.scanning);
+  showSheet(messagerAuthModalHtml(state.messager,{closeAction:'close-sheet',busy,syncing:Boolean(state.messagerAuthSyncing),detectingAcc:state.messagerAuthDetecting||''}),'自动发言账号授权管理');
+  renderMessagerAuthUi();
+  return;
+ }
+ if(act==='messager-copy-uid'){
+  const uid=String(el.dataset.uid||'').trim();
+  if(!uid)return;
+  const ok=await copyToClipboard(uid);
+  notify(ok?`已复制 Telegram UID：${uid}`:`无法写入剪贴板，请手动复制 UID：${uid}`,!ok);
+  return;
+ }
+ if(act==='messager-detect-uid'){
+  const acc=String(el.dataset.account||'').trim();
+  if(!acc)throw new Error('请指定要识别 UID 的账号');
+  state.messagerAuthDetecting=acc;
+  state.messagerAuthErr='';
+  renderMessagerAuthUi();
+  try{
+   const res=await api('/api/messager/auth/detect_uid',{account:acc});
+   if(res.auth&&state.messager)state.messager.auth=res.auth;
+   notify(`已识别账号「${acc}」真实 UID：${res.uid}`);
+  }catch(err){
+   state.messagerAuthErr=err.message;
+   if(!sheet?.open)notify(err.message,true);
+  }finally{
+   state.messagerAuthDetecting='';
+   renderMessagerAuthUi();
+   if(state.tab==='messager'&&!sheet?.open)render({force:true});
+  }
+  return;
+ }
+ if(act==='messager-sync-auth'){
+  state.messagerAuthSyncing=true;
+  state.messagerAuthErr='';
+  renderMessagerAuthUi();
+  try{
+   const res=await api('/api/messager/auth/sync',{});
+   if(res.auth&&state.messager)state.messager.auth=res.auth;
+   const sr=res.sync||{};
+   if(sr.ok)notify(sr.updated?`已同步最新吊销清单（seq ${sr.seq}）`:`离线吊销清单已是最新（seq ${sr.seq}）`);
+   else notify(`在线同步未成功，已保留本地缓存：${sr.error||'网络暂不可用'}`,true);
+  }finally{
+   state.messagerAuthSyncing=false;
+   renderMessagerAuthUi();
+  }
+  return;
+ }
+ if(act==='messager-remove-auth'){
+  const jti=String(el.dataset.jti||'').trim();
+  if(!jti)return;
+  const res=await api('/api/messager/auth/remove',{jti});
+  if(res.auth&&state.messager)state.messager.auth=res.auth;
+  state.messagerAuthErr='';
+  renderMessagerAuthUi();
+  if(state.tab==='messager'&&!sheet?.open)render({force:true});
+  notify(`已移除授权码 ${jti}`);
+  return;
+ }
  if(act==='run-checkin-messager'){
   const res=await api('/api/messager/run_checkin_linked',{});
   await refreshAll(true);
@@ -1210,7 +1318,7 @@ async function handleAction(el){
  if(act==='refresh-logs'){await loadLogs(false);return;}
 }
 
-const MOBILE_UI_ONLY_ACTIONS=new Set(['set-theme','close-sheet','go-tab','filter-checkin','set-status-filter','inspect-chat','m-start-preset','m-edit-preset','messager-preset-reserve','messager-adjust-step','reset-messager-adjust']);
+const MOBILE_UI_ONLY_ACTIONS=new Set(['set-theme','close-sheet','go-tab','filter-checkin','set-status-filter','inspect-chat','m-start-preset','m-edit-preset','messager-preset-reserve','messager-adjust-step','reset-messager-adjust','messager-open-auth-modal','messager-copy-uid']);
 document.addEventListener('click',ev=>{
  if(ev.target===sheet){closeSheet();return;}
  const btn=ev.target.closest('button');
@@ -1295,7 +1403,7 @@ document.addEventListener('change',ev=>{
 document.addEventListener('submit',ev=>{
  const form=ev.target;
  const fid=form.id;
- if(!['token-form','m-preset-edit-form','m-reserve-form','m-automation-form','m-qr-pwd-form'].includes(fid))return;
+ if(!['token-form','m-preset-edit-form','m-reserve-form','m-automation-form','m-qr-pwd-form','messager-auth-import-form'].includes(fid))return;
  ev.preventDefault();
  if(form.dataset.submitting==='1')return;
  form.dataset.submitting='1';
@@ -1415,6 +1523,32 @@ document.addEventListener('submit',ev=>{
    notify('定时与通知设置已保存');
    return;
   }
+  if(fid==='messager-auth-import-form'){
+   const rawTokens=String(form.querySelector('#messager-auth-tokens-input')?.value||'').trim();
+   const errEl=form.querySelector('#messager-auth-err');
+   if(errEl){errEl.hidden=true;errEl.textContent='';}
+   state.messagerAuthErr='';
+   try{
+    const res=await api('/api/messager/auth/import',{tokens:rawTokens});
+    if(res.auth&&state.messager)state.messager.auth=res.auth;
+    const inp=form.querySelector('#messager-auth-tokens-input');
+    if(inp)inp.value='';
+    const imp=Number(res.imported_count||0),dup=Array.isArray(res.skipped_duplicates)?res.skipped_duplicates.length:0,rej=Array.isArray(res.rejected)?res.rejected.length:0;
+    const notes=[];
+    if(imp>0)notes.push(`已激活 ${imp} 条`);
+    if(dup>0)notes.push(`${dup} 条重复`);
+    if(rej>0)notes.push(`${rej} 条无效`);
+    if(rej>0&&res.rejected?.[0]?.reason)state.messagerAuthErr=`部分未导入：${res.rejected[0].reason}`;
+    renderMessagerAuthUi();
+    if(state.tab==='messager')renderMessagerAuthUi();
+    notify(notes.join(' · ')||'已校验授权码');
+   }catch(err){
+    state.messagerAuthErr=err.message;
+    if(errEl){errEl.textContent=err.message;errEl.hidden=false;}
+    else notify(err.message,true);
+   }
+   return;
+  }
   if(fid==='m-qr-pwd-form'){
    const pwd=String(form.querySelector('#m-qr-pwd-input')?.value||'');
    if(!pwd)throw new Error('请输入两步验证密码');
@@ -1451,6 +1585,8 @@ if(sheet)sheet.addEventListener('close',()=>{
  qrPasswordSubmitting=false;
  stopQrPoll();
  state.qrLogin=null;
+ state.messagerAuthOpen=false;
+ state.messagerAuthErr='';
  if(activeQr)api('/api/cancel',{}).catch(()=>{});
 });
 

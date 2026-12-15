@@ -1,5 +1,15 @@
 # 更新记录
 
+## 1.11.0 — 2026-12-15
+
+- **新增自动发言账号混合授权系统与高性能防错体系**（`core/ed25519.py`、`core/messager_auth.py`、`tools/messager_license.py`、`web_engine.py`、`core/messager.py`、`core/migration.py`、`gui.py`、`app.py`、`static/`）：
+  - **零依赖 RFC 8032 Ed25519 混合授权**：新增纯标准库 Ed25519 验签与签发工具（紧凑 `TCML1` 授权码严格绑定真实 Telegram 数字 UID、有效期与唯一 `jti`），离线验签为主确保断网零阻塞，并支持每 6 小时后台低频同步带签名防回放 `seq` 与隐私加盐 UID 哈希的吊销清单（`auth/revocation.json`）及轻度单调时钟防回拨校准。
+  - **多源 UID 提取与双门禁防绕过**：`WebEngine.resolve_self_user_id()` 优先从 `localStorage` 亚毫秒只读提取活跃账号真实 UID（多槽位冲突自动回退 DOM 活跃头像交叉仲裁），并在登录、扫码 2FA、迁移导出导入与预检时自动缓存 `.uid.json`。所有发言入口（启动、预约、断点续发、暂停恢复、联动队列、调度轮询及发前最后闸门）实施启动前门禁 A（免拉起未授权浏览器）与发前实登门禁 B（0 条发送前实时防换号顶替与篡改，慢网读不出 UID 安全 Fail-Closed 退避）；运行中途授权到期平稳停发并继续放行已发出消息的自动撤回清理队列。
+  - **零阻塞性能与签到解耦容错**：采用文件 `(mtime_ns, size)` 签名内存索引缓存（O(1) 毫秒级查表，轮询零加密运算），`.bak` 自动回退与非法 JSON 安全降级，**彻底隔离授权检查与每日自动签到、只读补查、草稿恢复及通知推送**（授权异常绝不阻塞签到）；账号改名、清会话与删号同步原子维护 `.uid.json`，云端迁移包包含发言数据时自动携带 `messager-license.json`（永不导出私钥）。
+  - **双端交互与接口**：新增 `/api/messager/auth` 系列接口及 `--status` `messager_auth` 概览；桌面端 `/` 与手机端 `/m` 均新增 Liquid Glass 授权状态条与管理弹窗（一键识别/复制 UID、批量导入与移除 `TCML1` 授权码、手动同步吊销状态）。
+- **开源协议变更为 CC BY-NC 4.0，并清理历史旧版上传附件**（`LICENSE`、`README.md`、`README_EN.md`、`tools/prune_old_releases.py`）：
+  - 全文切换为 **Creative Commons Attribution-NonCommercial 4.0 International (CC BY-NC 4.0)** 开源协议（署名-非商业性使用），同步更新双语文档与徽章；新增 `tools/prune_old_releases.py` 清理早期历史版本上传的发行压缩包并完整保留全部更新说明。
+
 ## 1.10.0 — 2026-12-15
 
 - **群聊发言新增「每分钟（60 秒）内发言数量上限（`max_per_minute`）」配额及持久化滑窗保护**（`core/messager.py`、`gui.py`、`static/messager.js`、`static/app.js`、`static/mobile.js`、`static/design-tokens.css`、`static/app.css`）：

@@ -42,6 +42,8 @@ notifications:
   messager_alerts: true         # 群聊发言触发风控熔断或异常停止时推送微信
 # 多账号群聊并发发言浏览上限（1-10，默认 3）
 messager_max_concurrency: 3
+# 可选：自定义自动发言授权吊销列表 HTTPS 地址（留空默认读取仓库签名清单）
+# messager_auth_revocation_url: https://raw.githubusercontent.com/ElmaTony/telegram-checkin/main/auth/revocation.json
 # 安全自动更新（强制验证官方 .sha256 与清单哈希，保留用户数据）
 auto_update:
   enabled: false

@@ -29,6 +29,7 @@ from playwright.async_api import TimeoutError as PlaywrightTimeoutError, async_p
 from core.config import clean_title, safe_name
 from core.logic import _EXPLICIT_RESULT, button_message_ref
 from core.locks import FileLock
+from core.messager_auth import clear_account_uid_cache, extract_uid_from_local_storage, try_normalize_uid, write_account_uid_cache
 from core.migration import has_telegram_auth_storage
 from core.proxy import COMMON_PROXY_PORTS, ProxyConnectivityError, _build_proxy_dict, resolve_proxy, verify_telegram_connectivity
 from core.storage import atomic_write
@@ -624,6 +625,15 @@ class WebEngine:
                     self._session_backup_file().unlink(missing_ok=True)
                 except OSError:
                     pass
+                if self.profile.exists() and self._self_peer is None and hasattr(self.page, 'evaluate'):
+                    try:
+                        raw_ls = await self.page.evaluate(self._EXTRACT_SELF_UID_JS)
+                        ls_uid, ls_src = extract_uid_from_local_storage(raw_ls)
+                        if ls_uid:
+                            self._self_peer = ls_uid
+                            write_account_uid_cache(self.name, ls_uid, source=ls_src, base_dir=PROFILES_DIR.parent.parent)
+                    except Exception:
+                        pass
                 return True
             auth_state = await self._page_auth_state()
             if auth_state is not None:
@@ -682,6 +692,7 @@ class WebEngine:
                     "Telegram 网页版加载超时，未能确认登录态；请检查网络或代理（已保留既有登录标记，本次未发送）"
                 )
         self.marker().unlink(missing_ok=True)
+        clear_account_uid_cache(self.name, base_dir=PROFILES_DIR.parent.parent)
         bak_file = self._session_backup_file()
         if bak_file.is_file():
             try:
@@ -724,6 +735,10 @@ class WebEngine:
                 print("✅ 该账号已是登录状态，无需扫码")
                 self.marker().write_text("ok", encoding="utf-8")
                 self._cleanup_staged_session_files()
+                try:
+                    await self.resolve_self_user_id(persist=True, retries=2)
+                except Exception:
+                    pass
                 return True
             print("请在打开的浏览器窗口中扫码登录（Settings → Devices → Link Desktop Device）")
             print("登录成功后这里会自动检测到，无需任何按键（最长等 5 分钟）……")
@@ -742,6 +757,10 @@ class WebEngine:
                         await asyncio.sleep(0.8)
                         self.marker().write_text("ok", encoding="utf-8")
                         self._cleanup_staged_session_files()
+                        try:
+                            await self.resolve_self_user_id(persist=True, retries=2)
+                        except Exception:
+                            pass
                         print("✅ 登录成功，会话已保存，浏览器窗口将自动关闭")
                         return True
                 except Exception:
@@ -756,11 +775,12 @@ class WebEngine:
             return True
         if not await self.is_logged_in():
             self.marker().unlink(missing_ok=True)
+            clear_account_uid_cache(self.name, base_dir=PROFILES_DIR.parent.parent)
             raise LoginRequiredError("网页版未登录（运行 python web_engine.py login 账号名 扫码）")
         self._login_verified = True
-        if self._self_peer is None and hasattr(self.page, 'locator'):
+        if self._self_peer is None:
             try:
-                await self.current_user_peer()
+                await self.resolve_self_user_id(persist=True, retries=1)
             except Exception:
                 pass
         return True
@@ -3165,6 +3185,66 @@ class WebEngine:
         return {items:[...capture.records.values()],aliases:[...capture.aliases]};
     }"""
 
+    _EXTRACT_SELF_UID_JS = r"""() => {
+        try {
+            const store = window.localStorage;
+            if (!store) return {};
+            const out = {};
+            const keys = ['user_auth', 'account1', 'account2', 'account3', 'account4',
+                          'account_num', 'currentAccount', 'current_account', 'activeAccount', 'active_account', 'accountNum'];
+            for (const k of keys) {
+                const v = store.getItem(k);
+                if (typeof v === 'string' && v) out[k] = v;
+            }
+            return out;
+        } catch {
+            return {};
+        }
+    }"""
+
+    async def resolve_self_user_id(self, *, persist=True, retries=3):
+        """Resolve the real logged-in Telegram numeric user ID via localStorage first, then DOM avatar fallback."""
+        existing = try_normalize_uid(self._self_peer)
+        if existing:
+            if persist:
+                try:
+                    write_account_uid_cache(self.name, existing, source='memory', base_dir=PROFILES_DIR.parent.parent)
+                except Exception:
+                    pass
+            return existing
+        attempts = max(1, int(retries or 1))
+        for attempt in range(attempts):
+            uid = ''
+            source = ''
+            if self.page is not None and hasattr(self.page, 'evaluate'):
+                try:
+                    storage = await self.page.evaluate(self._EXTRACT_SELF_UID_JS)
+                    uid, source = extract_uid_from_local_storage(storage)
+                except Exception:
+                    uid, source = '', ''
+            if not uid and self.page is not None and hasattr(self.page, 'locator'):
+                if attempt > 0:
+                    self._self_peer_checked_at = None
+                try:
+                    dom_uid = await self.current_user_peer()
+                    clean_dom = try_normalize_uid(dom_uid)
+                    if clean_dom:
+                        uid, source = clean_dom, 'dom:avatar'
+                except Exception:
+                    pass
+            if uid:
+                self._self_peer = uid
+                self._self_peer_checked_at = None
+                if persist:
+                    try:
+                        write_account_uid_cache(self.name, uid, source=source, base_dir=PROFILES_DIR.parent.parent)
+                    except Exception:
+                        pass
+                return uid
+            if attempt + 1 < attempts:
+                await asyncio.sleep(0.5)
+        return None
+
     async def current_user_peer(self):
         """Read the active account's ID from its account-menu avatar, never storage."""
         if self._self_peer:
@@ -4387,6 +4467,11 @@ class HeadlessQrLoginSession:
                 pass
         if hasattr(self.engine, '_cleanup_staged_session_files'):
             self.engine._cleanup_staged_session_files()
+        if hasattr(self.engine, 'resolve_self_user_id'):
+            try:
+                await self.engine.resolve_self_user_id(persist=True, retries=2)
+            except Exception:
+                pass
         self.status = 'completed'
         self.qr_image = ''
         self.password_error = ''

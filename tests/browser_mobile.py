@@ -121,6 +121,41 @@ async def main():
         'today_task_counts': {'preset-m1': 3},
         'upcoming_reservations': [],
         'guardrails': {'max_total_count': 5000},
+        'auth': {
+            'enforced': True,
+            'account_count': 2,
+            'authorized_count': 1,
+            'known_uid_count': 1,
+            'has_any_active_license': True,
+            'license_count': 1,
+            'corrupted_license_file': False,
+            'clock_rollback_detected': False,
+            'accounts': {
+                '示例账号甲': {
+                    'account': '示例账号甲', 'uid': '711111111', 'uid_known': True,
+                    'uid_source': 'test', 'authorized': True, 'status': 'active',
+                    'jti': 'm_demo_1', 'expires_at': 0, 'expires_label': '永久有效',
+                    'permanent': True, 'note': '移动测试', 'reason': '',
+                },
+                '示例账号乙': {
+                    'account': '示例账号乙', 'uid': '', 'uid_known': False,
+                    'uid_source': '', 'authorized': False, 'status': 'uid_unknown',
+                    'jti': '', 'expires_at': 0, 'expires_label': '待识别真实 UID',
+                    'permanent': False, 'note': '', 'reason': '尚未缓存 UID',
+                },
+            },
+            'licenses': [
+                {
+                    'jti': 'm_demo_1', 'kid': 'k1', 'uids': ['711111111'],
+                    'iat': 1760000000, 'nbf': 0, 'exp': 0, 'permanent': True,
+                    'expires_label': '永久有效', 'note': '移动测试', 'status': 'active',
+                }
+            ],
+            'revocation': {
+                'seq': 1, 'synced_at': 1760000000, 'synced_label': '2026-12-15 09:00 UTC',
+                'revoked_jti_count': 0, 'revoked_uid_count': 0, 'last_error': '',
+            },
+        },
     }
 
     automation_data = {
@@ -208,12 +243,45 @@ async def main():
                 })
             if url.path in ('/api/checkin_now', '/api/recheck', '/api/probe'):
                 return await route.fulfill(status=202, json={'ok': True, 'job_id': 'm-job'})
+            if url.path == '/api/messager/auth/import':
+                auth_obj = messager_data['auth']
+                if not any(x.get('jti') == 'm_demo_2' for x in auth_obj['licenses']):
+                    auth_obj['licenses'].append({
+                        'jti': 'm_demo_2', 'kid': 'k1', 'uids': ['722222222'],
+                        'iat': 1765000000, 'nbf': 0, 'exp': 0, 'permanent': True,
+                        'expires_label': '永久有效', 'note': '移动导入', 'status': 'active',
+                    })
+                    auth_obj['license_count'] = len(auth_obj['licenses'])
+                return await route.fulfill(json={'ok': True, 'imported_count': 1, 'rejected': [], 'auth': copy.deepcopy(auth_obj)})
+            if url.path == '/api/messager/auth/remove':
+                jti = str(body.get('jti') or '')
+                auth_obj = messager_data['auth']
+                auth_obj['licenses'] = [x for x in auth_obj['licenses'] if x.get('jti') != jti]
+                auth_obj['license_count'] = len(auth_obj['licenses'])
+                return await route.fulfill(json={'ok': True, 'removed': True, 'auth': copy.deepcopy(auth_obj)})
+            if url.path == '/api/messager/auth/sync':
+                auth_obj = messager_data['auth']
+                auth_obj['revocation']['seq'] = 2
+                return await route.fulfill(json={'ok': True, 'sync': {'ok': True, 'updated': True, 'seq': 2}, 'auth': copy.deepcopy(auth_obj)})
+            if url.path == '/api/messager/auth/detect_uid':
+                acc = str(body.get('account') or '示例账号乙')
+                auth_obj = messager_data['auth']
+                auth_obj['accounts'][acc] = {
+                    'account': acc, 'uid': '722222222', 'uid_known': True, 'uid_source': 'test',
+                    'authorized': True, 'status': 'active', 'jti': 'm_demo_2',
+                    'expires_at': 0, 'expires_label': '永久有效', 'permanent': True, 'note': '', 'reason': '',
+                }
+                auth_obj['known_uid_count'] = 2
+                auth_obj['authorized_count'] = 2
+                return await route.fulfill(json={'ok': True, 'uid': '722222222', 'auth': copy.deepcopy(auth_obj)})
             return await route.fulfill(json={'ok': True})
 
         if url.path == '/api/status':
             return await route.fulfill(json=status)
         if url.path == '/api/messager':
             return await route.fulfill(json=messager_data)
+        if url.path == '/api/messager/auth':
+            return await route.fulfill(json={'ok': True, 'auth': copy.deepcopy(messager_data['auth'])})
         if url.path == '/api/automation':
             return await route.fulfill(json=automation_data)
         if url.path == '/api/web_login/state':
@@ -440,6 +508,27 @@ async def main():
         await page.goto('about:blank')
         await page.goto(BASE_URL + '/m#messager?token=%E0%A4%A')
         await page.locator('.messager-preset-card').wait_for(state='visible')
+
+        # 7) Mobile messager auth bar + bottom sheet (detect UID, import token, sync, remove) across 390px & 320px
+        await page.locator('#m-messager-auth').wait_for(state='visible')
+        await page.locator('#m-messager-auth').get_by_text('已授权 1 / 2 个账号', exact=False).wait_for()
+        await assert_no_overflow(page, 390)
+        await assert_no_overflow(page, 320)
+        await page.set_viewport_size({'width': 390, 'height': 844})
+
+        await page.locator('#m-messager-auth [data-action="messager-open-auth-modal"]').click()
+        await page.locator('#messager-auth-import-form').wait_for(state='visible')
+        await page.locator('#messager-auth-import-form [data-action="messager-detect-uid"]').click()
+        await page.locator('#messager-auth-import-form').get_by_text('UID 722222222', exact=False).wait_for()
+        await page.locator('#messager-auth-tokens-input').fill('TCML1.mobile2.sig')
+        await page.locator('#messager-auth-import-form').get_by_role('button', name='验证并激活授权码', exact=True).click()
+        await page.locator('#messager-auth-import-form').get_by_text('m_demo_2', exact=False).wait_for()
+        await page.locator('#messager-auth-import-form [data-action="messager-sync-auth"]').click()
+        await page.locator('#messager-auth-import-form .messager-auth-rev-foot').get_by_text('seq 2', exact=False).wait_for()
+        await page.locator('#messager-auth-import-form [data-action="messager-remove-auth"][data-jti="m_demo_2"]').click()
+        await assert_no_overflow(page, 390)
+        await assert_no_overflow(page, 320)
+        await page.locator('#sheet [data-action="close-sheet"]').first.click()
 
         assert not errors, errors
         await browser.close()
