@@ -3254,30 +3254,40 @@ class MessagerV190ReliabilityAndStopTimeTests(unittest.TestCase):
         tz = ZoneInfo('Asia/Hong_Kong')
         fixed_now = datetime(2026, 12, 15, 22, 55, 0, tzinfo=tz)
 
+        sent1_ev = threading.Event()
+        gate_holder = {}
+
+        async def _make_gate():
+            gate_holder['ev'] = asyncio.Event()
+
+        asyncio.run_coroutine_threadsafe(_make_gate(), self.loop).result(timeout=2.0)
+        gate = gate_holder['ev']
+
         class _PausableEngine(FakeEngine):
             async def send_text(self, text):
                 await super().send_text(text)
                 if len(self.script['sent']) == 1:
-                    self.script['pause_event'].set()
+                    sent1_ev.set()
+                    await asyncio.wait_for(gate.wait(), timeout=5.0)
 
-        self.svc_script['pause_event'] = asyncio.Event()
         self.svc._engine_factory = lambda acc, cfg: _PausableEngine(self.svc_script)
 
         task = _valid_task(total_count=4, batch_size=10, stop_time='23:30')
         with patch.object(messager, 'local_now', return_value=fixed_now):
-            self.svc.start(task, self.cfg, self.loop)
-            for _ in range(300):
-                if len(self.svc_script['sent']) >= 1:
-                    break
-                time.sleep(0.01)
-            snap = self.svc.summary(self.cfg)
-            self.assertEqual(snap['hard_stop_time'], '23:30')
+            try:
+                self.svc.start(task, self.cfg, self.loop)
+                self.assertTrue(sent1_ev.wait(timeout=5.0))
+                snap = self.svc.summary(self.cfg)
+                self.assertEqual(snap['hard_stop_time'], '23:30')
 
-            self.svc.pause(account='TesterA')
-            for _ in range(300):
+                self.svc.pause(account='TesterA')
+            finally:
+                self.loop.call_soon_threadsafe(gate.set)
+            for _ in range(600):
                 if self.svc.summary(self.cfg)['status'] == 'paused':
                     break
                 time.sleep(0.01)
+            self.assertEqual(self.svc.summary(self.cfg)['sent_count'], 1)
 
             # Update stop_time during pause via adjust_paused
             adj = self.svc.adjust_paused(
@@ -3299,7 +3309,7 @@ class MessagerV190ReliabilityAndStopTimeTests(unittest.TestCase):
                 resume_after=True,
             )
             self.assertEqual(adj2['run']['hard_stop_time'], '')
-            for _ in range(400):
+            for _ in range(600):
                 if not self.svc.active:
                     break
                 time.sleep(0.01)
@@ -3312,7 +3322,7 @@ class MessagerV190ReliabilityAndStopTimeTests(unittest.TestCase):
         task = _valid_task(total_count=2, batch_size=2, delete_after_enabled=True, delete_after_seconds=3600)
         with patch.object(messager, 'TRANSIENT_RETRY_DELAYS', (0.01, 0.01, 0.01)):
             self.svc.start(task, self.cfg, self.loop)
-            for _ in range(400):
+            for _ in range(600):
                 if not self.svc.active:
                     break
                 time.sleep(0.01)
@@ -3335,7 +3345,7 @@ class MessagerV190ReliabilityAndStopTimeTests(unittest.TestCase):
         task2 = _valid_task(id='p2', total_count=2, batch_size=2, delete_after_enabled=True, delete_after_seconds=3600)
         with patch.object(messager, 'TRANSIENT_RETRY_DELAYS', (0.01, 0.01, 0.01)):
             self.svc.start(task2, self.cfg, self.loop)
-            for _ in range(400):
+            for _ in range(600):
                 if not self.svc.active:
                     break
                 time.sleep(0.01)
@@ -3351,7 +3361,7 @@ class MessagerV190ReliabilityAndStopTimeTests(unittest.TestCase):
         self.svc_script['open_exc'] = lambda: LoginRequiredError('session expired')
         task_login = _valid_task(total_count=2)
         self.svc.start(task_login, self.cfg, self.loop)
-        for _ in range(300):
+        for _ in range(600):
             if not self.svc.active:
                 break
             time.sleep(0.01)
@@ -3366,7 +3376,7 @@ class MessagerV190ReliabilityAndStopTimeTests(unittest.TestCase):
         task_fail0 = _valid_task(total_count=2, batch_size=2)
         with patch.object(messager, 'TRANSIENT_RETRY_DELAYS', (0.01,)):
             self.svc.start(task_fail0, self.cfg, self.loop)
-            for _ in range(300):
+            for _ in range(600):
                 if not self.svc.active:
                     break
                 time.sleep(0.01)
@@ -3385,7 +3395,7 @@ class MessagerV190ReliabilityAndStopTimeTests(unittest.TestCase):
             self.svc._state['next_auto_retry_at'] = past_iso
             self.svc._save_state()
         self.svc.scheduler_tick(self.loop, visible_ok=False)
-        for _ in range(400):
+        for _ in range(600):
             if not self.svc.active and self.svc.summary(self.cfg)['sent_count'] >= 2:
                 break
             time.sleep(0.01)
@@ -3410,7 +3420,7 @@ class MessagerV190ReliabilityAndStopTimeTests(unittest.TestCase):
             self.svc._save_state()
         resumed = self.svc.resume_boot_interrupted(self.cfg, self.loop)
         self.assertTrue(resumed)
-        for _ in range(400):
+        for _ in range(600):
             if not self.svc.active and self.svc.summary(self.cfg)['status'] == 'completed':
                 break
             time.sleep(0.01)
