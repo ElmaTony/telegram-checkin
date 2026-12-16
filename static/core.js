@@ -1,5 +1,5 @@
 export const esc = value => String(value ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
-export const copy = value => structuredClone(value);
+export const copy = value => (typeof structuredClone==='function'?structuredClone(value):JSON.parse(JSON.stringify(value)));
 export const lines = value => Array.isArray(value) ? value.join('\n') : String(value ?? '');
 export const words = value => value.split('\n').map(s => s.trim()).filter(Boolean);
 export const normalizeValue = value => { const result=words(value); return result.length===1?result[0]:result; };
@@ -79,11 +79,17 @@ export function statusInfo(row){
  return {code:'pending',label:'待执行',symbol:'○'};
 }
 export const badge = row => {const s=statusInfo(row);return `<span class="status-badge ${s.code}${s.legacy?' legacy':''}"><span aria-hidden="true">${s.symbol}</span>${s.label}</span>`;};
-export function notify(message,error=false){const el=document.createElement('div');const cls=error==='warn'?' warn':(error?' error':'');el.className='toast'+cls;el.textContent=message;const host=document.querySelector('#notifications');while(host.children.length>=2)host.firstElementChild.remove();host.append(el);if(typeof host.showPopover==='function'){try{host.hidePopover();host.showPopover();}catch{}}setTimeout(()=>{el.remove();if(!host.children.length&&typeof host.hidePopover==='function'){try{host.hidePopover();}catch{}}},error?8000:4000);}
-export function getSavedToken(){return sessionStorage.getItem('gui_token')||localStorage.getItem('gui_token')||'';}
+export function notify(message,error=false){const el=document.createElement('div');const cls=error==='warn'?' warn':(error?' error':'');el.className='toast'+cls;el.textContent=message;const host=document.querySelector('#notifications');while(host.children.length>=2)host.firstElementChild.remove();host.append(el);if(typeof host.showPopover==='function'){try{if(host.matches(':popover-open'))host.hidePopover();}catch{}try{host.showPopover();}catch{}}setTimeout(()=>{el.remove();if(!host.children.length&&typeof host.hidePopover==='function'){try{if(host.matches(':popover-open'))host.hidePopover();}catch{}}},error?8000:4000);}
+let _memToken='';
+export function getSavedToken(){
+ try{const s=sessionStorage.getItem('gui_token');if(s)return s;}catch{}
+ try{const l=localStorage.getItem('gui_token');if(l)return l;}catch{}
+ return _memToken;
+}
 export function saveToken(token,remember=true){
  const clean=String(token||'').trim();
  if(!clean)return;
+ _memToken=clean;
  try{
   sessionStorage.setItem('gui_token',clean);
   if(remember)localStorage.setItem('gui_token',clean);
@@ -91,7 +97,7 @@ export function saveToken(token,remember=true){
  }catch{}
  syncLockButton();
 }
-export function clearSavedToken(){try{sessionStorage.removeItem('gui_token');localStorage.removeItem('gui_token');}catch{}syncLockButton();}
+export function clearSavedToken(){_memToken='';try{sessionStorage.removeItem('gui_token');localStorage.removeItem('gui_token');}catch{}syncLockButton();}
 export function consumeHashToken(){
  let hash='';
  try{hash=String(window.location.hash||'');}catch{return '';}

@@ -50,22 +50,30 @@ usage() {
 EOF
 }
 
+need_arg() {
+  if [[ $# -lt 2 || -z "${2:-}" ]]; then
+    echo "选项 $1 缺少参数值" >&2
+    usage >&2
+    exit 1
+  fi
+}
+
 while [[ $# -gt 0 ]]; do
   case "$1" in
-    --bundle) BUNDLE_PATH="${2:-}"; shift 2 ;;
-    --port) GUI_PORT="${2:-}"; PORT_SET=1; shift 2 ;;
-    --host) GUI_HOST="${2:-}"; HOST_SET=1; shift 2 ;;
+    --bundle) need_arg "$@"; BUNDLE_PATH="${2}"; shift 2 ;;
+    --port) need_arg "$@"; GUI_PORT="${2}"; PORT_SET=1; shift 2 ;;
+    --host) need_arg "$@"; GUI_HOST="${2}"; HOST_SET=1; shift 2 ;;
     --public) GUI_HOST="0.0.0.0"; WITH_TOKEN=1; HOST_SET=1; TOKEN_SET=1; shift ;;
     --with-token) WITH_TOKEN=1; TOKEN_SET=1; shift ;;
-    --proxy) PROXY_URL="${2:-}"; shift 2 ;;
-    --playwright-host) PLAYWRIGHT_HOST="${2:-}"; shift 2 ;;
+    --proxy) need_arg "$@"; PROXY_URL="${2}"; shift 2 ;;
+    --playwright-host) need_arg "$@"; PLAYWRIGHT_HOST="${2}"; shift 2 ;;
     --full-browser) FULL_BROWSER=1; shift ;;
-    --swap) SWAP_MB="${2:-0}"; shift 2 ;;
-    --install-dir) INSTALL_DIR="${2:-}"; shift 2 ;;
-    --home) DATA_DIR="${2:-}"; HOME_SET=1; shift 2 ;;
-    --user) SERVICE_USER="${2:-}"; shift 2 ;;
-    --version) TARGET_TAG="${2:-}"; shift 2 ;;
-    --repo) REPO="${2:-}"; shift 2 ;;
+    --swap) need_arg "$@"; SWAP_MB="${2}"; shift 2 ;;
+    --install-dir) need_arg "$@"; INSTALL_DIR="${2}"; shift 2 ;;
+    --home) need_arg "$@"; DATA_DIR="${2}"; HOME_SET=1; shift 2 ;;
+    --user) need_arg "$@"; SERVICE_USER="${2}"; shift 2 ;;
+    --version) need_arg "$@"; TARGET_TAG="${2}"; shift 2 ;;
+    --repo) need_arg "$@"; REPO="${2}"; shift 2 ;;
     --no-start) AUTO_START=0; shift ;;
     -h|--help) usage; exit 0 ;;
     *) echo "未知参数: $1" >&2; usage; exit 1 ;;
@@ -220,17 +228,21 @@ WAS_ACTIVE=0
 ROLLED_BAK=0
 rollback_on_error() {
   local rc=$?
-  if [[ $rc -ne 0 && $ROLLED_BAK -eq 1 && -d "${INSTALL_DIR}.bak" ]]; then
-    echo "==> [错误] 部署中断，正在回滚原有程序目录..." >&2
-    rm -rf "${INSTALL_DIR}.failed" 2>/dev/null || true
-    if [[ -d "$INSTALL_DIR" ]]; then
-      mv "$INSTALL_DIR" "${INSTALL_DIR}.failed" || true
-    fi
-    if mv "${INSTALL_DIR}.bak" "$INSTALL_DIR"; then
+  if [[ $rc -ne 0 ]]; then
+    if [[ $ROLLED_BAK -eq 1 && -d "${INSTALL_DIR}.bak" ]]; then
+      echo "==> [错误] 部署中断或服务自检未通过，正在回滚原有程序目录..." >&2
       rm -rf "${INSTALL_DIR}.failed" 2>/dev/null || true
-      if [[ $WAS_ACTIVE -eq 1 ]]; then
-        systemctl start "$SERVICE_NAME" 2>/dev/null || true
+      if [[ -d "$INSTALL_DIR" ]]; then
+        mv "$INSTALL_DIR" "${INSTALL_DIR}.failed" || true
       fi
+      if mv "${INSTALL_DIR}.bak" "$INSTALL_DIR"; then
+        rm -rf "${INSTALL_DIR}.failed" 2>/dev/null || true
+        if [[ $WAS_ACTIVE -eq 1 ]]; then
+          systemctl start "$SERVICE_NAME" 2>/dev/null || true
+        fi
+      fi
+    elif [[ $WAS_ACTIVE -eq 1 && -x "${INSTALL_DIR}/telegram-checkin" ]]; then
+      systemctl start "$SERVICE_NAME" 2>/dev/null || true
     fi
   fi
   if [[ -n "${TMP_BUNDLE:-}" && -f "$TMP_BUNDLE" ]]; then
@@ -338,20 +350,61 @@ else
   runuser -u "$SERVICE_USER" -- env "${RUN_ENV[@]}" DISPLAY="" WAYLAND_DISPLAY="" "${INSTALL_DIR}/telegram-checkin" --home "$DATA_DIR" --adapt-cloud "${ADAPT_FLAGS[@]}" >/dev/null 2>&1 || true
 fi
 
+read_cfg_gui_token() {
+  local cfg_file="${DATA_DIR}/config.yaml"
+  [[ -f "$cfg_file" ]] || return 0
+  python3 - "$cfg_file" <<'PY' 2>/dev/null || true
+import sys
+from pathlib import Path
+p = Path(sys.argv[1])
+try:
+    import yaml
+    d = yaml.safe_load(p.read_text(encoding='utf-8')) or {}
+    if isinstance(d, dict):
+        print(str(d.get('gui_token') or '').strip())
+    sys.exit(0)
+except ImportError:
+    pass
+except Exception:
+    sys.exit(0)
+try:
+    for raw in p.read_text(encoding='utf-8').splitlines():
+        if not raw or raw[0].isspace() or raw.lstrip().startswith('#'):
+            continue
+        if raw.startswith('gui_token:'):
+            val = raw.split(':', 1)[1].strip()
+            if len(val) >= 2 and val[0] == val[-1] and val[0] in ('"', "'"):
+                val = val[1:-1]
+            else:
+                val = val.split(' #', 1)[0].strip()
+            print(val)
+            break
+except Exception:
+    pass
+PY
+}
+
+GUI_HOST_CLEAN="${GUI_HOST#[}"
+GUI_HOST_CLEAN="${GUI_HOST_CLEAN%]}"
 NEED_TOKEN="$WITH_TOKEN"
+EXISTING_CFG_TOKEN="$(read_cfg_gui_token)"
 if [[ ! -f "$ENV_FILE" ]]; then
-  case "$GUI_HOST" in
+  case "$GUI_HOST_CLEAN" in
     127.0.0.1|localhost|::1) ;;
     *) NEED_TOKEN=1 ;;
   esac
   if [[ $NEED_TOKEN -eq 1 ]]; then
-    GEN_TOKEN="$(python3 -c 'import secrets; print(secrets.token_urlsafe(24))')"
-    TOKEN_LINE="CHECKIN_GUI_TOKEN=${GEN_TOKEN}"
+    if [[ -n "$EXISTING_CFG_TOKEN" ]]; then
+      TOKEN_LINE="# CHECKIN_GUI_TOKEN="
+    else
+      GEN_TOKEN="$(python3 -c 'import secrets; print(secrets.token_urlsafe(24))')"
+      TOKEN_LINE="CHECKIN_GUI_TOKEN=${GEN_TOKEN}"
+    fi
   else
     TOKEN_LINE="# CHECKIN_GUI_TOKEN="
   fi
   cat > "$ENV_FILE" <<EOF
-CHECKIN_GUI_HOST=${GUI_HOST}
+CHECKIN_GUI_HOST=${GUI_HOST_CLEAN}
 CHECKIN_GUI_PORT=${GUI_PORT}
 CHECKIN_HOME=${DATA_DIR}
 PLAYWRIGHT_BROWSERS_PATH=${DATA_DIR}/data/browsers
@@ -367,24 +420,28 @@ else
   ENV_HOST="$(grep '^CHECKIN_GUI_HOST=' "$ENV_FILE" 2>/dev/null | tail -n 1 | cut -d= -f2- | tr -d "\"' \r" || true)"
   ENV_PORT="$(grep '^CHECKIN_GUI_PORT=' "$ENV_FILE" 2>/dev/null | tail -n 1 | cut -d= -f2- | tr -d "\"' \r" || true)"
   if [[ $HOST_SET -eq 0 && -n "$ENV_HOST" ]]; then GUI_HOST="$ENV_HOST"; fi
+  GUI_HOST_CLEAN="${GUI_HOST#[}"
+  GUI_HOST_CLEAN="${GUI_HOST_CLEAN%]}"
   if [[ $PORT_SET -eq 0 && "$ENV_PORT" =~ ^[0-9]+$ ]]; then GUI_PORT="$ENV_PORT"; fi
-  case "$GUI_HOST" in
+  case "$GUI_HOST_CLEAN" in
     127.0.0.1|localhost|::1) ;;
     *) NEED_TOKEN=1 ;;
   esac
   EXISTING_ENV_TOKEN="$(grep '^CHECKIN_GUI_TOKEN=' "$ENV_FILE" 2>/dev/null | tail -n 1 | cut -d= -f2- | tr -d "\"' \r" || true)"
   GEN_EXTRA_TOKEN=""
-  if [[ $NEED_TOKEN -eq 1 && -z "$EXISTING_ENV_TOKEN" ]]; then
+  if [[ $NEED_TOKEN -eq 1 && -z "$EXISTING_ENV_TOKEN" && -z "$EXISTING_CFG_TOKEN" ]]; then
     GEN_EXTRA_TOKEN="$(python3 -c 'import secrets; print(secrets.token_urlsafe(24))')"
     CREATED_ENV=1
   fi
-  python3 - "$ENV_FILE" "$HOST_SET" "$GUI_HOST" "$PORT_SET" "$GUI_PORT" "$HOME_SET" "$DATA_DIR" "$GEN_EXTRA_TOKEN" <<'PY'
+  python3 - "$ENV_FILE" "$HOST_SET" "$GUI_HOST_CLEAN" "$PORT_SET" "$GUI_PORT" "$HOME_SET" "$DATA_DIR" "$GEN_EXTRA_TOKEN" <<'PY'
 import sys
 from pathlib import Path
 env_p = Path(sys.argv[1])
 host_set, host_v, port_set, port_v, home_set, home_v, new_tok = sys.argv[2:]
 lines = env_p.read_text(encoding='utf-8').splitlines()
-updates = {'PLAYWRIGHT_BROWSERS_PATH': f'{home_v}/data/browsers'}
+updates = {}
+if home_set == '1' or not any(line.strip().startswith('PLAYWRIGHT_BROWSERS_PATH=') for line in lines):
+    updates['PLAYWRIGHT_BROWSERS_PATH'] = f'{home_v}/data/browsers'
 if host_set == '1':
     updates['CHECKIN_GUI_HOST'] = host_v
 if port_set == '1':
@@ -454,25 +511,27 @@ EOF
 systemctl daemon-reload
 systemctl enable "$SERVICE_NAME"
 TOKEN_VAL="$(grep '^CHECKIN_GUI_TOKEN=' "$ENV_FILE" 2>/dev/null | tail -n 1 | cut -d= -f2- | tr -d "\"' \r" || true)"
-if [[ -z "$TOKEN_VAL" && -f "${DATA_DIR}/config.yaml" ]]; then
-  TOKEN_VAL="$(python3 -c 'import sys, yaml; d = yaml.safe_load(open(sys.argv[1], encoding="utf-8")) or {}; print(str(d.get("gui_token") or "").strip())' "${DATA_DIR}/config.yaml" 2>/dev/null || true)"
+if [[ -z "$TOKEN_VAL" ]]; then
+  TOKEN_VAL="$(read_cfg_gui_token)"
 fi
 HEALTH_MSG="未自动启动 (--no-start)"
 if [[ $AUTO_START -eq 1 ]]; then
   systemctl restart "$SERVICE_NAME"
-  case "$GUI_HOST" in
+  case "$GUI_HOST_CLEAN" in
     0.0.0.0|127.0.0.1|localhost|"") PROBE_ADDR="127.0.0.1" ;;
-    ::|::1|"[::]"|"[::1]") PROBE_ADDR="[::1]" ;;
-    *:*) PROBE_ADDR="[${GUI_HOST}]" ;;
-    *) PROBE_ADDR="$GUI_HOST" ;;
+    ::|::1|::0) PROBE_ADDR="[::1]" ;;
+    *:*) PROBE_ADDR="[${GUI_HOST_CLEAN}]" ;;
+    *) PROBE_ADDR="$GUI_HOST_CLEAN" ;;
   esac
   CURL_AUTH=()
   if [[ -n "$TOKEN_VAL" ]]; then
     CURL_AUTH=(-H "X-Token: ${TOKEN_VAL}")
   fi
   HEALTH_MSG="等待服务端口响应超时，请用 journalctl 查看日志"
+  HEALTH_OK=0
   for _ in $(seq 1 20); do
-    if STATUS_JSON="$(curl -fsS -m 2 "${CURL_AUTH[@]}" "http://${PROBE_ADDR}:${GUI_PORT}/api/status" 2>/dev/null)"; then
+    if STATUS_JSON="$(curl --noproxy '*' -fsS -m 2 "${CURL_AUTH[@]}" "http://${PROBE_ADDR}:${GUI_PORT}/api/status" 2>/dev/null)"; then
+      HEALTH_OK=1
       HEALTH_MSG="$(printf '%s' "$STATUS_JSON" | python3 -c '
 import json, sys
 d = json.load(sys.stdin)
@@ -486,6 +545,10 @@ print(f"HTTP 握手成功 · 账号 {logged}/{len(accs)} 已就绪 · 定时计�
     fi
     sleep 0.5
   done
+  if [[ $HEALTH_OK -eq 0 ]]; then
+    echo "==> [错误] 新版本服务探活失败（http://${PROBE_ADDR}:${GUI_PORT}/api/status 无响应），请执行 journalctl -u ${SERVICE_NAME} -n 60 --no-pager 排查" >&2
+    exit 1
+  fi
 fi
 
 # 部署与验收全部成功后清除旧目录备份
@@ -500,7 +563,11 @@ echo "数据目录: ${DATA_DIR}"
 echo "环境变量: ${ENV_FILE}"
 echo "系统服务: ${SERVICE_NAME}.service"
 echo "服务自检: ${HEALTH_MSG}"
-echo "监听地址: http://${GUI_HOST}:${GUI_PORT}"
+if [[ "$GUI_HOST_CLEAN" == *:* ]]; then
+  echo "监听地址: http://[${GUI_HOST_CLEAN}]:${GUI_PORT}"
+else
+  echo "监听地址: http://${GUI_HOST_CLEAN}:${GUI_PORT}"
+fi
 if [[ -n "$TOKEN_VAL" ]]; then
   if [[ $CREATED_ENV -eq 1 ]]; then
     echo "控制台初始访问令牌: ${TOKEN_VAL}"
@@ -508,7 +575,7 @@ if [[ -n "$TOKEN_VAL" ]]; then
     echo "控制台已配置访问令牌（详见 ${ENV_FILE}）"
   fi
 fi
-case "$GUI_HOST" in
+case "$GUI_HOST_CLEAN" in
   127.0.0.1|localhost|::1)
     echo "访问方式: 请在本机执行 SSH 隧道后打开 http://127.0.0.1:${GUI_PORT}"
     echo "  ssh -L ${GUI_PORT}:127.0.0.1:${GUI_PORT} <用户>@<服务器IP>"
@@ -517,6 +584,9 @@ case "$GUI_HOST" in
     echo "访问方式: 已监听非回环地址，请确保防火墙/安全组已放行 ${GUI_PORT} 端口，并建议配合 HTTPS 反向代理及访问令牌使用"
     if command -v ufw >/dev/null 2>&1 && ufw status 2>/dev/null | grep -qi 'Status: active'; then
       echo "  检测到 ufw 已开启，若需直连放行可执行: sudo ufw allow ${GUI_PORT}/tcp"
+    fi
+    if command -v firewall-cmd >/dev/null 2>&1 && systemctl is-active --quiet firewalld 2>/dev/null; then
+      echo "  检测到 firewalld 已开启，若需直连放行可执行: sudo firewall-cmd --permanent --add-port=${GUI_PORT}/tcp && sudo firewall-cmd --reload"
     fi
     ;;
 esac

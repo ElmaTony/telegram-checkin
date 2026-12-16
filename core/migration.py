@@ -1243,12 +1243,23 @@ def import_cloud_bundle(bundle_path, *, base_dir=None, cloud_adapt=True, force_h
     sessions_with_auth = 0
     account_names = []
     staged_profile_backups = []
+    backed_profile_files = []
     created_profile_artifacts = []
     try:
         for sname, pdir, sess in parsed_sessions:
             profiles_root.mkdir(parents=True, exist_ok=True)
             account_names.append(sname)
             with FileLock(account_lock_path(root, sname)):
+                for comp in (
+                    profiles_root / f'{sname}.session.json',
+                    profiles_root / f'{sname}.session.applied.bak',
+                    profiles_root / f'{sname}.loggedin',
+                    profiles_root / f'{sname}.uid.json',
+                ):
+                    if comp.is_file() and not comp.is_symlink():
+                        comp_bak = profiles_root / f'.{comp.name}.pre-import.bak'
+                        shutil.copy2(comp, comp_bak)
+                        backed_profile_files.append((comp, comp_bak))
                 storage = sess.get('local_storage') or {}
                 has_fresh_auth = bool(sess.get('has_user_auth') or has_telegram_auth_storage(storage))
                 preserved_topics = None
@@ -1361,6 +1372,12 @@ def import_cloud_bundle(bundle_path, *, base_dir=None, cloud_adapt=True, force_h
                     art.unlink()
             except OSError:
                 pass
+        for orig_p, bak_p in reversed(backed_profile_files):
+            try:
+                if bak_p.is_file():
+                    shutil.copy2(bak_p, orig_p)
+            except OSError:
+                pass
         for pdir, bak_dir in reversed(staged_profile_backups):
             try:
                 if pdir.is_dir():
@@ -1374,6 +1391,12 @@ def import_cloud_bundle(bundle_path, *, base_dir=None, cloud_adapt=True, force_h
         for _pdir, bak_dir in staged_profile_backups:
             if bak_dir.is_dir():
                 shutil.rmtree(bak_dir, ignore_errors=True)
+    finally:
+        for _orig_p, bak_p in backed_profile_files:
+            try:
+                bak_p.unlink(missing_ok=True)
+            except OSError:
+                pass
 
     adaptations = list(host_adapt_notes)
     if cloud_adapt:

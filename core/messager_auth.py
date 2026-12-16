@@ -6,6 +6,7 @@ import hashlib
 import json
 import logging
 import re
+import struct
 import threading
 import time
 import urllib.error
@@ -44,6 +45,23 @@ _ACTIVE_SLOT_KEYS = (
     'active_account',
     'accountNum',
 )
+_LEVELDB_ORIGIN_PREFIX = b'_https://web.telegram.org\x00'
+_LEVELDB_AUTH_KEYS = frozenset({
+    'user_auth',
+    'account1',
+    'account2',
+    'account3',
+    'account4',
+    *_ACTIVE_SLOT_KEYS,
+    'dc1_auth_key',
+    'dc2_auth_key',
+    'dc3_auth_key',
+    'dc4_auth_key',
+    'dc5_auth_key',
+    'auth_key_fingerprint',
+})
+_MAX_SNAPPY_UNCOMPRESSED_BYTES = 32 * 1024 * 1024
+_LEVELDB_SST_MAGIC = b'\x57\xfb\x80\x8b\x24\x75\x47\xdb'
 
 
 class MessagerAuthError(RuntimeError):
@@ -326,15 +344,349 @@ def extract_uid_from_local_storage(storage):
     return '', 'missing'
 
 
-def uid_cache_path(account, base_dir=None):
-    root = Path(base_dir).resolve() if base_dir is not None else CORE_BASE_DIR.resolve()
+def _decode_varint(buf, pos):
+    val = 0
+    shift = 0
+    limit = len(buf)
+    while pos < limit:
+        b = buf[pos]
+        pos += 1
+        val |= (b & 0x7F) << shift
+        if not (b & 0x80):
+            return val, pos
+        shift += 7
+        if shift > 63:
+            raise ValueError('varint 溢出')
+    raise ValueError('varint 数据截断')
+
+
+def _snappy_decompress(data):
+    """Decompress a Snappy-compressed LevelDB data/index block using pure Python."""
+    n = len(data)
+    if n == 0:
+        return b''
+    uncomp_len, i = _decode_varint(data, 0)
+    if uncomp_len > _MAX_SNAPPY_UNCOMPRESSED_BYTES:
+        raise ValueError('Snappy 解压长度超出安全上限')
+    out = bytearray()
+    while i < n:
+        tag = data[i]
+        i += 1
+        ttype = tag & 0x03
+        if ttype == 0:
+            length = tag >> 2
+            if length < 60:
+                length += 1
+            else:
+                extra = length - 59
+                if i + extra > n:
+                    raise ValueError('Snappy literal 头部截断')
+                length = int.from_bytes(data[i:i + extra], 'little') + 1
+                i += extra
+            if i + length > n:
+                raise ValueError('Snappy literal 数据截断')
+            out.extend(data[i:i + length])
+            i += length
+        else:
+            if ttype == 1:
+                if i >= n:
+                    raise ValueError('Snappy copy-1 截断')
+                length = ((tag >> 2) & 0x07) + 4
+                offset = ((tag & 0xE0) << 3) | data[i]
+                i += 1
+            elif ttype == 2:
+                if i + 2 > n:
+                    raise ValueError('Snappy copy-2 截断')
+                length = (tag >> 2) + 1
+                offset = int.from_bytes(data[i:i + 2], 'little')
+                i += 2
+            else:
+                if i + 4 > n:
+                    raise ValueError('Snappy copy-4 截断')
+                length = (tag >> 2) + 1
+                offset = int.from_bytes(data[i:i + 4], 'little')
+                i += 4
+            if offset <= 0 or offset > len(out):
+                raise ValueError('Snappy copy 偏移无效')
+            if len(out) + length > _MAX_SNAPPY_UNCOMPRESSED_BYTES:
+                raise ValueError('Snappy 解压输出超出安全上限')
+            if offset >= length:
+                start = len(out) - offset
+                out.extend(out[start:start + length])
+            else:
+                for _ in range(length):
+                    out.append(out[-offset])
+    return bytes(out)
+
+
+def _decode_leveldb_ls_text(raw):
+    if not raw:
+        return ''
+    enc = raw[0]
+    body = raw[1:]
+    if enc == 0:
+        if len(body) % 2:
+            body = body[:-1]
+        return body.decode('utf-16-le', errors='replace')
+    if enc == 1:
+        try:
+            return body.decode('utf-8')
+        except UnicodeDecodeError:
+            return body.decode('latin-1', errors='replace')
+    return raw.decode('utf-8', errors='replace')
+
+
+def _locate_leveldb_dir(profile_dir):
+    if not profile_dir:
+        return None
+    pdir = Path(profile_dir)
+    if not pdir.is_dir() or pdir.is_symlink():
+        return None
+    for candidate in (pdir / 'Default' / 'Local Storage' / 'leveldb', pdir / 'Local Storage' / 'leveldb'):
+        if candidate.is_dir() and not candidate.is_symlink():
+            return candidate
+    return None
+
+
+def _profile_has_leveldb_data(profile_dir):
+    ls_dir = _locate_leveldb_dir(profile_dir)
+    if ls_dir is None:
+        return False
+    try:
+        return any(
+            entry.is_file() and not entry.is_symlink() and entry.suffix.lower() in ('.ldb', '.sst', '.log')
+            for entry in ls_dir.iterdir()
+        )
+    except OSError:
+        return False
+
+
+def _has_telegram_auth_in_storage(storage):
+    if not isinstance(storage, dict):
+        return False
+    if str(storage.get('user_auth') or '').strip():
+        return True
+    for idx in range(1, 5):
+        raw_acc = str(storage.get(f'account{idx}') or '').strip()
+        if not raw_acc:
+            continue
+        try:
+            parsed = json.loads(raw_acc)
+        except ValueError:
+            parsed = None
+        if isinstance(parsed, dict) and (
+            parsed.get('userId')
+            or parsed.get('auth_key')
+            or any(parsed.get(f'dc{dc}_auth_key') for dc in range(1, 6))
+        ):
+            return True
+    if any(str(storage.get(f'dc{dc}_auth_key') or '').strip() for dc in range(1, 6)):
+        return True
+    return bool(str(storage.get('auth_key_fingerprint') or '').strip())
+
+
+def extract_local_storage_from_leveldb(profile_dir):
+    """Read auth-relevant https://web.telegram.org localStorage keys directly from Chromium LevelDB files."""
+    ls_dir = _locate_leveldb_dir(profile_dir)
+    if ls_dir is None:
+        return {}
+
+    records = {}  # key_name -> (seq, is_put, value_str)
+
+    def _record_entry(kbytes, seq, vtype, vbytes):
+        if not kbytes.startswith(_LEVELDB_ORIGIN_PREFIX):
+            return
+        kname = _decode_leveldb_ls_text(kbytes[len(_LEVELDB_ORIGIN_PREFIX):])
+        if kname not in _LEVELDB_AUTH_KEYS:
+            return
+        prev = records.get(kname)
+        if prev is None or seq >= prev[0]:
+            if vtype == 1:
+                records[kname] = (seq, True, _decode_leveldb_ls_text(vbytes))
+            elif vtype == 0:
+                records[kname] = (seq, False, None)
+
+    def _parse_block(block_bytes):
+        if len(block_bytes) < 4:
+            return
+        num_restarts = struct.unpack_from('<I', block_bytes, len(block_bytes) - 4)[0]
+        if num_restarts * 4 + 4 > len(block_bytes):
+            return
+        limit = len(block_bytes) - 4 - num_restarts * 4
+        pos = 0
+        prev_key = b''
+        while pos < limit:
+            try:
+                shared, pos = _decode_varint(block_bytes, pos)
+                non_shared, pos = _decode_varint(block_bytes, pos)
+                val_len, pos = _decode_varint(block_bytes, pos)
+            except ValueError:
+                break
+            if shared > len(prev_key) or pos + non_shared + val_len > limit:
+                break
+            key = prev_key[:shared] + block_bytes[pos:pos + non_shared]
+            pos += non_shared
+            val = block_bytes[pos:pos + val_len]
+            pos += val_len
+            prev_key = key
+            if len(key) >= 8:
+                trailer = struct.unpack_from('<Q', key, len(key) - 8)[0]
+                vtype = trailer & 0xFF
+                seq = trailer >> 8
+                _record_entry(key[:-8], seq, vtype, val)
+
+    def _read_sstable(path):
+        try:
+            data = path.read_bytes()
+        except OSError:
+            return
+        if len(data) < 48 or data[-8:] != _LEVELDB_SST_MAGIC:
+            return
+        footer = data[-48:-8]
+        try:
+            pos = 0
+            _, pos = _decode_varint(footer, pos)
+            _, pos = _decode_varint(footer, pos)
+            idx_off, pos = _decode_varint(footer, pos)
+            idx_sz, pos = _decode_varint(footer, pos)
+        except ValueError:
+            return
+
+        def _read_block(off, sz):
+            if off < 0 or sz < 0 or off + sz + 1 > len(data):
+                return b''
+            raw = data[off:off + sz]
+            ctype = data[off + sz]
+            if ctype == 0:
+                return raw
+            if ctype == 1:
+                try:
+                    return _snappy_decompress(raw)
+                except ValueError:
+                    return b''
+            return b''
+
+        idx_blk = _read_block(idx_off, idx_sz)
+        if len(idx_blk) < 4:
+            return
+        nr = struct.unpack_from('<I', idx_blk, len(idx_blk) - 4)[0]
+        if nr * 4 + 4 > len(idx_blk):
+            return
+        lim = len(idx_blk) - 4 - nr * 4
+        ip = 0
+        pk = b''
+        while ip < lim:
+            try:
+                sh, ip = _decode_varint(idx_blk, ip)
+                nsh, ip = _decode_varint(idx_blk, ip)
+                vl, ip = _decode_varint(idx_blk, ip)
+            except ValueError:
+                break
+            if sh > len(pk) or ip + nsh + vl > lim:
+                break
+            pk = pk[:sh] + idx_blk[ip:ip + nsh]
+            ip += nsh
+            hbytes = idx_blk[ip:ip + vl]
+            ip += vl
+            try:
+                hp = 0
+                boff, hp = _decode_varint(hbytes, hp)
+                bsz, hp = _decode_varint(hbytes, hp)
+            except ValueError:
+                continue
+            _parse_block(_read_block(boff, bsz))
+
+    def _read_wal_log(path):
+        try:
+            data = path.read_bytes()
+        except OSError:
+            return
+        blk_sz = 32768
+        batches = []
+        cur = None
+        for blk_start in range(0, len(data), blk_sz):
+            blk = data[blk_start:blk_start + blk_sz]
+            off = 0
+            while off + 7 <= len(blk):
+                _crc, length, rtype = struct.unpack_from('<IHB', blk, off)
+                off += 7
+                if rtype == 0:
+                    break
+                if off + length > len(blk):
+                    break
+                payload = blk[off:off + length]
+                off += length
+                if rtype == 1:
+                    batches.append(payload)
+                    cur = None
+                elif rtype == 2:
+                    cur = bytearray(payload)
+                elif rtype == 3:
+                    if cur is not None:
+                        cur.extend(payload)
+                elif rtype == 4:
+                    if cur is not None:
+                        cur.extend(payload)
+                        batches.append(bytes(cur))
+                        cur = None
+        for batch in batches:
+            if len(batch) < 12:
+                continue
+            seq, count = struct.unpack_from('<QI', batch, 0)
+            pos = 12
+            for idx in range(count):
+                if pos >= len(batch):
+                    break
+                vtype = batch[pos]
+                pos += 1
+                if vtype not in (0, 1):
+                    break
+                try:
+                    klen, pos = _decode_varint(batch, pos)
+                except ValueError:
+                    break
+                if pos + klen > len(batch):
+                    break
+                kbytes = batch[pos:pos + klen]
+                pos += klen
+                if vtype == 1:
+                    try:
+                        vlen, pos = _decode_varint(batch, pos)
+                    except ValueError:
+                        break
+                    if pos + vlen > len(batch):
+                        break
+                    vbytes = batch[pos:pos + vlen]
+                    pos += vlen
+                else:
+                    vbytes = b''
+                _record_entry(kbytes, seq + idx, vtype, vbytes)
+
+    try:
+        entries = sorted(ls_dir.iterdir(), key=lambda p: p.name.casefold())
+    except OSError:
+        return {}
+    sst_files = [p for p in entries if p.is_file() and not p.is_symlink() and p.suffix.lower() in ('.ldb', '.sst')]
+    log_files = [p for p in entries if p.is_file() and not p.is_symlink() and p.suffix.lower() == '.log']
+    for sst_file in sst_files:
+        _read_sstable(sst_file)
+    for log_file in log_files:
+        _read_wal_log(log_file)
+
+    return {k: v for k, (_seq, is_put, v) in records.items() if is_put and v is not None}
+
+
+def uid_cache_path(account, base_dir=None, *, profiles_dir=None):
     sname = safe_name(account)
+    if profiles_dir is not None:
+        return Path(profiles_dir).resolve() / f'{sname}.uid.json'
+    root = Path(base_dir).resolve() if base_dir is not None else CORE_BASE_DIR.resolve()
     return root / 'data' / 'web_profiles' / f'{sname}.uid.json'
 
 
-def read_account_uid_cache(account, base_dir=None):
+def read_account_uid_cache(account, base_dir=None, *, profiles_dir=None):
     try:
-        path = uid_cache_path(account, base_dir=base_dir)
+        path = uid_cache_path(account, base_dir=base_dir, profiles_dir=profiles_dir)
     except ValueError:
         return None
     if not path.is_file() or path.is_symlink():
@@ -355,11 +707,11 @@ def read_account_uid_cache(account, base_dir=None):
     }
 
 
-def write_account_uid_cache(account, uid, *, source='', base_dir=None):
+def write_account_uid_cache(account, uid, *, source='', base_dir=None, profiles_dir=None):
     clean_uid = normalize_uid(uid)
-    path = uid_cache_path(account, base_dir=base_dir)
+    path = uid_cache_path(account, base_dir=base_dir, profiles_dir=profiles_dir)
     clean_source = str(source or '').strip()[:64]
-    existing = read_account_uid_cache(account, base_dir=base_dir)
+    existing = read_account_uid_cache(account, base_dir=base_dir, profiles_dir=profiles_dir)
     if existing and existing.get('uid') == clean_uid and (not clean_source or existing.get('source') == clean_source):
         return existing
     payload = {
@@ -371,12 +723,22 @@ def write_account_uid_cache(account, uid, *, source='', base_dir=None):
     return payload
 
 
-def clear_account_uid_cache(account, base_dir=None):
+def clear_account_uid_cache(account, base_dir=None, *, profiles_dir=None):
     try:
-        path = uid_cache_path(account, base_dir=base_dir)
+        path = uid_cache_path(account, base_dir=base_dir, profiles_dir=profiles_dir)
         path.unlink(missing_ok=True)
     except (ValueError, OSError):
         pass
+
+
+def _is_not_yet_valid(entry, eff_now):
+    nbf = int(entry.get('nbf') or 0)
+    if nbf <= 0:
+        return False
+    iat = int(entry.get('iat') or 0)
+    if nbf == iat:
+        return (eff_now + CLOCK_SKEW_TOLERANCE) < nbf
+    return eff_now < nbf
 
 
 def _is_allowed_revocation_url(url):
@@ -422,6 +784,7 @@ class MessagerAuthService:
             'last_error': '',
         }
         self._uid_caches = {}
+        self._uid_probe_sigs = {}
 
     def _data_dir(self):
         return self._base_dir / 'data'
@@ -534,7 +897,7 @@ class MessagerAuthService:
                     valid_until = verified['valid_until']
                 except ValueError as err:
                     log.warning('[发言授权] 本地吊销列表缓存验签失败，已忽略：%s', err)
-            etag = str(raw_doc.get('etag') or '').strip()
+            etag = str(raw_doc.get('etag') or '').strip() if seq > 0 else ''
             raw_synced = raw_doc.get('synced_at')
             raw_max_seen = raw_doc.get('max_seen_utc')
             synced_at = int(raw_synced) if isinstance(raw_synced, int) and not isinstance(raw_synced, bool) else 0
@@ -590,6 +953,136 @@ class MessagerAuthService:
             self._persist_revocation_state_locked(max_seen_utc=wall)
         return wall, False
 
+    def _collect_probe_sig_locked(self, sname, profiles_root):
+        profile_dir = (profiles_root / sname).resolve()
+        if profile_dir.parent != profiles_root:
+            return None
+        ls_dir = _locate_leveldb_dir(profile_dir)
+        ldb_sig = ()
+        if ls_dir is not None:
+            try:
+                items = []
+                for entry in sorted(ls_dir.iterdir(), key=lambda p: p.name.casefold()):
+                    if entry.is_file() and not entry.is_symlink() and entry.suffix.lower() in ('.ldb', '.sst', '.log'):
+                        try:
+                            st = entry.stat()
+                            items.append((entry.name, st.st_mtime_ns, st.st_size))
+                        except OSError:
+                            continue
+                ldb_sig = tuple(items)
+            except OSError:
+                ldb_sig = ()
+        sess_sig = self._file_sig(profiles_root / f'{sname}.session.json')
+        bak_sig = self._file_sig(profiles_root / f'{sname}.session.applied.bak')
+        if not ldb_sig and sess_sig is None and bak_sig is None:
+            return None
+        return (ldb_sig, sess_sig, bak_sig)
+
+    @staticmethod
+    def _read_staged_session_uid(path):
+        if not path.is_file() or path.is_symlink():
+            return '', 'missing'
+        try:
+            staged = json.loads(path.read_text(encoding='utf-8'))
+        except (OSError, ValueError):
+            return '', 'missing'
+        if not isinstance(staged, dict) or not isinstance(staged.get('local_storage'), dict):
+            return '', 'missing'
+        storage = staged['local_storage']
+        if not _has_telegram_auth_in_storage(storage):
+            return '', 'missing'
+        return extract_uid_from_local_storage(storage)
+
+    def detect_account_uid_offline(self, account, *, profiles_dir=None):
+        """Extract Telegram UID offline without launching Chromium: pending .session.json -> LevelDB -> backup."""
+        try:
+            sname = safe_name(account)
+        except ValueError:
+            return '', 'invalid_account'
+        profiles_root = Path(profiles_dir).resolve() if profiles_dir is not None else (self._data_dir() / 'web_profiles').resolve()
+        profile_dir = (profiles_root / sname).resolve()
+        if profile_dir.parent != profiles_root:
+            return '', 'invalid_account'
+        session_file = profiles_root / f'{sname}.session.json'
+        backup_file = profiles_root / f'{sname}.session.applied.bak'
+
+        # Pending un-applied migration session takes precedence if valid
+        if session_file.is_file() and not session_file.is_symlink():
+            uid, src = self._read_staged_session_uid(session_file)
+            if uid:
+                return uid, src
+
+        has_ldb = _profile_has_leveldb_data(profile_dir)
+        if has_ldb:
+            storage = extract_local_storage_from_leveldb(profile_dir)
+            if _has_telegram_auth_in_storage(storage):
+                uid, src = extract_uid_from_local_storage(storage)
+                if uid:
+                    return uid, f'leveldb:{src}'
+                if src == 'ambiguous':
+                    return '', 'ambiguous'
+        else:
+            uid, src = self._read_staged_session_uid(backup_file)
+            if uid:
+                return uid, src
+        return '', 'missing'
+
+    def _try_auto_cache_uid_locked(self, account):
+        if self._closed or not self._base_dir.is_dir():
+            return None
+        try:
+            sname = safe_name(account)
+        except ValueError:
+            return None
+        profiles_root = (self._data_dir() / 'web_profiles').resolve()
+        key = f'{sname}.uid.json'.casefold()
+        probe_sig = self._collect_probe_sig_locked(sname, profiles_root)
+        if probe_sig is None:
+            self._uid_probe_sigs.pop(key, None)
+            return None
+        if self._uid_probe_sigs.get(key) == probe_sig:
+            return None
+        uid, src = self.detect_account_uid_offline(account, profiles_dir=profiles_root)
+        self._uid_probe_sigs[key] = probe_sig
+        if not uid:
+            return None
+        clean_src = src if str(src).startswith('offline:') else f'offline:{src}'
+        try:
+            cached = write_account_uid_cache(
+                account,
+                uid,
+                source=clean_src,
+                base_dir=self._base_dir,
+                profiles_dir=profiles_root,
+            )
+        except (OSError, ValueError) as err:
+            log.debug('[发言授权] 自动写入账号「%s」UID 缓存失败：%s', account, err)
+            return None
+        uid_path = uid_cache_path(account, base_dir=self._base_dir, profiles_dir=profiles_root)
+        self._uid_caches[key] = {'sig': self._file_sig(uid_path), 'data': cached}
+        return cached
+
+    def auto_detect_missing_uids(self, cfg=None):
+        """Auto-detect and cache UIDs offline for configured accounts that lack .uid.json."""
+        accounts_cfg = (cfg or {}).get('accounts') or []
+        detected = []
+        with self._lock:
+            for acc in accounts_cfg:
+                if not isinstance(acc, dict) or not isinstance(acc.get('name'), str):
+                    continue
+                name = acc['name']
+                try:
+                    key = uid_cache_path(name, base_dir=self._base_dir).name.casefold()
+                except ValueError:
+                    continue
+                if read_account_uid_cache(name, base_dir=self._base_dir) is not None:
+                    continue
+                self._uid_probe_sigs.pop(key, None)
+                cached = self._get_cached_uid_locked(name)
+                if cached and cached.get('uid'):
+                    detected.append({'account': name, 'uid': cached['uid'], 'source': cached.get('source', '')})
+        return detected
+
     def _get_cached_uid_locked(self, account):
         try:
             path = uid_cache_path(account, base_dir=self._base_dir)
@@ -599,21 +1092,28 @@ class MessagerAuthService:
         sig = self._file_sig(path)
         cached = self._uid_caches.get(key)
         if cached is not None and cached['sig'] == sig:
-            return cached['data']
+            if cached['data'] is not None:
+                return cached['data']
+            return self._try_auto_cache_uid_locked(account)
         data = read_account_uid_cache(account, base_dir=self._base_dir) if sig is not None else None
         self._uid_caches[key] = {'sig': sig, 'data': data}
+        if data is None:
+            return self._try_auto_cache_uid_locked(account)
         return data
 
     def invalidate_uid_cache(self, account=None):
         with self._lock:
             if account is None:
                 self._uid_caches.clear()
+                self._uid_probe_sigs.clear()
                 return
             try:
                 key = uid_cache_path(account, base_dir=self._base_dir).name.casefold()
                 self._uid_caches.pop(key, None)
+                self._uid_probe_sigs.pop(key, None)
             except ValueError:
                 self._uid_caches.clear()
+                self._uid_probe_sigs.clear()
 
     def invalidate_all_caches(self):
         """Reset all in-memory license, revocation, and account UID caches."""
@@ -623,6 +1123,7 @@ class MessagerAuthService:
             if isinstance(self._rev_cache, dict):
                 self._rev_cache['sig'] = None
             self._uid_caches.clear()
+            self._uid_probe_sigs.clear()
 
     def _has_any_active_license_locked(self, eff_now):
         lic = self._load_licenses_locked()
@@ -632,7 +1133,7 @@ class MessagerAuthService:
         for entry in lic['entries']:
             if entry['jti'] in rev_jtis:
                 continue
-            if entry['nbf'] <= eff_now and (entry['permanent'] or eff_now < entry['exp']):
+            if not _is_not_yet_valid(entry, eff_now) and (entry['permanent'] or eff_now < entry['exp']):
                 if any(hash_revoked_uid(uid) not in rev_hashes for uid in entry['uids']):
                     return True
         return False
@@ -674,7 +1175,7 @@ class MessagerAuthService:
         for entry in candidates:
             if entry['jti'] in rev['revoked_jti']:
                 revoked_entries.append(entry)
-            elif eff_now < entry['nbf']:
+            elif _is_not_yet_valid(entry, eff_now):
                 future.append(entry)
             elif not entry['permanent'] and eff_now >= entry['exp']:
                 expired.append(entry)
@@ -959,7 +1460,7 @@ class MessagerAuthService:
                     return {'ok': True, 'skipped': True, 'reason': 'closed'}
                 rev = self._load_revocation_locked()
                 now_ts = int(self._wall_ts())
-                if not force and rev['synced_at'] > 0 and (now_ts - rev['synced_at']) < SYNC_INTERVAL_SECONDS:
+                if not force and rev['synced_at'] > 0 and 0 <= (now_ts - rev['synced_at']) < SYNC_INTERVAL_SECONDS:
                     return {'ok': True, 'skipped': True, 'seq': rev['seq']}
                 prev_seq = rev['seq']
                 prev_etag = rev['etag']
@@ -967,7 +1468,7 @@ class MessagerAuthService:
             low_url = url.lower()
             is_loopback = low_url.startswith(('http://127.0.0.1:', 'http://127.0.0.1/', 'http://localhost:', 'http://localhost/'))
             headers = {'Accept': 'application/json', 'User-Agent': 'telegram-checkin-auth-sync'}
-            if prev_etag:
+            if prev_etag and prev_seq > 0:
                 headers['If-None-Match'] = prev_etag
 
             def _parse_server_date(hdrs):
@@ -1060,7 +1561,7 @@ class MessagerAuthService:
                 return False
             rev = self._load_revocation_locked()
             now_ts = int(self._wall_ts())
-            if rev['synced_at'] > 0 and (now_ts - rev['synced_at']) < SYNC_INTERVAL_SECONDS:
+            if rev['synced_at'] > 0 and 0 <= (now_ts - rev['synced_at']) < SYNC_INTERVAL_SECONDS:
                 return False
             self._bg_sync_running = True
             cfg_copy = copy.deepcopy(cfg) if isinstance(cfg, dict) else None
@@ -1152,7 +1653,7 @@ class MessagerAuthService:
                     hash_revoked_uid(u) in rev['revoked_uid_hashes'] for u in entry['uids']
                 )
                 is_expired = (not entry['permanent']) and eff_now >= entry['exp']
-                is_future = eff_now < entry['nbf']
+                is_future = _is_not_yet_valid(entry, eff_now)
                 if is_revoked_jti or is_revoked_uids:
                     st = 'revoked'
                 elif is_expired:

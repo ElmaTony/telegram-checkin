@@ -16,6 +16,7 @@ import secrets
 import shutil
 import socket
 import subprocess
+import sys
 import tempfile
 import threading
 import time
@@ -62,7 +63,7 @@ TRIGGER = {'event': threading.Event(), 'only': None, 'chats': None, 'chats_by_ac
 _lock = threading.RLock()
 _test_push_lock = threading.Lock()
 SCHEDULER = None
-_RUNTIME_LISTEN = {'host': None, 'port': None, 'token': ''}
+_RUNTIME_LISTEN = {'host': None, 'port': None, 'token': '', 'dual_stack': False}
 _RESTART_STATE = {'closing': False, 'pending': False}
 _ORIGINAL_LOAD_STATE = load_state
 _CACHE_LOCK = threading.RLock()
@@ -232,7 +233,10 @@ def _assert_not_restarting():
 
 def _assert_not_updating():
     try:
-        if updater.read_update_status(base_dir=BASE_DIR).get('in_progress'):
+        if updater.is_updater_locked(BASE_DIR):
+            raise RuntimeError('正在下载或安装版本更新，请等待完成后再启动新任务')
+        snap = updater.read_update_status(base_dir=BASE_DIR)
+        if snap.get('in_progress') or (snap.get('progress') or {}).get('in_progress'):
             raise RuntimeError('正在下载或安装版本更新，请等待完成后再启动新任务')
     except RuntimeError:
         raise
@@ -240,7 +244,7 @@ def _assert_not_updating():
         pass
 
 
-def _schedule_graceful_restart(cb, payload, delay_sec, target_ver):
+def _schedule_graceful_restart(cb, payload, delay_sec, target_ver, *, from_update=True):
     with _lock:
         if _RESTART_STATE.get('pending') or _RESTART_STATE.get('closing'):
             return False
@@ -253,15 +257,18 @@ def _schedule_graceful_restart(cb, payload, delay_sec, target_ver):
             if still_busy:
                 _RESTART_STATE['pending'] = False
         if still_busy:
-            log.info('[自动更新] 新版本 v%s 已就绪，当前有任务正在执行，已推迟自动重启', target_ver)
-            updater._set_progress(
-                'restart_deferred',
-                f'v{target_ver} 安装完成，当前有任务运行已暂停自动重启，请在空闲时点击「立即重启启用」',
-                in_progress=False,
-                percent=100,
-                cancellable=False,
-                target_version=target_ver,
-            )
+            if from_update:
+                log.info('[自动更新] 新版本 v%s 已就绪，当前有任务正在执行，已推迟自动重启', target_ver)
+                updater._set_progress(
+                    'restart_deferred',
+                    f'v{target_ver} 安装完成，当前有任务运行已暂停自动重启，请在空闲时点击「立即重启启用」',
+                    in_progress=False,
+                    percent=100,
+                    cancellable=False,
+                    target_version=target_ver,
+                )
+            else:
+                log.info('[远程控制] 监听配置已保存，当前有任务正在执行，已推迟自动重启')
             return
         try:
             cb(payload)
@@ -877,10 +884,17 @@ def api_config_parse():
         raise ValueError(f'配置格式无法解析：{error}') from error
     if not isinstance(parsed, dict) or not isinstance(parsed.get('accounts'), list):
         raise ValueError('配置文件必须为对象且包含 accounts 数组')
-    parsed.pop('gui_token', None)
-    error = validate_config(parsed)
+    parsed_for_validate = copy.deepcopy(parsed)
+    if not str(parsed_for_validate.get('gui_token') or '').strip():
+        raw_host = str(parsed_for_validate.get('gui_host') or '').strip().lower().strip('[]')
+        if raw_host and raw_host not in ('127.0.0.1', 'localhost', '::1'):
+            cur_tok = _current_token()
+            if cur_tok:
+                parsed_for_validate['gui_token'] = cur_tok
+    error = validate_config(parsed_for_validate)
     if error:
         raise ValueError(error)
+    parsed.pop('gui_token', None)
     normalize_config(parsed)
     try:
         json.dumps(parsed, ensure_ascii=False)
@@ -1029,10 +1043,14 @@ def api_config_save():
         original_text = CONFIG_PATH.read_text(encoding='utf-8') if CONFIG_PATH.exists() else None
         config_written = False
         try:
+            new_profile_cf_set = {safe_name(n).casefold() for n in new_names if isinstance(n, str)}
+            lock_names = sorted(
+                {safe_name(name).casefold() for pair in active_renames.items() for name in pair}
+                | {safe_name(rem).casefold() for rem in removed_accounts}
+            )
+            for key in lock_names:
+                locks.append(FileLock(account_lock_path(PROFILES_DIR.parent.parent, key)).acquire())
             if active_renames:
-                lock_names = sorted({safe_name(name).casefold() for pair in active_renames.items() for name in pair})
-                for key in lock_names:
-                    locks.append(FileLock(account_lock_path(PROFILES_DIR.parent.parent, key)).acquire())
                 moving_sources = {safe_name(old).casefold() for old in active_renames}
                 pairs = []
                 for old, new in active_renames.items():
@@ -1077,16 +1095,17 @@ def api_config_save():
                             bucket.pop(rem, None)
                     try:
                         rem_prof = safe_name(rem)
-                        uid_src = (PROFILES_DIR.resolve() / (rem_prof + '.uid.json')).resolve()
-                        if uid_src.parent == PROFILES_DIR.resolve() and uid_src.exists():
-                            if staging_dir is None:
-                                staging_dir = PROFILES_DIR.parent / 'session-rename' / uuid.uuid4().hex
-                                staging_dir.mkdir(parents=True, exist_ok=True)
-                            uid_tmp = staging_dir / f'rm-{len(removed_uid_moves)}.uid.json'
-                            uid_src.rename(uid_tmp)
-                            removed_uid_moves.append((uid_src, uid_tmp))
-                        if any((PROFILES_DIR / f'{rem_prof}{suf}').exists() for suf in ('', '.loggedin', '.session.json', '.session.applied.bak')):
-                            warnings.append(f'账号「{rem}」已从配置移除，但本地登录会话仍保留（如需彻底清理请手动删除会话文件）')
+                        if rem_prof.casefold() not in new_profile_cf_set:
+                            uid_src = (PROFILES_DIR.resolve() / (rem_prof + '.uid.json')).resolve()
+                            if uid_src.parent == PROFILES_DIR.resolve() and uid_src.exists():
+                                if staging_dir is None:
+                                    staging_dir = PROFILES_DIR.parent / 'session-rename' / uuid.uuid4().hex
+                                    staging_dir.mkdir(parents=True, exist_ok=True)
+                                uid_tmp = staging_dir / f'rm-{len(removed_uid_moves)}.uid.json'
+                                uid_src.rename(uid_tmp)
+                                removed_uid_moves.append((uid_src, uid_tmp))
+                            if any((PROFILES_DIR / f'{rem_prof}{suf}').exists() for suf in ('', '.loggedin', '.session.json', '.session.applied.bak')):
+                                warnings.append(f'账号「{rem}」已从配置移除，但本地登录会话仍保留（如需彻底清理请手动删除会话文件）')
                     except ValueError:
                         pass
                 if isinstance(state.get('_titles'), dict):
@@ -1125,11 +1144,15 @@ def api_config_save():
                 for source, temp, _ in reversed(staged_moves):
                     if temp.exists():
                         temp.rename(source)
-            if config_written and original_text is not None:
-                atomic_write(CONFIG_PATH, original_text)
+            if config_written:
+                if original_text is not None:
+                    atomic_write(CONFIG_PATH, original_text)
+                else:
+                    CONFIG_PATH.unlink(missing_ok=True)
                 _invalidate_cfg_cache()
                 save_state(original_state)
                 _invalidate_state_cache()
+            MESSAGER.auth_service.invalidate_uid_cache()
             raise
         finally:
             if staging_dir and staging_dir.exists():
@@ -1399,7 +1422,9 @@ def _scan(account_name, folder='', refresh=False, folders_only=False, topic_chat
         return {'ok': True, 'dialogs': cached_dialogs, 'folders': cache.get('folders', []), 'cached': True, 'updated': cache.get('updated')}
     with _lock:
         job_id = _reserve('scan', scanning=True, show_browser=False, scan_account=account_name)
+    scan_entered = threading.Event()
     async def scan():
+        scan_entered.set()
         from web_engine import WebEngine
         engine = WebEngine(account, {**cfg, 'web_headless': True})
         failed = None
@@ -1464,6 +1489,14 @@ def _scan(account_name, folder='', refresh=False, folders_only=False, topic_chat
     except (asyncio.CancelledError, concurrent.futures.CancelledError):
         _release(job_id, 'cancelled')
         raise RuntimeError('已取消读取操作') from None
+    except TimeoutError:
+        if not scan_entered.is_set():
+            _release(job_id, 'failed', '读取会话超时')
+        raise
+    except BaseException as err:
+        if not scan_entered.is_set():
+            _release(job_id, 'failed', str(err) or '读取会话失败')
+        raise
 
 
 @app.get('/api/dialogs')
@@ -2138,7 +2171,8 @@ def api_update_apply():
     auto_restart = bool(data.get('auto_restart', True))
     with _lock:
         _assert_not_restarting()
-        _assert_not_updating()
+        if updater.is_updater_locked(BASE_DIR):
+            raise RuntimeError('正在下载或安装版本更新，请等待完成后再启动新任务')
         _refresh_login()
         if BOT['busy'] or BOT['scanning'] or MESSAGER.active:
             raise RuntimeError('当前有正在执行的签到或群聊发言任务，请等待完成后再更新')
@@ -2473,6 +2507,7 @@ def api_messager_auth_import():
         return jsonify(ok=False, error=f'未导入任何授权码：{first_reason}', **res), 400
     cfg = read_cfg()
     normalize_config(cfg)
+    MESSAGER.auth_service.auto_detect_missing_uids(cfg)
     return jsonify(ok=True, **res, auth=MESSAGER.auth_service.get_status_summary(cfg))
 
 
@@ -2482,6 +2517,7 @@ def api_messager_auth_remove():
     res = MESSAGER.auth_service.remove_token(data.get('jti'))
     cfg = read_cfg()
     normalize_config(cfg)
+    MESSAGER.auth_service.auto_detect_missing_uids(cfg)
     return jsonify(ok=True, **res, auth=MESSAGER.auth_service.get_status_summary(cfg))
 
 
@@ -2521,19 +2557,18 @@ def api_messager_auth_detect_uid():
         profile_dir = (profiles_root / sname).resolve()
         if profile_dir.parent != profiles_root:
             raise ValueError('会话目录路径无效')
-        for cand_name in (f'{sname}.session.json', f'{sname}.session.applied.bak'):
-            cand = profiles_root / cand_name
-            if cand.is_file() and not cand.is_symlink():
-                try:
-                    staged = json.loads(cand.read_text(encoding='utf-8'))
-                    if isinstance(staged, dict) and isinstance(staged.get('local_storage'), dict):
-                        uid, src = extract_uid_from_local_storage(staged['local_storage'])
-                        if uid:
-                            write_account_uid_cache(acc_name, uid, source=src, base_dir=PROFILES_DIR.parent.parent)
-                            MESSAGER.auth_service.invalidate_uid_cache(acc_name)
-                            return jsonify(ok=True, uid=uid, source=src, auth=MESSAGER.auth_service.get_status_summary(cfg))
-                except (OSError, ValueError):
-                    pass
+        off_uid, off_src = MESSAGER.auth_service.detect_account_uid_offline(acc_name, profiles_dir=profiles_root)
+        if off_uid:
+            cache_src = off_src if str(off_src).startswith('offline:') else f'offline:{off_src}'
+            write_account_uid_cache(
+                acc_name,
+                off_uid,
+                source=cache_src,
+                base_dir=PROFILES_DIR.parent.parent,
+                profiles_dir=profiles_root,
+            )
+            MESSAGER.auth_service.invalidate_uid_cache(acc_name)
+            return jsonify(ok=True, uid=off_uid, source=off_src, auth=MESSAGER.auth_service.get_status_summary(cfg))
         if not profile_dir.is_dir():
             raise ValueError(f'账号「{acc_name}」尚未扫码登录或无本地会话，请先登录账号')
         job_id = _reserve('scan', scanning=True, show_browser=False, scan_account=acc_name)
@@ -2581,68 +2616,146 @@ def api_messager_auth_detect_uid():
         if src == 'ambiguous':
             raise ValueError('该账号浏览器目录内存在多个活跃会话且无法离线唯一识别，请在群聊发言面板点击一次「检查目标群」只读核验以自动提取真实 UID')
         raise ValueError('暂未在本地会话中检测到已登录的 Telegram UID（请先扫码登录，或在群聊发言面板点击一次「检查目标群」自动读取）')
-    write_account_uid_cache(acc_name, uid, source=src, base_dir=PROFILES_DIR.parent.parent)
+    write_account_uid_cache(
+        acc_name,
+        uid,
+        source=src,
+        base_dir=PROFILES_DIR.parent.parent,
+        profiles_dir=profiles_root,
+    )
     MESSAGER.auth_service.invalidate_uid_cache(acc_name)
     return jsonify(ok=True, uid=uid, source=src, auth=MESSAGER.auth_service.get_status_summary(cfg))
 
 
-def _discover_lan_ips():
-    ips = []
-    seen = set()
+_TUN_FAKE_NET = ipaddress.ip_network('198.18.0.0/15')
+_CGNAT_NET = ipaddress.ip_network('100.64.0.0/10')
+_RFC1918_NETS = (
+    ipaddress.ip_network('192.168.0.0/16'),
+    ipaddress.ip_network('10.0.0.0/8'),
+    ipaddress.ip_network('172.16.0.0/12'),
+)
 
-    def _add(ip_str):
+
+def _discover_lan_ips():
+    candidates = {}
+
+    def _add(ip_str, *, preferred=False):
         try:
             addr = ipaddress.ip_address(str(ip_str or '').strip())
         except ValueError:
             return
-        if addr.version != 4 or addr.is_loopback or addr.is_link_local or addr.is_unspecified or addr.is_multicast:
+        if (
+            addr.version != 4
+            or addr.is_loopback
+            or addr.is_link_local
+            or addr.is_unspecified
+            or addr.is_multicast
+            or addr in _TUN_FAKE_NET
+        ):
             return
         text = str(addr)
-        if text not in seen:
-            seen.add(text)
-            ips.append(text)
+        is_rfc1918 = any(addr in net for net in _RFC1918_NETS)
+        is_cgnat = addr in _CGNAT_NET
+        ends_dot_one = text.endswith('.1')
+        if is_rfc1918 and not ends_dot_one:
+            tier = 0 if preferred else 1
+        elif is_rfc1918:
+            tier = 2
+        elif is_cgnat:
+            tier = 3
+        else:
+            tier = 4
+        key = (tier, 0 if preferred else 1, text)
+        prev = candidates.get(text)
+        if prev is None or key < prev:
+            candidates[text] = key
 
-    sock = None
-    try:
-        sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-        sock.connect(('192.0.2.1', 80))  # 仅利用系统路由表定位本机出口私网 IP，不发出实际流量
-        _add(sock.getsockname()[0])
-    except OSError:
-        pass
-    finally:
-        if sock is not None:
-            try:
-                sock.close()
-            except OSError:
-                pass
+    for probe_target in ('192.168.255.254', '192.0.2.1'):
+        sock = None
+        try:
+            sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+            sock.connect((probe_target, 80))  # 仅利用系统路由表定位本机出口私网 IP，不发出实际流量
+            _add(sock.getsockname()[0], preferred=True)
+        except OSError:
+            pass
+        finally:
+            if sock is not None:
+                try:
+                    sock.close()
+                except OSError:
+                    pass
     try:
         for info in socket.getaddrinfo(socket.gethostname(), None, socket.AF_INET):
             if info and len(info) >= 5 and info[4]:
-                _add(info[4][0])
+                _add(info[4][0], preferred=False)
     except OSError:
         pass
-    return ips
+    return [ip for ip, _score in sorted(candidates.items(), key=lambda item: item[1])]
+
+
+def _external_request_mobile_url():
+    fwd_host = str(request.headers.get('X-Forwarded-Host') or '').split(',')[0].strip()
+    raw_host = fwd_host or str(request.host or '').strip()
+    if not raw_host or any(ch in raw_host for ch in ('/', '\\', '@', ' ', '\r', '\n')):
+        return ''
+    if raw_host.startswith('['):
+        hostname = raw_host[1:].split(']', 1)[0].strip().lower()
+    elif raw_host.count(':') == 1:
+        hostname = raw_host.split(':', 1)[0].strip().lower()
+    else:
+        hostname = raw_host.strip().lower()
+    if hostname in ('127.0.0.1', 'localhost', '::1', ''):
+        return ''
+    try:
+        if ipaddress.ip_address(hostname) in _TUN_FAKE_NET:
+            return ''
+    except ValueError:
+        pass
+    fwd_proto = str(request.headers.get('X-Forwarded-Proto') or '').split(',')[0].strip().lower()
+    scheme = fwd_proto if fwd_proto in ('http', 'https') else (request.scheme if request.scheme in ('http', 'https') else 'http')
+    return f'{scheme}://{raw_host}/m'
 
 
 @app.get('/api/remote-info')
 def api_remote_info():
-    host, port, token = _gui_listen()
+    try:
+        host, port, token = _gui_listen()
+    except ValueError:
+        host = str(_RUNTIME_LISTEN.get('host') or HOST).strip()
+        port = int(_RUNTIME_LISTEN.get('port') or 8577)
+        token = str(_RUNTIME_LISTEN.get('token') or '').strip()
     eff_host = str(_RUNTIME_LISTEN.get('host') or host or HOST).strip()
     eff_port = int(_RUNTIME_LISTEN.get('port') or port)
     eff_token = str(_current_token() or token or '').strip()
     low_host = eff_host.lower().strip('[]')
     is_loopback = low_host in ('127.0.0.1', 'localhost', '::1', '')
+    is_v6_any = low_host in ('::', '::0')
+    dual_stack = bool(_RUNTIME_LISTEN.get('dual_stack'))
     lan_ips = _discover_lan_ips()
+    ext_url = _external_request_mobile_url()
     urls = []
+    if ext_url:
+        urls.append(ext_url)
     if is_loopback:
-        urls.append(f'http://127.0.0.1:{eff_port}/m')
-    elif low_host in ('0.0.0.0', '::', '::0'):
+        if f'http://127.0.0.1:{eff_port}/m' not in urls:
+            urls.append(f'http://127.0.0.1:{eff_port}/m')
+    elif low_host == '0.0.0.0' or (is_v6_any and dual_stack):
         for ip in lan_ips:
-            urls.append(f'http://{ip}:{eff_port}/m')
-        urls.append(f'http://127.0.0.1:{eff_port}/m')
+            u = f'http://{ip}:{eff_port}/m'
+            if u not in urls:
+                urls.append(u)
+        if f'http://127.0.0.1:{eff_port}/m' not in urls:
+            urls.append(f'http://127.0.0.1:{eff_port}/m')
+    elif is_v6_any:
+        v6_u = f'http://[::1]:{eff_port}/m'
+        if v6_u not in urls:
+            urls.append(v6_u)
     else:
         host_fmt = f'[{low_host}]' if ':' in low_host and not low_host.startswith('[') else eff_host
-        urls.append(f'http://{host_fmt}:{eff_port}/m')
+        u = f'http://{host_fmt}:{eff_port}/m'
+        if u not in urls:
+            urls.append(u)
+    reachable_urls = [u for u in urls if not re.match(r'^https?://(127\.0\.0\.1|localhost|\[::1\])[:/]', u, re.I)]
     return jsonify(
         ok=True,
         host=eff_host,
@@ -2651,12 +2764,127 @@ def api_remote_info():
         token_required=bool(eff_token),
         lan_ips=lan_ips,
         suggested_urls=urls,
+        reachable_urls=reachable_urls,
+        current_access_url=ext_url,
+        via_external_host=bool(ext_url),
+        env_locked_host=bool(os.environ.get('CHECKIN_GUI_HOST', '').strip()),
+        env_locked_port=bool(os.environ.get('CHECKIN_GUI_PORT', '').strip()),
+        env_locked_token=bool(os.environ.get('CHECKIN_GUI_TOKEN', '').strip()),
+        can_self_restart=bool(_UPDATE_RESTART_CALLBACK),
+        is_systemd=updater.is_systemd_managed(),
+        platform=sys.platform,
     )
+
+
+@app.post('/api/remote-access')
+def api_remote_access():
+    data = body()
+    enable_remote = data.get('enable_remote', True)
+    if not isinstance(enable_remote, bool):
+        raise ValueError('enable_remote 必须是布尔值')
+    restart = data.get('restart', True)
+    if not isinstance(restart, bool):
+        raise ValueError('restart 必须是布尔值')
+    req_host = data.get('host')
+    if req_host is not None and not isinstance(req_host, str):
+        raise ValueError('host 必须是字符串')
+    req_port = data.get('port')
+    if req_port is not None and (isinstance(req_port, bool) or not isinstance(req_port, int) or not 1 <= req_port <= 65535):
+        raise ValueError('port 必须是 1–65535 的整数')
+    req_token = data.get('token')
+    if req_token is not None and not isinstance(req_token, str):
+        raise ValueError('token 必须是字符串')
+    generate_token = data.get('generate_token', True)
+    if not isinstance(generate_token, bool):
+        raise ValueError('generate_token 必须是布尔值')
+
+    target_host = (
+        req_host.strip()
+        if isinstance(req_host, str) and req_host.strip()
+        else ('0.0.0.0' if enable_remote else '127.0.0.1')
+    )
+    env_host = os.environ.get('CHECKIN_GUI_HOST', '').strip()
+    env_port = os.environ.get('CHECKIN_GUI_PORT', '').strip()
+    env_token = os.environ.get('CHECKIN_GUI_TOKEN', '').strip()
+
+    if env_host and env_host.lower().strip('[]') != target_host.lower().strip('[]'):
+        if updater.is_systemd_managed():
+            raise RuntimeError(
+                f'当前监听地址已由环境变量 CHECKIN_GUI_HOST={env_host} 锁定；'
+                '请在服务器修改 /etc/telegram-checkin.env 中的 CHECKIN_GUI_HOST=0.0.0.0 并配置 CHECKIN_GUI_TOKEN 后执行 sudo systemctl restart telegram-checkin'
+            )
+        raise RuntimeError(
+            f'当前监听地址已由环境变量 CHECKIN_GUI_HOST={env_host} 锁定；请在启动脚本或系统环境变量中修改后再重启服务'
+        )
+    if req_port is not None and env_port and str(req_port) != env_port:
+        raise RuntimeError(f'当前监听端口已由环境变量 CHECKIN_GUI_PORT={env_port} 锁定，请在启动环境修改后再重启服务')
+
+    cb = _UPDATE_RESTART_CALLBACK
+    with _lock, FileLock(BASE_DIR / 'data' / 'locks' / 'round.lock'):
+        _assert_not_restarting()
+        _assert_not_updating()
+        _refresh_login()
+        if restart and (BOT['busy'] or BOT['scanning'] or MESSAGER.active):
+            raise RuntimeError('当前有正在执行的签到、扫描或群聊发言任务，请等待完成后再重启应用远程访问设置')
+        cfg = read_cfg()
+        new_cfg = copy.deepcopy(cfg)
+        new_cfg['gui_host'] = target_host
+        if req_port is not None:
+            new_cfg['gui_port'] = int(req_port)
+        elif not new_cfg.get('gui_port'):
+            new_cfg['gui_port'] = int(_RUNTIME_LISTEN.get('port') or 8577)
+
+        generated_token = ''
+        host_norm = target_host.lower().strip('[]')
+        is_non_local = host_norm not in ('127.0.0.1', 'localhost', '::1', '')
+        clean_req_tok = req_token.strip() if isinstance(req_token, str) else ''
+        if clean_req_tok:
+            new_cfg['gui_token'] = clean_req_tok
+        elif is_non_local and not env_token and not str(new_cfg.get('gui_token') or '').strip():
+            if not generate_token:
+                raise ValueError('开启局域网/远程访问前必须配置访问令牌 gui_token')
+            generated_token = secrets.token_urlsafe(24)
+            new_cfg['gui_token'] = generated_token
+
+        err = validate_config(new_cfg)
+        if err:
+            raise ValueError(err)
+        normalize_config(new_cfg)
+        save_config(new_cfg)
+        _invalidate_cfg_cache()
+
+    restarting = False
+    if restart and callable(cb):
+        ver = _app_version()
+        restarting = bool(_schedule_graceful_restart(cb, {'applied_version': ver}, 0.8, ver, from_update=False))
+
+    return jsonify(
+        ok=True,
+        gui_host=new_cfg.get('gui_host', HOST),
+        gui_port=int(new_cfg.get('gui_port') or 8577),
+        token_configured=bool(env_token or str(new_cfg.get('gui_token') or '').strip()),
+        generated_token=generated_token,
+        restarting=restarting,
+        can_self_restart=bool(callable(cb)),
+        revision=revision(new_cfg),
+    ), (202 if restarting else 200)
 
 
 def _gui_listen():
     cfg = read_cfg()
-    return str(os.environ.get('CHECKIN_GUI_HOST') or cfg.get('gui_host') or HOST).strip(), int(os.environ.get('CHECKIN_GUI_PORT') or cfg.get('gui_port') or 8577), str(os.environ.get('CHECKIN_GUI_TOKEN') or cfg.get('gui_token') or '').strip()
+    env_host = os.environ.get('CHECKIN_GUI_HOST', '').strip()
+    env_port = os.environ.get('CHECKIN_GUI_PORT', '').strip()
+    env_token = os.environ.get('CHECKIN_GUI_TOKEN', '').strip()
+    host = env_host or str(cfg.get('gui_host') or HOST).strip() or HOST
+    raw_port = env_port or cfg.get('gui_port') or 8577
+    try:
+        port = int(raw_port)
+    except (TypeError, ValueError) as err:
+        raise ValueError(f'gui_port 必须是 1–65535 的整数（当前：{raw_port}）') from err
+    if not 1 <= port <= 65535:
+        raise ValueError(f'gui_port 必须是 1–65535 的整数（当前：{port}）')
+    token = env_token or str(cfg.get('gui_token') or '').strip()
+    return host, port, token
 
 
 def _current_token():
@@ -2700,14 +2928,32 @@ def _security_headers(response):
 
 
 def _close_waitress_server(server):
-    """Close listening socket AND active keep-alive channels so Waitress server.run() exits immediately."""
+    """Close listening socket(s) AND active keep-alive channels for TcpWSGIServer & MultiSocketServer."""
     if server is None:
         return
-    try:
-        server.close()
-    except Exception:
-        pass
     ch_map = getattr(server, '_map', None)
+    if ch_map is None:
+        ch_map = getattr(server, 'map', None)
+    triggers = []
+    srv_trig = getattr(server, 'trigger', None)
+    if srv_trig is not None:
+        triggers.append(srv_trig)
+    if isinstance(ch_map, dict):
+        for ch in list(ch_map.values()):
+            tr = getattr(ch, 'trigger', None)
+            if tr is not None and tr not in triggers:
+                triggers.append(tr)
+    for tr in triggers:
+        if hasattr(tr, 'pull_trigger'):
+            try:
+                tr.pull_trigger()
+            except Exception:
+                pass
+    if hasattr(server, '_map'):
+        try:
+            server.close()
+        except Exception:
+            pass
     if isinstance(ch_map, dict):
         for ch in list(ch_map.values()):
             if ch is server:
@@ -2716,10 +2962,9 @@ def _close_waitress_server(server):
                 ch.close()
             except Exception:
                 pass
-    trigger = getattr(server, 'trigger', None)
-    if trigger is not None and hasattr(trigger, 'pull_trigger'):
+    for tr in triggers:
         try:
-            trigger.pull_trigger()
+            tr.close()
         except Exception:
             pass
 
@@ -2738,31 +2983,38 @@ _ORIG_URLOPEN = urllib.request.urlopen
 
 
 def _probe_existing_gui(host, port, token):
-    probe_host = '127.0.0.1' if host in ('0.0.0.0', '::', '::0', '') else host
-    if ':' in probe_host and not probe_host.startswith('['):
-        probe_host = f'[{probe_host}]'
+    raw_norm = str(host or '').strip().lower().strip('[]')
+    if raw_norm in ('0.0.0.0', ''):
+        probe_hosts = ['127.0.0.1']
+    elif raw_norm in ('::', '::0', 'localhost'):
+        probe_hosts = ['127.0.0.1', '[::1]']
+    elif ':' in raw_norm:
+        probe_hosts = [f'[{raw_norm}]']
+    else:
+        probe_hosts = [raw_norm]
     headers = {'X-Token': token, 'Connection': 'close'} if token else {'Connection': 'close'}
-    req = urllib.request.Request(f'http://{probe_host}:{port}/api/status', headers=headers)
-    try:
-        cm = (
-            urllib.request.urlopen(req, timeout=2.0)
-            if urllib.request.urlopen is not _ORIG_URLOPEN
-            else urllib.request.build_opener(urllib.request.ProxyHandler({})).open(req, timeout=2.0)
-        )
-        with cm as resp:
-            payload = json.loads(resp.read().decode('utf-8'))
-        if isinstance(payload, dict) and 'accounts' in payload and 'messager' in payload:
-            return {'is_gui': True, 'version': str(payload.get('version') or ''), 'auth_required': False}
-    except urllib.error.HTTPError as http_err:
-        if http_err.code == 401:
-            try:
-                err_payload = json.loads(http_err.read().decode('utf-8'))
-                if isinstance(err_payload, dict) and '需要访问令牌' in str(err_payload.get('error') or ''):
-                    return {'is_gui': True, 'version': '', 'auth_required': True}
-            except Exception:
-                pass
-    except Exception:
-        pass
+    for probe_host in probe_hosts:
+        req = urllib.request.Request(f'http://{probe_host}:{port}/api/status', headers=headers)
+        try:
+            cm = (
+                urllib.request.urlopen(req, timeout=2.0)
+                if urllib.request.urlopen is not _ORIG_URLOPEN
+                else urllib.request.build_opener(urllib.request.ProxyHandler({})).open(req, timeout=2.0)
+            )
+            with cm as resp:
+                payload = json.loads(resp.read().decode('utf-8'))
+            if isinstance(payload, dict) and 'accounts' in payload and 'messager' in payload:
+                return {'is_gui': True, 'version': str(payload.get('version') or ''), 'auth_required': False}
+        except urllib.error.HTTPError as http_err:
+            if http_err.code == 401:
+                try:
+                    err_payload = json.loads(http_err.read().decode('utf-8'))
+                    if isinstance(err_payload, dict) and '需要访问令牌' in str(err_payload.get('error') or ''):
+                        return {'is_gui': True, 'version': '', 'auth_required': True}
+                except Exception:
+                    pass
+        except Exception:
+            pass
     return {'is_gui': False, 'version': '', 'auth_required': False}
 
 
@@ -2802,11 +3054,12 @@ def run():
     host_norm = host.lower().strip('[]')
     if host_norm not in ('127.0.0.1', 'localhost', '::1') and not token:
         raise ValueError('监听非本机地址前必须设置 CHECKIN_GUI_TOKEN 或 gui_token')
-    _RUNTIME_LISTEN.update(host=host, port=port, token=token)
+    is_v6_any = host_norm in ('::', '::0')
+    _RUNTIME_LISTEN.update(host=host, port=port, token=token, dual_stack=False)
     with _lock:
         _RESTART_STATE.update(closing=False, pending=False)
     url_host = f'[{host_norm}]' if ':' in host_norm else host
-    browser_host = '127.0.0.1' if host_norm in ('0.0.0.0', '::', '::0', '') else url_host
+    browser_host = '127.0.0.1' if host_norm in ('0.0.0.0', '') else ('[::1]' if is_v6_any else url_host)
     url = f'http://{browser_host}:{port}'
     listen_url = f'http://{url_host}:{port}'
     from waitress import create_server
@@ -2831,7 +3084,17 @@ def run():
                     if _report_instance_conflict(host, port, token, url):
                         return
             try:
-                server = create_server(app, host=host, port=port, threads=threads_count)
+                if is_v6_any:
+                    try:
+                        server = create_server(app, listen=f'0.0.0.0:{port} [::]:{port}', threads=threads_count)
+                        _RUNTIME_LISTEN['dual_stack'] = True
+                        url = f'http://127.0.0.1:{port}'
+                    except OSError:
+                        _RUNTIME_LISTEN['dual_stack'] = False
+                        server = create_server(app, host=host_norm, port=port, threads=threads_count)
+                        url = f'http://[::1]:{port}'
+                else:
+                    server = create_server(app, host=host_norm if ':' in host_norm else host, port=port, threads=threads_count)
                 break
             except OSError as bind_err:
                 if restart_wait and time.monotonic() < bind_deadline:

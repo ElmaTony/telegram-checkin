@@ -1043,4 +1043,170 @@ class V1110AsyncAuditRegressionTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(seen_kwargs.get('today'), today_str)
 
 
+class V1111RegressionTests(unittest.TestCase):
+    def test_discover_lan_ips_filters_tun_198_18_and_prefers_non_gateway_rfc1918(self):
+        fake_infos = [
+            (2, 1, 0, '', ('198.18.0.1', 0)),
+            (2, 1, 0, '', ('198.19.255.254', 0)),
+            (2, 1, 0, '', ('192.168.10.1', 0)),
+            (2, 1, 0, '', ('192.168.10.25', 0)),
+            (2, 1, 0, '', ('100.64.1.2', 0)),
+            (2, 1, 0, '', ('127.0.0.1', 0)),
+        ]
+        with patch.object(gui.socket, 'getaddrinfo', return_value=fake_infos), \
+             patch.object(gui.socket, 'socket', side_effect=OSError('no probe')):
+            ips = gui._discover_lan_ips()
+        self.assertNotIn('198.18.0.1', ips)
+        self.assertNotIn('198.19.255.254', ips)
+        self.assertNotIn('127.0.0.1', ips)
+        self.assertEqual(ips[0], '192.168.10.25')
+        self.assertLess(ips.index('192.168.10.1'), ips.index('100.64.1.2'))
+
+    def test_remote_info_external_host_corrupt_cfg_fallback_and_remote_access_enable(self):
+        from core import updater
+
+        with tempfile.TemporaryDirectory(prefix='v1111-remote-') as directory:
+            root = Path(directory)
+            (root / 'data' / 'locks').mkdir(parents=True)
+            cfg = copy.deepcopy(FIXTURE)
+            with patch.object(config, 'BASE_DIR', root), \
+                 patch.object(config, 'CONFIG_PATH', root / 'config.yaml'), \
+                 patch.object(gui, 'BASE_DIR', root), \
+                 patch.object(gui, 'CONFIG_PATH', root / 'config.yaml'), \
+                 patch.dict(gui._RUNTIME_LISTEN, {'host': '127.0.0.1', 'port': 8577, 'token': '', 'dual_stack': False}), \
+                 patch.object(gui, '_discover_lan_ips', return_value=['192.168.10.25']):
+                config.save_config(cfg)
+                gui._invalidate_cfg_cache()
+                client = gui.app.test_client()
+
+                # 1) Reverse proxy headers populate external origin first in suggested_urls
+                res_ext = client.get(
+                    '/api/remote-info',
+                    headers={'X-Forwarded-Proto': 'https', 'X-Forwarded-Host': 'demo.example.invalid'},
+                )
+                self.assertEqual(res_ext.status_code, 200)
+                info_ext = res_ext.get_json()
+                self.assertTrue(info_ext['via_external_host'])
+                self.assertEqual(info_ext['suggested_urls'][0], 'https://demo.example.invalid/m')
+
+                # 2) Whitespace-only env vars fall back to config values cleanly
+                with patch.dict(os.environ, {'CHECKIN_GUI_HOST': '   ', 'CHECKIN_GUI_PORT': ' ', 'CHECKIN_GUI_TOKEN': ''}):
+                    self.assertEqual(gui._gui_listen(), ('127.0.0.1', 8577, ''))
+
+                # 3) /api/config/parse validates non-loopback gui_host with gui_token and strips gui_token from response
+                r_parse = client.post(
+                    '/api/config/parse',
+                    json={'text': "gui_host: 0.0.0.0\ngui_token: demo-parse-tok\naccounts:\n  - name: Audit\n    groups:\n      - chat: '-101'\n        message: 签到\n"},
+                )
+                self.assertEqual(r_parse.status_code, 200, r_parse.get_data(as_text=True))
+                parsed_cfg = r_parse.get_json()['cfg']
+                self.assertEqual(parsed_cfg.get('gui_host'), '0.0.0.0')
+                self.assertNotIn('gui_token', parsed_cfg)
+
+                # 4) /api/remote-access enables 0.0.0.0 and auto-generates token cleanly
+                with patch.object(gui, '_UPDATE_RESTART_CALLBACK', lambda *a, **kw: None):
+                    r_acc = client.post('/api/remote-access', json={'enable_remote': True, 'restart': False})
+                self.assertEqual(r_acc.status_code, 200)
+                acc_data = r_acc.get_json()
+                self.assertEqual(acc_data['gui_host'], '0.0.0.0')
+                self.assertTrue(acc_data['token_configured'])
+                self.assertTrue(acc_data['generated_token'])
+
+                # 5) Locked CHECKIN_GUI_HOST gives systemd / env guidance
+                with patch.dict(os.environ, {'CHECKIN_GUI_HOST': '127.0.0.1'}), \
+                     patch.object(updater, 'is_systemd_managed', return_value=True):
+                    r_locked = client.post(
+                        '/api/remote-access',
+                        headers={'X-Token': acc_data['generated_token']},
+                        json={'enable_remote': True, 'host': '0.0.0.0'},
+                    )
+                    self.assertIn(r_locked.status_code, (400, 409, 500))
+                    self.assertIn('/etc/telegram-checkin.env', r_locked.get_json()['error'])
+
+                # 6) Corrupt config.yaml keeps token enforcement alive and falls back gracefully in /api/remote-info
+                (root / 'config.yaml').write_text('accounts: [::corrupt', encoding='utf-8')
+                gui._invalidate_cfg_cache()
+                r_unauth = client.get('/api/remote-info')
+                self.assertEqual(r_unauth.status_code, 401)
+                r_corrupt = client.get('/api/remote-info', headers={'X-Token': acc_data['generated_token']})
+                self.assertEqual(r_corrupt.status_code, 200)
+                self.assertEqual(r_corrupt.get_json()['host'], '127.0.0.1')
+
+    def test_assert_not_updating_close_waitress_multi_and_config_case_collision_and_engine_uid_parent(self):
+        from core import messager, updater
+
+        class _Trig:
+            def __init__(self):
+                self.pulled = 0
+
+            def pull_trigger(self):
+                self.pulled += 1
+
+        class _Chan:
+            def __init__(self):
+                self.closed = 0
+
+            def close(self):
+                self.closed += 1
+
+        t1, t2 = _Trig(), _Trig()
+        c1 = _Chan()
+        sub1 = type('_Sub1', (), {'trigger': t1, 'close': lambda _s: None})()
+        sub2 = type('_Sub2', (), {'trigger': t2, 'close': lambda _s: None})()
+        multi_srv = type('_MultiSrv', (), {
+            'map': {1: sub1, 2: sub2, 3: c1},
+            'effective_listen': [('0.0.0.0', 8577), ('::', 8577)],
+        })()
+        gui._close_waitress_server(multi_srv)
+        self.assertEqual((t1.pulled, t2.pulled, c1.closed), (1, 1, 1))
+
+        with tempfile.TemporaryDirectory(prefix='v1111-uid-hygiene-') as directory:
+            root = Path(directory)
+            profiles = root / 'data' / 'web_profiles'
+            profiles.mkdir(parents=True)
+            (root / 'data' / 'locks').mkdir(parents=True)
+            with patch.object(config, 'BASE_DIR', root), \
+                 patch.object(config, 'CONFIG_PATH', root / 'config.yaml'), \
+                 patch.object(gui, 'BASE_DIR', root), \
+                 patch.object(gui, 'CONFIG_PATH', root / 'config.yaml'), \
+                 patch.object(web_engine, 'PROFILES_DIR', profiles), \
+                 patch.object(gui, '_RUNTIME_LISTEN', {'host': '127.0.0.1', 'port': 8577, 'token': ''}):
+                config.save_config({'accounts': [{'name': 'CaseTest', 'groups': [{'chat': '-101', 'method': 'text', 'message': '签到'}]}]})
+                gui._invalidate_cfg_cache()
+                uid_file = profiles / f'{config.safe_name("CaseTest")}.uid.json'
+                uid_file.write_text('{"uid":"712345"}', encoding='utf-8')
+                imsg = messager.MessagerService(gui.read_cfg, lambda: False, base_dir=root, recover_on_init=False)
+                client = gui.app.test_client()
+                with patch.object(gui, 'MESSAGER', imsg):
+                    # Removing 'CaseTest' while simultaneously adding 'casetest' preserves shared .uid.json
+                    r_case = client.post('/api/config', json={
+                        'accounts': [{'name': 'casetest', 'groups': [{'chat': '-101', 'method': 'text', 'message': '签到'}]}],
+                        'revision': gui.revision(gui.read_cfg()),
+                    })
+                    self.assertEqual(r_case.status_code, 200)
+                    self.assertTrue(uid_file.is_file())
+
+                    # _assert_not_updating blocks when updater lock is held or progress.in_progress is True
+                    with patch.object(updater, 'is_updater_locked', return_value=True):
+                        with self.assertRaises(RuntimeError):
+                            gui._assert_not_updating()
+                    with patch.object(updater, 'is_updater_locked', return_value=False), \
+                         patch.object(updater, 'read_update_status', return_value={'progress': {'in_progress': True}}):
+                        with self.assertRaises(RuntimeError):
+                            gui._assert_not_updating()
+
+                # Custom eng.profile.parent writes .uid.json next to custom profile, never polluting real PROFILES_DIR
+                custom_root = root / 'custom_profiles'
+                eng = web_engine.WebEngine({'name': 'CustomAcct'}, {})
+                eng.profile = custom_root / config.safe_name('CustomAcct')
+                eng.profile.mkdir(parents=True)
+                eng.page = type('_FakePage', (), {
+                    'evaluate': AsyncMock(return_value={'user_auth': json.dumps({'id': 777666555})})
+                })()
+                resolved = asyncio.run(eng.resolve_self_user_id(persist=True, retries=1))
+                self.assertEqual(resolved, '777666555')
+                self.assertTrue((custom_root / f'{config.safe_name("CustomAcct")}.uid.json').is_file())
+                self.assertFalse((profiles / f'{config.safe_name("CustomAcct")}.uid.json').exists())
+
+
 if __name__=='__main__': unittest.main()

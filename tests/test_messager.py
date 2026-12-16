@@ -3867,6 +3867,62 @@ class MessagerV1100RateLimitAndAuditTests(unittest.IsolatedAsyncioTestCase):
         run_logs = ((snap2.get('runs') or [{}])[0].get('logs') or [])
         self.assertTrue(any((not it.get('ok')) and '授权已失效' in it.get('text', '') for it in run_logs))
 
+    async def test_v1111_rate_limit_future_clamp_lock_failure_preserves_queue_and_auth_stop_notify(self):
+        from core import notifications
+        from unittest.mock import MagicMock
+
+        async def _fast_sleep(_):
+            await asyncio.sleep(0)
+
+        script = {'calls': [], 'sent': [], 'events': []}
+        svc = messager.MessagerService(
+            lambda: self.cfg,
+            lambda: False,
+            base_dir=self.root,
+            engine_factory=lambda acc, cfg: FakeEngine(script),
+            sleep_fn=_fast_sleep,
+            post_send_settle=0.0,
+            pre_send_settle=(0.0, 0.0),
+        )
+        now_v = svc._rate_clock_ts(self.cfg)
+        tkey = messager.target_key('TesterA', '-100101')
+        # 1) Future timestamps > now+5s are filtered out; active recent timestamps clamp wait <= WINDOW + 1.0
+        svc._state.setdefault('recent_send_timestamps', {})[tkey] = [now_v + 86400.0, now_v - 10.0, now_v - 5.0]
+        wait_sec = svc._minute_rate_wait_needed('TesterA', '-100101', 2, now_ts=now_v, cfg=self.cfg)
+        self.assertGreater(wait_sec, 40.0)
+        self.assertLessEqual(wait_sec, messager.RATE_LIMIT_WINDOW_SECONDS + 1.0)
+
+        svc._state['recent_send_timestamps'][tkey] = [now_v + 86400.0, now_v - 5.0]
+        self.assertEqual(svc._minute_rate_wait_needed('TesterA', '-100101', 2, now_ts=now_v, cfg=self.cfg), 0.0)
+
+        # 2) Acquiring run lock failure in start() must NOT drop _pending_queues['TesterA']
+        queued_item = (_valid_task(id='keep-me'), False, False, {})
+        svc._pending_queues['TesterA'] = [queued_item]
+        with patch.object(svc, '_acquire_account_lock', side_effect=RuntimeError('lock held by another process')):
+            with self.assertRaisesRegex(RuntimeError, 'lock held'):
+                svc.start(_valid_task(id='starter'), self.cfg, asyncio.get_running_loop(), visible_ok=False)
+        self.assertEqual(svc._pending_queues.get('TesterA'), [queued_item])
+        svc._pending_queues.pop('TesterA', None)
+
+        # 3) Auth expired stop notification fires even when only_on_issues=True
+        fake_cfg = {'notifications': {'enabled': True, 'only_on_issues': True}}
+        send_mock = MagicMock(return_value={'ok': True})
+        with patch.object(notifications, 'get_key', return_value='SCT_FAKE_KEY'), \
+             patch.object(notifications, 'send', send_mock):
+            res = notifications.notify_messager_event(fake_cfg, {
+                'run_id': 'r-auth-stop-v1111',
+                'account': 'TesterA',
+                'chat': '-100101',
+                'status': 'completed',
+                'auth_expired_stop': True,
+                'sent_count': 1,
+                'total_count': 2,
+                'stop_reason': '授权到期停止',
+            })
+        self.assertTrue(res.get('ok'))
+        send_mock.assert_called_once()
+        self.assertIn('授权失效已停止', send_mock.call_args.args[0])
+
 
 if __name__ == '__main__':
     unittest.main()

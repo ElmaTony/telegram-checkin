@@ -619,6 +619,59 @@ async def main():
         await page.locator('[data-preset-id="preset-m2"] .tag-auth-failed').wait_for(state='visible')
         await page.locator('#sheet [data-action="close-sheet"]').first.click()
 
+        # 9) v1.11.1 mobile fixes: can_recheck gating, quick-edit uncheck auto-delete, log <details> open preservation across 1s tick, and logout clears #token-input
+        await page.locator('#tab-checkin').click()
+        await page.locator('[data-action="set-status-filter"][data-filter="all"]').click()
+        tech_card = page.locator('.m-row-card').filter(has_text='技术讨论群')
+        assert await tech_card.locator('[data-action="recheck-chat"]').is_disabled()
+        status['accounts'][0]['groups'][1]['can_recheck'] = True
+        async with page.expect_response('**/api/status'):
+            await page.locator('#m-refresh-btn').click()
+        assert not await tech_card.locator('[data-action="recheck-chat"]').is_disabled()
+        status['accounts'][0]['groups'][1]['can_recheck'] = False
+
+        await page.locator('#tab-messager').click()
+        await page.locator('[data-preset-id="preset-m1"]').get_by_role('button', name='快捷编辑', exact=True).click()
+        await page.locator('#m-edit-del-enabled').uncheck()
+        assert await page.locator('#m-edit-del-seconds').is_disabled()
+        await page.locator('#m-preset-edit-form').get_by_role('button', name='保存方案', exact=True).click()
+        del_post = next(reversed([p['body'] for p in posts if p['path'] == '/api/messager/tasks']))
+        assert del_post['tasks'][0].get('delete_after_enabled') is False, del_post
+
+        # Keep <details class="messager-logs"> open across 1s runtime countdown refresh
+        running_slot = [{
+            'run_id': 'm-logs-keep-1',
+            'account': '示例账号甲',
+            'chat': '-100101',
+            'target_name': '日常交流群',
+            'status': 'waiting',
+            'sent_count': 1,
+            'total_count': 5,
+            'batch_size': 5,
+            'next_send_at': '2026-12-30T12:00:00Z',
+            'task': messager_data['tasks'][0],
+            'logs': [{'time': '2026-12-15T20:00:00Z', 'ok': True, 'index': 1, 'text': '示例已发送消息'}],
+        }]
+        messager_data['runs'] = copy.deepcopy(running_slot)
+        status['messager']['runs'] = copy.deepcopy(running_slot)
+        status['messager']['active'] = True
+        async with page.expect_response('**/api/status'):
+            await page.locator('#m-refresh-btn').click()
+        await page.locator('#m-messager-runtime details.messager-logs summary').click()
+        assert await page.evaluate("Boolean(document.querySelector('#m-messager-runtime details.messager-logs')?.open)")
+        await page.wait_for_timeout(1300)
+        assert await page.evaluate("Boolean(document.querySelector('#m-messager-runtime details.messager-logs')?.open)")
+        messager_data['runs'] = []
+        status['messager']['runs'] = []
+        status['messager']['active'] = False
+
+        # Logout clears #token-input and opens token dialog cleanly
+        await page.evaluate("() => { const inp = document.querySelector('#token-input'); if (inp) inp.value = 'leftover-tok'; }")
+        await page.locator('#logout-token-btn').click()
+        await page.locator('#token-dialog').wait_for(state='visible')
+        assert await page.locator('#token-input').input_value() == ''
+        await page.evaluate("() => { const d = document.querySelector('#token-dialog'); if (d?.open) d.close(); }")
+
         assert not errors, errors
         await browser.close()
         print('Mobile UI verification passed across 390px and 320px viewports')

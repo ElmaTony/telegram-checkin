@@ -1,5 +1,17 @@
 # 更新记录
 
+## 1.11.1 — 2026-12-16
+
+- **离线 LevelDB UID 自动识别与授权校验完善**（`core/messager_auth.py`、`tools/messager_license.py`、`gui.py`、`static/app.js`、`static/mobile.js`）：
+  - 新增零依赖纯 Python 只读 Chromium LevelDB LocalStorage 解析器（支持 `.log` WAL、Snappy 压缩 `.ldb`/`.sst`、UTF-8/UTF-16LE 键值与按 `seq` 合并墓碑，并配合 O(1) 文件签名防重复读盘）：导入授权码、查询状态、执行预检或版本更新重启后若缺失 `.uid.json`，自动从已登录账号本地 Chromium profile 提取真实 Telegram 数字 UID 并落盘缓存，直接同步为「已授权」状态；`POST /api/messager/auth/detect_uid` 不再优先读取过期 `.session.applied.bak`。
+  - 修复 `tools/messager_license.py` 默认 `nbf` 导致的跨机时钟偏差未生效拦截，`verify_entry` 对 `nbf == iat` 自动容忍 `CLOCK_SKEW_TOLERANCE`（300 秒）并对显式未来生效时间保持严格拒绝；吊销列表导出校验 `--seq > prev_seq` 防版本号回退，吊销同步修复时钟回拨停摆与损坏缓存带旧 `ETag` 触发 304 锁死；修复桌面端 `renderMessagerAuthBarOnly()` 漏刷新 `#messager-account` 下拉框授权标签。
+- **修复手机遥控端无法访问（`net::ERR_CONNECTION_REFUSED`）及局域网/反代适配**（`gui.py`、`static/app.js`、`static/views.js`、`static/mobile.js`、`static/mobile.css`、`static/design-tokens.css`、`mobile.html`）：
+  - 新增 `POST /api/remote-access` 与桌面「手机遥控」弹窗内嵌**一键开启局域网监听**表单（自动切换 `0.0.0.0`、可选自定义或自动生成记住访问令牌 `gui_token` 并平滑重启，全局设置新增快捷入口；当 `CHECKIN_GUI_HOST` 被环境变量锁定时给出 `/etc/telegram-checkin.env` 指引），并在非回环态提供安卓端 `ERR_CONNECTION_REFUSED` 排障清单；`GET /api/remote-info` 支持反向代理 `X-Forwarded-Proto`/`X-Forwarded-Host` 首选外部地址；`_discover_lan_ips()` 过滤 `198.18.0.0/15` TUN 虚拟网卡网段，优先排序非 `.1` RFC 1918 私网地址。
+  - 修复 `::` 监听优先双栈绑定（`0.0.0.0:port [::]:port`）、`_close_waitress_server()` 兼容 `MultiSocketServer` 及 `_probe_existing_gui()` 探活；修复 `/m` 移动端 `100vh` / `88vh` 兼容回退、`mobile-web-app-capable` 元标签、日志详情展开与滚动位置跨 1 秒刷新保持、单群/全量补查按 `can_recheck` 控制、快捷编辑取消自动撤回保存拦截、退出锁定清空 `#token-input`、`visibilitychange`/轮询/Tab 并发竞态，以及 `static/core.js` 对低版本 WebView 的 `copy`、`getSavedToken`、`notify` Popover 兼容保护。
+- **后端、更新器、迁移回滚与云部署脚本加固**（`web_engine.py`、`gui.py`、`core/messager.py`、`core/notifications.py`、`core/updater.py`、`core/migration.py`、`deploy/`）：
+  - `web_engine.py` 将 `.uid.json` 路径严格绑定至 `self.profile.parent`，防止自定义/测试 profile 污染正式 `data/web_profiles/`；`gui.py` 修复 `_assert_not_updating()` 同时检测更新文件锁与进程状态、`/api/config/parse` 支持校验含非回环 `gui_token` 的 YAML、`/api/config` 同批大小写重命名碰撞保护与首次失败清理、`_scan()` 调度前异常锁死。
+  - `core/messager.py` 与 `core/notifications.py` 修复滑窗限速异常未来时间戳钳位、`start()`/`continue_unfinished()` 抢锁失败保留排队队列、批内授权失效停机通知（`auth_expired_stop` 在 `only_on_issues=True` 时仍告警推送）；`core/updater.py` 修复外部更新锁竞态下本进程进度永久卡 5%；`core/migration.py` 失败回滚恢复既有账号伴生文件；`deploy/install-cloud.sh` 修复空参校验、保留既有 `gui_token`、探活增加 `--noproxy '*'` 并在失败时回滚拉起旧服务、新增 `firewalld` 提示与 systemd `StateDirectoryMode=0700`。
+
 ## 1.11.0 — 2026-12-15
 
 - **新增自动发言账号混合授权系统与高性能防错体系**（`core/ed25519.py`、`core/messager_auth.py`、`tools/messager_license.py`、`web_engine.py`、`core/messager.py`、`core/migration.py`、`gui.py`、`app.py`、`static/`）：

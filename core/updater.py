@@ -2348,7 +2348,7 @@ def start_async_update(cfg=None, *, base_dir=None, app_dir=None, on_complete=Non
             if UPDATER_BUSY_MESSAGE in str(exc):
                 log.info("[自动更新] 已有另一更新流程正在执行，本次异步请求自动合并等待")
                 with _PROGRESS_LOCK:
-                    if _PROGRESS.get("in_progress") and _PROGRESS.get("phase") == "checking" and _PROGRESS.get("percent", 0) <= 10 and not is_updater_locked(bdir):
+                    if _PROGRESS.get("in_progress") and _PROGRESS.get("phase") == "checking" and _PROGRESS.get("percent", 0) <= 10:
                         _PROGRESS["in_progress"] = False
                         _PROGRESS["phase"] = "idle"
                         _PROGRESS["phase_text"] = ""

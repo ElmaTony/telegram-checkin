@@ -15,6 +15,7 @@ Environment=CHECKIN_MANAGED_BY=systemd
 Environment=CHECKIN_HOME=/var/lib/telegram-checkin
 Environment=PLAYWRIGHT_BROWSERS_PATH=/var/lib/telegram-checkin/data/browsers
 StateDirectory=telegram-checkin
+StateDirectoryMode=0700
 EnvironmentFile=-/etc/telegram-checkin.env
 ExecStart=/opt/telegram-checkin/telegram-checkin --gui
 Restart=always

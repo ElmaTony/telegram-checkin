@@ -10,6 +10,7 @@ from unittest.mock import AsyncMock, patch
 from types import SimpleNamespace
 
 from playwright.async_api import async_playwright, ElementHandle
+import web_engine
 from web_engine import WebEngine, SEL_COMPOSER
 from core.logic import judge_replies
 
@@ -90,17 +91,24 @@ class _SharedChromiumTestCase(unittest.TestCase):
 
 class EngineDOMTests(_SharedChromiumTestCase):
     async def asyncSetUp(self):
+        self.draft_directory=tempfile.TemporaryDirectory(prefix='draft-test-',dir=Path(__file__).resolve().parents[1]/'audit')
+        profiles_root=Path(self.draft_directory.name)/'profiles'
+        profiles_root.mkdir(parents=True,exist_ok=True)
+        self._profiles_patch=patch.object(web_engine,'PROFILES_DIR',profiles_root)
+        self._profiles_patch.start()
         await self.page.set_content('''<div class="chat-info"><span class="peer-title" data-peer-id="-101">Target</span></div>
             <div contenteditable="true" class="input-message-input" data-peer-id="-101"></div><div class="bubbles"><div class="bubbles-inner no-messages"></div></div>''')
         self.engine=WebEngine({'name':'Fixture'}, {})
         self.engine.page=self.page
         self.engine._mids_chat='-101'
         self.engine._expected_peer='-101'
-        self.draft_directory=tempfile.TemporaryDirectory(prefix='draft-test-',dir=Path(__file__).resolve().parents[1]/'audit')
-        self.engine.profile=Path(self.draft_directory.name)
+        self.engine.profile.mkdir(parents=True,exist_ok=True)
 
     async def asyncTearDown(self):
-        self.draft_directory.cleanup()
+        try:
+            self._profiles_patch.stop()
+        finally:
+            self.draft_directory.cleanup()
 
     async def test_dialog_scan_waits_for_active_list_after_login(self):
         self.engine.ensure_login = AsyncMock()
@@ -2868,13 +2876,22 @@ class AuthStateAndReloadTests(unittest.IsolatedAsyncioTestCase):
 
 class v171EngineDomAndRunnerRegressionTests(_SharedChromiumTestCase):
     async def asyncSetUp(self):
+        self._v171_tmp = tempfile.TemporaryDirectory(prefix='v171-dom-')
+        profiles_root = Path(self._v171_tmp.name) / 'profiles'
+        profiles_root.mkdir(parents=True, exist_ok=True)
+        self._v171_patch = patch.object(web_engine, 'PROFILES_DIR', profiles_root)
+        self._v171_patch.start()
         await self.page.set_content('''<div class="chat-info"><span class="peer-title" data-peer-id="-101">Target</span></div>
             <div contenteditable="true" class="input-message-input" data-peer-id="-101"></div>''')
         self.engine = WebEngine({'name': 'Fixture'}, {})
         self.engine.page = self.page
+        self.engine.profile.mkdir(parents=True, exist_ok=True)
 
     async def asyncTearDown(self):
-        pass
+        try:
+            self._v171_patch.stop()
+        finally:
+            self._v171_tmp.cleanup()
 
     async def test_composer_residue_converts_emoji_img_alt(self):
         composer = self.page.locator('.input-message-input')

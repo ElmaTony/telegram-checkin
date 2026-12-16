@@ -2781,7 +2781,7 @@ class MessagerService:
         now_v = float(now_ts) if now_ts is not None else self._rate_clock_ts(cfg)
         tkey = target_key(account, chat)
         cutoff = now_v - RATE_LIMIT_WINDOW_SECONDS
-        upper = now_v + 86400.0
+        upper = now_v + 5.0
         with self._lock:
             raw_list = list((self._state.get('recent_send_timestamps') or {}).get(tkey) or ())
         active = sorted(
@@ -2791,7 +2791,7 @@ class MessagerService:
         if len(active) < limit:
             return 0.0
         oldest_blocking = active[-limit]
-        wait_sec = (oldest_blocking + RATE_LIMIT_WINDOW_SECONDS) - now_v + 0.05
+        wait_sec = min(float(RATE_LIMIT_WINDOW_SECONDS) + 1.0, (oldest_blocking + RATE_LIMIT_WINDOW_SECONDS) - now_v + 0.05)
         return max(0.0, round(wait_sec, 2))
 
     def _cross_run_cooldown_needed(self, account, chat, now_ts, min_gap=MIN_INTERVAL_SECONDS):
@@ -4345,8 +4345,6 @@ class MessagerService:
                 raise RuntimeError('当前正在清理待删消息，请等待完成后再启动群聊发言')
             if self._is_account_active_locked(acc_name):
                 raise RuntimeError(f'账号「{acc_name}」已有群聊发言任务正在运行，请先停止当前任务')
-            if not keep_queue:
-                self._pending_queues.pop(acc_name, None)
             ledger = self._ledger_copy(today_str=today_str)
             if triggered_by_reservation and scheduled_anchor and scheduled_window is None:
                 task_daily_tmp = (ledger.get('task_daily_counts') or {}).get(str(scheduled_anchor)) or {}
@@ -4415,6 +4413,8 @@ class MessagerService:
             start_idx = int((ledger.get('task_cursors') or {}).get(str(task.get('id') or ''), 0)) if (use_saved_cursor and task['order'] == 'sequential') else 0
             self._prune_finished_for_launch_locked(today_str, now_dt, acc_name)
             self._acquire_account_lock(acc_name)
+            if not keep_queue:
+                self._pending_queues.pop(acc_name, None)
             seg_progress = _build_segment_progress(bounds.get('segments'))
             ctx = self._ctx_for(acc_name)
             ctx.update(
@@ -4640,7 +4640,6 @@ class MessagerService:
                 raise ValueError('找不到指定的发送账号')
             self._assert_account_authorized_prelaunch(acc_name, cfg)
             new_run_id = uuid.uuid4().hex[:12]
-            self._pending_queues.pop(acc_name, None)
             ledger = self._ledger_copy(today_str=today_str)
             rkey = str(validated_task.get('id') or '').strip() or target_key(validated_task['account'], validated_task['chat'])
             avoid_recent = list((ledger.get('recent_sent_texts') or {}).get(rkey) or [])
@@ -4774,6 +4773,7 @@ class MessagerService:
             seg_progress = _build_segment_progress(segs_list)
             self._prune_finished_for_launch_locked(today_str, now_dt, acc_name, own_started_at=slot.get('started_at'))
             self._acquire_account_lock(acc_name)
+            self._pending_queues.pop(acc_name, None)
             ctx = self._ctx_for(acc_name)
             ctx.update(
                 task=None,
@@ -6367,6 +6367,8 @@ class MessagerService:
                     probed_uid = await engine.resolve_self_user_id(persist=True, retries=2) or ''
                 except Exception:
                     probed_uid = ''
+            if probed_uid:
+                self._auth.invalidate_uid_cache(account_name)
             auth_info = (
                 self._auth.verify_uid(probed_uid)
                 if probed_uid
@@ -8281,6 +8283,9 @@ class MessagerService:
                         await self._yield_for_checkin(account)
                     if hit_hard_stop or hit_window_stop:
                         break
+                    if _past_hard_stop(0.0):
+                        hit_hard_stop = True
+                        break
                     if seg_sent >= seg_total:
                         break
                     if window_end_ts is not None:
@@ -8579,7 +8584,11 @@ class MessagerService:
             finished_consume_markers = []
             with self._lock:
                 self._finish_locked('completed', done_msg, cfg=cfg_done, account=account)
+                if hit_auth_stop:
+                    self._pending_queues.pop(account, None)
                 snap = self._run_snapshot_locked(account, scheduled=was_scheduled)
+                if hit_auth_stop and isinstance(snap, dict):
+                    snap['auth_expired_stop'] = True
                 acc_q = self._pending_queues.get(account) or []
                 buf_wait_now = self._buffer_wait(cfg_done, account=account)
                 can_dequeue = (

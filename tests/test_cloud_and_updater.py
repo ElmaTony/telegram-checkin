@@ -2940,5 +2940,91 @@ class SecurityAndNetworkRegressionTests(unittest.TestCase):
                         lk.release()
 
 
+class V1111CloudUpdaterAndDeployTests(unittest.TestCase):
+    def test_start_async_update_resets_in_progress_when_busy_exception_occurs(self):
+        import time
+
+        with tempfile.TemporaryDirectory(prefix='upd-busy-') as tmp:
+            root = Path(tmp)
+            (root / 'data' / 'locks').mkdir(parents=True)
+            with updater._PROGRESS_LOCK:
+                orig_prog = dict(updater._PROGRESS)
+            try:
+                with patch.object(updater, 'is_updater_locked', return_value=False), \
+                     patch.object(updater, 'apply_update', side_effect=RuntimeError(updater.UPDATER_BUSY_MESSAGE)):
+                    res = updater.start_async_update({}, base_dir=root)
+                    self.assertTrue(res['started'])
+                    deadline = time.monotonic() + 2.0
+                    while time.monotonic() < deadline:
+                        if not updater.get_update_progress().get('in_progress'):
+                            break
+                        time.sleep(0.02)
+                    prog = updater.get_update_progress()
+                    self.assertFalse(prog.get('in_progress'))
+                    self.assertEqual(prog.get('phase'), 'idle')
+            finally:
+                with updater._PROGRESS_LOCK:
+                    updater._PROGRESS.clear()
+                    updater._PROGRESS.update(orig_prog)
+
+    def test_import_cloud_bundle_rollback_restores_existing_companion_files(self):
+        with tempfile.TemporaryDirectory(prefix='imp-rb-') as tmp:
+            root = Path(tmp)
+            src = root / 'src'
+            dst = root / 'dst'
+            src.mkdir()
+            dst.mkdir()
+
+            src_cfg = {'accounts': [{'name': 'Alpha', 'groups': [{'chat': '-1001', 'title': 'Demo', 'method': 'text', 'message': '签到'}]}]}
+            (src / 'config.yaml').write_text(yaml.safe_dump(src_cfg, allow_unicode=True), encoding='utf-8')
+            src_prof = src / 'data' / 'web_profiles'
+            src_prof.mkdir(parents=True)
+            (src_prof / 'Alpha.session.json').write_text(json.dumps({
+                'account': 'Alpha',
+                'has_user_auth': True,
+                'local_storage': {'user_auth': json.dumps({'id': 799999999, 'dcID': 5})},
+                'cookies': [],
+            }), encoding='utf-8')
+
+            bundle_path = root / 'bundle.zip'
+            migration.export_cloud_bundle(bundle_path, base_dir=src, include_messager=False, include_history=False)
+
+            dst_prof = dst / 'data' / 'web_profiles'
+            dst_prof.mkdir(parents=True)
+            old_sess = json.dumps({'old': True})
+            old_uid = json.dumps({'uid': '700000111'})
+            old_login = 'old-login-marker'
+            (dst_prof / 'Alpha.session.json').write_text(old_sess, encoding='utf-8')
+            (dst_prof / 'Alpha.uid.json').write_text(old_uid, encoding='utf-8')
+            (dst_prof / 'Alpha.loggedin').write_text(old_login, encoding='utf-8')
+
+            orig_atomic = migration.atomic_write
+
+            def _fail_on_config(path, data, *args, **kwargs):
+                if Path(path).name == 'config.yaml':
+                    raise OSError('simulated disk full on config write')
+                return orig_atomic(path, data, *args, **kwargs)
+
+            with patch.object(migration, 'atomic_write', side_effect=_fail_on_config):
+                with self.assertRaises(OSError):
+                    migration.import_cloud_bundle(bundle_path, base_dir=dst, cloud_adapt=False)
+
+            self.assertEqual((dst_prof / 'Alpha.session.json').read_text(encoding='utf-8'), old_sess)
+            self.assertEqual((dst_prof / 'Alpha.uid.json').read_text(encoding='utf-8'), old_uid)
+            self.assertEqual((dst_prof / 'Alpha.loggedin').read_text(encoding='utf-8'), old_login)
+            self.assertFalse(any(p.name.endswith('.pre-import.bak') for p in dst_prof.iterdir()))
+
+    def test_deploy_scripts_and_systemd_units_security_hardening(self):
+        repo_root = Path(__file__).resolve().parents[1]
+        sh_txt = (repo_root / 'deploy' / 'install-cloud.sh').read_text(encoding='utf-8')
+        self.assertIn("--noproxy '*'", sh_txt)
+        self.assertIn('need_arg', sh_txt)
+        self.assertIn('firewall-cmd', sh_txt)
+
+        for unit in ('telegram-checkin.service', 'telegram-checkin-portable.service'):
+            txt = (repo_root / 'deploy' / unit).read_text(encoding='utf-8')
+            self.assertIn('StateDirectoryMode=0700', txt, unit)
+
+
 if __name__ == '__main__':
     unittest.main()

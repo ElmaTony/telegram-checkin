@@ -600,6 +600,16 @@ async def main():
                 auth_obj['known_uid_count'] = 2
                 auth_obj['authorized_count'] = sum(1 for v in auth_obj['accounts'].values() if v.get('authorized'))
                 return await route.fulfill(json={'ok': True, 'uid': '722222222', 'auth': copy.deepcopy(auth_obj)})
+            if url.path == '/api/remote-access':
+                return await route.fulfill(json={
+                    'ok': True,
+                    'gui_host': (body or {}).get('host') or '0.0.0.0',
+                    'gui_port': 8577,
+                    'token_configured': True,
+                    'generated_token': 'demo-auto-tok',
+                    'restarting': False,
+                    'can_self_restart': False,
+                })
             raise AssertionError('Unexpected POST: ' + url.path)
 
         if url.path == '/api/config':
@@ -1047,10 +1057,15 @@ async def main():
         assert await page.locator('#messager-corpus-category').count() == 0
         assert await page.locator('[data-action="messager-generate-corpus"]').count() == 0
 
-        # Verify topbar "手机遥控" modal opens, renders SVG QR code + loopback warning, and updates on URL change
+        # Verify topbar "手机遥控" modal opens, renders SVG QR code + loopback enable form, submits POST /api/remote-access, and updates on URL change
         await page.locator('#remote-mobile-btn').click()
         await page.locator('#remote-qr-frame svg path').wait_for()
         await page.locator('#modal').get_by_text('仅监听本机提示', exact=False).wait_for()
+        await page.locator('#remote-access-enable-form').wait_for(state='visible')
+        await page.locator('#remote-access-enable-form button[type="submit"]').click()
+        await page.wait_for_function("() => localStorage.getItem('gui_token') === 'demo-auto-tok'")
+        assert any(p['path'] == '/api/remote-access' and p['body'].get('enable_remote') is True for p in posts), posts
+        await page.evaluate("() => { localStorage.removeItem('gui_token'); sessionStorage.removeItem('gui_token'); }")
         await page.locator('#remote-url-input').fill('https://example.invalid/m')
         await page.locator('#remote-final-url').get_by_text('https://example.invalid/m', exact=False).wait_for()
         await page.locator('#modal').get_by_role('button', name='关闭', exact=True).click()
@@ -1149,6 +1164,15 @@ async def main():
         await page.locator('[data-preset-id="preset-auth-b"] .tag-auth-failed').wait_for(state='detached')
         await page.locator('#messager-auth-import-form [data-action="messager-remove-auth"][data-jti="demo_2"]').click()
         await page.locator('[data-preset-id="preset-auth-b"] .tag-auth-failed').wait_for(state='visible')
+        # Verify #messager-account <option> text syncs live via renderMessagerAuthBarOnly()
+        opt_before = await page.locator('#messager-account option[value="示例账号甲"]').text_content()
+        assert '已授权' in (opt_before or ''), opt_before
+        messager_data['auth']['accounts']['示例账号甲'].update(authorized=False, status='unauthorized')
+        await page.locator('#messager-auth-import-form [data-action="messager-sync-auth"]').click()
+        await page.wait_for_function("() => (document.querySelector('#messager-account option[value=\"示例账号甲\"]')?.textContent || '').includes('未授权')")
+        messager_data['auth']['accounts']['示例账号甲'].update(authorized=True, status='active')
+        await page.locator('#messager-auth-import-form [data-action="messager-sync-auth"]').click()
+        await page.wait_for_function("() => (document.querySelector('#messager-account option[value=\"示例账号甲\"]')?.textContent || '').includes('已授权')")
         await page.locator('#messager-auth-import-form [data-action="close-modal"]').first.click()
 
         await browser.close()

@@ -11,7 +11,7 @@
   <p>无需申请 <code>api_id</code> / <code>api_hash</code>，一次扫码持久登录，支持桌面端与低配 Windows / Linux 云服务器 7×24 无人值守运行。</p>
 
   <p>
-    <a href="#下载"><strong>下载 v1.11.0</strong></a> ·
+    <a href="#下载"><strong>下载 v1.11.1</strong></a> ·
     <a href="#核心功能">核心功能</a> ·
     <a href="#界面预览">界面预览</a> ·
     <a href="#快速开始">快速开始</a> ·
@@ -46,8 +46,8 @@
 | **可信证据归属与防重发机制** | 结合消息 ID 与发送时间边界，关联捕获机器人回复、弹窗、Toast 与按钮更新，清晰区分**已确认 / 待核对 / 失败**；当日已发或状态不明的目标默认只读补查，绝不盲目重发。 |
 | **云端草稿无损保护** | 进入会话前自动备份并清空原输入框草稿，无论签到成功、失败或中途取消均原样恢复，交由 Telegram 云端保存；无法可靠恢复时保留本地备份并醒目提示。 |
 | **无人值守闭环与微信推送** | 内置自定义时区每日定时调度与 Server酱微信结果汇总，自动串起**发言避让 → 主轮签到 → 未发瞬时故障补试 → 待核对延迟只读补查 → 推送汇总 → 恢复发言与联动**。 |
-| **双端 Liquid Glass 与手机遥控** | 桌面端 `/` 与手机端 `/m` 共享 Liquid Glass 光学与日夜主题真源（支持透镜动态高光与按压微馈）；顶栏内置纯前端 SVG 二维码（支持局域网自动发现与 `#token=` 免输接入），`/m` 内建防收键盘搜索、2FA 稳态验证、断连指数退避重连及全手势远程操控。 |
-| **多账号并发发言与滑窗限速** | 支持多账号独立并发发言，**内置基于 Ed25519 绑定真实账号 UID 的自动发言授权门禁与多层级防错护栏**（仅授权限于自动发言任务，每日签到、只读补查、草稿恢复与通知推送永久不受限），提供**方案级「每分钟（60 秒）内发言数量上限」持久滑窗限速**与**「最晚停止时间（`stop_time`）」**，支持暂停内微调、热切大 `.txt` 语料库及网络/慢速/防漏记账自愈与熔断保护。 |
+| **双端 Liquid Glass 与手机遥控** | 桌面端 `/` 与手机端 `/m` 共享 Liquid Glass 光学与日夜主题真源（支持透镜动态高光与按压微馈）；顶栏内置纯前端 SVG 二维码（支持局域网真私网筛选、TUN 网段过滤、反向代理识别、弹窗一键开启 `0.0.0.0` + 令牌与 `#token=` 免输接入），`/m` 内建防收键盘搜索、2FA 稳态验证、断连指数退避重连及全手势远程操控。 |
+| **多账号并发发言与滑窗限速** | 支持多账号独立并发发言，**内置基于 Ed25519 绑定真实账号 UID 的自动发言授权门禁与多层级防错护栏**（自动离线只读 Chromium LevelDB 提取已登录账号 UID 免重启匹配生效；仅授权限于自动发言任务，每日签到、只读补查、草稿恢复与通知推送永久不受限），提供**方案级「每分钟（60 秒）内发言数量上限」持久滑窗限速**与**「最晚停止时间（`stop_time`）」**，支持暂停内微调、热切大 `.txt` 语料库及网络/慢速/防漏记账自愈与熔断保护。 |
 
 ```mermaid
 flowchart LR
@@ -79,32 +79,32 @@ flowchart LR
 
 ## 下载
 
-当前稳定版本：**v1.11.0**（独立发行包已内置运行环境，无需单独安装 Python；浏览器内核在首次使用时按命令下载）。
+当前稳定版本：**v1.11.1**（独立发行包已内置运行环境，无需单独安装 Python；浏览器内核在首次使用时按命令下载）。
 
 | 平台与架构 | 独立发行包 | SHA-256 校验 |
 | --- | --- | --- |
-| **Windows x64** | [`telegram-checkin-v1.11.0-windows-x64.zip`](https://github.com/ElmaTony/telegram-checkin/releases/download/v1.11.0/telegram-checkin-v1.11.0-windows-x64.zip) | [`.sha256`](https://github.com/ElmaTony/telegram-checkin/releases/download/v1.11.0/telegram-checkin-v1.11.0-windows-x64.zip.sha256) |
-| **Linux x64** | [`telegram-checkin-v1.11.0-linux-x64.tar.gz`](https://github.com/ElmaTony/telegram-checkin/releases/download/v1.11.0/telegram-checkin-v1.11.0-linux-x64.tar.gz) | [`.sha256`](https://github.com/ElmaTony/telegram-checkin/releases/download/v1.11.0/telegram-checkin-v1.11.0-linux-x64.tar.gz.sha256) |
-| **Linux ARM64** | [`telegram-checkin-v1.11.0-linux-arm64.tar.gz`](https://github.com/ElmaTony/telegram-checkin/releases/download/v1.11.0/telegram-checkin-v1.11.0-linux-arm64.tar.gz) | [`.sha256`](https://github.com/ElmaTony/telegram-checkin/releases/download/v1.11.0/telegram-checkin-v1.11.0-linux-arm64.tar.gz.sha256) |
-| **macOS Apple Silicon** | [`telegram-checkin-v1.11.0-macos-arm64.tar.gz`](https://github.com/ElmaTony/telegram-checkin/releases/download/v1.11.0/telegram-checkin-v1.11.0-macos-arm64.tar.gz) | [`.sha256`](https://github.com/ElmaTony/telegram-checkin/releases/download/v1.11.0/telegram-checkin-v1.11.0-macos-arm64.tar.gz.sha256) |
-| **macOS Intel** | [`telegram-checkin-v1.11.0-macos-x64.tar.gz`](https://github.com/ElmaTony/telegram-checkin/releases/download/v1.11.0/telegram-checkin-v1.11.0-macos-x64.tar.gz) | [`.sha256`](https://github.com/ElmaTony/telegram-checkin/releases/download/v1.11.0/telegram-checkin-v1.11.0-macos-x64.tar.gz.sha256) |
+| **Windows x64** | [`telegram-checkin-v1.11.1-windows-x64.zip`](https://github.com/ElmaTony/telegram-checkin/releases/download/v1.11.1/telegram-checkin-v1.11.1-windows-x64.zip) | [`.sha256`](https://github.com/ElmaTony/telegram-checkin/releases/download/v1.11.1/telegram-checkin-v1.11.1-windows-x64.zip.sha256) |
+| **Linux x64** | [`telegram-checkin-v1.11.1-linux-x64.tar.gz`](https://github.com/ElmaTony/telegram-checkin/releases/download/v1.11.1/telegram-checkin-v1.11.1-linux-x64.tar.gz) | [`.sha256`](https://github.com/ElmaTony/telegram-checkin/releases/download/v1.11.1/telegram-checkin-v1.11.1-linux-x64.tar.gz.sha256) |
+| **Linux ARM64** | [`telegram-checkin-v1.11.1-linux-arm64.tar.gz`](https://github.com/ElmaTony/telegram-checkin/releases/download/v1.11.1/telegram-checkin-v1.11.1-linux-arm64.tar.gz) | [`.sha256`](https://github.com/ElmaTony/telegram-checkin/releases/download/v1.11.1/telegram-checkin-v1.11.1-linux-arm64.tar.gz.sha256) |
+| **macOS Apple Silicon** | [`telegram-checkin-v1.11.1-macos-arm64.tar.gz`](https://github.com/ElmaTony/telegram-checkin/releases/download/v1.11.1/telegram-checkin-v1.11.1-macos-arm64.tar.gz) | [`.sha256`](https://github.com/ElmaTony/telegram-checkin/releases/download/v1.11.1/telegram-checkin-v1.11.1-macos-arm64.tar.gz.sha256) |
+| **macOS Intel** | [`telegram-checkin-v1.11.1-macos-x64.tar.gz`](https://github.com/ElmaTony/telegram-checkin/releases/download/v1.11.1/telegram-checkin-v1.11.1-macos-x64.tar.gz) | [`.sha256`](https://github.com/ElmaTony/telegram-checkin/releases/download/v1.11.1/telegram-checkin-v1.11.1-macos-x64.tar.gz.sha256) |
 
-[完整发行源码包](https://github.com/ElmaTony/telegram-checkin/releases/download/v1.11.0/telegram-checkin-v1.11.0.zip)（[`.sha256`](https://github.com/ElmaTony/telegram-checkin/releases/download/v1.11.0/telegram-checkin-v1.11.0.zip.sha256)） · [最新发行页](https://github.com/ElmaTony/telegram-checkin/releases/latest) · [全部历史版本](https://github.com/ElmaTony/telegram-checkin/releases)
+[完整发行源码包](https://github.com/ElmaTony/telegram-checkin/releases/download/v1.11.1/telegram-checkin-v1.11.1.zip)（[`.sha256`](https://github.com/ElmaTony/telegram-checkin/releases/download/v1.11.1/telegram-checkin-v1.11.1.zip.sha256)） · [最新发行页](https://github.com/ElmaTony/telegram-checkin/releases/latest) · [全部历史版本](https://github.com/ElmaTony/telegram-checkin/releases)
 
 <details>
 <summary>如何校验下载包的 SHA-256 摘要</summary>
 
 ```powershell
 # Windows (PowerShell)
-Get-FileHash .\telegram-checkin-v1.11.0-windows-x64.zip -Algorithm SHA256
+Get-FileHash .\telegram-checkin-v1.11.1-windows-x64.zip -Algorithm SHA256
 ```
 
 ```bash
 # Linux
-sha256sum -c telegram-checkin-v1.11.0-linux-x64.tar.gz.sha256
+sha256sum -c telegram-checkin-v1.11.1-linux-x64.tar.gz.sha256
 
 # macOS
-shasum -a 256 -c telegram-checkin-v1.11.0-macos-arm64.tar.gz.sha256
+shasum -a 256 -c telegram-checkin-v1.11.1-macos-arm64.tar.gz.sha256
 ```
 
 </details>
@@ -233,9 +233,17 @@ sudo bash install-cloud.sh --swap 2048 --bundle /tmp/cloud-bundle.zip
 </details>
 
 <details>
+<summary><strong>手机浏览器打开 `/m` 提示 `net::ERR_CONNECTION_REFUSED` 怎么办？</strong></summary>
+
+1. **未开启局域网/外部监听**：默认仅监听 `127.0.0.1:8577`。点击桌面顶栏「**手机遥控**」→ 若提示仅监听本机，直接在弹窗内点**「一键开启局域网访问并重启」**（自动切换为 `0.0.0.0` 并生成记住访问令牌 `gui_token`；Linux systemd 若由 `CHECKIN_GUI_HOST` 环境变量锁定，按弹窗提示修改 `/etc/telegram-checkin.env` 并重启服务）。
+2. **防火墙 / 安全组与手机代理**：确认系统防火墙或云服务器安全组已放行 `8577/tcp`，手机与服务端处于同一局域网；若手机开启代理/VPN，请将局域网 IP 加入代理绕过列表后重新扫码。
+
+</details>
+
+<details>
 <summary><strong>为什么自动发言需要授权，会影响每日签到吗？</strong></summary>
 
-完全不影响。授权机制采用绑定真实 Telegram 数字 UID 的离线 Ed25519 签名验证，**仅限制自动群聊发言任务的启动与发送**，每日自动签到、只读状态补查、草稿备份恢复、通知推送以及面板基础设置均完全解耦且永久不受任何限制。在面板授权管理卡片中导入 `TCML1...` 授权码即可，支持在无外网环境下离线验签。
+完全不影响。授权机制采用绑定真实 Telegram 数字 UID 的离线 Ed25519 签名验证，**仅限制自动群聊发言任务的启动与发送**，每日自动签到、只读状态补查、草稿备份恢复、通知推送以及面板基础设置均完全解耦且永久不受任何限制。已登录账号会自动从本地浏览器 LevelDB 会话离线识别真实 UID，在面板授权管理卡片粘贴导入 `TCML1...` 授权码即可立即生效，支持无外网环境离线验签。
 
 </details>
 

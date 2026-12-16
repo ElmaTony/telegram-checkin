@@ -914,5 +914,288 @@ class MessagerAuthAuditRegressionTests(unittest.TestCase):
             thread.join(timeout=2)
 
 
+def _encode_varint(val):
+    out = bytearray()
+    v = int(val)
+    while v >= 0x80:
+        out.append((v & 0x7F) | 0x80)
+        v >>= 7
+    out.append(v & 0x7F)
+    return bytes(out)
+
+
+def _snappy_compress_literals(raw):
+    out = bytearray(_encode_varint(len(raw)))
+    idx = 0
+    while idx < len(raw):
+        chunk = raw[idx:idx + 1024]
+        n = len(chunk)
+        if n <= 60:
+            out.append((n - 1) << 2)
+        else:
+            sz_le = (n - 1).to_bytes((n - 1).bit_length() + 7 >> 3, 'little')
+            out.append((59 + len(sz_le)) << 2)
+            out.extend(sz_le)
+        out.extend(chunk)
+        idx += len(chunk)
+    return bytes(out)
+
+
+def _build_leveldb_block(entries):
+    # entries: list of (internal_key_bytes, val_bytes)
+    buf = bytearray()
+    restarts = [0]
+    for k, v in entries:
+        buf.extend(_encode_varint(0))
+        buf.extend(_encode_varint(len(k)))
+        buf.extend(_encode_varint(len(v)))
+        buf.extend(k)
+        buf.extend(v)
+    import struct
+    for off in restarts:
+        buf.extend(struct.pack('<I', off))
+    buf.extend(struct.pack('<I', len(restarts)))
+    return bytes(buf)
+
+
+def _build_leveldb_sstable(entries, *, compress=False):
+    import struct
+    data_blk = _build_leveldb_block(entries)
+    stored_data = _snappy_compress_literals(data_blk) if compress else data_blk
+    data_off = 0
+    data_sz = len(stored_data)
+    data_rec = stored_data + bytes([1 if compress else 0]) + b'\x00\x00\x00\x00'
+
+    last_key = entries[-1][0]
+    handle_bytes = _encode_varint(data_off) + _encode_varint(data_sz)
+    idx_blk = _build_leveldb_block([(last_key, handle_bytes)])
+    idx_off = len(data_rec)
+    idx_sz = len(idx_blk)
+    idx_rec = idx_blk + b'\x00' + b'\x00\x00\x00\x00'
+
+    # Fixed 40-byte LevelDB footer (metaindex handle + index handle padded to 40) + 8-byte magic
+    handles = _encode_varint(0) + _encode_varint(0) + _encode_varint(idx_off) + _encode_varint(idx_sz)
+    footer = handles.ljust(40, b'\x00') + b'\x57\xfb\x80\x8b\x24\x75\x47\xdb'
+    return data_rec + idx_rec + footer
+
+
+def _build_leveldb_wal_log(seq, ops):
+    # ops: list of ('put', user_key, val_bytes) | ('del', user_key)
+    import struct
+    batch = bytearray(struct.pack('<QI', seq, len(ops)))
+    for op in ops:
+        if op[0] == 'put':
+            batch.append(1)
+            batch.extend(_encode_varint(len(op[1])))
+            batch.extend(op[1])
+            batch.extend(_encode_varint(len(op[2])))
+            batch.extend(op[2])
+        else:
+            batch.append(0)
+            batch.extend(_encode_varint(len(op[1])))
+            batch.extend(op[1])
+    rec = struct.pack('<IHB', 0, len(batch), 1) + bytes(batch)
+    return rec
+
+
+class V1111LevelDbAndAuthAuditTests(unittest.TestCase):
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory(prefix='auth-v1111-')
+        self.root = Path(self._tmp.name)
+        (self.root / 'data' / 'web_profiles').mkdir(parents=True)
+        (self.root / 'data' / 'locks').mkdir(parents=True)
+        self.clock = [1_765_000_000]
+        self._pk = patch.dict(messager_auth.OFFICIAL_PUBLIC_KEYS, auth_helpers.TEST_PUBLIC_KEYS, clear=True)
+        self._pk.start()
+        self.svc = messager_auth.MessagerAuthService(base_dir=self.root, wall_ts=lambda: self.clock[0], sync_enabled=False)
+
+    def tearDown(self):
+        self.svc.shutdown(timeout=1.0)
+        self._pk.stop()
+        self._tmp.cleanup()
+
+    def test_leveldb_extractor_handles_log_snappy_ldb_utf16_and_delete_tombstones(self):
+        import struct
+
+        pdir = self.root / 'data' / 'web_profiles' / 'SlotOne'
+        ldb_dir = pdir / 'Default' / 'Local Storage' / 'leveldb'
+        ldb_dir.mkdir(parents=True)
+
+        prefix = b'_https://web.telegram.org\x00'
+        k_user_auth = prefix + b'\x01user_auth'
+        k_account1 = prefix + b'\x00' + 'account1'.encode('utf-16-le')
+        v_old = b'\x01' + json.dumps({'id': 700000001}).encode('utf-8')
+        v_acc1 = b'\x00' + json.dumps({'userId': 700000002, 'dcId': 5}).encode('utf-16-le')
+
+        # Put user_auth in Snappy-compressed .ldb at seq=5, then Put account1 & Delete user_auth in .log at seq=10
+        internal_k1 = k_user_auth + struct.pack('<Q', (5 << 8) | 1)
+        (ldb_dir / '000005.ldb').write_bytes(_build_leveldb_sstable([(internal_k1, v_old)], compress=True))
+        wal_bytes = _build_leveldb_wal_log(10, [('del', k_user_auth), ('put', k_account1, v_acc1)])
+        (ldb_dir / '000006.log').write_bytes(wal_bytes)
+
+        storage = messager_auth.extract_local_storage_from_leveldb(pdir)
+        self.assertNotIn('user_auth', storage)
+        self.assertIn('account1', storage)
+        uid, src = messager_auth.extract_uid_from_local_storage(storage)
+        self.assertEqual((uid, src), ('700000002', 'localStorage:account_slot'))
+
+        # Conflicting account1 + account2 with no selector returns ambiguous cleanly
+        (ldb_dir / '000007.log').write_bytes(_build_leveldb_wal_log(20, [
+            ('put', prefix + b'\x01account2', b'\x01' + json.dumps({'userId': 700000003}).encode('utf-8')),
+        ]))
+        storage2 = messager_auth.extract_local_storage_from_leveldb(pdir)
+        uid2, src2 = messager_auth.extract_uid_from_local_storage(storage2)
+        self.assertEqual((uid2, src2), ('', 'ambiguous'))
+
+    def test_auto_detect_three_missing_uids_from_leveldb_on_import_and_restart_and_sig_cache(self):
+        cfg = {'accounts': [{'name': 'Alpha'}, {'name': 'Beta'}, {'name': 'Gamma'}]}
+        uids = {'Alpha': '710000001', 'Beta': '710000002', 'Gamma': '710000003'}
+        prefix = b'_https://web.telegram.org\x00'
+        for idx, (acc, uid) in enumerate(uids.items(), 1):
+            ldb_dir = self.root / 'data' / 'web_profiles' / acc / 'Default' / 'Local Storage' / 'leveldb'
+            ldb_dir.mkdir(parents=True)
+            k = prefix + b'\x01user_auth'
+            v = b'\x01' + json.dumps({'id': int(uid), 'dcID': 5}).encode('utf-8')
+            (ldb_dir / '000003.log').write_bytes(_build_leveldb_wal_log(idx * 10, [('put', k, v)]))
+
+        tok = auth_helpers.make_test_token(list(uids.values()), jti='three_accs', iat=self.clock[0] - 10)
+        res = self.svc.import_tokens(tok)
+        self.assertEqual(res['imported_count'], 1)
+        summary = self.svc.get_status_summary(cfg)
+        self.assertEqual(summary['known_uid_count'], 3)
+        self.assertEqual(summary['authorized_count'], 3)
+        for acc, uid in uids.items():
+            self.assertTrue(summary['accounts'][acc]['authorized'])
+            self.assertEqual(summary['accounts'][acc]['uid'], uid)
+
+        # Remove .uid.json and re-create service (simulating cloud update restart) -> auto-hydrates all 3 UIDs
+        for acc in uids:
+            messager_auth.clear_account_uid_cache(acc, base_dir=self.root)
+        restarted_svc = messager_auth.MessagerAuthService(base_dir=self.root, wall_ts=lambda: self.clock[0], sync_enabled=False)
+        try:
+            summary2 = restarted_svc.get_status_summary(cfg)
+            self.assertEqual(summary2['authorized_count'], 3)
+            for acc, uid in uids.items():
+                self.assertEqual(messager_auth.read_account_uid_cache(acc, base_dir=self.root)['uid'], uid)
+
+            # Subsequent get_status_summary calls hit _uid_probe_sigs O(1) cache when probe finds no UID
+            messager_auth.clear_account_uid_cache('Alpha', base_dir=self.root)
+            restarted_svc.invalidate_uid_cache('Alpha')
+            restarted_svc._uid_probe_sigs.clear()
+            with patch('core.messager_auth.extract_local_storage_from_leveldb', return_value={}) as ext_mock:
+                _ = restarted_svc.get_status_summary({'accounts': [{'name': 'Alpha'}]})
+                _ = restarted_svc.get_status_summary({'accounts': [{'name': 'Alpha'}]})
+                _ = restarted_svc.get_status_summary({'accounts': [{'name': 'Alpha'}]})
+                self.assertEqual(ext_mock.call_count, 1)
+        finally:
+            restarted_svc.shutdown(timeout=1.0)
+
+    def test_nbf_clock_skew_and_cli_defaults_and_revocation_guards(self):
+        # 1) nbf == iat tolerates up to CLOCK_SKEW_TOLERANCE (300s), while explicit future nbf > iat stays strict
+        tok_default = auth_helpers.make_test_token(
+            ['711111111'], jti='nbf_eq_iat', iat=self.clock[0] + 120, nbf=self.clock[0] + 120,
+        )
+        tok_future = auth_helpers.make_test_token(
+            ['722222222'], jti='nbf_strict', iat=self.clock[0], nbf=self.clock[0] + 600,
+        )
+        self.svc.import_tokens(f'{tok_default}\n{tok_future}')
+        self.assertTrue(self.svc.verify_uid('711111111')['authorized'])
+        v_future = self.svc.verify_uid('722222222')
+        self.assertEqual((v_future['authorized'], v_future['status']), (False, 'not_yet_valid'))
+
+        # 2) messager_license.issue_token defaults nbf=0 when omitted, and export_revocation_list rejects seq <= last_seq
+        key_path = self.root / 'issuer.json'
+        ledger_path = self.root / 'ledger.json'
+        rev_path = self.root / 'revocations.json'
+        out_rev = self.root / 'rev.json'
+        messager_license.init_key(key_path, kid='k1', force=True)
+        issued = messager_license.issue_token(['733333333'], forever=True, key_file=key_path, ledger_file=ledger_path, now_ts=self.clock[0])
+        self.assertEqual(issued['payload']['nbf'], 0)
+        rev_path.write_text(json.dumps({'last_seq': 5, 'revoked_jti': [], 'revoked_uid_hashes': [], 'records': []}), encoding='utf-8')
+        with self.assertRaises(ValueError):
+            messager_license.export_revocation_list(out_rev, seq=5, key_file=key_path, revocations_file=rev_path, now_ts=self.clock[0])
+        exported = messager_license.export_revocation_list(out_rev, seq=6, key_file=key_path, revocations_file=rev_path, now_ts=self.clock[0])
+        self.assertEqual(exported['seq'], 6)
+
+        # 3) Clock rollback future synced_at does not suppress scheduled sync; corrupted cache strips stale ETag
+        valid_rev = auth_helpers.make_test_revocation(seq=2, issued_at=self.clock[0])
+        self.svc._write_json_with_backup(
+            self.svc._revocation_cache_file(),
+            {'signed_list': valid_rev, 'etag': '"stale"', 'synced_at': self.clock[0] + 999999, 'max_seen_utc': self.clock[0], 'last_error': ''},
+        )
+        self.svc.invalidate_all_caches()
+        with patch.object(self.svc, 'sync_revocation', return_value={'ok': True, 'seq': 2}) as sync_mock:
+            sync_mock_res = self.svc.sync_revocation({'messager_auth_revocation_url': 'http://127.0.0.1:9/r.json'}, force=False)
+            self.assertTrue(sync_mock_res['ok'])
+        # Directly test non-force early-skip guard returns True (does not skip) when synced_at > now
+        with patch.object(self.svc, '_sync_enabled', True), \
+             patch('core.messager_auth.open_url_with_proxy', side_effect=OSError('offline')):
+            r_rb = self.svc.sync_revocation({'messager_auth_revocation_url': 'http://127.0.0.1:9/r.json'}, force=False)
+            self.assertFalse(r_rb['ok'])
+            self.assertNotIn('skipped', r_rb)
+
+        # Corrupted cache -> seq==0 -> never sends stale If-None-Match
+        self.svc._write_json_with_backup(
+            self.svc._revocation_cache_file(),
+            {'signed_list': {'payload': {'seq': 99}, 'sig': 'invalid'}, 'etag': '"poison-etag"', 'synced_at': 10, 'max_seen_utc': 10},
+        )
+        self.svc.invalidate_all_caches()
+        seen_headers = []
+
+        class _OkRevHandler(BaseHTTPRequestHandler):
+            def do_GET(self):
+                seen_headers.append(self.headers.get('If-None-Match'))
+                body = json.dumps(auth_helpers.make_test_revocation(seq=3, issued_at=1_765_000_000)).encode('utf-8')
+                self.send_response(200)
+                self.send_header('Content-Type', 'application/json')
+                self.end_headers()
+                self.wfile.write(body)
+
+            def log_message(self, *args):
+                pass
+
+        srv = ThreadingHTTPServer(('127.0.0.1', 0), _OkRevHandler)
+        thr = threading.Thread(target=srv.serve_forever, daemon=True)
+        thr.start()
+        try:
+            res_heal = self.svc.sync_revocation({'messager_auth_revocation_url': f'http://127.0.0.1:{srv.server_port}/rev.json'}, force=True)
+            self.assertTrue(res_heal['ok'])
+            self.assertEqual(seen_headers, [None])
+        finally:
+            srv.shutdown()
+            srv.server_close()
+            thr.join(timeout=2)
+
+    def test_api_detect_uid_prefers_live_leveldb_over_stale_applied_bak(self):
+        with tempfile.TemporaryDirectory(prefix='api-detect-uid-') as tmp:
+            root = Path(tmp)
+            pdir = root / 'data' / 'web_profiles' / 'AuthAcc'
+            ldb_dir = pdir / 'Default' / 'Local Storage' / 'leveldb'
+            ldb_dir.mkdir(parents=True)
+            (root / 'data' / 'locks').mkdir(parents=True)
+            (root / 'data' / 'web_profiles' / 'AuthAcc.session.applied.bak').write_text(
+                json.dumps({'local_storage': {'user_auth': json.dumps({'id': 700000999})}}),
+                encoding='utf-8',
+            )
+            prefix = b'_https://web.telegram.org\x00'
+            (ldb_dir / '000001.log').write_bytes(_build_leveldb_wal_log(1, [
+                ('put', prefix + b'\x01user_auth', b'\x01' + json.dumps({'id': 700000888}).encode('utf-8')),
+            ]))
+            svc = messager.MessagerService(lambda: {'accounts': [{'name': 'AuthAcc'}]}, lambda: False, base_dir=root, recover_on_init=False)
+            with patch.object(config, 'BASE_DIR', root), \
+                 patch.object(config, 'CONFIG_PATH', root / 'config.yaml'), \
+                 patch.object(gui, 'BASE_DIR', root), \
+                 patch.object(gui, 'CONFIG_PATH', root / 'config.yaml'), \
+                 patch('web_engine.PROFILES_DIR', root / 'data' / 'web_profiles'), \
+                 patch.object(gui, 'MESSAGER', svc), \
+                 patch.object(gui, '_RUNTIME_LISTEN', {'host': '127.0.0.1', 'port': 8577, 'token': ''}):
+                config.save_config({'accounts': [{'name': 'AuthAcc', 'groups': [{'chat': '-101', 'method': 'text', 'message': '签到'}]}]})
+                gui._invalidate_cfg_cache()
+                client = gui.app.test_client()
+                res = client.post('/api/messager/auth/detect_uid', json={'account': 'AuthAcc'})
+                self.assertEqual(res.status_code, 200, res.get_data(as_text=True))
+                self.assertEqual(res.get_json()['uid'], '700000888')
+
+
 if __name__ == '__main__':
     unittest.main()

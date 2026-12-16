@@ -436,11 +436,14 @@ def notify_messager_event(cfg, run_info):
 
     status = str(run_info.get('status') or '').strip()
     unmet = [str(x) for x in (run_info.get('unmet_conditions') or []) if str(x).strip()]
+    auth_stop = bool(run_info.get('auth_expired_stop'))
     scheduled = bool(run_info.get('scheduled'))
     only_on_issues = bool(options.get('only_on_issues', False))
 
     if status == 'halted_risk':
         title = '⚠️ 群聊发言风控熔断'
+    elif auth_stop:
+        title = '⚠️ 群聊发言授权失效已停止'
     elif status == 'failed':
         title = '❌ 群聊发言异常停止'
     elif unmet:

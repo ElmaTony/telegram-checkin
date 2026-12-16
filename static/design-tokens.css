@@ -231,6 +231,7 @@ html { scrollbar-color: var(--scrollbar) transparent; }
 body {
   position: relative;
   margin: 0;
+  min-height: 100vh;
   min-height: 100dvh;
   background: var(--canvas);
   color: var(--text);
@@ -755,6 +756,7 @@ h1, h2, h3, .eyebrow, .small-note, .surface-title > h2, .surface-title > .small-
 
 dialog {
   width: min(760px, calc(100% - 28px));
+  max-height: 88vh;
   max-height: 88dvh;
   padding: 22px 24px;
   border: 1px solid var(--glass-border-strong);

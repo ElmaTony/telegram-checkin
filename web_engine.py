@@ -631,7 +631,7 @@ class WebEngine:
                         ls_uid, ls_src = extract_uid_from_local_storage(raw_ls)
                         if ls_uid:
                             self._self_peer = ls_uid
-                            write_account_uid_cache(self.name, ls_uid, source=ls_src, base_dir=PROFILES_DIR.parent.parent)
+                            write_account_uid_cache(self.name, ls_uid, source=ls_src, profiles_dir=self.profile.parent)
                     except Exception:
                         pass
                 return True
@@ -692,7 +692,7 @@ class WebEngine:
                     "Telegram 网页版加载超时，未能确认登录态；请检查网络或代理（已保留既有登录标记，本次未发送）"
                 )
         self.marker().unlink(missing_ok=True)
-        clear_account_uid_cache(self.name, base_dir=PROFILES_DIR.parent.parent)
+        clear_account_uid_cache(self.name, profiles_dir=self.profile.parent)
         bak_file = self._session_backup_file()
         if bak_file.is_file():
             try:
@@ -775,7 +775,7 @@ class WebEngine:
             return True
         if not await self.is_logged_in():
             self.marker().unlink(missing_ok=True)
-            clear_account_uid_cache(self.name, base_dir=PROFILES_DIR.parent.parent)
+            clear_account_uid_cache(self.name, profiles_dir=self.profile.parent)
             raise LoginRequiredError("网页版未登录（运行 python web_engine.py login 账号名 扫码）")
         self._login_verified = True
         if self._self_peer is None:
@@ -3208,9 +3208,9 @@ class WebEngine:
         """Resolve the real logged-in Telegram numeric user ID via localStorage first, then DOM avatar fallback."""
         existing = try_normalize_uid(self._self_peer)
         if existing:
-            if persist:
+            if persist and self.profile.exists():
                 try:
-                    write_account_uid_cache(self.name, existing, source='memory', base_dir=PROFILES_DIR.parent.parent)
+                    write_account_uid_cache(self.name, existing, source='memory', profiles_dir=self.profile.parent)
                 except Exception:
                     pass
             return existing
@@ -3237,9 +3237,9 @@ class WebEngine:
             if uid:
                 self._self_peer = uid
                 self._self_peer_checked_at = None
-                if persist:
+                if persist and self.profile.exists():
                     try:
-                        write_account_uid_cache(self.name, uid, source=source, base_dir=PROFILES_DIR.parent.parent)
+                        write_account_uid_cache(self.name, uid, source=source, profiles_dir=self.profile.parent)
                     except Exception:
                         pass
                 return uid

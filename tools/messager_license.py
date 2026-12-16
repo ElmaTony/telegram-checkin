@@ -138,7 +138,7 @@ def issue_token(
         raise ValueError('请提供至少一个有效的 Telegram 数字 UID')
     key = load_key(key_file)
     iat = int(now_ts if now_ts is not None else time.time())
-    nbf_ts = _parse_utc_timestamp(nbf) if nbf is not None else iat
+    nbf_ts = _parse_utc_timestamp(nbf) if nbf is not None else 0
     exp_ts = 0 if forever else (max(iat, nbf_ts) + int(days) * 86400)
     token_jti = str(jti or f'lic_{secrets.token_hex(6)}').strip()
     if not re.fullmatch(r'[A-Za-z0-9_.-]{4,64}', token_jti):
@@ -277,8 +277,8 @@ def export_revocation_list(
             pass
     prev_seq = max(int(store.get('last_seq') or 0), existing_out_seq)
     next_seq = int(seq) if seq is not None else (prev_seq + 1)
-    if next_seq < 1 or next_seq <= existing_out_seq:
-        raise ValueError(f'吊销列表版本号 seq 必须严格递增（当前已有 seq={existing_out_seq}，传入={next_seq}）')
+    if next_seq < 1 or next_seq <= prev_seq:
+        raise ValueError(f'吊销列表版本号 seq 必须严格递增（当前已有 seq={prev_seq}，传入={next_seq}）')
     ts = int(now_ts if now_ts is not None else time.time())
     body = {
         'v': 1,
