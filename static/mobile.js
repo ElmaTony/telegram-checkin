@@ -68,6 +68,7 @@ const state={
  messagerAuthDetecting:'',
  messagerAuthOpen:false,
  messagerAuthErr:'',
+ _lastAuthSheetHtml:'',
 };
 
 const main=document.querySelector('#m-main');
@@ -129,11 +130,19 @@ function renderMessagerAuthUi(){
   presetsBox.innerHTML=tasks.map(t=>messagerPresetMobileCard(t,activeAccounts,m.today_task_counts||{},queuedIds,zone,nowMs)).join('');
  }
  if(sheet?.open&&state.messagerAuthOpen&&m){
-  const savedDraft=sheet.querySelector('#messager-auth-tokens-input')?.value||'';
   const busy=Boolean(s?.busy&&!s?.scanning);
-  showSheet(messagerAuthModalHtml(m,{closeAction:'close-sheet',busy,syncing:Boolean(state.messagerAuthSyncing),detectingAcc:state.messagerAuthDetecting||'',error:state.messagerAuthErr||''}),'自动发言账号授权管理');
-  const nextInp=sheet.querySelector('#messager-auth-tokens-input');
-  if(nextInp&&savedDraft)nextInp.value=savedDraft;
+  const sheetHtml=messagerAuthModalHtml(m,{closeAction:'close-sheet',busy,syncing:Boolean(state.messagerAuthSyncing),detectingAcc:state.messagerAuthDetecting||'',error:state.messagerAuthErr||''});
+  if(sheetHtml!==state._lastAuthSheetHtml){
+   const savedDraft=sheet.querySelector('#messager-auth-tokens-input')?.value||'';
+   const prevScroll=sheet.scrollTop;
+   const focusId=sheet.contains(document.activeElement)?document.activeElement.id:'';
+   showSheet(sheetHtml,'自动发言账号授权管理');
+   state._lastAuthSheetHtml=sheetHtml;
+   const nextInp=sheet.querySelector('#messager-auth-tokens-input');
+   if(nextInp&&savedDraft)nextInp.value=savedDraft;
+   sheet.scrollTop=prevScroll;
+   if(focusId==='messager-auth-tokens-input'&&nextInp)nextInp.focus({preventScroll:true});
+  }
  }
 }
 
@@ -427,7 +436,7 @@ function messagerPresetMobileCard(t,activeAccounts,todayTaskCounts,queuedIds,zon
   :'';
  const accAuth=messagerAccountAuthInfo(state.messager,t.account);
  const authBadTag=(accAuth.available&&!accAuth.authorized&&accAuth.status!=='uid_unknown')
-  ?`<span class="tag tag-auth-failed">${esc(messagerAuthStatusMeta(accAuth).label)}</span>`:'';
+  ?`<span class="tag tag-auth-${accAuth.status==='not_logged_in'?'pending':'failed'}">${esc(messagerAuthStatusMeta(accAuth).label)}</span>`:'';
  return `<article class="messager-preset-card" data-preset-id="${esc(t.id)}">
   <div class="messager-preset-head">
    <h3>${esc(t.name||t.title||t.chat)}</h3>
@@ -1166,11 +1175,17 @@ async function handleAction(el){
   return;
  }
  if(act==='messager-open-auth-modal'){
-  if(!state.messager?.auth){state.messager=await api('/api/messager');}
+  const hadAuth=Boolean(state.messager?.auth);
+  if(!hadAuth){state.messager=await api('/api/messager');}
   state.messagerAuthOpen=true;
   state.messagerAuthErr='';
   const busy=Boolean(state.status?.busy&&!state.status?.scanning);
-  showSheet(messagerAuthModalHtml(state.messager,{closeAction:'close-sheet',busy,syncing:Boolean(state.messagerAuthSyncing),detectingAcc:state.messagerAuthDetecting||''}),'自动发言账号授权管理');
+  const sheetHtml=messagerAuthModalHtml(state.messager,{closeAction:'close-sheet',busy,syncing:Boolean(state.messagerAuthSyncing),detectingAcc:state.messagerAuthDetecting||''});
+  state._lastAuthSheetHtml=sheetHtml;
+  showSheet(sheetHtml,'自动发言账号授权管理');
+  if(hadAuth){
+   api('/api/messager').then(res=>{state.messager=res;if(sheet?.open&&state.messagerAuthOpen)renderMessagerAuthUi();}).catch(()=>{});
+  }
   return;
  }
  if(act==='messager-copy-uid'){
@@ -1739,6 +1754,7 @@ if(sheet)sheet.addEventListener('close',()=>{
  state.qrLogin=null;
  state.messagerAuthOpen=false;
  state.messagerAuthErr='';
+ state._lastAuthSheetHtml='';
  if(activeQr)api('/api/cancel',{}).catch(()=>{});
  if(wasAuthOpen&&state.tab==='messager')render({force:true});
 });

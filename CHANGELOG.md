@@ -1,5 +1,16 @@
 # 更新记录
 
+## 1.11.2 — 2026-12-16
+
+- **手机遥控公网地址探测、持久保存与任务运行中平滑生效**（`gui.py`、`core/config.py`、`core/migration.py`、`static/app.js`）：
+  - 新增 `gui_public_url` 配置项（支持云端导入导出自动保留当前主机默认公网访问地址），并新增 `GET /api/remote-info/public-ip` 直连绕过代理探测服务器公网 IP；桌面「手机遥控」弹窗新增**「探测公网 IP」**与**「保存为默认地址」**，并自动标识仅检测到 VPC 内网 IP 的云主机场景、优先将 `gui_public_url` 置于建议列表首位，同步补充云服务器与 Clash 系统代理排障指引。
+  - 修复 `POST /api/remote-access` 在签到/扫描/发言任务运行期间保存配置被直接拒绝的问题：允许落盘保存 `gui_host`、`gui_token` 与 `gui_public_url` 并返回 `deferred_restart: true` 提示，待任务空闲或手动重启后生效；修复 `core/config.py` 校验 `gui_public_url` 缺少 `urllib.parse` 导入的问题。
+- **双端「授权管理」弹窗与未登录账号状态展示修复**（`core/messager_auth.py`、`static/messager.js`、`static/design-tokens.css`、`static/app.js`、`static/mobile.js`）：
+  - 修复授权弹窗账号列表将已启用账号误显示为「未启用」的回归缺陷，正确展示「已授权 · 永久有效」等真实状态与汇总计数。
+  - 基于 `.loggedin` 与离线 LevelDB 认证证据精准区分「尚未登录（`not_logged_in`）」与「待识别真实 UID（`uid_unknown`）」：对未登录账号在授权条按已登录账号分母统计、隐藏无效的「识别 UID」按钮并在桌面/移动端预设卡统一采用中性 `tag-auth-pending` 徽章；修复弹窗列表嵌套内滚动裁切、标题与账号行纵向间距过紧问题，并在 1 秒轮询及点击打开抽屉静默刷新期间保留输入框草稿、焦点与滚动位置。
+- **Windows 代理网络抖动自愈、高延迟论坛打开超时优化与更新防毒文件锁重试**（`core/proxy.py`、`web_engine.py`、`core/messager.py`、`core/updater.py`）：
+  - 将 `verify_telegram_connectivity()` 默认重试次数提升至 `2` 次（`0.8s / 2.0s` 退避），减少代理/TLS 瞬时 `UNEXPECTED_EOF_WHILE_READING` 误判中断；`web_engine.py` 将 `open_chat()` 总导航超时由 45 秒放宽至至少 60 秒并延长话题直跳及重载前等待判定；`core/messager.py` 清理待删队列捕获网络预检异常时改为 `deferred_retry` 顺延 15 秒重试而不消耗常规重试次数；`core/updater.py` 在 Windows 下为解压写入与 SHA-256 校验增加防毒软件瞬时 `PermissionError` 退避重试。
+
 ## 1.11.1 — 2026-12-16
 
 - **离线 LevelDB UID 自动识别与授权校验完善**（`core/messager_auth.py`、`tools/messager_license.py`、`gui.py`、`static/app.js`、`static/mobile.js`）：

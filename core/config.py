@@ -2,6 +2,7 @@
 import math
 import re
 import sys
+import urllib.parse
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 import yaml
 from . import BASE_DIR
@@ -126,9 +127,23 @@ def validate_config(cfg):
         if isinstance(conc, bool) or not isinstance(conc, int) or not 1 <= conc <= 10:
             return 'messager_max_concurrency 必须是 1–10 的整数'
 
-    for key in ('web_proxy', 'web_proxy_host', 'gui_host', 'gui_token', 'messager_auth_revocation_url'):
+    for key in ('web_proxy', 'web_proxy_host', 'gui_host', 'gui_token', 'gui_public_url', 'messager_auth_revocation_url'):
         if key in cfg and not isinstance(cfg[key], str):
             return f'{key} 必须是字符串'
+    if 'gui_public_url' in cfg:
+        pub_url = cfg['gui_public_url'].strip()
+        if pub_url:
+            if any(c in pub_url for c in ('\r', '\n', '\t', ' ')) or '#' in pub_url or '?' in pub_url:
+                return 'gui_public_url 不能包含空白、换行、查询参数或片段字符'
+            low_pub = pub_url.lower()
+            if not low_pub.startswith(('http://', 'https://')):
+                return 'gui_public_url 必须以 http:// 或 https:// 开头'
+            try:
+                parsed_pub = urllib.parse.urlsplit(pub_url)
+            except ValueError:
+                return 'gui_public_url 格式无效'
+            if not parsed_pub.netloc or not parsed_pub.hostname:
+                return 'gui_public_url 缺少有效主机名或 IP'
     if 'messager_auth_revocation_url' in cfg:
         rev_url = cfg['messager_auth_revocation_url'].strip()
         if rev_url:

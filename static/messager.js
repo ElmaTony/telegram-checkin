@@ -35,12 +35,15 @@ export const MESSAGER_DEFAULT_MAX_PER_MINUTE = 0;
 export function messagerAuthSummary(messagerPayload){
  const raw=messagerPayload?.auth;
  if(!raw||typeof raw!=='object'||!raw.enforced){
-  return {available:false,accounts:{},account_count:0,authorized_count:0,known_uid_count:0,has_any_active_license:false,license_count:0,licenses:[],revocation:{}};
+  return {available:false,accounts:{},account_count:0,logged_in_account_count:0,authorized_count:0,known_uid_count:0,has_any_active_license:false,license_count:0,licenses:[],revocation:{}};
  }
+ const accounts=(raw.accounts&&typeof raw.accounts==='object')?raw.accounts:{};
+ const accountCount=Number(raw.account_count||0);
  return {
   available:true,
-  accounts:(raw.accounts&&typeof raw.accounts==='object')?raw.accounts:{},
-  account_count:Number(raw.account_count||0),
+  accounts,
+  account_count:accountCount,
+  logged_in_account_count:Number(raw.logged_in_account_count??accountCount),
   authorized_count:Number(raw.authorized_count||0),
   known_uid_count:Number(raw.known_uid_count||0),
   has_any_active_license:Boolean(raw.has_any_active_license),
@@ -71,8 +74,9 @@ export function messagerAccountAuthInfo(messagerPayload,accountName){
 }
 
 export function messagerAuthStatusMeta(info){
- if(!info||!info.available)return {cls:'pending',label:'未启用'};
+ if(!info||info.available===false)return {cls:'pending',label:'未启用'};
  if(info.authorized)return {cls:'success',label:`已授权 · ${info.expires_label||'有效'}`};
+ if(info.status==='not_logged_in')return {cls:'pending',label:'尚未登录'};
  if(info.status==='uid_unknown')return {cls:'pending',label:'待识别真实 UID'};
  if(info.status==='no_license')return {cls:'warn',label:'未导入授权码'};
  if(info.status==='expired')return {cls:'failed',label:info.expires_label||'授权已过期'};
@@ -87,10 +91,15 @@ export function messagerAuthBarHtml(messagerPayload,selectedAccount='',{compact=
  const curAcc=String(selectedAccount||'').trim()||Object.keys(sum.accounts)[0]||'';
  const info=curAcc?messagerAccountAuthInfo(messagerPayload,curAcc):null;
  const meta=info?messagerAuthStatusMeta(info):null;
- const allOk=sum.account_count>0&&sum.authorized_count===sum.account_count;
+ const accEntries=Object.values(sum.accounts||{});
+ const unloggedCount=accEntries.filter(a=>a?.status==='not_logged_in').length;
+ const eligibleCount=Math.max(0,sum.account_count-unloggedCount);
+ const allOk=eligibleCount>0?(sum.authorized_count>=eligibleCount):(sum.account_count>0&&sum.authorized_count===sum.account_count);
  const summaryTagCls=allOk?'tag-selected':'';
  const summaryText=sum.account_count>0
-  ?`已授权 ${sum.authorized_count} / ${sum.account_count} 个账号`
+  ?(unloggedCount>0
+    ?`已授权 ${sum.authorized_count} / ${eligibleCount} 个已登录账号（${unloggedCount} 个未登录）`
+    :`已授权 ${sum.authorized_count} / ${sum.account_count} 个账号`)
   :(sum.license_count>0?`已导入 ${sum.license_count} 张授权码`:'暂未授权发言账号');
  const isDetecting=Boolean(curAcc&&detectingAcc===curAcc);
 
@@ -98,7 +107,9 @@ export function messagerAuthBarHtml(messagerPayload,selectedAccount='',{compact=
  if(curAcc&&info&&meta){
   const uidPart=info.uid_known
    ?`<span class="mono messager-auth-uid">UID ${esc(info.uid)}</span>${button('messager-copy-uid','复制 UID',{kind:'small ghost',extra:`data-uid="${esc(info.uid)}"`})}`
-   :`<span class="small-note">尚未缓存真实 UID</span>${button('messager-detect-uid',isDetecting?'识别中…':'识别 UID',{kind:'small',disabled:busy||isDetecting,extra:`data-account="${esc(curAcc)}"`})}`;
+   :(info.status==='not_logged_in'
+    ?'<span class="small-note">尚未扫码登录（请先在「账号与规则」登录）</span>'
+    :`<span class="small-note">尚未缓存真实 UID</span>${button('messager-detect-uid',isDetecting?'识别中…':'识别 UID',{kind:'small',disabled:busy||isDetecting,extra:`data-account="${esc(curAcc)}"`})}`);
   accountDetail=`<div class="messager-auth-account-row">
    <span class="messager-auth-acc-name"><strong>${esc(curAcc)}</strong></span>
    <span class="tag tag-auth-${esc(meta.cls)}">${esc(meta.label)}</span>
@@ -133,11 +144,13 @@ export function messagerAuthModalHtml(messagerPayload,{closeAction='close-modal'
  const rev=sum.revocation||{};
  const accRows=accList.length
   ?accList.map(info=>{
-   const meta=messagerAuthStatusMeta(info);
+   const meta=messagerAuthStatusMeta({available:true,...info});
    const isDet=detectingAcc===info.account;
    const uidBlock=info.uid_known
     ?`<span class="mono messager-auth-uid">UID ${esc(info.uid)}</span>${button('messager-copy-uid','复制 UID',{kind:'small ghost',extra:`data-uid="${esc(info.uid)}"`})}`
-    :`<span class="small-note">未缓存 UID</span>${button('messager-detect-uid',isDet?'识别中…':'识别 UID',{kind:'small',disabled:busy||isDet,extra:`data-account="${esc(info.account)}"`})}`;
+    :(info.status==='not_logged_in'
+     ?'<span class="small-note">尚未登录 Telegram（无需识别 UID）</span>'
+     :`<span class="small-note">未缓存 UID</span>${button('messager-detect-uid',isDet?'识别中…':'识别 UID',{kind:'small',disabled:busy||isDet,extra:`data-account="${esc(info.account)}"`})}`);
    return `<div class="messager-auth-item">
     <div class="messager-auth-item-head">
      <strong>${esc(info.account)}</strong>
@@ -1517,7 +1530,7 @@ export function messagerPresetsHtml(tasks,active,currentDraftId='',todayTaskCoun
  return `<div class="messager-preset-grid">${tasks.map(t=>{
   const accAuth=messagerPayload?messagerAccountAuthInfo(messagerPayload,t.account):null;
   const authBadTag=(accAuth?.available&&!accAuth.authorized&&accAuth.status!=='uid_unknown')
-   ?`<span class="tag tag-auth-failed">${esc(messagerAuthStatusMeta(accAuth).label)}</span>`:'';
+   ?`<span class="tag tag-auth-${accAuth.status==='not_logged_in'?'pending':'failed'}">${esc(messagerAuthStatusMeta(accAuth).label)}</span>`:'';
   const accBusy=actAccSet?actAccSet.has(t.account):globalBusy;
   const cardBusy=Boolean(globalBusy||accBusy);
   const winEnabled=t.windows_enabled!==undefined?Boolean(t.windows_enabled):(t.mode==='window');
@@ -1667,7 +1680,7 @@ export function messagerView(state){
   <section class="panel">
    <div class="panel-heading"><div><div class="eyebrow">目标会话与语料池</div><h2>发送账号与群聊内容</h2></div></div>
    <div class="fields">
-    ${field('发送账号',`<select id="messager-account" data-messager="account" aria-label="发送账号" ${cleanupBusy?'disabled':''}>${accounts.length?accounts.map(a=>{const st=statusMap.get(a.name);const aInfo=messagerAccountAuthInfo(state.messager,a.name);const authTag=aInfo.available?(aInfo.authorized?' · 已授权':aInfo.status==='uid_unknown'?' · 待识别UID':' · 未授权'):'';return option(a.name,`${a.name}${st?` (${st})`:''}${authTag}`,draft.account);}).join(''):option('','请先在「账号与规则」添加账号','')}</select>`)}
+    ${field('发送账号',`<select id="messager-account" data-messager="account" aria-label="发送账号" ${cleanupBusy?'disabled':''}>${accounts.length?accounts.map(a=>{const st=statusMap.get(a.name);const aInfo=messagerAccountAuthInfo(state.messager,a.name);const authTag=aInfo.available?(aInfo.authorized?' · 已授权':aInfo.status==='not_logged_in'?' · 尚未登录':aInfo.status==='uid_unknown'?' · 待识别UID':' · 未授权'):'';return option(a.name,`${a.name}${st?` (${st})`:''}${authTag}`,draft.account);}).join(''):option('','请先在「账号与规则」添加账号','')}</select>`)}
     ${field('方案名称（可选）',`<div class="messager-name-row"><input id="messager-name" data-messager="name" value="${esc(draft.name||'')}" placeholder="例如：晚间水群方案" aria-label="方案名称" ${msgActive?'disabled':''}>${button('messager-auto-name','自动命名',{kind:'small ghost',disabled:msgActive})}</div>`)}
     ${quickGroups.length?field('快速填入已配置群聊',`<select id="messager-quick-group" data-messager-quick aria-label="快速填入已配置群聊" ${msgActive?'disabled':''}>${option('','手动输入或从会话列表选择',selectedQuick)}${quickGroups.map(g=>{const val=`${g.chat}::${g.topic_id||''}`;return option(val,`${g.title||g.chat}${g.topic?` / ${g.topic}`:''} (${g.chat})`,selectedQuick);}).join('')}</select>`,'一键复用已配置群组及论坛话题'):''}
     <div class="field span-full"><span>目标群聊 ID 或 @用户名</span><div class="actions"><input id="messager-chat" data-messager="chat" value="${esc(draft.chat||'')}" placeholder="例如：-1001234567890" aria-label="目标群聊 ID 或 @用户名" style="flex:1 1 160px;min-width:0" ${msgActive?'disabled':''}>${button('messager-open-chooser','从会话列表选择',{disabled:msgActive||busy||!draft.account})}${button('messager-probe-target',state.messagerProbe?.loading?'正在检查…':'只读检查此群',{kind:'small',iconName:'shield',disabled:msgActive||busy||state.messagerProbe?.loading||!draft.account||!String(draft.chat||'').trim()})}</div><div id="messager-probe-result">${messagerTargetProbeHtml(state.messagerProbe)}</div></div>

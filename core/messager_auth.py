@@ -785,6 +785,7 @@ class MessagerAuthService:
         }
         self._uid_caches = {}
         self._uid_probe_sigs = {}
+        self._uid_probe_has_auth = {}
 
     def _data_dir(self):
         return self._base_dir / 'data'
@@ -979,53 +980,69 @@ class MessagerAuthService:
         return (ldb_sig, sess_sig, bak_sig)
 
     @staticmethod
-    def _read_staged_session_uid(path):
+    def _read_staged_session_uid_and_auth(path):
         if not path.is_file() or path.is_symlink():
-            return '', 'missing'
+            return '', 'missing', False
         try:
             staged = json.loads(path.read_text(encoding='utf-8'))
         except (OSError, ValueError):
-            return '', 'missing'
+            return '', 'missing', False
         if not isinstance(staged, dict) or not isinstance(staged.get('local_storage'), dict):
-            return '', 'missing'
+            return '', 'missing', False
         storage = staged['local_storage']
         if not _has_telegram_auth_in_storage(storage):
-            return '', 'missing'
-        return extract_uid_from_local_storage(storage)
+            return '', 'missing', False
+        uid, src = extract_uid_from_local_storage(storage)
+        return uid, src, True
 
-    def detect_account_uid_offline(self, account, *, profiles_dir=None):
-        """Extract Telegram UID offline without launching Chromium: pending .session.json -> LevelDB -> backup."""
+    @classmethod
+    def _read_staged_session_uid(cls, path):
+        uid, src, _has_auth = cls._read_staged_session_uid_and_auth(path)
+        return uid, src
+
+    def _detect_account_uid_and_auth_offline(self, account, *, profiles_dir=None):
+        """Extract Telegram UID and login-auth presence offline without launching Chromium."""
         try:
             sname = safe_name(account)
         except ValueError:
-            return '', 'invalid_account'
+            return '', 'invalid_account', False
         profiles_root = Path(profiles_dir).resolve() if profiles_dir is not None else (self._data_dir() / 'web_profiles').resolve()
         profile_dir = (profiles_root / sname).resolve()
         if profile_dir.parent != profiles_root:
-            return '', 'invalid_account'
+            return '', 'invalid_account', False
         session_file = profiles_root / f'{sname}.session.json'
         backup_file = profiles_root / f'{sname}.session.applied.bak'
 
+        has_auth = False
         # Pending un-applied migration session takes precedence if valid
         if session_file.is_file() and not session_file.is_symlink():
-            uid, src = self._read_staged_session_uid(session_file)
+            uid, src, sess_auth = self._read_staged_session_uid_and_auth(session_file)
+            has_auth = has_auth or sess_auth
             if uid:
-                return uid, src
+                return uid, src, True
 
         has_ldb = _profile_has_leveldb_data(profile_dir)
         if has_ldb:
             storage = extract_local_storage_from_leveldb(profile_dir)
-            if _has_telegram_auth_in_storage(storage):
+            ldb_auth = _has_telegram_auth_in_storage(storage)
+            has_auth = has_auth or ldb_auth
+            if ldb_auth:
                 uid, src = extract_uid_from_local_storage(storage)
                 if uid:
-                    return uid, f'leveldb:{src}'
+                    return uid, f'leveldb:{src}', True
                 if src == 'ambiguous':
-                    return '', 'ambiguous'
+                    return '', 'ambiguous', True
         else:
-            uid, src = self._read_staged_session_uid(backup_file)
+            uid, src, bak_auth = self._read_staged_session_uid_and_auth(backup_file)
+            has_auth = has_auth or bak_auth
             if uid:
-                return uid, src
-        return '', 'missing'
+                return uid, src, True
+        return '', 'missing', has_auth
+
+    def detect_account_uid_offline(self, account, *, profiles_dir=None):
+        """Extract Telegram UID offline without launching Chromium: pending .session.json -> LevelDB -> backup."""
+        uid, src, _has_auth = self._detect_account_uid_and_auth_offline(account, profiles_dir=profiles_dir)
+        return uid, src
 
     def _try_auto_cache_uid_locked(self, account):
         if self._closed or not self._base_dir.is_dir():
@@ -1039,11 +1056,13 @@ class MessagerAuthService:
         probe_sig = self._collect_probe_sig_locked(sname, profiles_root)
         if probe_sig is None:
             self._uid_probe_sigs.pop(key, None)
+            self._uid_probe_has_auth.pop(key, None)
             return None
         if self._uid_probe_sigs.get(key) == probe_sig:
             return None
-        uid, src = self.detect_account_uid_offline(account, profiles_dir=profiles_root)
+        uid, src, has_auth = self._detect_account_uid_and_auth_offline(account, profiles_dir=profiles_root)
         self._uid_probe_sigs[key] = probe_sig
+        self._uid_probe_has_auth[key] = (probe_sig, bool(has_auth))
         if not uid:
             return None
         clean_src = src if str(src).startswith('offline:') else f'offline:{src}'
@@ -1061,6 +1080,34 @@ class MessagerAuthService:
         uid_path = uid_cache_path(account, base_dir=self._base_dir, profiles_dir=profiles_root)
         self._uid_caches[key] = {'sig': self._file_sig(uid_path), 'data': cached}
         return cached
+
+    def _account_has_login_evidence_locked(self, account):
+        """Return True when the account has a .loggedin marker or valid local/staged Telegram auth."""
+        if self._closed or not self._base_dir.is_dir():
+            return False
+        try:
+            sname = safe_name(account)
+        except ValueError:
+            return False
+        profiles_root = (self._data_dir() / 'web_profiles').resolve()
+        profile_dir = (profiles_root / sname).resolve()
+        if profile_dir.parent != profiles_root:
+            return False
+        marker = profiles_root / f'{sname}.loggedin'
+        if marker.is_file() and not marker.is_symlink():
+            return True
+        key = f'{sname}.uid.json'.casefold()
+        probe_sig = self._collect_probe_sig_locked(sname, profiles_root)
+        if probe_sig is None:
+            self._uid_probe_has_auth.pop(key, None)
+            return False
+        cached_auth = self._uid_probe_has_auth.get(key)
+        if cached_auth is not None and cached_auth[0] == probe_sig:
+            return bool(cached_auth[1])
+        _uid, _src, has_auth = self._detect_account_uid_and_auth_offline(account, profiles_dir=profiles_root)
+        self._uid_probe_sigs[key] = probe_sig
+        self._uid_probe_has_auth[key] = (probe_sig, bool(has_auth))
+        return bool(has_auth)
 
     def auto_detect_missing_uids(self, cfg=None):
         """Auto-detect and cache UIDs offline for configured accounts that lack .uid.json."""
@@ -1106,14 +1153,17 @@ class MessagerAuthService:
             if account is None:
                 self._uid_caches.clear()
                 self._uid_probe_sigs.clear()
+                self._uid_probe_has_auth.clear()
                 return
             try:
                 key = uid_cache_path(account, base_dir=self._base_dir).name.casefold()
                 self._uid_caches.pop(key, None)
                 self._uid_probe_sigs.pop(key, None)
+                self._uid_probe_has_auth.pop(key, None)
             except ValueError:
                 self._uid_caches.clear()
                 self._uid_probe_sigs.clear()
+                self._uid_probe_has_auth.clear()
 
     def invalidate_all_caches(self):
         """Reset all in-memory license, revocation, and account UID caches."""
@@ -1124,6 +1174,7 @@ class MessagerAuthService:
                 self._rev_cache['sig'] = None
             self._uid_caches.clear()
             self._uid_probe_sigs.clear()
+            self._uid_probe_has_auth.clear()
 
     def _has_any_active_license_locked(self, eff_now):
         lic = self._load_licenses_locked()
@@ -1599,6 +1650,7 @@ class MessagerAuthService:
             acc_map = {}
             authorized_accounts = 0
             known_uid_accounts = 0
+            logged_in_accounts = 0
             for acc in accounts_cfg:
                 if not isinstance(acc, dict) or not isinstance(acc.get('name'), str):
                     continue
@@ -1607,6 +1659,7 @@ class MessagerAuthService:
                 uid = cached['uid'] if cached else ''
                 if uid:
                     known_uid_accounts += 1
+                    logged_in_accounts += 1
                     clean_uid = try_normalize_uid(uid)
                     ver = self._verify_uid_locked(clean_uid, eff_now, rollback) if clean_uid else self.verify_uid(uid, now_ts=eff_now)
                     if ver['authorized']:
@@ -1615,6 +1668,7 @@ class MessagerAuthService:
                         'account': name,
                         'uid': uid,
                         'uid_known': True,
+                        'logged_in': True,
                         'uid_source': cached.get('source', ''),
                         'authorized': ver['authorized'],
                         'status': ver['status'],
@@ -1627,23 +1681,35 @@ class MessagerAuthService:
                     }
                 else:
                     has_any = self._has_any_active_license_locked(eff_now)
+                    has_login_ev = self._account_has_login_evidence_locked(name)
+                    if has_login_ev:
+                        logged_in_accounts += 1
+                    if has_any and not has_login_ev:
+                        status_val = 'not_logged_in'
+                        expires_val = '尚未登录'
+                        reason_val = f'账号「{name}」尚未扫码登录 Telegram，请先在「账号与规则」完成登录后再识别 UID 与授权'
+                    elif has_any:
+                        status_val = 'uid_unknown'
+                        expires_val = '待识别真实 UID'
+                        reason_val = f'账号「{name}」尚未缓存 UID，请点击「识别 UID」或运行一次只读体检后自动核验'
+                    else:
+                        status_val = 'no_license'
+                        expires_val = '未导入授权码'
+                        reason_val = f'账号「{name}」尚未授权使用自动发言（签到功能不受限制）'
                     acc_map[name] = {
                         'account': name,
                         'uid': '',
                         'uid_known': False,
+                        'logged_in': bool(has_login_ev),
                         'uid_source': '',
                         'authorized': False,
-                        'status': 'uid_unknown' if has_any else 'no_license',
+                        'status': status_val,
                         'jti': '',
                         'expires_at': 0,
-                        'expires_label': '待识别真实 UID' if has_any else '未导入授权码',
+                        'expires_label': expires_val,
                         'permanent': False,
                         'note': '',
-                        'reason': (
-                            f'账号「{name}」尚未缓存 UID，请点击「识别 UID」或运行一次只读体检后自动核验'
-                            if has_any
-                            else f'账号「{name}」尚未授权使用自动发言（签到功能不受限制）'
-                        ),
+                        'reason': reason_val,
                     }
 
             licenses_out = []
@@ -1679,6 +1745,7 @@ class MessagerAuthService:
                 'enforced': True,
                 'accounts': acc_map,
                 'account_count': len(acc_map),
+                'logged_in_account_count': logged_in_accounts,
                 'authorized_count': authorized_accounts,
                 'known_uid_count': known_uid_accounts,
                 'has_any_active_license': self._has_any_active_license_locked(eff_now),

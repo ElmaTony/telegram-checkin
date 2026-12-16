@@ -14,7 +14,7 @@ const state={page:'overview',status:null,selected:null,checkedOverview:new Set()
  chooser:{dialogs:[],folders:[],checked:new Set(),query:'',folder:'',loading:false,error:''},chooserTarget:'accounts',pendingPlan:null,pendingDelete:null,dismissedJobKey:null,
  automation:null,automationDraft:null,automationKey:'',automationClearKey:false,prevNotifyEnabled:false,automationScope:'all',automationDirty:false,testingNotification:false,
  automationExtra:null,lowResourceMode:true,autoUpdate:null,messagerMaxConcurrency:3,automationAdvOpen:false,automationHasExtApi:false,automationExtDirty:false,automationExtBaseline:null,updateStatus:null,updateLiveSig:'',checkingUpdate:false,applyingUpdate:false,maxUpdatePct:0,exportingCloud:false,cloudExportIncludeMessager:false,cloudExportIncludeHistory:true,
- messager:null,messagerDraft:null,messagerAdjustDrafts:{},pendingCorpusDeleteId:'',messagerTopics:null,messagerTopicsLoading:false,messagerTopicsError:'',messagerTopicReq:null,messagerPrevActive:false,messagerPrevSig:'',messagerProbe:null,messagerProbeReq:0,messagerAuthSyncing:false,messagerAuthDetecting:'',messagerAuthOpen:false,messagerAuthErr:'',
+ messager:null,messagerDraft:null,messagerAdjustDrafts:{},pendingCorpusDeleteId:'',messagerTopics:null,messagerTopicsLoading:false,messagerTopicsError:'',messagerTopicReq:null,messagerPrevActive:false,messagerPrevSig:'',messagerProbe:null,messagerProbeReq:0,messagerAuthSyncing:false,messagerAuthDetecting:'',messagerAuthOpen:false,messagerAuthErr:'',_lastAuthModalHtml:'',
  pendingMessagerPresetId:null,pendingStartPresetId:null,
  openPicker:null,tzQuery:'',tzShowAll:false,lastStartedJobId:null,qrLogin:null,cloudDiagnose:null,cloudDiagnosing:false,testingProxy:false,draftProxyCheckResult:null,cloudProxyCheckResult:null,importingCloud:false,effectiveLowResourceMode:true,bootId:'',reconnectingUntil:0,reconnectingDeadline:0,reconnectingStartErr:'',reconnectingTargetVer:'',reconnectingForRemoteAccess:false};
 const reqSeq={status:0,history:0,stats:0,logs:0,nav:0,messager:0,proxyDraft:0,proxyCloud:0};
@@ -699,11 +699,19 @@ function renderMessagerAuthBarOnly(){
   presetsEl.innerHTML=messagerPresetsHtml(state.messager.tasks||[],Boolean(state.status?.busy&&!state.status?.scanning),state.messagerDraft.id||'',state.messager.today_task_counts||{},live?.queued_ids||[],{zone,nowMs,summaryMap,activeAccounts:activeMessagerAccountsSet(),messagerPayload:state.messager});
  }
  if(modal.open&&state.messagerAuthOpen&&state.messager){
-  const savedDraft=modal.querySelector('#messager-auth-tokens-input')?.value||'';
   const busy=Boolean(state.status?.busy&&!state.status?.scanning);
-  modal.innerHTML=messagerAuthModalHtml(state.messager,{closeAction:'close-modal',busy,syncing:Boolean(state.messagerAuthSyncing),detectingAcc:state.messagerAuthDetecting||'',error:state.messagerAuthErr||''});
-  const nextInp=modal.querySelector('#messager-auth-tokens-input');
-  if(nextInp&&savedDraft)nextInp.value=savedDraft;
+  const modalHtml=messagerAuthModalHtml(state.messager,{closeAction:'close-modal',busy,syncing:Boolean(state.messagerAuthSyncing),detectingAcc:state.messagerAuthDetecting||'',error:state.messagerAuthErr||''});
+  if(modalHtml!==state._lastAuthModalHtml){
+   const savedDraft=modal.querySelector('#messager-auth-tokens-input')?.value||'';
+   const prevScroll=modal.scrollTop;
+   const focusId=modal.contains(document.activeElement)?document.activeElement.id:'';
+   modal.innerHTML=modalHtml;
+   state._lastAuthModalHtml=modalHtml;
+   const nextInp=modal.querySelector('#messager-auth-tokens-input');
+   if(nextInp&&savedDraft)nextInp.value=savedDraft;
+   modal.scrollTop=prevScroll;
+   if(focusId==='messager-auth-tokens-input'&&nextInp)nextInp.focus({preventScroll:true});
+  }
  }
  if(state.page==='messager'&&state.messager){
   const accSelect=main.querySelector('#messager-account');
@@ -713,7 +721,7 @@ function renderMessagerAuthBarOnly(){
     if(!opt.value)return;
     const st=statusMap.get(opt.value);
     const aInfo=messagerAccountAuthInfo(state.messager,opt.value);
-    const authTag=aInfo.available?(aInfo.authorized?' · 已授权':aInfo.status==='uid_unknown'?' · 待识别UID':' · 未授权'):'';
+    const authTag=aInfo.available?(aInfo.authorized?' · 已授权':aInfo.status==='not_logged_in'?' · 尚未登录':aInfo.status==='uid_unknown'?' · 待识别UID':' · 未授权'):'';
     opt.textContent=`${opt.value}${st?` (${st})`:''}${authTag}`;
    });
   }
@@ -874,8 +882,8 @@ function syncMessagerRuntime(){
   state.messagerPrevSig=curSig;
   loadMessager(false).then(()=>{
    if(state.page!=='messager')return;
-   if(!editingForm){render();return;}
-   renderMessagerRuntimeCard();renderMessagerReservationsBar();syncMessagerPrecheck();
+   if(!editingForm){render();if(modal.open&&state.messagerAuthOpen)renderMessagerAuthBarOnly();return;}
+   renderMessagerAuthBarOnly();renderMessagerRuntimeCard();renderMessagerReservationsBar();syncMessagerPrecheck();
   }).catch(()=>{});
   return;
  }
@@ -886,7 +894,8 @@ function syncMessagerRuntime(){
   messagerFetching=true;
   loadMessager(false).then(()=>{
    if(state.page!=='messager')return;
-   if(prevLen!==nextLen&&!editingForm){render();return;}
+   if(prevLen!==nextLen&&!editingForm){render();if(modal.open&&state.messagerAuthOpen)renderMessagerAuthBarOnly();return;}
+   renderMessagerAuthBarOnly();
    renderMessagerRuntimeCard();
    renderMessagerReservationsBar();
    const presetsEl=main.querySelector('#messager-presets');
@@ -1813,8 +1822,9 @@ function remotePreviewHref(baseUrl,includeTok,token){
 }
 
 function remoteMobileModalHtml(info){
- const rawUrls=Array.isArray(info?.suggested_urls)?info.suggested_urls:[];
+  const rawUrls=Array.isArray(info?.suggested_urls)?info.suggested_urls:[];
  const urls=[...rawUrls];
+ if(info?.public_url&&!urls.includes(info.public_url))urls.unshift(info.public_url);
  if(!isLoopbackUrlOrOrigin(location.origin)){
   const extSelf=`${location.origin}/m`;
   if(!urls.includes(extSelf))urls.unshift(extSelf);
@@ -1843,7 +1853,7 @@ function remoteMobileModalHtml(info){
     <div id="remote-access-err" class="dialog-error" role="alert" hidden></div>
     <div class="actions"><button type="submit" class="primary small">${icon('globe')}<span>一键开启局域网访问并重启</span></button></div>
    </form>`}</div>`
-  :`<div class="evidence-block"><div class="eyebrow">安卓端无法访问（ERR_CONNECTION_REFUSED）排查清单</div><p class="small-note">1. 确保手机与运行本程序的设备在同一局域网（或云服务器安全组已放行 <code>${portNum}/tcp</code>）。2. 检查本机防火墙（Windows 防火墙 / Linux <code>ufw</code> / <code>firewalld</code>）放行端口 <code>${portNum}</code>。3. 若手机开启 Clash/VPN 等代理，请关闭代理或将局域网 IP 加入绕过列表。</p></div>`;
+  :`<div class="evidence-block"><div class="eyebrow">安卓端 / 云服务器无法访问（ERR_CONNECTION_REFUSED）排查清单</div><p class="small-note">1. <strong>云服务器（腾讯云 / 阿里云等）必看</strong>：云主机网卡通常只展示 <code>10.x / 172.x</code> VPC 内网 IP，外网手机扫码必须改为<strong>公网 IP 或域名</strong>（可点击下方「探测公网 IP」一键填入并保存为默认地址），并在云控制台安全组 / 防火墙放行 <code>${portNum}/tcp</code>。<br>2. 检查服务器系统防火墙（Windows 防火墙 / Linux <code>ufw</code> / <code>firewalld</code>）放行端口 <code>${portNum}</code>；若云端开启 Clash 等代理，请使用「系统代理」而非 TUN 全局路由以免劫持入站回包。<br>3. 若手机开启 Clash/VPN 等代理，请关闭代理或将目标 IP 加入绕过列表。</p></div>`;
  const tokMissingTip=(info?.token_required&&!savedTok)
   ?'<p class="small-note">服务端已开启访问令牌校验，请先在右上角锁图标校验令牌后，即可勾选免密二维码扫码登录。</p>'
   :'';
@@ -1854,7 +1864,11 @@ function remoteMobileModalHtml(info){
    <div id="remote-qr-frame" class="qr-frame">${qrSvgMarkup(initUrl)}</div>
    <div class="remote-qr-info">
     ${urls.length>1?`<label class="field"><span>快速选择本机地址</span><select id="remote-url-select">${urls.map(u=>option(u,u,preferred)).join('')}</select></label>`:''}
-    <label class="field"><span>手机访问地址（可修改为反向代理或域名）</span><input id="remote-url-input" class="mono" type="url" value="${esc(preferred)}"></label>
+    <label class="field"><span>手机访问地址（云服务器请填公网 IP 或域名）</span><input id="remote-url-input" class="mono" type="url" value="${esc(preferred)}"></label>
+    <div class="actions">
+     ${button('detect-remote-public-ip','探测公网 IP',{kind:'small',iconName:'globe'})}
+     ${button('save-remote-public-url','保存为默认地址',{kind:'small'})}
+    </div>
     ${(info?.token_required||canAttachToken)?`<label class="check-label"><input id="remote-include-token" type="checkbox" ${includeToken?'checked':''} ${canAttachToken?'':'disabled'}>二维码附带当前访问令牌（使用 <code>#token=</code> 本地片段，扫码免手输）</label>`:''}
     ${tokMissingTip}
     <p class="small-note">实际编码地址：<code id="remote-final-url" class="mono">${esc(initUrl)}</code></p>
@@ -1899,6 +1913,49 @@ async function onAction(el){
   showModal(remoteMobileModalHtml(info),'手机遥控');
   return;
  }
+ if(el.dataset.action==='detect-remote-public-ip'){
+  const origHtml=el.innerHTML;
+  el.disabled=true;
+  el.textContent='探测中…';
+  try{
+   const res=await api('/api/remote-info/public-ip');
+   const inp=modal.querySelector('#remote-url-input');
+   if(inp&&res.mobile_url){
+    inp.value=res.mobile_url;
+    updateRemoteMobileModal();
+   }
+   notify(`已填入公网访问地址：${res.mobile_url}（可点击「保存为默认地址」持久化）`);
+  }catch(err){
+   notify(err.message,true);
+  }finally{
+   if(el.isConnected){el.disabled=false;el.innerHTML=origHtml;}
+  }
+  return;
+ }
+ if(el.dataset.action==='save-remote-public-url'){
+  const inp=modal.querySelector('#remote-url-input');
+  const rawUrl=String(inp?.value||'').trim();
+  if(rawUrl&&!isSafeHttpUrl(rawUrl)){
+   notify('请先输入以 http:// 或 https:// 开头的有效访问地址',true);
+   return;
+  }
+  const origHtml=el.innerHTML;
+  el.disabled=true;
+  el.textContent='保存中…';
+  try{
+   const res=await api('/api/remote-access',{public_url:rawUrl,generate_token:false,restart:false});
+   if(inp){
+    inp.value=res.gui_public_url||rawUrl;
+    updateRemoteMobileModal();
+   }
+   notify(rawUrl?'已保存为默认手机访问地址':'已清除默认手机访问地址');
+  }catch(err){
+   notify(err.message,true);
+  }finally{
+   if(el.isConnected){el.disabled=false;el.innerHTML=origHtml;}
+  }
+  return;
+ }
  if(el.dataset.action==='copy-text'){
   const text=String(el.dataset.copy||'');
   if(!text)return;
@@ -1923,11 +1980,17 @@ async function onAction(el){
  if(el.dataset.action==='dismiss-banner'){state.dismissedJobKey=bannerKeyOf(state.status);banner();return;}
  if(el.dataset.action==='go-automation')return navigate('automation');
  if(el.dataset.action==='messager-open-auth-modal'){
-  if(!state.messager?.auth)await loadMessager(false);
+  const hadAuth=Boolean(state.messager?.auth);
+  if(!hadAuth)await loadMessager(false);
   state.messagerAuthOpen=true;
   state.messagerAuthErr='';
   const busy=Boolean(state.status?.busy&&!state.status?.scanning);
-  showModal(messagerAuthModalHtml(state.messager,{closeAction:'close-modal',busy,syncing:Boolean(state.messagerAuthSyncing),detectingAcc:state.messagerAuthDetecting||''}),'自动发言账号授权管理');
+  const modalHtml=messagerAuthModalHtml(state.messager,{closeAction:'close-modal',busy,syncing:Boolean(state.messagerAuthSyncing),detectingAcc:state.messagerAuthDetecting||''});
+  state._lastAuthModalHtml=modalHtml;
+  showModal(modalHtml,'自动发言账号授权管理');
+  if(hadAuth){
+   loadMessager(false).then(()=>{if(modal.open&&state.messagerAuthOpen)renderMessagerAuthBarOnly();}).catch(()=>{});
+  }
   return;
  }
  if(el.dataset.action==='messager-copy-uid'){
@@ -3908,6 +3971,8 @@ document.addEventListener('submit',event=>{
      notify(res.generated_token?'已生成访问令牌并保存至本浏览器，正在重启服务应用局域网监听…':'正在重启服务并应用局域网监听，请稍候…');
     }else if(res.restarting&&portChanged){
      notify(`已开启远程监听并切换到端口 ${res.gui_port}，请在新端口页面重新打开`,'warn');
+    }else if(res.deferred_restart){
+     notify(res.message||'远程监听配置与访问令牌已保存；当前有任务正在运行，未自动重启，待任务空闲或手动重启控制台后生效','warn');
     }else{
      notify('远程访问配置已保存，请手动重启本服务后生效','warn');
     }
@@ -3953,7 +4018,7 @@ document.addEventListener('submit',event=>{
 
 modal.addEventListener('click',event=>{const disLink=event.target.closest('a#remote-open-link[aria-disabled="true"]');if(disLink)event.preventDefault();});
 modal.addEventListener('cancel',event=>{if(state.editor){event.preventDefault();notify('请使用保存到草稿或取消按钮关闭，避免丢失规则修改');return;}if(state.qrLogin&&['starting','waiting_qr','awaiting_password'].includes(state.qrLogin.status)){event.preventDefault();closeQrLoginModal().catch(()=>{});}});
-modal.addEventListener('close',()=>{const activeQr=state.qrLogin&&['starting','waiting_qr','awaiting_password'].includes(state.qrLogin.status);const wasAuthOpen=Boolean(state.messagerAuthOpen);stopQrPoll();state.qrLogin=null;state.editor=null;state.pendingPlan=null;state.pendingDelete=null;state.pendingCopy=null;state.pendingStartPresetId=null;state.messagerAuthOpen=false;state.messagerAuthErr='';if(activeQr){api('/api/cancel',{}).catch(()=>{});}if(wasAuthOpen&&state.page==='messager')renderMessagerAuthBarOnly();});
+modal.addEventListener('close',()=>{const activeQr=state.qrLogin&&['starting','waiting_qr','awaiting_password'].includes(state.qrLogin.status);const wasAuthOpen=Boolean(state.messagerAuthOpen);stopQrPoll();state.qrLogin=null;state.editor=null;state.pendingPlan=null;state.pendingDelete=null;state.pendingCopy=null;state.pendingStartPresetId=null;state.messagerAuthOpen=false;state.messagerAuthErr='';state._lastAuthModalHtml='';if(activeQr){api('/api/cancel',{}).catch(()=>{});}if(wasAuthOpen&&state.page==='messager')renderMessagerAuthBarOnly();});
 modal.addEventListener('toggle',event=>{if(event.target.matches('.advanced-editor')&&state.editor)state.editor.advancedOpen=event.target.open;},true);
 chooser.addEventListener('close',()=>{const wasScanning=Boolean(state.chooser?.loading||(state.status?.busy&&state.status?.job?.mode==='scan'));state.chooser.loading=false;if(state.chooserTarget==='accounts'&&state.editor?.standaloneBatch)state.editor=null;state.chooserTarget='accounts';if(wasScanning)api('/api/cancel',{}).catch(()=>{});});
 main.addEventListener('toggle',event=>{if(event.target.matches('.global-settings'))state.globalOpen=event.target.open;},true);

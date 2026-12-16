@@ -6956,6 +6956,12 @@ class MessagerService:
                 if status == 'not_in_view':
                     kept.append(item)
                     continue
+                if status == 'deferred_retry':
+                    updated = dict(item)
+                    updated['last_attempt_ts'] = self._wall_ts()
+                    updated['due_ts'] = max(float(item.get('due_ts') or 0.0), self._wall_ts()) + 15
+                    kept.append(updated)
+                    continue
                 attempts = int(item.get('attempts') or 0) + 1
                 if attempts < 3:
                     backoff = 5 * (2 ** (attempts - 1))
@@ -7143,6 +7149,10 @@ class MessagerService:
                             account=ctrl_acc,
                         )
                         total_deleted += d_cnt
+                    except ProxyConnectivityError as err:
+                        log.warning('[群聊发言] [%s] 清理待删消息时网络或代理未通，已保留记录稍后重试：%s', acc_name, err)
+                        for it in grp_items:
+                            self._apply_delete_outcome(it['id'], it['mid'], {'ok': False, 'status': 'deferred_retry', 'reason': str(err)}, account=acc_name)
                     except (AccountFrozenError, ChatRestrictedError, TopicSelectionError) as err:
                         for it in grp_items:
                             self._apply_delete_outcome(it['id'], it['mid'], {'ok': False, 'status': 'skipped_mismatch', 'reason': str(err)}, account=acc_name)

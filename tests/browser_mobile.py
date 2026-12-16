@@ -524,6 +524,15 @@ async def main():
 
         await page.locator('#m-messager-auth [data-action="messager-open-auth-modal"]').click()
         await page.locator('#messager-auth-import-form').wait_for(state='visible')
+        m_auth_txt = await page.locator('#sheet').inner_text()
+        assert '未启用' not in m_auth_txt and '已授权 · 永久有效' in m_auth_txt, m_auth_txt
+        await page.evaluate("() => { window.__mAuthDraftNode = document.querySelector('#messager-auth-tokens-input'); }")
+        await page.locator('#messager-auth-tokens-input').focus()
+        await page.locator('#messager-auth-tokens-input').fill('MOBILE-DRAFT-KEEP')
+        async with page.expect_response('**/api/messager'):
+            await page.evaluate("() => window.dispatchEvent(new Event('hashchange'))")
+        await page.wait_for_timeout(150)
+        assert await page.evaluate("() => document.querySelector('#messager-auth-tokens-input') === window.__mAuthDraftNode && document.querySelector('#messager-auth-tokens-input').value === 'MOBILE-DRAFT-KEEP' && document.activeElement?.id === 'messager-auth-tokens-input'")
         await page.locator('#messager-auth-import-form [data-action="messager-detect-uid"]').click()
         await page.locator('#messager-auth-import-form').get_by_text('UID 722222222', exact=False).wait_for()
         await page.locator('#messager-auth-tokens-input').fill('TCML1.mobile2.sig')

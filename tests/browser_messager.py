@@ -147,6 +147,7 @@ async def main():
             'upcoming_reservations': [],
         },
     }
+    remote_state = {'public_url': '', 'deferred_restart': False}
     posts = []
     errors = []
 
@@ -601,13 +602,22 @@ async def main():
                 auth_obj['authorized_count'] = sum(1 for v in auth_obj['accounts'].values() if v.get('authorized'))
                 return await route.fulfill(json={'ok': True, 'uid': '722222222', 'auth': copy.deepcopy(auth_obj)})
             if url.path == '/api/remote-access':
+                if isinstance(body, dict) and 'public_url' in body:
+                    raw_pub = str(body.get('public_url') or '').strip()
+                    if raw_pub and not raw_pub.rstrip('/').endswith('/m'):
+                        raw_pub = raw_pub.rstrip('/') + '/m'
+                    remote_state['public_url'] = raw_pub
+                def_rst = bool(remote_state.get('deferred_restart'))
                 return await route.fulfill(json={
                     'ok': True,
                     'gui_host': (body or {}).get('host') or '0.0.0.0',
                     'gui_port': 8577,
+                    'gui_public_url': remote_state['public_url'],
                     'token_configured': True,
-                    'generated_token': 'demo-auto-tok',
+                    'generated_token': 'demo-auto-tok' if (body or {}).get('generate_token', True) else '',
                     'restarting': False,
+                    'deferred_restart': def_rst,
+                    'message': '远程监听配置已保存；当前有任务正在运行，未自动重启，待任务空闲或手动重启控制台后生效' if def_rst else '',
                     'can_self_restart': False,
                 })
             raise AssertionError('Unexpected POST: ' + url.path)
@@ -637,6 +647,9 @@ async def main():
                 'topics': [{'id': '31', 'title': '水群区'}, {'id': '32', 'title': '技术区'}] if query.get('chat') == ['-201'] else [],
             })
         if url.path == '/api/remote-info':
+            sug = (['http://192.168.10.25:8577/m', 'http://127.0.0.1:8577/m']
+                   if not remote_state['public_url']
+                   else [remote_state['public_url'], 'http://192.168.10.25:8577/m', 'http://127.0.0.1:8577/m'])
             return await route.fulfill(json={
                 'ok': True,
                 'host': '127.0.0.1',
@@ -644,7 +657,16 @@ async def main():
                 'is_loopback': True,
                 'token_required': False,
                 'lan_ips': ['192.168.10.25'],
-                'suggested_urls': ['http://192.168.10.25:8577/m', 'http://127.0.0.1:8577/m'],
+                'only_private_lan_ips': True,
+                'public_url': remote_state['public_url'],
+                'suggested_urls': sug,
+            })
+        if url.path == '/api/remote-info/public-ip':
+            return await route.fulfill(json={
+                'ok': True,
+                'ip': '203.0.113.10',
+                'mobile_url': 'http://203.0.113.10:8577/m',
+                'source': 'test',
             })
         raise AssertionError('Unexpected GET: ' + url.path)
 
@@ -1065,6 +1087,23 @@ async def main():
         await page.locator('#remote-access-enable-form button[type="submit"]').click()
         await page.wait_for_function("() => localStorage.getItem('gui_token') === 'demo-auto-tok'")
         assert any(p['path'] == '/api/remote-access' and p['body'].get('enable_remote') is True for p in posts), posts
+        await page.locator('#modal [data-action="detect-remote-public-ip"]').click()
+        await page.wait_for_function("() => document.querySelector('#remote-url-input')?.value === 'http://203.0.113.10:8577/m'")
+        await page.locator('#remote-final-url').get_by_text('http://203.0.113.10:8577/m', exact=False).wait_for()
+        await page.locator('#modal [data-action="save-remote-public-url"]').click()
+        await page.locator('#notifications .toast').get_by_text('已保存为默认手机访问地址', exact=False).wait_for()
+        assert any(
+            p['path'] == '/api/remote-access'
+            and p['body'].get('public_url') == 'http://203.0.113.10:8577/m'
+            and p['body'].get('restart') is False
+            and p['body'].get('generate_token') is False
+            for p in posts
+        ), posts
+        remote_state['deferred_restart'] = True
+        await page.locator('#remote-access-enable-form button[type="submit"]').click()
+        await page.locator('#notifications .toast').get_by_text('未自动重启', exact=False).wait_for()
+        assert await page.locator('#remote-access-err').is_hidden()
+        remote_state['deferred_restart'] = False
         await page.evaluate("() => { localStorage.removeItem('gui_token'); sessionStorage.removeItem('gui_token'); }")
         await page.locator('#remote-url-input').fill('https://example.invalid/m')
         await page.locator('#remote-final-url').get_by_text('https://example.invalid/m', exact=False).wait_for()
@@ -1124,6 +1163,8 @@ async def main():
         await page.locator('#messager-auth-bar').get_by_text('UID 711111111', exact=False).wait_for()
         await page.locator('#messager-auth-bar [data-action="messager-open-auth-modal"]').click()
         await page.locator('#messager-auth-import-form').wait_for(state='visible')
+        modal_auth_txt = await page.locator('#modal').inner_text()
+        assert '未启用' not in modal_auth_txt and '已授权 · 永久有效' in modal_auth_txt, modal_auth_txt
         await page.locator('#messager-auth-import-form [data-action="messager-detect-uid"]').click()
         await page.locator('#messager-auth-import-form').get_by_text('UID 722222222', exact=False).wait_for()
         await page.locator('#messager-auth-tokens-input').fill('TCML1.demo2.sig')
@@ -1173,6 +1214,45 @@ async def main():
         messager_data['auth']['accounts']['示例账号甲'].update(authorized=True, status='active')
         await page.locator('#messager-auth-import-form [data-action="messager-sync-auth"]').click()
         await page.wait_for_function("() => (document.querySelector('#messager-account option[value=\"示例账号甲\"]')?.textContent || '').includes('已授权')")
+
+        # v1.11.2 auth modal regression: unlogged account distinction, CSS neutral tag & spacing/overflow, and draft/focus retention
+        cfg['accounts'].append({'name': '示例账号丙', 'groups': []})
+        messager_data['auth']['authorized_count'] = 1
+        messager_data['auth']['account_count'] = 3
+        messager_data['auth']['logged_in_account_count'] = 2
+        messager_data['auth']['accounts']['示例账号丙'] = {
+            'account': '示例账号丙', 'uid': '', 'uid_known': False, 'logged_in': False,
+            'uid_source': '', 'authorized': False, 'status': 'not_logged_in',
+            'jti': '', 'expires_at': 0, 'expires_label': '尚未登录', 'permanent': False,
+            'note': '', 'reason': '账号「示例账号丙」尚未扫码登录 Telegram，请先在「账号与规则」完成登录后再识别 UID 与授权',
+        }
+        await page.locator('#messager-auth-import-form [data-action="messager-sync-auth"]').click()
+        await page.locator('#messager-auth-bar').get_by_text('已授权 1 / 2 个已登录账号（1 个未登录）', exact=False).wait_for()
+        await page.locator('#modal .tag-auth-pending').filter(has_text='尚未登录').wait_for(state='visible')
+        await page.locator('#modal').get_by_text('尚未登录 Telegram（无需识别 UID）', exact=True).wait_for()
+        modal_v1112_txt = await page.locator('#modal').inner_text()
+        assert '未启用' not in modal_v1112_txt, modal_v1112_txt
+        assert await page.locator('#modal [data-action="messager-detect-uid"][data-account="示例账号丙"]').count() == 0
+        auth_layout = await page.evaluate('''() => {
+            const modal = document.querySelector('#modal');
+            const pendingTag = modal?.querySelector('.tag-auth-pending');
+            const tagBg = pendingTag ? getComputedStyle(pendingTag).backgroundColor : '';
+            const lists = [...(modal?.querySelectorAll('.messager-auth-list') || [])];
+            const listClip = lists.some(el => el.scrollHeight > el.clientHeight + 2);
+            const titleRow = document.querySelector('#messager-auth-bar .messager-auth-title-row')?.getBoundingClientRect();
+            const accRow = document.querySelector('#messager-auth-bar .messager-auth-account-row')?.getBoundingClientRect();
+            const gap = (titleRow && accRow) ? (accRow.top - titleRow.bottom) : -1;
+            return { tagBg, listClip, gap };
+        }''')
+        assert auth_layout['tagBg'] and not auth_layout['tagBg'].startswith(('rgba(0, 122, 255', 'rgb(0, 122, 255')), auth_layout
+        assert not auth_layout['listClip'], auth_layout
+        assert auth_layout['gap'] >= 6, auth_layout
+        await page.locator('#messager-auth-tokens-input').focus()
+        await page.locator('#messager-auth-tokens-input').fill('DRAFT-KEEP-123')
+        await page.evaluate("() => { window.__authInp = document.querySelector('#messager-auth-tokens-input'); }")
+        await page.wait_for_timeout(1300)
+        assert await page.evaluate("() => document.querySelector('#messager-auth-tokens-input') === window.__authInp && document.querySelector('#messager-auth-tokens-input').value === 'DRAFT-KEEP-123' && document.activeElement?.id === 'messager-auth-tokens-input'")
+        await page.locator('#messager-auth-tokens-input').fill('')
         await page.locator('#messager-auth-import-form [data-action="close-modal"]').first.click()
 
         await browser.close()

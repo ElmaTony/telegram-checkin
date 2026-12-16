@@ -1206,14 +1206,14 @@ def import_cloud_bundle(bundle_path, *, base_dir=None, cloud_adapt=True, force_h
         except (OSError, yaml.YAMLError):
             existing_cfg = {}
     if parsed_cfg is not None and existing_cfg:
-        for host_key in ('gui_token', 'gui_host', 'gui_port'):
+        for host_key in ('gui_token', 'gui_host', 'gui_port', 'gui_public_url'):
             old_val = existing_cfg.get(host_key)
             has_old = (isinstance(old_val, str) and bool(old_val.strip())) or (host_key == 'gui_port' and isinstance(old_val, int))
             if has_old and parsed_cfg.get(host_key) != old_val:
                 parsed_cfg[host_key] = old_val
                 if host_key == 'gui_token':
                     host_adapt_notes.append('已保留当前主机的控制台访问令牌以确保远程连接不中断')
-                elif host_key in ('gui_host', 'gui_port'):
+                elif host_key in ('gui_host', 'gui_port', 'gui_public_url'):
                     host_adapt_notes.append(f'已保留当前主机的控制台监听配置 ({host_key})')
 
     skip_empty_secrets = False

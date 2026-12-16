@@ -1118,7 +1118,7 @@ def verify_telegram_connectivity(
     *,
     account=None,
     timeout=10.0,
-    retries=1,
+    retries=2,
     url="https://web.telegram.org/k/",
 ):
     """Verify at least one configured/active proxy (or direct path) actually reaches Telegram Web."""
@@ -1161,10 +1161,11 @@ def verify_telegram_connectivity(
 
     attempts = []
     last_err = ""
+    retry_delays = (0.8, 2.0)
     total_tries = max(1, int(retries) + 1)
     for attempt in range(total_tries):
         if attempt > 0:
-            time.sleep(0.4)
+            time.sleep(retry_delays[min(attempt - 1, len(retry_delays) - 1)])
         for cand in candidates:
             lbl = cand["label"]
             if not cand.get("tcp_ok", True):

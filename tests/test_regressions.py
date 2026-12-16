@@ -1209,4 +1209,174 @@ class V1111RegressionTests(unittest.TestCase):
                 self.assertFalse((profiles / f'{config.safe_name("CustomAcct")}.uid.json').exists())
 
 
+class V1112RemoteAndStabilityTests(unittest.TestCase):
+    def test_gui_public_url_validation_and_migration_preservation(self):
+        from core import migration
+
+        for good_url in ('', 'http://203.0.113.10:8577', 'https://demo.example.invalid/panel'):
+            cfg = copy.deepcopy(FIXTURE)
+            cfg['gui_public_url'] = good_url
+            self.assertIsNone(config.validate_config(cfg), good_url)
+
+        for bad_url in (
+            123,
+            'http://203.0.113.10:8577 /m',
+            'https://demo.example.invalid/m?a=1',
+            'https://demo.example.invalid/m#frag',
+            'ftp://demo.example.invalid/m',
+            'https:///m',
+        ):
+            cfg = copy.deepcopy(FIXTURE)
+            cfg['gui_public_url'] = bad_url
+            self.assertTrue(bool(config.validate_config(cfg)), repr(bad_url))
+
+        with tempfile.TemporaryDirectory(prefix='v1112-mig-pub-') as tmp:
+            import yaml
+
+            root = Path(tmp)
+            src = root / 'src'
+            dst = root / 'dst'
+            src.mkdir()
+            dst.mkdir()
+            (src / 'config.yaml').write_text(yaml.safe_dump(copy.deepcopy(FIXTURE), allow_unicode=True), encoding='utf-8')
+            dst_cfg = copy.deepcopy(FIXTURE)
+            dst_cfg.update({
+                'gui_host': '0.0.0.0',
+                'gui_port': 8577,
+                'gui_token': 'host-secret-tok',
+                'gui_public_url': 'http://203.0.113.10:8577/m',
+            })
+            (dst / 'config.yaml').write_text(yaml.safe_dump(dst_cfg, allow_unicode=True), encoding='utf-8')
+            bundle_path = root / 'bundle.zip'
+            migration.export_cloud_bundle(bundle_path, base_dir=src, include_messager=False, include_history=False)
+            migration.import_cloud_bundle(bundle_path, base_dir=dst, cloud_adapt=False)
+            imported = yaml.safe_load((dst / 'config.yaml').read_text(encoding='utf-8'))
+            self.assertEqual(imported.get('gui_public_url'), 'http://203.0.113.10:8577/m')
+            self.assertEqual(imported.get('gui_token'), 'host-secret-tok')
+
+    def test_remote_info_public_url_public_ip_and_deferred_restart(self):
+        import urllib.request
+        from core import messager
+
+        with tempfile.TemporaryDirectory(prefix='v1112-remote-') as tmp:
+            root = Path(tmp)
+            (root / 'data' / 'locks').mkdir(parents=True)
+            cfg = copy.deepcopy(FIXTURE)
+            cfg['gui_public_url'] = 'http://203.0.113.10:8577'
+            with patch.object(config, 'BASE_DIR', root), \
+                 patch.object(config, 'CONFIG_PATH', root / 'config.yaml'), \
+                 patch.object(gui, 'BASE_DIR', root), \
+                 patch.object(gui, 'CONFIG_PATH', root / 'config.yaml'), \
+                 patch.dict(gui._RUNTIME_LISTEN, {'host': '127.0.0.1', 'port': 8577, 'token': '', 'dual_stack': False}), \
+                 patch.object(gui, '_discover_lan_ips', return_value=['10.0.4.12']):
+                config.save_config(cfg)
+                gui._invalidate_cfg_cache()
+                imsg = messager.MessagerService(gui.read_cfg, lambda: False, base_dir=root, recover_on_init=False)
+                client = gui.app.test_client()
+                with patch.object(gui, 'MESSAGER', imsg):
+                    # 1) /api/remote-info puts normalized public_url before VPC private LAN IP & sets only_private_lan_ips
+                    with patch.dict(gui._RUNTIME_LISTEN, {'host': '0.0.0.0', 'port': 8577, 'token': 'tok-r', 'dual_stack': False}):
+                        r_info = client.get('/api/remote-info', headers={'X-Token': 'tok-r'})
+                    self.assertEqual(r_info.status_code, 200)
+                    info = r_info.get_json()
+                    self.assertEqual(info['public_url'], 'http://203.0.113.10:8577/m')
+                    self.assertTrue(info['only_private_lan_ips'])
+                    self.assertEqual(info['suggested_urls'][0], 'http://203.0.113.10:8577/m')
+                    self.assertLess(info['suggested_urls'].index('http://203.0.113.10:8577/m'), info['suggested_urls'].index('http://10.0.4.12:8577/m'))
+
+                    # 2) /api/remote-info/public-ip uses empty ProxyHandler, rejects private IP, falls back to next endpoint
+                    seen_proxies = []
+
+                    class _FakeResp:
+                        def __init__(self, payload):
+                            self._payload = payload
+
+                        def read(self, _n=-1):
+                            return self._payload
+
+                        def __enter__(self):
+                            return self
+
+                        def __exit__(self, *args):
+                            return False
+
+                    class _FakeOpener:
+                        def open(self, req, timeout=None):
+                            url = req.full_url
+                            if '4.ipw.cn' in url:
+                                return _FakeResp(b'10.0.4.5\n')
+                            if 'ipify.org' in url:
+                                raise OSError('timeout')
+                            return _FakeResp(b'93.184.216.34\n')
+
+                    def _fake_build_opener(*handlers):
+                        for h in handlers:
+                            if isinstance(h, urllib.request.ProxyHandler):
+                                seen_proxies.append(dict(h.proxies))
+                        return _FakeOpener()
+
+                    with patch('gui.urllib.request.build_opener', side_effect=_fake_build_opener):
+                        r_pub = client.get('/api/remote-info/public-ip')
+                    self.assertEqual(r_pub.status_code, 200)
+                    pub_data = r_pub.get_json()
+                    self.assertEqual(seen_proxies, [{}])
+                    self.assertEqual(pub_data['ip'], '93.184.216.34')
+                    self.assertEqual(pub_data['mobile_url'], 'http://93.184.216.34:8577/m')
+
+                    class _FailOpener:
+                        def open(self, _req, timeout=None):
+                            return _FakeResp(b'127.0.0.1\n')
+
+                    with patch('gui.urllib.request.build_opener', return_value=_FailOpener()):
+                        r_pub_fail = client.get('/api/remote-info/public-ip')
+                    self.assertEqual(r_pub_fail.status_code, 502)
+                    self.assertFalse(r_pub_fail.get_json()['ok'])
+
+                    # 3) POST /api/remote-access with only public_url updates gui_public_url without altering gui_host or generating token
+                    r_pub_save = client.post('/api/remote-access', json={'public_url': 'http://203.0.113.20:8577', 'generate_token': False, 'restart': False})
+                    self.assertEqual(r_pub_save.status_code, 200, r_pub_save.get_data(as_text=True))
+                    d_pub_save = r_pub_save.get_json()
+                    self.assertEqual(d_pub_save['gui_public_url'], 'http://203.0.113.20:8577/m')
+                    self.assertEqual(d_pub_save['gui_host'], '127.0.0.1')
+                    self.assertEqual(d_pub_save['generated_token'], '')
+                    self.assertFalse(d_pub_save['token_configured'])
+
+                    r_pub_clear = client.post('/api/remote-access', json={'public_url': '', 'restart': False})
+                    self.assertEqual(r_pub_clear.status_code, 200)
+                    self.assertEqual(r_pub_clear.get_json()['gui_public_url'], '')
+                    self.assertEqual(r_pub_clear.get_json()['generated_token'], '')
+
+                    # 4) Busy BOT / active MESSAGER saves remote config & returns 200 deferred_restart=True
+                    cb_called = []
+                    with patch.object(gui, '_UPDATE_RESTART_CALLBACK', lambda *a, **kw: cb_called.append(True)), \
+                         patch.dict(gui.BOT, {'busy': True}):
+                        r_def_bot = client.post('/api/remote-access', json={'enable_remote': True, 'restart': True})
+                    self.assertEqual(r_def_bot.status_code, 200, r_def_bot.get_data(as_text=True))
+                    d_bot = r_def_bot.get_json()
+                    self.assertEqual(d_bot['gui_host'], '0.0.0.0')
+                    self.assertTrue(d_bot['token_configured'])
+                    self.assertTrue(bool(d_bot['generated_token']))
+                    self.assertTrue(d_bot['deferred_restart'])
+                    self.assertFalse(d_bot['restarting'])
+                    self.assertIn('未自动重启', d_bot['message'])
+                    self.assertEqual(cb_called, [])
+
+                    # 5) Active MESSAGER with valid token also defers restart cleanly
+                    tok = d_bot['generated_token']
+                    busy_msg = type('_BusyMsg', (), {'active': True})()
+                    with patch.object(gui, 'MESSAGER', busy_msg), \
+                         patch.object(gui, '_UPDATE_RESTART_CALLBACK', lambda *a, **kw: cb_called.append(True)):
+                        r_def_msg = client.post(
+                            '/api/remote-access',
+                            headers={'X-Token': tok},
+                            json={'enable_remote': True, 'public_url': 'http://203.0.113.10:8577/m', 'restart': True},
+                        )
+                    self.assertEqual(r_def_msg.status_code, 200, r_def_msg.get_data(as_text=True))
+                    d_msg = r_def_msg.get_json()
+                    self.assertTrue(d_msg['deferred_restart'])
+                    self.assertFalse(d_msg['restarting'])
+                    self.assertEqual(d_msg['gui_public_url'], 'http://203.0.113.10:8577/m')
+                    self.assertEqual(cb_called, [])
+
+
 if __name__=='__main__': unittest.main()

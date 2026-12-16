@@ -1196,6 +1196,79 @@ class V1111LevelDbAndAuthAuditTests(unittest.TestCase):
                 self.assertEqual(res.status_code, 200, res.get_data(as_text=True))
                 self.assertEqual(res.get_json()['uid'], '700000888')
 
+    def test_not_logged_in_vs_uid_unknown_and_no_license_and_probe_cache(self):
+        cfg = {
+            'accounts': [
+                {'name': 'Alpha'},
+                {'name': 'MarkerOnlyAcc'},
+                {'name': 'AuthNoUidAcc'},
+                {'name': 'UnloggedAcc'},
+            ]
+        }
+        prefix = b'_https://web.telegram.org\x00'
+
+        # Alpha: logged in with real UID in LevelDB
+        alpha_ldb = self.root / 'data' / 'web_profiles' / 'Alpha' / 'Default' / 'Local Storage' / 'leveldb'
+        alpha_ldb.mkdir(parents=True)
+        (alpha_ldb / '000001.log').write_bytes(_build_leveldb_wal_log(1, [
+            ('put', prefix + b'\x01user_auth', b'\x01' + json.dumps({'id': 710000001, 'dcID': 5}).encode('utf-8')),
+        ]))
+
+        # MarkerOnlyAcc: has .loggedin marker but no UID cached
+        (self.root / 'data' / 'web_profiles' / 'MarkerOnlyAcc.loggedin').write_text('ok', encoding='utf-8')
+
+        # AuthNoUidAcc: LevelDB has dc2_auth_key (authenticated) without UID or .loggedin
+        auth_no_uid_ldb = self.root / 'data' / 'web_profiles' / 'AuthNoUidAcc' / 'Default' / 'Local Storage' / 'leveldb'
+        auth_no_uid_ldb.mkdir(parents=True)
+        (auth_no_uid_ldb / '000001.log').write_bytes(_build_leveldb_wal_log(2, [
+            ('put', prefix + b'\x01dc2_auth_key', b'\x01"deadbeef"'),
+        ]))
+
+        # UnloggedAcc: non-empty LevelDB profile with bare dcId / build metadata only (no auth, no .loggedin)
+        unlogged_ldb = self.root / 'data' / 'web_profiles' / 'UnloggedAcc' / 'Default' / 'Local Storage' / 'leveldb'
+        unlogged_ldb.mkdir(parents=True)
+        (unlogged_ldb / '000001.log').write_bytes(_build_leveldb_wal_log(3, [
+            ('put', prefix + b'\x01account1', b'\x01' + json.dumps({'dcId': 5}).encode('utf-8')),
+            ('put', prefix + b'\x01k_build', b'\x011234'),
+        ]))
+
+        # 1) Without any active license, unlogged account remains 'no_license'
+        summary0 = self.svc.get_status_summary(cfg)
+        self.assertFalse(summary0['has_any_active_license'])
+        self.assertEqual(summary0['accounts']['UnloggedAcc']['status'], 'no_license')
+        self.assertFalse(summary0['accounts']['UnloggedAcc']['logged_in'])
+
+        # 2) Import an active license -> logged-in/unlogged accounts are separated accurately
+        tok = auth_helpers.make_test_token(['710000001'], jti='v1112_alpha', iat=self.clock[0] - 10)
+        res = self.svc.import_tokens(tok)
+        self.assertEqual(res['imported_count'], 1)
+        summary1 = self.svc.get_status_summary(cfg)
+        self.assertTrue(summary1['has_any_active_license'])
+        self.assertEqual(summary1['account_count'], 4)
+        self.assertEqual(summary1['logged_in_account_count'], 3)
+        self.assertEqual(summary1['authorized_count'], 1)
+        self.assertTrue(summary1['accounts']['Alpha']['logged_in'])
+        self.assertEqual(summary1['accounts']['Alpha']['status'], 'authorized')
+        self.assertTrue(summary1['accounts']['MarkerOnlyAcc']['logged_in'])
+        self.assertEqual(summary1['accounts']['MarkerOnlyAcc']['status'], 'uid_unknown')
+        self.assertTrue(summary1['accounts']['AuthNoUidAcc']['logged_in'])
+        self.assertEqual(summary1['accounts']['AuthNoUidAcc']['status'], 'uid_unknown')
+        self.assertFalse(summary1['accounts']['UnloggedAcc']['logged_in'])
+        self.assertEqual(summary1['accounts']['UnloggedAcc']['status'], 'not_logged_in')
+        self.assertEqual(summary1['accounts']['UnloggedAcc']['expires_label'], '尚未登录')
+
+        # 3) Repeated get_status_summary calls hit _uid_probe_sigs/_uid_probe_has_auth O(1) cache for UnloggedAcc
+        self.svc.invalidate_all_caches()
+        cfg_unlogged = {'accounts': [{'name': 'UnloggedAcc'}]}
+        with patch('core.messager_auth.extract_local_storage_from_leveldb', return_value={'k_build': '1234'}) as ext_mock:
+            s_a = self.svc.get_status_summary(cfg_unlogged)
+            s_b = self.svc.get_status_summary(cfg_unlogged)
+            s_c = self.svc.get_status_summary(cfg_unlogged)
+            self.assertEqual(ext_mock.call_count, 1)
+            for s in (s_a, s_b, s_c):
+                self.assertEqual(s['accounts']['UnloggedAcc']['status'], 'not_logged_in')
+                self.assertFalse(s['accounts']['UnloggedAcc']['logged_in'])
+
 
 if __name__ == '__main__':
     unittest.main()

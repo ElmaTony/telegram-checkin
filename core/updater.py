@@ -959,15 +959,38 @@ def _validate_rel_parts(raw_name):
     return parts
 
 
+_WIN_LOCK_RETRY_DELAYS = (0.2, 0.4, 0.8, 1.2, 1.8)
+
+
+def _is_windows_host():
+    return os.name == "nt"
+
+
+def _with_win_lock_retry(fn):
+    """Retry transient Windows file locks (e.g. Defender real-time scan on newly extracted binaries)."""
+    is_win = _is_windows_host()
+    attempts = (len(_WIN_LOCK_RETRY_DELAYS) + 1) if is_win else 1
+    for idx in range(attempts):
+        try:
+            return fn()
+        except PermissionError:
+            if not is_win or idx >= len(_WIN_LOCK_RETRY_DELAYS):
+                raise
+            time.sleep(_WIN_LOCK_RETRY_DELAYS[idx])
+
+
 def _sha256_file(path):
-    h = hashlib.sha256()
-    with open(path, "rb") as fh:
-        while True:
-            chunk = fh.read(1024 * 128)
-            if not chunk:
-                break
-            h.update(chunk)
-    return h.hexdigest()
+    def _hash_once():
+        h = hashlib.sha256()
+        with open(path, "rb") as fh:
+            while True:
+                chunk = fh.read(1024 * 128)
+                if not chunk:
+                    break
+                h.update(chunk)
+        return h.hexdigest()
+
+    return _with_win_lock_retry(_hash_once)
 
 
 def _parse_sha256_text(text):
@@ -998,8 +1021,12 @@ def _safe_extract_archive(archive_path, extract_dir):
                     target.mkdir(parents=True, exist_ok=True)
                     continue
                 target.parent.mkdir(parents=True, exist_ok=True)
-                with zf.open(info, "r") as src, open(target, "wb") as dst:
-                    shutil.copyfileobj(src, dst)
+
+                def _write_zip_member():
+                    with zf.open(info, "r") as src, open(target, "wb") as dst:
+                        shutil.copyfileobj(src, dst)
+
+                _with_win_lock_retry(_write_zip_member)
                 perm = (info.external_attr >> 16) & 0o777
                 if perm and os.name != "nt":
                     os.chmod(target, perm | 0o600)
@@ -1018,11 +1045,15 @@ def _safe_extract_archive(archive_path, extract_dir):
                     target.mkdir(parents=True, exist_ok=True)
                     continue
                 target.parent.mkdir(parents=True, exist_ok=True)
-                extracted = tf.extractfile(member)
-                if extracted is None:
-                    raise ValueError(f"无法读取压缩包文件：{member.name}")
-                with extracted, open(target, "wb") as dst:
-                    shutil.copyfileobj(extracted, dst)
+
+                def _write_tar_member():
+                    extracted = tf.extractfile(member)
+                    if extracted is None:
+                        raise ValueError(f"无法读取压缩包文件：{member.name}")
+                    with extracted, open(target, "wb") as dst:
+                        shutil.copyfileobj(extracted, dst)
+
+                _with_win_lock_retry(_write_tar_member)
                 if os.name != "nt" and (member.mode & 0o777):
                     os.chmod(target, (member.mode & 0o777) | 0o600)
     else:

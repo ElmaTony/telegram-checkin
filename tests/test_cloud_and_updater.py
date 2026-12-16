@@ -3026,5 +3026,94 @@ class V1111CloudUpdaterAndDeployTests(unittest.TestCase):
             self.assertIn('StateDirectoryMode=0700', txt, unit)
 
 
+class V1112UpdaterAndProxyResilienceTests(unittest.TestCase):
+    def test_sha256_file_retries_transient_windows_permission_error(self):
+        import builtins
+
+        with tempfile.TemporaryDirectory(prefix='v1112-winlock-') as tmp:
+            sample = Path(tmp) / 'payload.bin'
+            raw = b'telegram-checkin-v1112-payload'
+            sample.write_bytes(raw)
+            expected = _sha256_bytes(raw)
+
+            orig_open = builtins.open
+            calls = {'n': 0}
+
+            def _flaky_open(file, *args, **kwargs):
+                if Path(file) == sample:
+                    calls['n'] += 1
+                    if calls['n'] <= 2:
+                        raise PermissionError(13, 'WinError 32 simulated AV lock')
+                return orig_open(file, *args, **kwargs)
+
+            with patch.object(updater, '_is_windows_host', return_value=True), \
+                 patch('core.updater.time.sleep') as sleep_mock, \
+                 patch('builtins.open', side_effect=_flaky_open):
+                actual = updater._sha256_file(sample)
+            self.assertEqual(actual, expected)
+            self.assertEqual(calls['n'], 3)
+            self.assertEqual(sleep_mock.call_count, 2)
+
+            calls_non_win = {'n': 0}
+
+            def _fail_once(file, *args, **kwargs):
+                if Path(file) == sample:
+                    calls_non_win['n'] += 1
+                    raise PermissionError(13, 'EACCES')
+                return orig_open(file, *args, **kwargs)
+
+            with patch.object(updater, '_is_windows_host', return_value=False), \
+                 patch('core.updater.time.sleep') as sleep_non_win, \
+                 patch('builtins.open', side_effect=_fail_once):
+                with self.assertRaises(PermissionError):
+                    updater._sha256_file(sample)
+            self.assertEqual(calls_non_win['n'], 1)
+            self.assertEqual(sleep_non_win.call_count, 0)
+
+    def test_verify_telegram_connectivity_default_retries_recover_transient_ssl_eof(self):
+        from core import proxy
+
+        http_calls = {'n': 0}
+
+        def _flaky_probe(_target_url, proxy_url=None, *, timeout=10.0):
+            if str(proxy_url or '').startswith('http://'):
+                http_calls['n'] += 1
+                if http_calls['n'] <= 2:
+                    return (False, 80, '[SSL: UNEXPECTED_EOF_WHILE_READING] EOF occurred in violation of protocol')
+                return (True, 42, 'HTTP 200')
+            return (False, 85, '[SSL: UNEXPECTED_EOF_WHILE_READING] EOF occurred in violation of protocol')
+
+        with patch('core.proxy.time.sleep') as sleep_mock, \
+             patch.object(proxy, '_proxy_is_reachable', return_value=True), \
+             patch.object(proxy, '_probe_http_endpoint', side_effect=_flaky_probe):
+            res = proxy.verify_telegram_connectivity({'web_proxy': 'http://127.0.0.1:7897'})
+        self.assertTrue(res['ok'])
+        self.assertEqual(http_calls['n'], 3)
+        self.assertEqual(sleep_mock.call_args_list, [unittest.mock.call(0.8), unittest.mock.call(2.0)])
+
+    def test_messager_apply_delete_outcome_deferred_retry_preserves_attempts_and_bumps_due_ts(self):
+        from core import messager
+
+        with tempfile.TemporaryDirectory(prefix='v1112-del-defer-') as tmp:
+            root = Path(tmp)
+            cfg = {'accounts': [{'name': 'Alpha', 'groups': [{'chat': '-101', 'title': 'Demo', 'method': 'text', 'message': '签到'}]}]}
+            svc = messager.MessagerService(lambda: cfg, lambda: False, base_dir=root, recover_on_init=False)
+            svc._wall_ts = lambda: 1000.0
+            svc._state['pending_deletes'] = [{
+                'id': 'del-1',
+                'mid': '881',
+                'account': 'Alpha',
+                'chat': '-101',
+                'attempts': 1,
+                'due_ts': 1005.0,
+            }]
+            svc._apply_delete_outcome('del-1', '881', {'ok': False, 'status': 'deferred_retry', 'reason': 'proxy down'}, account='Alpha')
+            kept = svc._state.get('pending_deletes') or []
+            self.assertEqual(len(kept), 1)
+            self.assertEqual(kept[0]['attempts'], 1)
+            self.assertEqual(kept[0]['last_attempt_ts'], 1000.0)
+            self.assertEqual(kept[0]['due_ts'], 1020.0)
+
+
 if __name__ == '__main__':
     unittest.main()

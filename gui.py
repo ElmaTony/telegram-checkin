@@ -2716,6 +2716,52 @@ def _external_request_mobile_url():
     return f'{scheme}://{raw_host}/m'
 
 
+def _normalize_public_mobile_url(raw_url):
+    text = str(raw_url or '').strip()
+    if not text:
+        return ''
+    if any(ch in text for ch in ('\r', '\n', '\t', ' ', '#', '?')):
+        return ''
+    try:
+        parsed = urllib.parse.urlsplit(text)
+    except ValueError:
+        return ''
+    scheme = (parsed.scheme or '').lower()
+    if scheme not in ('http', 'https') or not parsed.netloc or not parsed.hostname:
+        return ''
+    path = (parsed.path or '').rstrip('/')
+    if not path.endswith('/m'):
+        path = f'{path}/m'
+    return urllib.parse.urlunsplit((scheme, parsed.netloc, path, '', ''))
+
+
+def _is_global_public_ip(raw_ip):
+    text = str(raw_ip or '').strip()
+    if not text:
+        return False
+    try:
+        addr = ipaddress.ip_address(text)
+    except ValueError:
+        return False
+    return (
+        addr.is_global
+        and not addr.is_private
+        and not addr.is_loopback
+        and not addr.is_link_local
+        and not addr.is_multicast
+        and not addr.is_reserved
+        and addr not in _TUN_FAKE_NET
+    )
+
+
+def _effective_listen_port():
+    try:
+        _host, port, _token = _gui_listen()
+    except ValueError:
+        port = int(_RUNTIME_LISTEN.get('port') or 8577)
+    return int(_RUNTIME_LISTEN.get('port') or port or 8577)
+
+
 @app.get('/api/remote-info')
 def api_remote_info():
     try:
@@ -2724,6 +2770,11 @@ def api_remote_info():
         host = str(_RUNTIME_LISTEN.get('host') or HOST).strip()
         port = int(_RUNTIME_LISTEN.get('port') or 8577)
         token = str(_RUNTIME_LISTEN.get('token') or '').strip()
+    try:
+        cfg_pub_raw = str(read_cfg().get('gui_public_url') or '').strip()
+    except ValueError:
+        cfg_pub_raw = ''
+    public_url = _normalize_public_mobile_url(cfg_pub_raw)
     eff_host = str(_RUNTIME_LISTEN.get('host') or host or HOST).strip()
     eff_port = int(_RUNTIME_LISTEN.get('port') or port)
     eff_token = str(_current_token() or token or '').strip()
@@ -2732,10 +2783,13 @@ def api_remote_info():
     is_v6_any = low_host in ('::', '::0')
     dual_stack = bool(_RUNTIME_LISTEN.get('dual_stack'))
     lan_ips = _discover_lan_ips()
+    only_private_lan_ips = bool(lan_ips) and all(not _is_global_public_ip(ip) for ip in lan_ips)
     ext_url = _external_request_mobile_url()
     urls = []
     if ext_url:
         urls.append(ext_url)
+    if public_url and public_url not in urls:
+        urls.append(public_url)
     if is_loopback:
         if f'http://127.0.0.1:{eff_port}/m' not in urls:
             urls.append(f'http://127.0.0.1:{eff_port}/m')
@@ -2763,6 +2817,8 @@ def api_remote_info():
         is_loopback=is_loopback,
         token_required=bool(eff_token),
         lan_ips=lan_ips,
+        only_private_lan_ips=only_private_lan_ips,
+        public_url=public_url,
         suggested_urls=urls,
         reachable_urls=reachable_urls,
         current_access_url=ext_url,
@@ -2776,15 +2832,44 @@ def api_remote_info():
     )
 
 
+@app.get('/api/remote-info/public-ip')
+def api_remote_public_ip():
+    """Probe the host's direct egress public IP (explicitly bypassing any local proxy)."""
+    eff_port = _effective_listen_port()
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    endpoints = ('https://4.ipw.cn', 'https://api.ipify.org', 'https://ifconfig.me/ip')
+    for ep in endpoints:
+        req = urllib.request.Request(ep, headers={'User-Agent': 'telegram-checkin-remote-probe'})
+        try:
+            with opener.open(req, timeout=3.5) as resp:
+                raw_txt = resp.read(128).decode('utf-8', errors='ignore').strip()
+        except Exception:
+            continue
+        first_line = raw_txt.splitlines()[0].strip() if raw_txt else ''
+        if _is_global_public_ip(first_line):
+            ip_obj = ipaddress.ip_address(first_line)
+            ip_str = str(ip_obj)
+            fmt_ip = f'[{ip_str}]' if ip_obj.version == 6 else ip_str
+            return jsonify(
+                ok=True,
+                ip=ip_str,
+                mobile_url=f'http://{fmt_ip}:{eff_port}/m',
+                source=ep,
+            )
+    return jsonify(ok=False, error='未能探测到服务器公网 IP，请检查服务器外网连通性或手动填写公网 IP / 域名'), 502
+
+
 @app.post('/api/remote-access')
 def api_remote_access():
     data = body()
+    has_enable = 'enable_remote' in data
     enable_remote = data.get('enable_remote', True)
     if not isinstance(enable_remote, bool):
         raise ValueError('enable_remote 必须是布尔值')
     restart = data.get('restart', True)
     if not isinstance(restart, bool):
         raise ValueError('restart 必须是布尔值')
+    has_host = 'host' in data
     req_host = data.get('host')
     if req_host is not None and not isinstance(req_host, str):
         raise ValueError('host 必须是字符串')
@@ -2797,17 +2882,32 @@ def api_remote_access():
     generate_token = data.get('generate_token', True)
     if not isinstance(generate_token, bool):
         raise ValueError('generate_token 必须是布尔值')
+    has_public_url = 'public_url' in data
+    req_public_url = data.get('public_url')
+    if has_public_url and req_public_url is not None and not isinstance(req_public_url, str):
+        raise ValueError('public_url 必须是字符串')
 
-    target_host = (
-        req_host.strip()
-        if isinstance(req_host, str) and req_host.strip()
-        else ('0.0.0.0' if enable_remote else '127.0.0.1')
-    )
+    norm_public_url = ''
+    if has_public_url:
+        raw_pub = str(req_public_url or '').strip()
+        if raw_pub:
+            norm_public_url = _normalize_public_mobile_url(raw_pub)
+            if not norm_public_url:
+                raise ValueError('public_url 必须是有效的 http:// 或 https:// 地址（不含查询参数或片段）')
+
+    update_listen_host = has_enable or has_host or not has_public_url
+    target_host = None
+    if update_listen_host:
+        target_host = (
+            req_host.strip()
+            if isinstance(req_host, str) and req_host.strip()
+            else ('0.0.0.0' if enable_remote else '127.0.0.1')
+        )
     env_host = os.environ.get('CHECKIN_GUI_HOST', '').strip()
     env_port = os.environ.get('CHECKIN_GUI_PORT', '').strip()
     env_token = os.environ.get('CHECKIN_GUI_TOKEN', '').strip()
 
-    if env_host and env_host.lower().strip('[]') != target_host.lower().strip('[]'):
+    if target_host is not None and env_host and env_host.lower().strip('[]') != target_host.lower().strip('[]'):
         if updater.is_systemd_managed():
             raise RuntimeError(
                 f'当前监听地址已由环境变量 CHECKIN_GUI_HOST={env_host} 锁定；'
@@ -2820,24 +2920,34 @@ def api_remote_access():
         raise RuntimeError(f'当前监听端口已由环境变量 CHECKIN_GUI_PORT={env_port} 锁定，请在启动环境修改后再重启服务')
 
     cb = _UPDATE_RESTART_CALLBACK
+    busy_deferred = False
     with _lock, FileLock(BASE_DIR / 'data' / 'locks' / 'round.lock'):
         _assert_not_restarting()
         _assert_not_updating()
         _refresh_login()
-        if restart and (BOT['busy'] or BOT['scanning'] or MESSAGER.active):
-            raise RuntimeError('当前有正在执行的签到、扫描或群聊发言任务，请等待完成后再重启应用远程访问设置')
+        busy_deferred = bool(restart and (BOT['busy'] or BOT['scanning'] or MESSAGER.active))
         cfg = read_cfg()
         new_cfg = copy.deepcopy(cfg)
-        new_cfg['gui_host'] = target_host
+        if target_host is not None:
+            new_cfg['gui_host'] = target_host
         if req_port is not None:
             new_cfg['gui_port'] = int(req_port)
         elif not new_cfg.get('gui_port'):
             new_cfg['gui_port'] = int(_RUNTIME_LISTEN.get('port') or 8577)
 
+        if has_public_url:
+            if norm_public_url:
+                new_cfg['gui_public_url'] = norm_public_url
+            else:
+                new_cfg.pop('gui_public_url', None)
+
+        eff_target_host = str(new_cfg.get('gui_host') or HOST)
         generated_token = ''
-        host_norm = target_host.lower().strip('[]')
+        host_norm = eff_target_host.lower().strip('[]')
         is_non_local = host_norm not in ('127.0.0.1', 'localhost', '::1', '')
         clean_req_tok = req_token.strip() if isinstance(req_token, str) else ''
+        if not update_listen_host and not clean_req_tok:
+            generate_token = False
         if clean_req_tok:
             new_cfg['gui_token'] = clean_req_tok
         elif is_non_local and not env_token and not str(new_cfg.get('gui_token') or '').strip():
@@ -2854,17 +2964,25 @@ def api_remote_access():
         _invalidate_cfg_cache()
 
     restarting = False
-    if restart and callable(cb):
+    if restart and not busy_deferred and callable(cb):
         ver = _app_version()
         restarting = bool(_schedule_graceful_restart(cb, {'applied_version': ver}, 0.8, ver, from_update=False))
 
+    msg = (
+        '远程监听配置已保存；当前有签到、扫描或群聊发言任务正在运行，未自动重启，待任务空闲或手动重启控制台后生效'
+        if busy_deferred
+        else ''
+    )
     return jsonify(
         ok=True,
         gui_host=new_cfg.get('gui_host', HOST),
         gui_port=int(new_cfg.get('gui_port') or 8577),
+        gui_public_url=str(new_cfg.get('gui_public_url') or ''),
         token_configured=bool(env_token or str(new_cfg.get('gui_token') or '').strip()),
         generated_token=generated_token,
         restarting=restarting,
+        deferred_restart=busy_deferred,
+        message=msg,
         can_self_restart=bool(callable(cb)),
         revision=revision(new_cfg),
     ), (202 if restarting else 200)

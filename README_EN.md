@@ -11,7 +11,7 @@
   <p>No <code>api_id</code> or <code>api_hash</code> required. Sign in once via QR code and run 24/7 unattended on desktop or low-spec Windows &amp; Linux cloud servers.</p>
 
   <p>
-    <a href="#download"><strong>Download v1.11.1</strong></a> ·
+    <a href="#download"><strong>Download v1.11.2</strong></a> ·
     <a href="#key-features">Features</a> ·
     <a href="#screenshots">Screenshots</a> ·
     <a href="#quick-start">Quick Start</a> ·
@@ -46,7 +46,7 @@
 | **Evidence Attribution & Anti-Resend** | Anchors bot replies, modals, toasts, and button updates to message IDs and send timestamps to separate **Confirmed / Unconfirmed / Failed**; already-sent or uncertain chats default to read-only rechecks instead of blind resends. |
 | **Lossless Cloud Draft Protection** | Automatically backs up and clears existing input drafts before acting, then restores them to the exact account, chat, and forum topic upon success, failure, or cancellation; keeps a local backup and warning if safe restoration cannot be verified. |
 | **Unattended Schedule & WeChat Summaries** | Custom-timezone daily scheduler with ServerChan WeChat summaries that orchestrates **Messager yield → main check-in → safe retry for unsent transient failures → delayed read-only recheck → summary push → Messager resume & linked dispatch**. |
-| **Unified Liquid Glass & Mobile `/m`** | Desktop `/` and mobile `/m` share refined Liquid Glass optical layers, dynamic edge highlights, press feedback, and theme state; topbar offers an offline SVG QR remote modal with private LAN IP ranking (filtering virtual TUN subnets), reverse-proxy host detection, one-click `0.0.0.0` + token toggle, and local `#token=` sign-in, while `/m` features exponential backoff reconnects, non-dismissing search, and reliable 2FA/remote messaging controls. |
+| **Unified Liquid Glass & Mobile `/m`** | Desktop `/` and mobile `/m` share refined Liquid Glass optical layers, dynamic edge highlights, press feedback, and theme state; topbar offers an offline SVG QR remote modal with cloud public-IP probing (`gui_public_url`), private LAN IP ranking (filtering virtual TUN subnets), reverse-proxy host detection, one-click `0.0.0.0` + token toggle (persisting gracefully even mid-task), and local `#token=` sign-in, while `/m` features exponential backoff reconnects, non-dismissing search, and reliable 2FA/remote messaging controls. |
 | **Parallel Messaging & UID Auth Gate** | Independent per-account concurrent messaging with **hybrid Ed25519 offline token + async signed revocation verification and dual-gate real Telegram UID checks** (automatically reads local Chromium LevelDB profiles offline so upgrades/token imports match logged-in accounts immediately without blocking check-ins), **scheme-level `max_per_minute` (60s sliding-window cap)** and **`stop_time`**, inline paused edits, multi-file `.txt` corpora, and anti-flood breakers. |
 
 ```mermaid
@@ -79,32 +79,32 @@ flowchart LR
 
 ## Download
 
-Current stable release: **v1.11.1** (standalone archives bundle the full Python runtime—no separate Python installation required; the browser kernel is downloaded on first setup).
+Current stable release: **v1.11.2** (standalone archives bundle the full Python runtime—no separate Python installation required; the browser kernel is downloaded on first setup).
 
 | Platform & Architecture | Standalone Archive | SHA-256 |
 | --- | --- | --- |
-| **Windows x64** | [`telegram-checkin-v1.11.1-windows-x64.zip`](https://github.com/ElmaTony/telegram-checkin/releases/download/v1.11.1/telegram-checkin-v1.11.1-windows-x64.zip) | [`.sha256`](https://github.com/ElmaTony/telegram-checkin/releases/download/v1.11.1/telegram-checkin-v1.11.1-windows-x64.zip.sha256) |
-| **Linux x64** | [`telegram-checkin-v1.11.1-linux-x64.tar.gz`](https://github.com/ElmaTony/telegram-checkin/releases/download/v1.11.1/telegram-checkin-v1.11.1-linux-x64.tar.gz) | [`.sha256`](https://github.com/ElmaTony/telegram-checkin/releases/download/v1.11.1/telegram-checkin-v1.11.1-linux-x64.tar.gz.sha256) |
-| **Linux ARM64** | [`telegram-checkin-v1.11.1-linux-arm64.tar.gz`](https://github.com/ElmaTony/telegram-checkin/releases/download/v1.11.1/telegram-checkin-v1.11.1-linux-arm64.tar.gz) | [`.sha256`](https://github.com/ElmaTony/telegram-checkin/releases/download/v1.11.1/telegram-checkin-v1.11.1-linux-arm64.tar.gz.sha256) |
-| **macOS Apple Silicon** | [`telegram-checkin-v1.11.1-macos-arm64.tar.gz`](https://github.com/ElmaTony/telegram-checkin/releases/download/v1.11.1/telegram-checkin-v1.11.1-macos-arm64.tar.gz) | [`.sha256`](https://github.com/ElmaTony/telegram-checkin/releases/download/v1.11.1/telegram-checkin-v1.11.1-macos-arm64.tar.gz.sha256) |
-| **macOS Intel** | [`telegram-checkin-v1.11.1-macos-x64.tar.gz`](https://github.com/ElmaTony/telegram-checkin/releases/download/v1.11.1/telegram-checkin-v1.11.1-macos-x64.tar.gz) | [`.sha256`](https://github.com/ElmaTony/telegram-checkin/releases/download/v1.11.1/telegram-checkin-v1.11.1-macos-x64.tar.gz.sha256) |
+| **Windows x64** | [`telegram-checkin-v1.11.2-windows-x64.zip`](https://github.com/ElmaTony/telegram-checkin/releases/download/v1.11.2/telegram-checkin-v1.11.2-windows-x64.zip) | [`.sha256`](https://github.com/ElmaTony/telegram-checkin/releases/download/v1.11.2/telegram-checkin-v1.11.2-windows-x64.zip.sha256) |
+| **Linux x64** | [`telegram-checkin-v1.11.2-linux-x64.tar.gz`](https://github.com/ElmaTony/telegram-checkin/releases/download/v1.11.2/telegram-checkin-v1.11.2-linux-x64.tar.gz) | [`.sha256`](https://github.com/ElmaTony/telegram-checkin/releases/download/v1.11.2/telegram-checkin-v1.11.2-linux-x64.tar.gz.sha256) |
+| **Linux ARM64** | [`telegram-checkin-v1.11.2-linux-arm64.tar.gz`](https://github.com/ElmaTony/telegram-checkin/releases/download/v1.11.2/telegram-checkin-v1.11.2-linux-arm64.tar.gz) | [`.sha256`](https://github.com/ElmaTony/telegram-checkin/releases/download/v1.11.2/telegram-checkin-v1.11.2-linux-arm64.tar.gz.sha256) |
+| **macOS Apple Silicon** | [`telegram-checkin-v1.11.2-macos-arm64.tar.gz`](https://github.com/ElmaTony/telegram-checkin/releases/download/v1.11.2/telegram-checkin-v1.11.2-macos-arm64.tar.gz) | [`.sha256`](https://github.com/ElmaTony/telegram-checkin/releases/download/v1.11.2/telegram-checkin-v1.11.2-macos-arm64.tar.gz.sha256) |
+| **macOS Intel** | [`telegram-checkin-v1.11.2-macos-x64.tar.gz`](https://github.com/ElmaTony/telegram-checkin/releases/download/v1.11.2/telegram-checkin-v1.11.2-macos-x64.tar.gz) | [`.sha256`](https://github.com/ElmaTony/telegram-checkin/releases/download/v1.11.2/telegram-checkin-v1.11.2-macos-x64.tar.gz.sha256) |
 
-[Release Source Archive](https://github.com/ElmaTony/telegram-checkin/releases/download/v1.11.1/telegram-checkin-v1.11.1.zip) ([`.sha256`](https://github.com/ElmaTony/telegram-checkin/releases/download/v1.11.1/telegram-checkin-v1.11.1.zip.sha256)) · [Latest Release](https://github.com/ElmaTony/telegram-checkin/releases/latest) · [All Releases](https://github.com/ElmaTony/telegram-checkin/releases)
+[Release Source Archive](https://github.com/ElmaTony/telegram-checkin/releases/download/v1.11.2/telegram-checkin-v1.11.2.zip) ([`.sha256`](https://github.com/ElmaTony/telegram-checkin/releases/download/v1.11.2/telegram-checkin-v1.11.2.zip.sha256)) · [Latest Release](https://github.com/ElmaTony/telegram-checkin/releases/latest) · [All Releases](https://github.com/ElmaTony/telegram-checkin/releases)
 
 <details>
 <summary>Verify SHA-256 checksums</summary>
 
 ```powershell
 # Windows (PowerShell)
-Get-FileHash .\telegram-checkin-v1.11.1-windows-x64.zip -Algorithm SHA256
+Get-FileHash .\telegram-checkin-v1.11.2-windows-x64.zip -Algorithm SHA256
 ```
 
 ```bash
 # Linux
-sha256sum -c telegram-checkin-v1.11.1-linux-x64.tar.gz.sha256
+sha256sum -c telegram-checkin-v1.11.2-linux-x64.tar.gz.sha256
 
 # macOS
-shasum -a 256 -c telegram-checkin-v1.11.1-macos-arm64.tar.gz.sha256
+shasum -a 256 -c telegram-checkin-v1.11.2-macos-arm64.tar.gz.sha256
 ```
 
 </details>
@@ -235,8 +235,8 @@ Use the one-click updater under **Schedule & Notifications** (verifies `.sha256`
 <details>
 <summary><strong>What if `/m` on Android shows `net::ERR_CONNECTION_REFUSED`?</strong></summary>
 
-1. **Loopback-only binding**: By default, the Web UI listens on `127.0.0.1:8577` only. Open **Mobile Remote (`手机遥控`)** from the desktop top bar and click **Enable LAN Access & Restart** to switch to `0.0.0.0` with an auto-generated `gui_token` (if locked by `CHECKIN_GUI_HOST` under systemd, edit `/etc/telegram-checkin.env` and restart the service).
-2. **Firewall & phone proxy**: Ensure TCP port `8577` is allowed in the OS firewall / cloud security group, your phone is on the same LAN, and any VPN/proxy on the phone bypasses local LAN IPs.
+1. **Loopback-only binding**: By default, the Web UI listens on `127.0.0.1:8577` only. Open **Mobile Remote (`手机遥控`)** from the desktop top bar and click **Enable LAN Access & Restart** to switch to `0.0.0.0` with an auto-generated `gui_token` (changes save cleanly even while tasks are running, taking effect once idle or restarted; if locked by `CHECKIN_GUI_HOST` under systemd, edit `/etc/telegram-checkin.env` and restart the service).
+2. **Cloud public IP, firewall & proxy**: Cloud VMs typically show only VPC private IPs (`10.x` / `172.x`) on NICs—use **Detect Public IP** and **Save as Default** (`gui_public_url`) in the modal, allow `8577/tcp` in both the OS firewall and cloud security group, prefer system-proxy mode over full TUN on Windows servers so inbound traffic isn't hijacked, and bypass local/target IPs in any phone VPN/proxy.
 
 </details>
 

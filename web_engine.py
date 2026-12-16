@@ -1332,11 +1332,17 @@ class WebEngine:
         self._expected_topic_id = None
         self._configured_topic_id = str(topic_id) if topic_id else None
         self._require_composer = bool(require_composer)
+        raw_ms = getattr(self, 'timeout_ms', None)
+        open_budget = (
+            max(60, int(round(float(raw_ms) / 1000.0)))
+            if isinstance(raw_ms, (int, float)) and not isinstance(raw_ms, bool) and raw_ms > 0
+            else 60
+        )
         try:
-            await asyncio.wait_for(self._navigate(ref, title, topic, folder, require_composer=require_composer), timeout=45)
+            await asyncio.wait_for(self._navigate(ref, title, topic, folder, require_composer=require_composer), timeout=open_budget)
             await self.assert_destination()
         except asyncio.TimeoutError as error:
-            raise RuntimeError(f"打开 {title or ref} 超过 45 秒；未发送，请检查会话是否仍可访问") from error
+            raise RuntimeError(f"打开 {title or ref} 超过 {open_budget} 秒；未发送，请检查会话是否仍可访问") from error
 
     _SEND_RESTRICTION_JS = r"""({peer=null, sinceTs=null, checkPopups=false} = {}) => {
         const clean = v => String(v || '').replace(/[\u200b-\u200f\uFEFF\uFE0E\uFE0F\uE000-\uF8FF]/g, '').replace(/\s+/g, ' ').trim();
@@ -1614,7 +1620,7 @@ class WebEngine:
             direct_tid = self._configured_topic_id or peer_cache.get(str(topic).strip()) or peer_cache.get(topic_clean)
             if direct_tid:
                 await self.page.evaluate("h => { location.hash = h; }", f"{target_ref}?thread={direct_tid}")
-                if await ready(4.0):
+                if await ready(7.5):
                     return
         elif str(await self._opened_peer()) == str(self._expected_peer):
             if await ready(.2):
@@ -1643,13 +1649,26 @@ class WebEngine:
                 raise
             except Exception as error:
                 log.debug('列表定位失败，改用重载恢复：%s', error)
+        if hasattr(self.page, 'evaluate'):
+            try:
+                still_syncing = await self.page.evaluate(r"""() => {
+                    const hasList = !!document.querySelector('.chatlist-chat[data-peer-id]');
+                    if (!hasList) return true;
+                    const hdr = document.querySelector('.sidebar-header, .chat-info');
+                    const txt = (hdr ? hdr.innerText : '') || '';
+                    return /\b(?:Connecting|Updating|Waiting for network)\b|连接中|更新中/i.test(txt);
+                }""")
+            except Exception:
+                still_syncing = False
+            if still_syncing and await ready(6.0):
+                return
         await self.page.reload(wait_until="domcontentloaded", timeout=12000)
         if topic:
             peer_cache = self._topic_ids.get(target_ref, {})
             direct_tid = self._configured_topic_id or peer_cache.get(str(topic).strip()) or peer_cache.get(clean_title(topic))
             if direct_tid:
                 await self.page.evaluate("h => { location.hash = h; }", f"{target_ref}?thread={direct_tid}")
-        if await ready(5):
+        if await ready(8):
             return
         if title and self._expected_peer and await self._open_by_search(str(title), int(self._expected_peer), **({'allow_topic_pane': True} if topic else {})) and await ready(4 if topic else 3):
             return
