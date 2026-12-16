@@ -845,7 +845,8 @@ async def main():
             await cb.uncheck()
         await page.locator('#reserve-weekdays-wrap input[name="weekdays"][value="3"]').check()
         await page.locator('#reserve-weekdays-wrap input[name="weekdays"][value="5"]').check()
-        await page.get_by_role('button', name='确认预约', exact=True).click()
+        async with page.expect_response('**/api/messager/reserve'):
+            await page.get_by_role('button', name='确认预约', exact=True).click()
         last_reserve = next(reversed([p['body'] for p in posts if p['path'] == '/api/messager/reserve']))
         assert 'count' not in last_reserve and 'stop_time' not in last_reserve and last_reserve['schedule_mode'] == 'weekly' and last_reserve['weekdays'] == [3, 5], last_reserve
         await page.locator('#messager-reservations-bar').wait_for(state='visible')
@@ -895,7 +896,8 @@ async def main():
         await page.get_by_role('button', name='立即启动发送', exact=True).click()
         await page.get_by_role('heading', name='确认启动群聊定量发言？', exact=True).wait_for()
         await page.locator('#modal .plan-list').get_by_text('预计完成', exact=False).first.wait_for()
-        await page.get_by_role('button', name='确认启动', exact=True).click()
+        async with page.expect_response('**/api/messager/start'):
+            await page.get_by_role('button', name='确认启动', exact=True).click()
         start_post = next(p['body'] for p in posts if p['path'] == '/api/messager/start')
         assert start_post['delete_after_enabled'] is True and start_post['delete_after_seconds'] == 60, start_post
         await page.locator('#messager-runtime-card').wait_for(state='visible')
@@ -919,13 +921,15 @@ async def main():
             pass
         assert await rem_inp.input_value() == '280'
         assert await page.evaluate("document.activeElement?.dataset?.adjustField") == 'remaining_count'
-        await adjust_box.get_by_role('button', name='应用调整', exact=True).click()
+        async with page.expect_response('**/api/messager/adjust'):
+            await adjust_box.get_by_role('button', name='应用调整', exact=True).click()
         adj_post1 = next(reversed([p['body'] for p in posts if p['path'] == '/api/messager/adjust']))
         assert adj_post1['remaining_count'] == 280 and adj_post1['batch_size'] == 12 and adj_post1['stop_time'] == '23:45' and adj_post1['resume'] is False, adj_post1
         await page.locator('#messager-runtime-card .messager-progress-num').get_by_text('1 / 281', exact=False).wait_for()
         await adjust_box.locator('[data-adjust-field="remaining_count"]').fill('269')
         await page.screenshot(path=str(OUT / 'paused-adjust.png'))
-        await adjust_box.get_by_role('button', name='保存并继续', exact=True).click()
+        async with page.expect_response('**/api/messager/adjust'):
+            await adjust_box.get_by_role('button', name='保存并继续', exact=True).click()
         adj_post2 = next(reversed([p['body'] for p in posts if p['path'] == '/api/messager/adjust']))
         assert adj_post2['remaining_count'] == 269 and adj_post2['resume'] is True, adj_post2
         await page.locator('#messager-runtime-card .status-badge').filter(has_text='批间休息等待中').wait_for()
@@ -1028,7 +1032,8 @@ async def main():
         slot_a = page.locator('.messager-runtime-slot[data-run-account="示例账号甲"]')
         await slot_a.locator('.messager-adjust-box').wait_for(state='visible', timeout=6000)
         await slot_a.locator('[data-adjust-field="remaining_count"]').fill('12')
-        await slot_a.locator('.messager-adjust-box').get_by_role('button', name='应用调整', exact=True).click()
+        async with page.expect_response('**/api/messager/adjust'):
+            await slot_a.locator('.messager-adjust-box').get_by_role('button', name='应用调整', exact=True).click()
         multi_adj = next(reversed([p['body'] for p in posts if p['path'] == '/api/messager/adjust']))
         assert multi_adj['account'] == '示例账号甲' and multi_adj['remaining_count'] == 12, multi_adj
         # Dismiss finished slot B cleanly and assert it does not reappear on subsequent polls
@@ -1138,7 +1143,8 @@ async def main():
         await page.locator('[data-action="messager-mpm-preset"][data-mpm="5"]').click()
         assert await page.locator('#messager-max-per-minute').input_value() == '5'
         await page.locator('#messager-max-per-minute').fill('3')
-        await page.get_by_role('button', name='保存为常用预设', exact=True).click()
+        async with page.expect_response('**/api/messager/tasks'):
+            await page.get_by_role('button', name='保存为常用预设', exact=True).click()
         saved_tasks_post = next(reversed([p['body'] for p in posts if p['path'] == '/api/messager/tasks']))
         assert any(t.get('max_per_minute') == 3 for t in saved_tasks_post.get('tasks', [])), saved_tasks_post
         await page.locator('.messager-preset-card').get_by_text('≤3 条/分', exact=False).wait_for()
