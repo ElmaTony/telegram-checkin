@@ -55,17 +55,29 @@ def private_values(root=ROOT):
         gui_tok=cfg.get('gui_token')
         if isinstance(gui_tok, str) and gui_tok.strip():
             values.add(gui_tok.strip())
+        gui_pub=cfg.get('gui_public_url')
+        if isinstance(gui_pub, str) and gui_pub.strip():
+            pub_str=gui_pub.strip()
+            values.add(pub_str)
+            pub_host=(urlsplit(pub_str).hostname or '').strip()
+            if pub_host and pub_host.lower() not in ('127.0.0.1','localhost','::1'):
+                values.add(pub_host)
         au_cfg=cfg.get('auto_update')
         if isinstance(au_cfg, dict):
             _add_proxy(au_cfg.get('proxy'))
         for account in cfg.get('accounts',[]):
             if not isinstance(account, dict):
                 continue
-            values.add(str(account.get('name','')))
+            acc_name=str(account.get('name') or '').strip()
+            if acc_name:
+                values.add(acc_name)
             _add_proxy(account.get('web_proxy'))
             for group in account.get('groups',[]):
                 if isinstance(group, dict):
-                    values.update(str(group.get(key,'')) for key in ('chat','title','topic','folder','share_group'))
+                    for key in ('chat','title','topic','folder','share_group'):
+                        val=str(group.get(key) or '').strip()
+                        if val:
+                            values.add(val)
     if (root/'data/secrets.json').is_file():
         try:
             secrets=json.loads((root/'data/secrets.json').read_text(encoding='utf-8'))

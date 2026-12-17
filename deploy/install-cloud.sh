@@ -350,28 +350,31 @@ else
   runuser -u "$SERVICE_USER" -- env "${RUN_ENV[@]}" DISPLAY="" WAYLAND_DISPLAY="" "${INSTALL_DIR}/telegram-checkin" --home "$DATA_DIR" --adapt-cloud "${ADAPT_FLAGS[@]}" >/dev/null 2>&1 || true
 fi
 
-read_cfg_gui_token() {
+read_cfg_gui_field() {
+  local field="$1"
   local cfg_file="${DATA_DIR}/config.yaml"
   [[ -f "$cfg_file" ]] || return 0
-  python3 - "$cfg_file" <<'PY' 2>/dev/null || true
+  python3 - "$cfg_file" "$field" <<'PY' 2>/dev/null || true
 import sys
 from pathlib import Path
 p = Path(sys.argv[1])
+key = sys.argv[2]
 try:
     import yaml
     d = yaml.safe_load(p.read_text(encoding='utf-8')) or {}
-    if isinstance(d, dict):
-        print(str(d.get('gui_token') or '').strip())
+    if isinstance(d, dict) and d.get(key) is not None:
+        print(str(d.get(key)).strip())
     sys.exit(0)
 except ImportError:
     pass
 except Exception:
     sys.exit(0)
 try:
+    prefix = key + ':'
     for raw in p.read_text(encoding='utf-8').splitlines():
         if not raw or raw[0].isspace() or raw.lstrip().startswith('#'):
             continue
-        if raw.startswith('gui_token:'):
+        if raw.startswith(prefix):
             val = raw.split(':', 1)[1].strip()
             if len(val) >= 2 and val[0] == val[-1] and val[0] in ('"', "'"):
                 val = val[1:-1]
@@ -382,6 +385,10 @@ try:
 except Exception:
     pass
 PY
+}
+
+read_cfg_gui_token() {
+  read_cfg_gui_field "gui_token"
 }
 
 GUI_HOST_CLEAN="${GUI_HOST#[}"
@@ -422,7 +429,16 @@ else
   if [[ $HOST_SET -eq 0 && -n "$ENV_HOST" ]]; then GUI_HOST="$ENV_HOST"; fi
   GUI_HOST_CLEAN="${GUI_HOST#[}"
   GUI_HOST_CLEAN="${GUI_HOST_CLEAN%]}"
-  if [[ $PORT_SET -eq 0 && "$ENV_PORT" =~ ^[0-9]+$ ]]; then GUI_PORT="$ENV_PORT"; fi
+  if [[ $PORT_SET -eq 0 ]]; then
+    if [[ "$ENV_PORT" =~ ^[0-9]+$ ]]; then
+      GUI_PORT="$ENV_PORT"
+    else
+      CFG_PORT="$(read_cfg_gui_field "gui_port")"
+      if [[ "$CFG_PORT" =~ ^[0-9]+$ ]]; then
+        GUI_PORT="$CFG_PORT"
+      fi
+    fi
+  fi
   case "$GUI_HOST_CLEAN" in
     127.0.0.1|localhost|::1) ;;
     *) NEED_TOKEN=1 ;;
@@ -538,7 +554,9 @@ d = json.load(sys.stdin)
 accs = d.get("accounts") or []
 logged = sum(1 for a in accs if a.get("status") == "上次已登录")
 sch = (d.get("automation") or {}).get("settings") or {}
-sch_txt = f"每日 {sch.get(\"time\")} ({sch.get(\"timezone\")})" if sch.get("enabled") else "未启用"
+sch_time = sch.get("time") or ""
+sch_tz = sch.get("timezone") or ""
+sch_txt = f"每日 {sch_time} ({sch_tz})" if sch.get("enabled") else "未启用"
 print(f"HTTP 握手成功 · 账号 {logged}/{len(accs)} 已就绪 · 定时计划: {sch_txt}")
 ' 2>/dev/null || echo "HTTP 握手成功")"
       break

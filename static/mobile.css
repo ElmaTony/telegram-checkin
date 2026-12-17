@@ -32,10 +32,10 @@
   gap: 8px;
   padding: calc(10px + env(safe-area-inset-top, 0px)) 14px 10px;
   border-bottom: 1px solid var(--glass-border);
-  background: var(--glass);
+  background: var(--glass-sheen), var(--glass);
   backdrop-filter: blur(var(--glass-blur)) saturate(var(--glass-sat));
   -webkit-backdrop-filter: blur(var(--glass-blur)) saturate(var(--glass-sat));
-  box-shadow: var(--glass-rim), 0 4px 16px rgba(15, 23, 42, 0.04);
+  box-shadow: var(--glass-rim), 0 6px 20px rgba(15, 23, 42, 0.06);
 }
 
 .m-brand {
@@ -156,10 +156,29 @@ button.icon-only,
   padding: 14px;
   border: 1px solid var(--glass-border);
   border-radius: var(--r-xl);
-  background: var(--glass);
+  background: var(--glass-sheen), var(--glass);
   backdrop-filter: blur(var(--glass-blur-sm)) saturate(var(--glass-sat));
   -webkit-backdrop-filter: blur(var(--glass-blur-sm)) saturate(var(--glass-sat));
   box-shadow: var(--glass-rim), var(--shadow-sm);
+}
+.m-card::before,
+.m-kpi::before,
+.m-row-card::before,
+.m-tabbar::before {
+  content: "";
+  position: absolute;
+  inset: 0;
+  border-radius: inherit;
+  padding: 1px;
+  background: var(--glass-fresnel);
+  -webkit-mask: linear-gradient(#000 0 0) content-box, linear-gradient(#000 0 0);
+  -webkit-mask-composite: xor;
+  mask: linear-gradient(#000 0 0) content-box, linear-gradient(#000 0 0);
+  mask-composite: exclude;
+  pointer-events: none;
+  z-index: 2;
+  opacity: calc(0.60 + var(--lg-active, 0) * 0.40);
+  transition: opacity 0.22s ease;
 }
 
 .m-card-head {
@@ -194,7 +213,7 @@ button.icon-only,
   padding: 13px 14px;
   border: 1px solid var(--glass-border);
   border-radius: var(--r-xl);
-  background: var(--glass);
+  background: var(--glass-sheen), var(--glass);
   backdrop-filter: blur(var(--glass-blur-sm)) saturate(var(--glass-sat));
   -webkit-backdrop-filter: blur(var(--glass-blur-sm)) saturate(var(--glass-sat));
   box-shadow: var(--glass-rim), var(--shadow-xs);
@@ -202,6 +221,7 @@ button.icon-only,
   font-weight: 500;
   transition: transform 0.16s cubic-bezier(0.22, 1, 0.36, 1), box-shadow 0.16s ease, border-color 0.16s ease;
 }
+.m-kpi:hover:not(:disabled) { background-image: var(--glass-specular), var(--glass-sheen); }
 .m-kpi[data-lg-pressed="1"],
 .m-row-card[data-lg-pressed="1"] {
   transform: scale(0.985);
@@ -256,13 +276,14 @@ button.icon-only,
   padding: 12px 13px;
   border: 1px solid var(--glass-border);
   border-radius: var(--r-lg);
-  background: var(--glass);
+  background: var(--glass-sheen), var(--glass);
   backdrop-filter: blur(var(--glass-blur-sm)) saturate(var(--glass-sat));
   -webkit-backdrop-filter: blur(var(--glass-blur-sm)) saturate(var(--glass-sat));
   box-shadow: var(--glass-rim), var(--shadow-xs);
   overflow-wrap: anywhere;
   transition: transform 0.16s cubic-bezier(0.22, 1, 0.36, 1), border-color 0.16s ease, box-shadow 0.16s ease;
 }
+.m-row-card:hover { background-image: var(--glass-specular), var(--glass-sheen); }
 
 .m-row-top {
   display: flex;
@@ -375,10 +396,14 @@ button.icon-only,
   padding: 5px;
   border: 1px solid var(--glass-border-strong);
   border-radius: 26px;
-  background: var(--raised);
+  background: var(--glass-sheen), var(--raised);
   backdrop-filter: blur(var(--glass-blur)) saturate(var(--glass-sat));
   -webkit-backdrop-filter: blur(var(--glass-blur)) saturate(var(--glass-sat));
-  box-shadow: var(--glass-rim), var(--shadow-lg);
+  box-shadow: var(--glass-rim), var(--shadow-lg), inset 0 1px 1px rgba(255, 255, 255, 0.32);
+}
+html.lg-refract-ready .m-tabbar {
+  backdrop-filter: blur(var(--glass-blur)) saturate(var(--glass-sat)) url(#lg-refract-rim);
+  -webkit-backdrop-filter: blur(var(--glass-blur)) saturate(var(--glass-sat)) url(#lg-refract-rim);
 }
 .m-tabbar .lg-lens {
   border-radius: 20px;
@@ -410,6 +435,10 @@ button.icon-only,
 }
 
 /* 底部液态玻璃抽屉 Bottom Sheet */
+@keyframes sheet-in {
+  from { opacity: 0; transform: translateY(22px) scale(0.985); }
+  to { opacity: 1; transform: none; }
+}
 dialog.m-sheet {
   position: fixed;
   inset: auto 0 0 0;
@@ -419,15 +448,21 @@ dialog.m-sheet {
   max-height: 88dvh;
   margin: 0 auto;
   padding: 14px 16px calc(18px + env(safe-area-inset-bottom, 0px));
-  border-radius: 22px 22px 0 0;
+  border-radius: 24px 24px 0 0;
   border-bottom: 0;
 }
+@media (prefers-reduced-motion: no-preference) {
+  dialog.m-sheet[open] {
+    animation: sheet-in 0.24s cubic-bezier(0.22, 1.15, 0.36, 1);
+  }
+}
 .m-sheet-grab {
-  width: 38px;
+  width: 40px;
   height: 4px;
   margin: 0 auto 12px;
   border-radius: 999px;
-  background: var(--line-strong);
+  background: color-mix(in srgb, var(--glass-border-strong) 80%, var(--line-strong));
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.35);
 }
 
 .m-detail-grid {

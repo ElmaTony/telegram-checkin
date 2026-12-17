@@ -1,5 +1,19 @@
 # 更新记录
 
+## 1.12.0 — 2026-12-18
+
+- **桌面端与手机端 Liquid Glass 光学视觉深化与布局修复**（`static/design-tokens.css`、`static/liquid-glass.js`、`static/app.css`、`static/mobile.css`）：
+  - 统一日间、夜间与跟随系统三段 Token，明确 `L0 → L1 → L2 → L3` 四级空间景深与表面透光阶梯，补充 `.ambient-backdrop::before` 环境景深光场、`.lg-lens::after` 顶部反光、卡片弯月高光带（`--glass-sheen`）及进度条玻璃光泽。
+  - 将静态 `SVG` 置换图升级为 `220×64` 胶囊透镜与 `256×96` 浮层曲面两套高分辨率几何映射，引入微色散通道折射（`#lg-refract-pill` 与浮层边缘滤镜 `#lg-refract-rim`）、基于指针速度的微形变物理阻尼、动态倾角 1px 流动棱线高光（`--lg-angle`）及触屏点按短暂反馈，并同步完善 `prefers-reduced-motion` 与无 `backdrop-filter` 兜底降级。
+  - 修复桌面工作台在 `< 650px` 窄屏模式下 `.sidebar` 继承 `backdrop-filter` 劫持底部固定导航包含块导致的顶栏重叠错位问题，并增强夜间模式下吸顶 `.topbar` 的边界高光与文字可读性。
+- **全栈后台接口、并发锁、网络代理与工具部署缺陷修复**（`gui.py`、`app.py`、`web_engine.py`、`core/`、`deploy/install-cloud.sh`、`tools/`）：
+  - **本地控制面与安全加固**：`core/config.py` 严格校验 `gui_host` 为合法 IP 或 RFC 主机名；`gui.py` 为 `_require_token()` 新增跨站 `Origin` 与 `Sec-Fetch-Site: cross-site` CSRF 拦截及回环模式 `Host` 白名单，修复 `api_config_save` 批量改名二阶段异常遗漏回滚与目录误删、`api_messager_probe`/`api_messager_auth_detect_uid` 预取消竞态锁死、`api_remote_access` 越权覆盖 `CHECKIN_GUI_TOKEN` 环境变量及遗漏监听恢复开关、`_trigger_service_restart` 加锁复核空闲、写入接口缺少重启/更新互斥保护、以及 `_external_request_mobile_url` 与 `api_remote_public_ip` 直连探测边界。
+  - **网络代理、迁移导入、更新器与运行内核**：`core/proxy.py` 修复 `file://localhost/` PAC 路径解析及无协议头 `SOCKS5_PROXY`/`SOCKS_PROXY` 识别，并对异常文本、`detected_proxy` 与 `check_network_readiness()` 输出脱敏凭据；`core/notifications.py` 为显式及系统 HTTP 代理网关故障补充回退直连与连接清理；`core/migration.py` 校验迁移包会话名/草稿名防路径穿越并将覆盖目录纳入 `.pre-import.bak` 原子回滚与 `finally` 清理；`core/updater.py` 补充 Windows 替换文件锁重试、Unix `swap-plan.json` `0o600` 权限、异步启动保留预取消信号及全大小写代理环境变量传递。
+  - **签到、发言与部署脚本**：`core/runner.py` 兼容 `45s`/`60s` 动态首次打开超时重试；`web_engine.py` 在 2FA 提交密码全部返回路径确保复位 `password_submitting`；`core/paths.py` 修复独立包登录参数传递、`core/diagnostics.py` 支持环境变量覆盖及 IPv6 归一化、`core/messager_auth.py` 将随包 `revocation.json` 纳入签名基线、`core/messager.py` 对齐语料重命名同步、可续发断点槽位删除拦阻与清理保留判定；`app.py`、`deploy/install-cloud.sh`、`tools/privacy_check.py`、`tools/fetch_builds.py` 与 `tools/verify_deployment.py` 分别修复浏览器安装断点、迁移文件锁检查、升级探活读取配置端口与 Python < 3.12 语法兼容性、先校验后原子落盘等缺陷。
+- **双端前端交互与低版本浏览器兼容修复**（`static/app.js`、`static/mobile.js`、`static/core.js`、`static/corpus.js`、`static/workbench.js`、`static/messager.js`、`static/views.js`）：
+  - `static/corpus.js` 移除正则后行断言以兼容 iOS 15–16.3 Safari；`static/core.js` 修复时间戳判空、Fetch 统一附加 `X-Requested-With` 及鉴权图片 `Blob URL` 释放与 401 处理；`static/messager.js` 对齐前后端滑窗上限估算算法。
+  - 桌面 `static/app.js` 与手机 `static/mobile.js` 修复 2FA 密码提交后的轮询纪元竞态与超长接口超时设置、按发言槽位精准隔离局部微调刷新避免丢失用户输入、为手机端总览/列表/重签新增防误触二次确认弹窗并补全详情页错误原文/草稿告警/候选回复，以及修复手机端定时与系统配置草稿防覆盖、升级权限控键和跨轮询输入/选区保护。
+
 ## 1.11.2 — 2026-12-16
 
 - **手机遥控公网地址探测、持久保存与任务运行中平滑生效**（`gui.py`、`core/config.py`、`core/migration.py`、`static/app.js`）：

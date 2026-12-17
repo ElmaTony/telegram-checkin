@@ -47,7 +47,7 @@ def account_lock_path(base_dir, safe_account_name):
 
 def login_command(account):
     if getattr(sys, 'frozen', False):
-        return [sys.executable, '--login', account]
+        return [sys.executable, f'--login={account}']
     return [sys.executable, str(RESOURCE_DIR/'web_engine.py'), 'login', account]
 
 

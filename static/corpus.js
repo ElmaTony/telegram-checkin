@@ -247,8 +247,8 @@ function splitLongClause(clause, idealMax, hardMax) {
  const clean = String(clause || '').trim();
  if (!clean) return [];
  if (clean.length <= idealMax) return [clean];
- // Split on comma/enumeration/colon boundaries and preserve non-comma end punctuation.
- const subParts = clean.split(/(?<=[，,、：:])/).map(s => s.trim()).filter(Boolean);
+ // Split on comma/enumeration/colon boundaries without lookbehind (iOS 15–16.3 Safari safe).
+ const subParts = (clean.match(/[^，,、：:]+[，,、：:]*|[，,、：:]+/g) || []).map(s => s.trim()).filter(Boolean);
  const grouped = [];
  let buf = '';
  for (const part of subParts) {
@@ -288,7 +288,7 @@ export function splitCoherentText(rawText, {minHan = 4, idealMax = 32, hardMax =
  const paragraphs = raw.split(/\r?\n+/).map(s => s.trim()).filter(Boolean);
  const rawClauses = [];
  for (const para of paragraphs) {
-  const sentences = para.split(/(?<=[。！？!?；;…]+)/).map(s => s.trim()).filter(Boolean);
+  const sentences = (para.match(/[^。！？!?；;…]+[。！？!?；;…]*|[。！？!?；;…]+/g) || []).map(s => s.trim()).filter(Boolean);
   for (const sent of sentences) {
    const trimmedEnd = sent.replace(/[。；;]+$/, '').trim();
    if (!trimmedEnd) continue;

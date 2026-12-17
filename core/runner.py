@@ -5,6 +5,7 @@ import inspect
 import json
 import logging
 import random
+import re
 import threading
 import time
 from contextvars import ContextVar
@@ -156,7 +157,7 @@ async def _send_group_actions(engine, state, name, group, cfg, lo, hi, today=Non
         except (TopicSelectionError, AccountFrozenError, ChatRestrictedError):
             raise
         except RuntimeError as error:
-            if attempt == 0 and '超过 45 秒' in str(error):
+            if attempt == 0 and re.search(r'超过\s*\d+\s*秒', str(error)):
                 log.warning('[%s] %s 首次打开超时（未发送），重试一次', name, group.get('title') or group['chat'])
                 await asyncio.sleep(1.0)
                 continue

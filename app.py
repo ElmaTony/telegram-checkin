@@ -94,7 +94,9 @@ def main():
                 except Exception:
                     pw_cfg = {}
                 for p_url, _p_lbl in resolve_update_proxy_candidates(pw_cfg):
-                    if p_url and p_url.lower().startswith(('http://', 'https://')):
+                    if p_url is None:
+                        break
+                    if p_url.lower().startswith(('http://', 'https://')):
                         os.environ['HTTP_PROXY'] = p_url
                         os.environ['HTTPS_PROXY'] = p_url
                         break
@@ -301,6 +303,30 @@ def main():
             res = migration.inspect_cloud_bundle(args.inspect_bundle)
             print(json.dumps(res, ensure_ascii=False, indent=2))
             return 0
+        # 迁移读写操作前检测活动锁，防止与运行中的控制台/签到/发言进程并发改写数据目录
+        mig_op = (
+            '--import-data' if args.import_data
+            else '--adapt-cloud' if args.adapt_cloud
+            else '--pack-cloud-ready' if args.pack_cloud_ready
+            else '--export-data'
+        )
+        mig_lock_checks = [
+            ('gui.lock', f'控制台服务正在运行，请先停止服务后再执行 {mig_op}'),
+            ('round.lock', f'当前有签到或体检任务正在运行，请等待结束后再执行 {mig_op}'),
+            ('scheduler.lock', f'定时签到守护进程正在运行，请先停止后再执行 {mig_op}'),
+            ('messager-scheduler.lock', f'群聊自动发言定时守护正在运行，请先停止后再执行 {mig_op}'),
+        ]
+        mig_locks_dir = BASE_DIR / 'data' / 'locks'
+        if mig_locks_dir.is_dir():
+            for p in sorted(mig_locks_dir.glob('messager-run-*.lock')):
+                mig_lock_checks.append((p.name, f'当前有群聊发言任务正在运行，请先停止后再执行 {mig_op}'))
+        for lock_name, msg in mig_lock_checks:
+            probe_lock = FileLock(mig_locks_dir / lock_name)
+            if probe_lock.try_acquire():
+                probe_lock.release()
+            else:
+                print(json.dumps({'ok': False, 'error': msg}, ensure_ascii=False, indent=2))
+                return 1
         if args.adapt_cloud:
             adapts = migration.adapt_config_for_host(CONFIG_PATH, force_headless=args.headless)
             print(json.dumps({

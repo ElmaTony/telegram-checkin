@@ -327,7 +327,8 @@ def _read_local_pac_proxies(pac_url, *, timeout=1.5, max_bytes=262144):
     try:
         if scheme == "file":
             pac_path = urllib.request.url2pathname(parsed.path or "")
-            if parsed.netloc and not pac_path.startswith("\\\\"):
+            netloc_low = (parsed.netloc or "").strip().lower()
+            if parsed.netloc and netloc_low != "localhost" and not pac_path.startswith("\\\\"):
                 pac_path = f"//{parsed.netloc}{pac_path}"
             if pac_path and os.path.isfile(pac_path):
                 with open(pac_path, "rb") as fh:
@@ -492,7 +493,10 @@ def get_system_proxy_urls(*, use_cache=True):
     for k in env_keys:
         v = os.environ.get(k, "").strip()
         if v:
-            raw_candidates.append((v, False))
+            is_socks_env = k.lower().startswith("socks")
+            if is_socks_env and "://" not in v:
+                v = f"socks5://{v}"
+            raw_candidates.append((v, is_socks_env))
 
     win_active, win_stale = _read_windows_registry_proxies()
     raw_candidates.extend(win_active)
@@ -867,6 +871,27 @@ def _sanitize_err_text(err):
     return re.sub(r'([a-zA-Z][a-zA-Z0-9+.-]*://)([^\s/]+)@', r'\1***@', txt)
 
 
+def _redact_proxy_url(raw_url):
+    txt = str(raw_url or "").strip()
+    if not txt:
+        return ""
+    masked = _sanitize_err_text(txt)
+    if "@" in masked and "://" not in masked:
+        masked = re.sub(r'^([^\s/]+)@', '***@', masked)
+    return masked
+
+
+def _redact_proxy_dict(proxy_dict):
+    if not isinstance(proxy_dict, dict):
+        return proxy_dict
+    out = {}
+    for k, v in proxy_dict.items():
+        if k in ("username", "password"):
+            continue
+        out[k] = _redact_proxy_url(v) if k == "server" and isinstance(v, str) else v
+    return out
+
+
 def open_url_with_proxy(url, *, cfg=None, candidates=None, timeout=20, headers=None):
     """Open URL trying candidate proxies in priority order (without masking HTTP errors)."""
     cand_list = list(candidates) if candidates is not None else resolve_update_proxy_candidates(cfg)
@@ -901,9 +926,14 @@ def open_url_with_proxy(url, *, cfg=None, candidates=None, timeout=20, headers=N
             attempt_errors.append(f"{label}: {_sanitize_err_text(err)}")
             continue
     if last_err is not None:
-        if len(attempt_errors) > 1 and not isinstance(last_err, urllib.error.HTTPError):
+        if isinstance(last_err, urllib.error.HTTPError):
+            raise last_err
+        safe_last = _sanitize_err_text(last_err)
+        if len(attempt_errors) > 1:
             summary = "；".join(attempt_errors)
-            raise OSError(f"{last_err}（已尝试通道：{summary}）") from last_err
+            raise OSError(f"{safe_last}（已尝试通道：{summary}）") from last_err
+        if safe_last != str(last_err):
+            raise OSError(safe_last) from last_err
         raise last_err
     raise OSError("没有可用的网络连接通道")
 
@@ -950,9 +980,10 @@ def resolve_telegram_proxy_candidates(cfg=None, *, account=None, fresh=True):
     if explicit:
         parsed = _build_proxy_dict(explicit)
         if not parsed:
+            safe_exp = _redact_proxy_url(explicit)
             return "explicit_proxy", [{
-                "url": explicit,
-                "label": f"代理 {explicit}",
+                "url": safe_exp,
+                "label": f"代理 {safe_exp}",
                 "proxy": None,
                 "tcp_ok": False,
                 "invalid": True,
@@ -1143,7 +1174,7 @@ def verify_telegram_connectivity(
             lbl = candidates[0]["label"]
             dead_url = candidates[0]["url"] or ""
             active_sys = [u for u in get_system_proxy_urls(use_cache=False) if u != dead_url]
-            detected_proxy = active_sys[0] if active_sys else ""
+            detected_proxy = _redact_proxy_url(active_sys[0]) if active_sys else ""
             hint = f"；另检测到本机当前活跃系统代理 {detected_proxy}，如已更换端口请修改配置或留空启用自动探测" if detected_proxy else ""
             return {
                 "ok": False,
@@ -1151,7 +1182,7 @@ def verify_telegram_connectivity(
                 "fallback_from_direct": False,
                 "detected_proxy": detected_proxy,
                 "proxy": None,
-                "proxy_url": dead_url,
+                "proxy_url": _redact_proxy_url(dead_url),
                 "via": lbl,
                 "latency_ms": None,
                 "tls_warning": "",
@@ -1273,13 +1304,20 @@ def check_network_readiness(cfg=None, *, account=None, include_github=True, time
             "error": "" if gh_ok else f"无法访问 GitHub（{gh_last_err or '网络不通'}）",
             "attempts": gh_attempts,
         }
+    tg_public = dict(tg)
+    if tg_public.get("proxy") is not None:
+        tg_public["proxy"] = _redact_proxy_dict(tg_public.get("proxy"))
+    if tg_public.get("proxy_url"):
+        tg_public["proxy_url"] = _redact_proxy_url(tg_public.get("proxy_url"))
+    if tg_public.get("detected_proxy"):
+        tg_public["detected_proxy"] = _redact_proxy_url(tg_public.get("detected_proxy"))
     return {
-        "ok": bool(tg.get("ok")),
-        "mode": tg.get("mode") or "",
-        "fallback_from_direct": bool(tg.get("fallback_from_direct")),
-        "detected_proxy": tg.get("detected_proxy") or "",
-        "tls_warning": str(tg.get("tls_warning") or ""),
-        "error": str(tg.get("error") or ""),
-        "telegram": tg,
+        "ok": bool(tg_public.get("ok")),
+        "mode": tg_public.get("mode") or "",
+        "fallback_from_direct": bool(tg_public.get("fallback_from_direct")),
+        "detected_proxy": tg_public.get("detected_proxy") or "",
+        "tls_warning": str(tg_public.get("tls_warning") or ""),
+        "error": str(tg_public.get("error") or ""),
+        "telegram": tg_public,
         "github": gh,
     }

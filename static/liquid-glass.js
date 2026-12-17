@@ -13,19 +13,21 @@ const DEFAULT_HIGHLIGHT_SELECTOR = [
  'button.primary',
  '#navigation button',
  '.metric-card',
+ '.overview-summary',
+ '.task-surface',
+ '.messager-checkin-surface',
  '.messager-preset-card',
  '.messager-runtime-card',
  '.messager-runtime-slot',
  '.messager-corpus-file-card',
  '.account-card',
  '.panel',
- '.task-surface',
  '.inspector',
  '.sidebar-footer',
+ '.m-card',
  '.m-kpi',
  '.m-row-card',
- '.m-panel',
- 'dialog[open]',
+ '#m-tabbar',
 ].join(',');
 
 const DEFAULT_PRESS_SELECTOR = 'button,.metric-card,.messager-preset-card,.account-card,.m-kpi,.m-row-card';
@@ -44,6 +46,7 @@ let lastFrameMs = 0;
 let activeGlowTarget = null;
 let pendingPointer = null;
 let pointerRafId = 0;
+let touchGlowTimer = 0;
 
 function prefersReducedMotion(){
  try{return window.matchMedia('(prefers-reduced-motion: reduce)').matches;}
@@ -51,8 +54,8 @@ function prefersReducedMotion(){
 }
 
 /**
- * 依据 liquidglass.onemorethink.dev 的四次边缘折射曲线，生成圆角胶囊法线置换贴图。
- * 中心保持中性灰 (128,128) 不扭曲背景，仅在边缘折射带产生柔和光线弯折。
+ * 依据 liquidglass.onemorethink.dev 的边缘折射曲线，生成圆角玻璃法线置换贴图。
+ * 中心保持中性灰 (128,128) 确保内容清晰，仅在边缘折射带产生柔和光线弯折。
  */
 function buildDisplacementDataUrl(width,height,radius,bezelPx){
  try{
@@ -85,10 +88,10 @@ function buildDisplacementDataUrl(width,height,radius,bezelPx){
 
     let dx=0,dy=0;
     if(sdf<=-1.2&&sdf>-bezelPx){
-     // 计算内向法线近似并叠加边缘羽化 + 四次折射曲线，防止贴边采样产生暗边伪影
+     // 内向法线叠加平滑羽化，消除边缘暗边并保留边缘光学折射曲率
      const u=Math.max(0,Math.min(1,(-sdf-1.2)/Math.max(1,bezelPx-1.2)));
-     const edgeFeather=Math.min(1,(-sdf-1.2)/2.5);
-     const strength=Math.pow(1-u,3.0)*edgeFeather;
+     const edgeFeather=Math.min(1,(-sdf-1.2)/2.6);
+     const strength=Math.pow(1-u,2.75)*edgeFeather;
      let nx=0,ny=0;
      if(outDist>0.001){
       nx=(px>=0?ox:-ox)/outDist;
@@ -119,8 +122,9 @@ function installOpticalSvgDefs(){
  if(prefersReducedMotion())return;
  const supported=typeof CSS!=='undefined'&&CSS.supports&&CSS.supports('backdrop-filter','url(#lg-refract-pill)');
  if(!supported)return;
- const pillUrl=buildDisplacementDataUrl(180,56,28,14);
- if(!pillUrl)return;
+ const pillUrl=buildDisplacementDataUrl(220,64,30,16);
+ const rimUrl=buildDisplacementDataUrl(256,96,24,14);
+ if(!pillUrl||!rimUrl)return;
 
  const ns='http://www.w3.org/2000/svg';
  const svg=document.createElementNS(ns,'svg');
@@ -130,8 +134,20 @@ function installOpticalSvgDefs(){
  svg.innerHTML=`<defs>
   <filter id="lg-refract-pill" x="-6%" y="-6%" width="112%" height="112%" color-interpolation-filters="sRGB">
    <feImage href="${pillUrl}" x="0" y="0" width="100%" height="100%" preserveAspectRatio="none" result="map"/>
-   <feDisplacementMap in="SourceGraphic" in2="map" scale="4.5" xChannelSelector="R" yChannelSelector="G" result="disp"/>
-   <feComposite in="disp" in2="SourceAlpha" operator="in"/>
+   <feDisplacementMap in="SourceGraphic" in2="map" scale="4.2" xChannelSelector="R" yChannelSelector="G" result="dispR"/>
+   <feDisplacementMap in="SourceGraphic" in2="map" scale="5.0" xChannelSelector="R" yChannelSelector="G" result="dispG"/>
+   <feDisplacementMap in="SourceGraphic" in2="map" scale="5.8" xChannelSelector="R" yChannelSelector="G" result="dispB"/>
+   <feColorMatrix in="dispR" type="matrix" values="1 0 0 0 0  0 0 0 0 0  0 0 0 0 0  0 0 0 1 0" result="rOnly"/>
+   <feColorMatrix in="dispG" type="matrix" values="0 0 0 0 0  0 1 0 0 0  0 0 0 0 0  0 0 0 1 0" result="gOnly"/>
+   <feColorMatrix in="dispB" type="matrix" values="0 0 0 0 0  0 0 0 0 0  0 0 1 0 0  0 0 0 1 0" result="bOnly"/>
+   <feBlend in="rOnly" in2="gOnly" mode="screen" result="rg"/>
+   <feBlend in="rg" in2="bOnly" mode="screen" result="rgb"/>
+   <feComposite in="rgb" in2="SourceAlpha" operator="in"/>
+  </filter>
+  <filter id="lg-refract-rim" x="-4%" y="-4%" width="108%" height="108%" color-interpolation-filters="sRGB">
+   <feImage href="${rimUrl}" x="0" y="0" width="100%" height="100%" preserveAspectRatio="none" result="rimMap"/>
+   <feDisplacementMap in="SourceGraphic" in2="rimMap" scale="3.2" xChannelSelector="R" yChannelSelector="G" result="rimDisp"/>
+   <feComposite in="rimDisp" in2="SourceAlpha" operator="in"/>
   </filter>
  </defs>`;
  document.body.appendChild(svg);
@@ -154,7 +170,15 @@ function applyLensTransform(st){
  }
  st.el.style.width=`${st.w.toFixed(2)}px`;
  st.el.style.height=`${st.h.toFixed(2)}px`;
- st.el.style.transform=`translate3d(${st.x.toFixed(2)}px, ${st.y.toFixed(2)}px, 0)`;
+ if(st.animating){
+  const ax=Math.min(0.042,Math.abs(st.vx)/1800);
+  const ay=Math.min(0.042,Math.abs(st.vy)/1800);
+  const sx=1+ax-ay*0.58;
+  const sy=1+ay-ax*0.58;
+  st.el.style.transform=`translate3d(${st.x.toFixed(2)}px, ${st.y.toFixed(2)}px, 0) scale(${sx.toFixed(4)}, ${sy.toFixed(4)})`;
+ }else{
+  st.el.style.transform=`translate3d(${st.x.toFixed(2)}px, ${st.y.toFixed(2)}px, 0)`;
+ }
  st.el.style.opacity='1';
 }
 
@@ -269,10 +293,27 @@ export function syncLiquidGlassLenses(immediate=false){
 }
 
 function clearGlowTarget(){
+ clearTimeout(touchGlowTimer);
+ touchGlowTimer=0;
  if(activeGlowTarget){
   activeGlowTarget.style.removeProperty('--lg-active');
   activeGlowTarget=null;
  }
+}
+
+function applyPointerLight(target,x,y){
+ if(!target)return false;
+ const rect=target.getBoundingClientRect();
+ if(rect.width<=0||rect.height<=0)return false;
+ const px=Math.max(0,Math.min(100,((x-rect.left)/rect.width)*100));
+ const py=Math.max(0,Math.min(100,((y-rect.top)/rect.height)*100));
+ const cx=rect.left+rect.width/2,cy=rect.top+rect.height/2;
+ const angle=(Math.atan2(y-cy,x-cx)*180/Math.PI)+90;
+ target.style.setProperty('--lg-x',`${px.toFixed(1)}%`);
+ target.style.setProperty('--lg-y',`${py.toFixed(1)}%`);
+ target.style.setProperty('--lg-angle',`${angle.toFixed(1)}deg`);
+ target.style.setProperty('--lg-active','1');
+ return true;
 }
 
 function flushPointerGlow(){
@@ -286,14 +327,7 @@ function flushPointerGlow(){
   return;
  }
  if(activeGlowTarget&&activeGlowTarget!==target)clearGlowTarget();
- const rect=target.getBoundingClientRect();
- if(rect.width<=0||rect.height<=0)return;
- const px=Math.max(0,Math.min(100,((pt.x-rect.left)/rect.width)*100));
- const py=Math.max(0,Math.min(100,((pt.y-rect.top)/rect.height)*100));
- target.style.setProperty('--lg-x',`${px.toFixed(1)}%`);
- target.style.setProperty('--lg-y',`${py.toFixed(1)}%`);
- target.style.setProperty('--lg-active','1');
- activeGlowTarget=target;
+ if(applyPointerLight(target,pt.x,pt.y))activeGlowTarget=target;
 }
 
 function bindGlobalPointerPhysics(){
@@ -322,10 +356,21 @@ function bindGlobalPointerPhysics(){
    ?rawEl.closest('.account-card')
    :rawEl.closest(activePressSelector);
   if(pressTarget&&!pressTarget.disabled)pressTarget.setAttribute('data-lg-pressed','1');
+  if(ev.pointerType==='touch'&&!prefersReducedMotion()){
+   const glowTarget=rawEl.closest(activeHighlightSelector);
+   if(glowTarget){
+    if(activeGlowTarget&&activeGlowTarget!==glowTarget)clearGlowTarget();
+    if(applyPointerLight(glowTarget,ev.clientX,ev.clientY)){
+     activeGlowTarget=glowTarget;
+     touchGlowTimer=setTimeout(()=>clearGlowTarget(),320);
+    }
+   }
+  }
  },{passive:true});
  document.addEventListener('pointerup',clearPress,{passive:true});
  document.addEventListener('pointercancel',clearPress,{passive:true});
- window.addEventListener('blur',clearPress);
+ window.addEventListener('blur',()=>{clearPress();clearGlowTarget();});
+ window.addEventListener('scroll',()=>{if(!pendingPointer&&activeGlowTarget)clearGlowTarget();},{passive:true});
 
  let resizeTimer=0;
  window.addEventListener('resize',()=>{

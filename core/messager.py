@@ -3472,9 +3472,12 @@ class MessagerService:
                         changed = True
             if changed:
                 save_tasks_file(tasks, base_dir=self._base_dir)
-            for slot in (self._state.get('runs') or {}).values():
+            for acc_k, slot in (self._state.get('runs') or {}).items():
                 if isinstance(slot, dict) and isinstance(slot.get('task'), dict) and str(slot['task'].get('corpus_file') or '') == fid:
                     slot['task']['corpus_file_name'] = updated_entry['name']
+                ctx_acc = self._ctxs.get(acc_k)
+                if isinstance(ctx_acc, dict) and isinstance(ctx_acc.get('task_ref'), dict) and str(ctx_acc['task_ref'].get('corpus_file') or '') == fid:
+                    ctx_acc['task_ref']['corpus_file_name'] = updated_entry['name']
             self._save_state()
         payload = self.get_payload(cfg)
         return {**payload, 'corpus_file': updated_entry}
@@ -3487,10 +3490,22 @@ class MessagerService:
         self._sync_external_state()
         with self._lock:
             for acc_k, slot in (self._state.get('runs') or {}).items():
-                if isinstance(slot, dict) and (slot.get('status') in ACTIVE_STATUSES or slot.get('recoverable_failure')):
+                if not isinstance(slot, dict):
+                    continue
+                st_val = slot.get('status')
+                sent_n = int(slot.get('sent_count') or 0)
+                tot_n = int(slot.get('total_count') or 0)
+                is_resumable = (
+                    st_val in {'stopped', 'failed', 'interrupted'}
+                    and not slot.get('stopped_by_cutoff')
+                    and tot_n > 0
+                    and (sent_n < tot_n)
+                    and (sent_n > 0 or st_val in {'failed', 'interrupted'})
+                )
+                if st_val in ACTIVE_STATUSES or slot.get('recoverable_failure') or is_resumable:
                     t = slot.get('task') or {}
                     if str(t.get('corpus_file') or '') == fid:
-                        kind_desc = '当前活动发言任务' if slot.get('status') in ACTIVE_STATUSES else '待自动重试的断点发言任务'
+                        kind_desc = '当前活动发言任务' if st_val in ACTIVE_STATUSES else '待续发断点发言任务'
                         raise RuntimeError(f'账号「{acc_k}」的{kind_desc}正在使用该语料 TXT，请先停止或清除任务后再删除')
             for q in self._pending_queues.values():
                 for item in q:
@@ -7231,7 +7246,9 @@ class MessagerService:
                 prev_status in {'stopped', 'failed', 'interrupted'}
                 and isinstance(prev_task, dict)
                 and bool(prev_task.get('messages') or prev_task.get('corpus_file'))
-                and 0 < prev_sent < prev_total
+                and prev_total > 0
+                and prev_sent < prev_total
+                and (prev_sent > 0 or prev_status in {'failed', 'interrupted'})
             )
             cleanup_slot = {
                 'run_id': run_id,

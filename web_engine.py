@@ -4823,6 +4823,7 @@ class HeadlessQrLoginSession:
                 if pwd_el is None:
                     if await self.engine._looks_logged_in_now():
                         await self._confirm_logged_in()
+                        self.password_submitting = False
                         return self.snapshot()
                     raise RuntimeError('页面上未找到两步验证密码输入框')
                 await pwd_el.click(timeout=1500)
@@ -4848,6 +4849,7 @@ class HeadlessQrLoginSession:
                     await asyncio.sleep(0.45)
                     if await self.engine._looks_logged_in_now():
                         await self._confirm_logged_in()
+                        self.password_submitting = False
                         return self.snapshot()
                     err_txt = ''
                     try:
@@ -4875,6 +4877,7 @@ class HeadlessQrLoginSession:
                             await pwd_el.fill('')
                         except Exception:
                             pass
+                        self.password_submitting = False
                         return self.snapshot()
 
                 if await self.engine._looks_logged_in_now():
@@ -4882,6 +4885,7 @@ class HeadlessQrLoginSession:
                 else:
                     self.password_error = '两步验证密码未通过或响应超时，请核对后重试'
                     self.phase = self.password_error
+                self.password_submitting = False
                 return self.snapshot()
             finally:
                 self.password_submitting = False

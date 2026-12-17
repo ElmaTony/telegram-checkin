@@ -1,4 +1,5 @@
 """One configuration schema shared by the editor, CLI and browser engine."""
+import ipaddress
 import math
 import re
 import sys
@@ -158,8 +159,20 @@ def validate_config(cfg):
             return proxy_err
     raw_gui_host = str(cfg.get('gui_host') or '').strip()
     if raw_gui_host:
+        if any(c in raw_gui_host for c in ('\r', '\n', '\t', ' ', '/', '\\', '@', '?', '#')):
+            return 'gui_host 格式无效，请填写纯 IP 或主机名（不要包含端口或空格）'
+        stripped_host = raw_gui_host[1:-1] if (raw_gui_host.startswith('[') and raw_gui_host.endswith(']')) else raw_gui_host
+        is_valid_ip = False
+        try:
+            ipaddress.ip_address(stripped_host)
+            is_valid_ip = True
+        except ValueError:
+            is_valid_ip = False
+        if not is_valid_ip:
+            if ':' in raw_gui_host or not re.fullmatch(r'[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?(?:\.[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?)*', stripped_host):
+                return 'gui_host 格式无效，请填写有效的 IPv4、IPv6 或主机名（例如 127.0.0.1 或 0.0.0.0）'
         import os
-        if raw_gui_host.lower().strip('[]') not in ('127.0.0.1', 'localhost', '::1') and not str(cfg.get('gui_token') or '').strip() and not os.environ.get('CHECKIN_GUI_TOKEN', '').strip():
+        if stripped_host.lower() not in ('127.0.0.1', 'localhost', '::1') and not str(cfg.get('gui_token') or '').strip() and not os.environ.get('CHECKIN_GUI_TOKEN', '').strip():
             return 'gui_host 绑定非本地地址时必须配置 gui_token（或设置 CHECKIN_GUI_TOKEN 环境变量）'
     for key in ("group_delay_seconds", "account_delay_seconds"):
         if key in cfg and not _range(cfg[key]):

@@ -323,14 +323,24 @@ async def main():
         await assert_no_overflow(page, 320)
         await page.set_viewport_size({'width': 390, 'height': 844})
 
-        # 2) Check-in tab & inspect bottom sheet
+        # 2) Check-in tab & inspect bottom sheet (verifies error block display + direct send from sheet)
         await page.locator('[data-action="filter-checkin"][data-filter="attention"]').click()
         await page.locator('.m-row-card').filter(has_text='技术讨论群').wait_for()
         await page.locator('.m-row-card').filter(has_text='技术讨论群').get_by_role('button', name='详情与证据', exact=True).click()
         await page.locator('#sheet').wait_for(state='visible')
+        await page.locator('#sheet').get_by_text('网络短暂超时', exact=False).wait_for()
         await page.locator('#sheet').get_by_role('button', name='立即签到此群', exact=True).click()
         assert any(x['path'] == '/api/checkin_now' and x['body'].get('chats') == ['-100102'] for x in posts), posts
         await assert_no_overflow(page, 390)
+
+        # Verify completed group requires anti-resend confirmation instead of firing immediately
+        await page.locator('[data-action="set-status-filter"][data-filter="all"]').click()
+        done_card = page.locator('.m-row-card').filter(has_text='日常交流群')
+        before_cnt = len([p for p in posts if p['path'] == '/api/checkin_now'])
+        await done_card.get_by_role('button', name='单群重签', exact=True).click()
+        await page.locator('#sheet').get_by_text('防重发风险确认', exact=False).wait_for()
+        assert len([p for p in posts if p['path'] == '/api/checkin_now']) == before_cnt
+        await page.locator('#sheet').get_by_role('button', name='取消', exact=True).click()
 
         # 3) Messager tab: scheme preset quick-edit stop_time + paused adjust stop_time + retry banner / sent==0 resume
         await page.locator('#tab-messager').click()
@@ -680,6 +690,14 @@ async def main():
         await page.locator('#token-dialog').wait_for(state='visible')
         assert await page.locator('#token-input').input_value() == ''
         await page.evaluate("() => { const d = document.querySelector('#token-dialog'); if (d?.open) d.close(); }")
+
+        # System automation draft persists across background refresh & Liquid Glass optical defs installed
+        await page.locator('#tab-system').click()
+        await page.locator('#m-sch-time').fill('11:25')
+        async with page.expect_response('**/api/status'):
+            await page.locator('#m-refresh-btn').click()
+        assert await page.locator('#m-sch-time').input_value() == '11:25'
+        assert await page.evaluate("Boolean(document.querySelector('#lg-optical-defs #lg-refract-pill') && document.querySelector('#lg-optical-defs #lg-refract-rim'))")
 
         assert not errors, errors
         await browser.close()

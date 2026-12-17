@@ -11,7 +11,7 @@ export const range = (value, fallback=[1,3]) => {
  }
  return [...fallback];
 };
-export const formatTime = (value,zone='Asia/Hong_Kong') => {if(!value)return '';try{return new Date(value).toLocaleString('zh-CN',{timeZone:zone,hour12:false});}catch{return String(value);}};
+export const formatTime = (value,zone='Asia/Hong_Kong') => {if(!value)return '';try{const d=new Date(value);if(Number.isNaN(d.getTime()))return String(value);return d.toLocaleString('zh-CN',{timeZone:zone,hour12:false});}catch{return String(value);}};
 export const methods = {text:'文字签到',command:'口令签到',command_button:'口令＋按钮',button_only:'仅按钮',image_text:'图片＋文字',image_only:'仅图片'};
 export const sourceLabels = {button_popup:'机器人按钮反馈弹窗',shared:'共用系统代签',reply_to_sent:'明确回复本次消息',mention_self:'明确提及本账号',private_chat:'本次发送后的私聊反馈',unknown:'尚无可信归属证据',legacy:'旧版记录 · 未留存归属证据'};
 export const stageLabels = {completed:'已完成',failed:'已终止',awaiting_confirmation:'等待确认',recheck_failed:'补查未完成'};
@@ -145,7 +145,7 @@ export async function api(path,body,options={}){
  }
  let response;
  try{
-  response=await fetch(path,{...fetchOpts,method:body===undefined?'GET':'POST',headers:{'X-Token':tok,...(body===undefined?{}:{'Content-Type':'application/json'}),...options.headers},...(body===undefined?{}:{body:JSON.stringify(body)})});
+  response=await fetch(path,{...fetchOpts,method:body===undefined?'GET':'POST',headers:{'X-Requested-With':'fetch','X-Token':tok,...(body===undefined?{}:{'Content-Type':'application/json'}),...options.headers},...(body===undefined?{}:{body:JSON.stringify(body)})});
  }catch(err){
   if(timedOut)throw new Error('请求超时，请检查网络连接或服务状态');
   if(err?.name==='AbortError')throw err;
@@ -169,7 +169,7 @@ export async function api(path,body,options={}){
 }
 export async function download(path,filename){
  const tok=getSavedToken();
- const response=await fetch(path,{headers:{'X-Token':tok}});
+ const response=await fetch(path,{headers:{'X-Requested-With':'fetch','X-Token':tok}});
  if(response.status===401){handleUnauthorized(tok);throw new Error('请输入访问令牌');}
  if(!response.ok){const info=await response.json().catch(()=>null);throw new Error(info?.error||`下载失败 (${response.status})`);}
  const url=URL.createObjectURL(await response.blob());const link=document.createElement('a');link.href=url;link.download=filename;link.click();setTimeout(()=>URL.revokeObjectURL(url),1000);
@@ -178,7 +178,7 @@ export async function uploadFile(path,file){
  const tok=getSavedToken();
  const fd=new FormData();
  fd.append('file',file);
- const response=await fetch(path,{method:'POST',headers:{'X-Token':tok},body:fd});
+ const response=await fetch(path,{method:'POST',headers:{'X-Requested-With':'fetch','X-Token':tok},body:fd});
  if(response.status===401){handleUnauthorized(tok);throw new Error('请输入有效访问令牌');}
  const result=await response.json().catch(()=>({error:'上传响应异常，请查看运行日志'}));
  if(!response.ok||result.ok===false)throw new Error(result.error||`上传失败 (${response.status})`);
@@ -195,9 +195,12 @@ export async function hydrateAuthImages(root){
   if(cached){img.src=cached;img.dataset.loaded='1';return;}
   try{
    const tok=getSavedToken();
-   const resp=await fetch(src,{headers:{'X-Token':tok}});
+   const resp=await fetch(src,{headers:{'X-Requested-With':'fetch','X-Token':tok}});
+   if(resp.status===401){handleUnauthorized(tok);throw new Error('HTTP 401');}
    if(!resp.ok)throw new Error(`HTTP ${resp.status}`);
    const url=URL.createObjectURL(await resp.blob());
+   const existing=_authImgCache.get(src);
+   if(existing){try{URL.revokeObjectURL(existing);}catch{}_authImgCache.delete(src);}
    if(_authImgCache.size>=60){
     const firstKey=_authImgCache.keys().next().value;
     if(firstKey){try{URL.revokeObjectURL(_authImgCache.get(firstKey));}catch{}_authImgCache.delete(firstKey);}

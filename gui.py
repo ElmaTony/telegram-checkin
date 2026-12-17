@@ -39,7 +39,7 @@ from core.config import CONFIG_PATH, load_config, normalize_config, safe_name, s
 from core.history import HISTORY_DIR
 from core.locks import FileLock, disable_windows_quick_edit
 from core.log import LOG_PATH, setup_logging
-from core.proxy import check_network_readiness, is_real_web_engine
+from core.proxy import _make_direct_opener, check_network_readiness, is_real_web_engine
 from core.logic import (group_actions, infer_method, judge_replies, feedback_hint, recheck_eligible, _kw_hit,
                         _result_keyword_hit, DEFAULT_SUCCESS_KW, DEFAULT_FAIL_KW)
 from core.runner import ACTIVITY, _UI_LOCK, _blocked_systems, run_probe_round, run_web_round, ui_snapshot
@@ -620,6 +620,11 @@ def api_status():
     cfg_read_err = None
     try:
         cfg = read_cfg()
+        val_err = validate_config(cfg)
+        if val_err:
+            cfg_read_err = val_err
+            if not isinstance(cfg, dict) or not isinstance(cfg.get('accounts'), list):
+                cfg = {'accounts': []}
     except ValueError as err:
         cfg = {'accounts': []}
         cfg_read_err = str(err)
@@ -627,16 +632,24 @@ def api_status():
         state = _fast_load_state()
     except Exception:
         state = {}
-    today = f'{local_now(cfg):%Y-%m-%d}'
+    try:
+        now_dt = local_now(cfg)
+    except Exception:
+        now_dt = local_now({})
+    today = f'{now_dt:%Y-%m-%d}'
     profiles_dir = BASE_DIR / 'data' / 'web_profiles'
     accounts = []
-    for account in cfg.get('accounts', []):
+    raw_accounts = cfg.get('accounts') if isinstance(cfg.get('accounts'), list) else []
+    for account in raw_accounts:
+        if not isinstance(account, dict) or not isinstance(account.get('name'), str) or not account['name'].strip():
+            continue
+        raw_groups = [g for g in (account.get('groups') or []) if isinstance(g, dict) and g.get('chat') is not None]
         groups = []
-        blocked = _blocked_systems(account.get('groups', []), state, account['name'], today)
+        blocked = _blocked_systems(raw_groups, state, account['name'], today)
         chat_cache = state.get('_chat_cache', {}).get(account['name'], {})
-        forum_ids = {str(item['id']) for dialogs in chat_cache.get('lists', {}).values() for item in dialogs if item.get('is_forum')}
-        forum_ids.update(chat for chat, item in chat_cache.get('topics', {}).items() if item.get('is_forum'))
-        for group in account.get('groups', []):
+        forum_ids = {str(item['id']) for dialogs in chat_cache.get('lists', {}).values() for item in dialogs if isinstance(item, dict) and item.get('is_forum')}
+        forum_ids.update(chat for chat, item in chat_cache.get('topics', {}).items() if isinstance(item, dict) and item.get('is_forum'))
+        for group in raw_groups:
             chat = str(group['chat'])
             latest = state.get('_last', {}).get(account['name'], {}).get(chat, {})
             if latest.get('date') != today:
@@ -681,7 +694,7 @@ def api_status():
     can_restart = bool(_UPDATE_RESTART_CALLBACK)
     return jsonify(accounts=accounts, today=today, busy=busy, scanning=scanning, activity=activity_act,
                    version=_app_version(), boot_id=updater.BOOT_ID,
-                   browser={'visible_available': visible_browser_available()}, server_time=local_now(cfg).timestamp(),
+                   browser={'visible_available': visible_browser_available()}, server_time=now_dt.timestamp(),
                    progress=progress_snapshot, job=job_snapshot, cfg_error=cfg_error, probe=probe_snapshot,
                    automation={**scheduler.describe(cfg), 'active': bool(SCHEDULER and SCHEDULER.active),
                                'service_error': SCHEDULER.error if SCHEDULER else '',
@@ -761,7 +774,7 @@ def api_automation_get():
                    low_resource_mode=migration.is_low_resource_mode(cfg),
                    auto_update=copy.deepcopy(cfg.get('auto_update') if isinstance(cfg.get('auto_update'), dict) else {}),
                    update_status=updater.read_update_status(base_dir=BASE_DIR, can_self_restart=bool(_UPDATE_RESTART_CALLBACK)),
-                   messager_max_concurrency=int(cfg.get('messager_max_concurrency') or 3))
+                   messager_max_concurrency=migration.resolve_max_concurrency(cfg))
 
 
 _SCHEDULE_EXTRA_KEYS = (
@@ -786,6 +799,8 @@ def api_automation_save():
     if key and data.get('clear_sendkey'):
         raise ValueError('不能同时替换和删除 SendKey')
     with _lock, FileLock(BASE_DIR / 'data' / 'locks' / 'round.lock'):
+        _assert_not_restarting()
+        _assert_not_updating()
         _refresh_login()
         if BOT['busy']:
             raise RuntimeError(_busy_msg())
@@ -993,6 +1008,8 @@ def api_config_save():
     from web_engine import PROFILES_DIR
     warnings = []
     with _lock, FileLock(BASE_DIR / 'data' / 'locks' / 'round.lock'):
+        _assert_not_restarting()
+        _assert_not_updating()
         _refresh_login()
         if BOT['busy']:
             raise RuntimeError(_busy_msg())
@@ -1140,10 +1157,9 @@ def api_config_save():
                 for source, tmp in rb_temp:
                     tmp.rename(source)
                 shutil.rmtree(rollback_dir, ignore_errors=True)
-            else:
-                for source, temp, _ in reversed(staged_moves):
-                    if temp.exists():
-                        temp.rename(source)
+            for source, temp, _ in reversed(staged_moves):
+                if temp.exists():
+                    temp.rename(source)
             if config_written:
                 if original_text is not None:
                     atomic_write(CONFIG_PATH, original_text)
@@ -1156,7 +1172,10 @@ def api_config_save():
             raise
         finally:
             if staging_dir and staging_dir.exists():
-                shutil.rmtree(staging_dir, ignore_errors=True)
+                if not any(staging_dir.iterdir()):
+                    shutil.rmtree(staging_dir, ignore_errors=True)
+                else:
+                    log.warning('改名暂存目录仍有未恢复文件，已保留以防会话丢失：%s', staging_dir)
             for lock in locks:
                 lock.release()
     return jsonify(ok=True, warnings=warnings, revision=revision(cfg))
@@ -1284,11 +1303,15 @@ def api_probe():
 def api_cancel():
     body()
     with _lock:
+        _refresh_login()
         if BOT.get('login_process'):
             BOT['cancel_requested'] = True
             if BOT.get('job'):
                 BOT['job']['status'] = 'cancelling'
-            BOT['login_process'].terminate()
+            try:
+                BOT['login_process'].terminate()
+            except OSError:
+                pass
             return jsonify(ok=True)
         if BOT.get('qr_session'):
             BOT['cancel_requested'] = True
@@ -1325,6 +1348,8 @@ def api_web_login():
         acc_obj = next((a for a in cfg.get('accounts', []) if a.get('name') == account), None)
         if not isinstance(account, str) or not acc_obj:
             raise ValueError('找不到指定账号，请先保存配置')
+        if MESSAGER.uses_account(account):
+            raise RuntimeError(f'账号「{account}」正在执行群聊发言任务，请先停止发言任务后再登录')
         if not use_qr:
             job_id = _reserve('login', scan_account=account)
             try:
@@ -1545,6 +1570,8 @@ def api_delete_session():
     data = body()
     name = data.get('account')
     with _lock, FileLock(BASE_DIR / 'data' / 'locks' / 'round.lock'):
+        _assert_not_restarting()
+        _assert_not_updating()
         _refresh_login()
         if BOT['busy']:
             raise RuntimeError(_busy_msg())
@@ -1566,6 +1593,8 @@ def api_delete_account():
     data = body()
     name = data.get('account')
     with _lock, FileLock(BASE_DIR / 'data' / 'locks' / 'round.lock'):
+        _assert_not_restarting()
+        _assert_not_updating()
         _refresh_login()
         if BOT['busy']:
             raise RuntimeError(_busy_msg())
@@ -2330,6 +2359,8 @@ def api_cloud_import():
     try:
         bundle_path.write_bytes(raw_bytes)
         with _lock, FileLock(BASE_DIR / 'data' / 'locks' / 'round.lock'):
+            _assert_not_restarting()
+            _assert_not_updating()
             _refresh_login()
             if BOT['busy'] or BOT['scanning'] or MESSAGER.active:
                 raise RuntimeError('当前有正在执行的签到或群聊发言任务，请等待完成后再导入迁移数据包')
@@ -2430,11 +2461,11 @@ def api_messager_probe():
     async def _probe_target():
         probe_entered.set()
         failed = None
-        with _lock:
-            BOT['task'] = asyncio.current_task()
-            if BOT['cancel_requested']:
-                raise asyncio.CancelledError()
         try:
+            with _lock:
+                BOT['task'] = asyncio.current_task()
+                if BOT['cancel_requested']:
+                    raise asyncio.CancelledError()
             return await MESSAGER.probe_target(data, cfg, caller_reserved=True)
         except BaseException as err:
             failed = err
@@ -2578,11 +2609,11 @@ def api_messager_auth_detect_uid():
     async def _extract():
         detect_entered.set()
         failed = None
-        with _lock:
-            BOT['task'] = asyncio.current_task()
-            if BOT['cancel_requested']:
-                raise asyncio.CancelledError()
         try:
+            with _lock:
+                BOT['task'] = asyncio.current_task()
+                if BOT['cancel_requested']:
+                    raise asyncio.CancelledError()
             return await migration.extract_profile_local_storage(
                 profile_dir,
                 lock_base_dir=PROFILES_DIR.parent.parent,
@@ -2713,7 +2744,7 @@ def _external_request_mobile_url():
         pass
     fwd_proto = str(request.headers.get('X-Forwarded-Proto') or '').split(',')[0].strip().lower()
     scheme = fwd_proto if fwd_proto in ('http', 'https') else (request.scheme if request.scheme in ('http', 'https') else 'http')
-    return f'{scheme}://{raw_host}/m'
+    return _normalize_public_mobile_url(f'{scheme}://{raw_host}/m')
 
 
 def _normalize_public_mobile_url(raw_url):
@@ -2836,7 +2867,7 @@ def api_remote_info():
 def api_remote_public_ip():
     """Probe the host's direct egress public IP (explicitly bypassing any local proxy)."""
     eff_port = _effective_listen_port()
-    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    opener = _make_direct_opener()
     endpoints = ('https://4.ipw.cn', 'https://api.ipify.org', 'https://ifconfig.me/ip')
     for ep in endpoints:
         req = urllib.request.Request(ep, headers={'User-Agent': 'telegram-checkin-remote-probe'})
@@ -2895,7 +2926,7 @@ def api_remote_access():
             if not norm_public_url:
                 raise ValueError('public_url 必须是有效的 http:// 或 https:// 地址（不含查询参数或片段）')
 
-    update_listen_host = has_enable or has_host or not has_public_url
+    update_listen_host = has_enable or has_host
     target_host = None
     if update_listen_host:
         target_host = (
@@ -2906,6 +2937,7 @@ def api_remote_access():
     env_host = os.environ.get('CHECKIN_GUI_HOST', '').strip()
     env_port = os.environ.get('CHECKIN_GUI_PORT', '').strip()
     env_token = os.environ.get('CHECKIN_GUI_TOKEN', '').strip()
+    clean_req_tok_pre = req_token.strip() if isinstance(req_token, str) else ''
 
     if target_host is not None and env_host and env_host.lower().strip('[]') != target_host.lower().strip('[]'):
         if updater.is_systemd_managed():
@@ -2918,6 +2950,8 @@ def api_remote_access():
         )
     if req_port is not None and env_port and str(req_port) != env_port:
         raise RuntimeError(f'当前监听端口已由环境变量 CHECKIN_GUI_PORT={env_port} 锁定，请在启动环境修改后再重启服务')
+    if clean_req_tok_pre and env_token and clean_req_tok_pre != env_token:
+        raise RuntimeError('当前访问令牌已由环境变量 CHECKIN_GUI_TOKEN 锁定，请在启动环境修改后再重启服务')
 
     cb = _UPDATE_RESTART_CALLBACK
     busy_deferred = False
@@ -3022,13 +3056,71 @@ def _current_token():
     return ''
 
 
+def _extract_host_only(raw_host):
+    text = str(raw_host or '').strip().lower()
+    if not text:
+        return ''
+    if text.startswith('['):
+        return text[1:].split(']', 1)[0].strip()
+    if text.count(':') == 1:
+        return text.split(':', 1)[0].strip()
+    return text
+
+
+def _allowed_origin_netlocs():
+    allowed = set()
+    req_host = str(request.host or '').strip().lower()
+    if req_host:
+        allowed.add(req_host)
+    fwd_host = str(request.headers.get('X-Forwarded-Host') or '').split(',')[0].strip().lower()
+    if fwd_host:
+        allowed.add(fwd_host)
+    try:
+        pub = str(read_cfg().get('gui_public_url') or '').strip()
+        if pub:
+            parsed_pub = urllib.parse.urlsplit(pub)
+            if parsed_pub.netloc:
+                allowed.add(parsed_pub.netloc.lower())
+    except Exception:
+        pass
+    return allowed
+
+
 @app.before_request
 def _require_token():
     if not request.path.startswith('/api/'):
         return None
+    sec_fetch_site = str(request.headers.get('Sec-Fetch-Site') or '').strip().lower()
+    if sec_fetch_site == 'cross-site':
+        return jsonify(ok=False, error='拒绝跨站请求'), 403
+    origin = str(request.headers.get('Origin') or '').strip()
+    if origin:
+        if origin.lower() == 'null':
+            return jsonify(ok=False, error='拒绝来自隔离源的跨站请求'), 403
+        try:
+            origin_netloc = urllib.parse.urlsplit(origin).netloc.strip().lower()
+        except ValueError:
+            return jsonify(ok=False, error='无效的 Origin 请求头'), 403
+        if not origin_netloc or origin_netloc not in _allowed_origin_netlocs():
+            return jsonify(ok=False, error='拒绝跨站请求（Origin 校验未通过）'), 403
     token = _current_token()
-    if token and not secrets.compare_digest(request.headers.get('X-Token', ''), token):
-        return jsonify(ok=False, error='需要访问令牌'), 401
+    if token:
+        if not secrets.compare_digest(request.headers.get('X-Token', ''), token):
+            return jsonify(ok=False, error='需要访问令牌'), 401
+        return None
+    listen_host = str(_RUNTIME_LISTEN.get('host') or HOST).strip().lower().strip('[]')
+    if listen_host in ('127.0.0.1', 'localhost', '::1', ''):
+        req_hostname = _extract_host_only(request.host)
+        if req_hostname and req_hostname not in ('127.0.0.1', 'localhost', '::1'):
+            pub_host = ''
+            try:
+                pub = str(read_cfg().get('gui_public_url') or '').strip()
+                if pub:
+                    pub_host = (urllib.parse.urlsplit(pub).hostname or '').strip().lower()
+            except Exception:
+                pub_host = ''
+            if not pub_host or req_hostname != pub_host:
+                return jsonify(ok=False, error='本机模式拒绝非回环 Host 访问（请配置访问令牌 gui_token 后再远程或反代访问）'), 403
 
 
 @app.after_request
@@ -3232,9 +3324,15 @@ def run():
     restart_plan = {'triggered': False, 'spawn_needed': False, 'version': '', 'swap_plan_path': ''}
 
     def _trigger_service_restart(res):
-        if restart_plan['triggered']:
-            return
-        restart_plan['triggered'] = True
+        with _lock:
+            if restart_plan['triggered']:
+                return
+            _refresh_login()
+            if BOT['busy'] or BOT['scanning'] or MESSAGER.active:
+                log.info('[自动更新] 触发重启时检测到任务正忙，已跳过本次自动重启')
+                return
+            restart_plan['triggered'] = True
+            _RESTART_STATE['closing'] = True
         ver_str = str(res.get('applied_version') or '')
         restart_plan['version'] = ver_str
         restart_plan['swap_plan_path'] = str(res.get('swap_plan_path') or '')
@@ -3247,7 +3345,6 @@ def run():
         else:
             restart_plan['spawn_needed'] = True
             log.info('[自动更新] 新版本 v%s 已就绪，正在排空连接并释放全部锁后拉起接替服务进程', ver_str)
-        _RESTART_STATE['closing'] = True
         _close_waitress_server(server)
 
     _UPDATE_RESTART_CALLBACK = _trigger_service_restart

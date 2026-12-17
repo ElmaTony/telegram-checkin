@@ -1379,4 +1379,301 @@ class V1112RemoteAndStabilityTests(unittest.TestCase):
                     self.assertEqual(cb_called, [])
 
 
+class V1120AuditFixTests(unittest.TestCase):
+    def test_gui_host_validation_and_corrupted_status_degrade(self):
+        cfg_bad = {'accounts': [], 'gui_host': '0.0.0.0:8577'}
+        err = config.validate_config(cfg_bad)
+        self.assertIsNotNone(err)
+        self.assertIn('gui_host', err)
+        self.assertIsNotNone(config.validate_config({'accounts': [], 'gui_host': '127.0.0.1\nbad'}))
+        self.assertIsNone(config.validate_config({'accounts': [], 'gui_host': '127.0.0.1'}))
+        self.assertIsNone(config.validate_config({'accounts': [], 'gui_host': '[::1]'}))
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cfg_path = root / 'config.yaml'
+            cfg_path.write_text('accounts: []\ngui_host: "0.0.0.0:9999"\n', encoding='utf-8')
+            msg_svc = gui.messager.MessagerService(gui.read_cfg, lambda: False, base_dir=root, recover_on_init=False)
+            client = gui.app.test_client()
+            with (
+                patch.object(gui, 'BASE_DIR', root),
+                patch.object(gui, 'CONFIG_PATH', cfg_path),
+                patch.object(gui, 'MESSAGER', msg_svc),
+                patch('core.config.CONFIG_PATH', cfg_path),
+                patch.dict(gui.BOT, {'busy': False, 'scanning': False, 'cfg_error': None}),
+                patch.dict(gui._RUNTIME_LISTEN, {'host': '127.0.0.1', 'token': ''}),
+            ):
+                gui._invalidate_cfg_cache()
+                resp = client.get('/api/status')
+                self.assertEqual(resp.status_code, 200)
+                data = resp.get_json()
+                self.assertIn('gui_host', str(data.get('cfg_error') or ''))
+                self.assertEqual(data['accounts'], [])
+
+    def test_csrf_origin_sec_fetch_site_and_loopback_host_guards(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cfg_path = root / 'config.yaml'
+            cfg_path.write_text('accounts: []\n', encoding='utf-8')
+            msg_svc = gui.messager.MessagerService(gui.read_cfg, lambda: False, base_dir=root, recover_on_init=False)
+            client = gui.app.test_client()
+            with (
+                patch.object(gui, 'BASE_DIR', root),
+                patch.object(gui, 'CONFIG_PATH', cfg_path),
+                patch.object(gui, 'MESSAGER', msg_svc),
+                patch('core.config.CONFIG_PATH', cfg_path),
+                patch.dict(gui.BOT, {'busy': False, 'scanning': False, 'cfg_error': None}),
+                patch.dict(gui._RUNTIME_LISTEN, {'host': '127.0.0.1', 'token': ''}),
+                patch.dict(os.environ, {'CHECKIN_GUI_TOKEN': ''}),
+            ):
+                gui._invalidate_cfg_cache()
+                # Local script / test_client without Origin header works
+                self.assertEqual(client.get('/api/status', headers={'Host': '127.0.0.1:8577'}).status_code, 200)
+                # Cross-site Sec-Fetch-Site or mismatched Origin rejected
+                self.assertEqual(client.post('/api/cancel', json={}, headers={'Host': '127.0.0.1:8577', 'Sec-Fetch-Site': 'cross-site'}).status_code, 403)
+                self.assertEqual(client.post('/api/cancel', json={}, headers={'Host': '127.0.0.1:8577', 'Origin': 'https://evil.example'}).status_code, 403)
+                self.assertEqual(client.post('/api/cancel', json={}, headers={'Host': '127.0.0.1:8577', 'Origin': 'null'}).status_code, 403)
+                # DNS rebinding non-loopback Host without token in loopback mode rejected
+                self.assertEqual(client.get('/api/status', headers={'Host': 'evil.example:8577'}).status_code, 403)
+                # Same-origin allowed
+                self.assertEqual(client.post('/api/cancel', json={}, headers={'Host': '127.0.0.1:8577', 'Origin': 'http://127.0.0.1:8577', 'Sec-Fetch-Site': 'same-origin'}).status_code, 200)
+
+    def test_rename_partial_stage_failure_rolls_back_all_moved_and_staged_sessions(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cfg_path = root / 'config.yaml'
+            prof_dir = root / 'data' / 'web_profiles'
+            (prof_dir / 'OldA').mkdir(parents=True, exist_ok=True)
+            (prof_dir / 'OldA' / 'marker.txt').write_text('keep-a', encoding='utf-8')
+            (prof_dir / 'OldA.loggedin').write_text('1', encoding='utf-8')
+            (prof_dir / 'OldB').mkdir(parents=True, exist_ok=True)
+            (prof_dir / 'OldB' / 'marker.txt').write_text('keep-b', encoding='utf-8')
+            cfg_init = {'accounts': [{'name': 'OldA', 'groups': []}, {'name': 'OldB', 'groups': []}]}
+            cfg_path.write_text(json.dumps(cfg_init, ensure_ascii=False), encoding='utf-8')
+            msg_svc = gui.messager.MessagerService(gui.read_cfg, lambda: False, base_dir=root, recover_on_init=False)
+            client = gui.app.test_client()
+            orig_rename = Path.rename
+            rename_calls = {'count': 0}
+
+            def flaky_second_phase_rename(self_p, target):
+                if 'session-rename' in str(self_p) and str(self_p.name) != 'rb':
+                    rename_calls['count'] += 1
+                    if rename_calls['count'] == 2:
+                        raise OSError('simulated lock during phase 2 rename')
+                return orig_rename(self_p, target)
+
+            with (
+                patch.object(gui, 'BASE_DIR', root),
+                patch.object(gui, 'CONFIG_PATH', cfg_path),
+                patch.object(gui, 'MESSAGER', msg_svc),
+                patch('core.config.CONFIG_PATH', cfg_path),
+                patch.object(web_engine, 'PROFILES_DIR', prof_dir),
+                patch.dict(gui.BOT, {'busy': False, 'scanning': False}),
+                patch.dict(gui._RUNTIME_LISTEN, {'host': '127.0.0.1', 'token': ''}),
+                patch.dict(gui._RESTART_STATE, {'closing': False, 'pending': False}),
+                patch.object(Path, 'rename', autospec=True, side_effect=flaky_second_phase_rename),
+            ):
+                gui._invalidate_cfg_cache()
+                resp = client.post('/api/config', json={
+                    'cfg': {'accounts': [{'name': 'NewA', 'groups': []}, {'name': 'NewB', 'groups': []}]},
+                    'renames': {'OldA': 'NewA', 'OldB': 'NewB'},
+                })
+                self.assertIn(resp.status_code, (500, 503))
+                # Both OldA (already final-moved once) AND OldB (still in staged_moves) must be restored cleanly
+                self.assertTrue((prof_dir / 'OldA' / 'marker.txt').is_file())
+                self.assertTrue((prof_dir / 'OldA.loggedin').is_file())
+                self.assertTrue((prof_dir / 'OldB' / 'marker.txt').is_file())
+                self.assertFalse((prof_dir / 'NewA').exists())
+                self.assertFalse((prof_dir / 'NewB').exists())
+
+    def test_remote_access_respects_env_token_and_preserves_host_on_port_only_update(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cfg_path = root / 'config.yaml'
+            cfg_path.write_text('accounts: []\n', encoding='utf-8')
+            msg_svc = gui.messager.MessagerService(gui.read_cfg, lambda: False, base_dir=root, recover_on_init=False)
+            client = gui.app.test_client()
+            with (
+                patch.object(gui, 'BASE_DIR', root),
+                patch.object(gui, 'CONFIG_PATH', cfg_path),
+                patch.object(gui, 'MESSAGER', msg_svc),
+                patch('core.config.CONFIG_PATH', cfg_path),
+                patch.dict(gui.BOT, {'busy': False, 'scanning': False}),
+                patch.dict(gui._RUNTIME_LISTEN, {'host': '127.0.0.1', 'token': 'env-secret-tok'}),
+                patch.dict(gui._RESTART_STATE, {'closing': False, 'pending': False}),
+                patch.dict(os.environ, {'CHECKIN_GUI_TOKEN': 'env-secret-tok'}),
+            ):
+                gui._invalidate_cfg_cache()
+                # Reject overwriting CHECKIN_GUI_TOKEN with different token
+                r_bad_tok = client.post('/api/remote-access', headers={'X-Token': 'env-secret-tok'}, json={'token': 'new-other-tok', 'restart': False})
+                self.assertEqual(r_bad_tok.status_code, 409)
+                self.assertIn('CHECKIN_GUI_TOKEN', r_bad_tok.get_json()['error'])
+                # Updating port without enable_remote or host keeps 127.0.0.1 instead of exposing 0.0.0.0
+                r_port = client.post('/api/remote-access', headers={'X-Token': 'env-secret-tok'}, json={'port': 8688, 'restart': False})
+                self.assertEqual(r_port.status_code, 200, r_port.get_data(as_text=True))
+                self.assertEqual(r_port.get_json()['gui_host'], '127.0.0.1')
+                self.assertEqual(r_port.get_json()['gui_port'], 8688)
+
+    def test_probe_pre_cancel_race_still_releases_job_lock(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cfg_path = root / 'config.yaml'
+            cfg_path.write_text('accounts: []\n', encoding='utf-8')
+            msg_svc = gui.messager.MessagerService(gui.read_cfg, lambda: False, base_dir=root, recover_on_init=False)
+            client = gui.app.test_client()
+            loop = asyncio.new_event_loop()
+
+            def run_coro(coro, timeout=90):
+                # Simulate cancel arriving before coroutine begins running
+                gui.BOT['cancel_requested'] = True
+                return loop.run_until_complete(coro)
+
+            try:
+                with (
+                    patch.object(gui, 'BASE_DIR', root),
+                    patch.object(gui, 'CONFIG_PATH', cfg_path),
+                    patch.object(gui, 'MESSAGER', msg_svc),
+                    patch('core.config.CONFIG_PATH', cfg_path),
+                    patch.dict(gui.BOT, {'busy': False, 'scanning': False, 'cancel_requested': False, 'loop': loop, 'job': None, 'task': None}),
+                    patch.dict(gui._RUNTIME_LISTEN, {'host': '127.0.0.1', 'token': ''}),
+                    patch.dict(gui._RESTART_STATE, {'closing': False, 'pending': False}),
+                    patch.object(gui, 'call', side_effect=run_coro),
+                ):
+                    gui._invalidate_cfg_cache()
+                    resp = client.post('/api/messager/probe', json={'account': 'A', 'chat': '-101'})
+                    self.assertEqual(resp.status_code, 409)
+                    self.assertFalse(gui.BOT['busy'])
+                    self.assertFalse(gui.BOT['scanning'])
+                    self.assertEqual(gui.BOT['job']['status'], 'cancelled')
+            finally:
+                loop.close()
+
+    def test_proxy_redaction_pac_localhost_path_and_socks5_env(self):
+        from core import proxy
+        self.assertEqual(proxy._redact_proxy_url('socks5://user1:topsecretpass@127.0.0.1:1080'), 'socks5://***@127.0.0.1:1080')
+        with patch.dict(os.environ, {'SOCKS5_PROXY': '127.0.0.1:1088', 'HTTP_PROXY': '', 'HTTPS_PROXY': ''}, clear=False), \
+             patch.object(proxy, '_proxy_is_reachable', return_value=True):
+            found = proxy.get_system_proxy_urls(use_cache=False)
+            self.assertTrue(any(u == 'socks5://127.0.0.1:1088' for u in found), found)
+        with tempfile.TemporaryDirectory() as tmp:
+            pac_file = Path(tmp) / 'local-test.pac'
+            pac_file.write_text('function FindProxyForURL() { return "PROXY 127.0.0.1:7899"; }', encoding='utf-8')
+            pac_url = 'file://localhost/' + pac_file.as_posix().lstrip('/')
+            pac = proxy._read_local_pac_proxies(pac_url)
+            self.assertTrue(any(u == 'http://127.0.0.1:7899' for u, _ in pac), pac)
+        res = proxy.check_network_readiness({'web_proxy': 'http://alice:hunter2secret@bad host:7890'}, include_github=False)
+        res_txt = json.dumps(res, ensure_ascii=False)
+        self.assertNotIn('hunter2secret', res_txt)
+
+    def test_migration_rejects_traversal_session_and_cleans_backup_files(self):
+        import hashlib
+        from zipfile import ZipFile, ZIP_DEFLATED
+        from core import migration
+
+        def _write_bundle(zip_path, file_map):
+            manifest = {
+                'format': migration.BUNDLE_FORMAT,
+                'bundle_version': 1,
+                'files': {k: hashlib.sha256(v).hexdigest() for k, v in file_map.items()},
+            }
+            with ZipFile(zip_path, 'w', compression=ZIP_DEFLATED) as zf:
+                for k, v in file_map.items():
+                    zf.writestr(k, v)
+                zf.writestr('BUNDLE-MANIFEST.json', json.dumps(manifest).encode('utf-8'))
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            bundle = root / 'bad-traversal.zip'
+            _write_bundle(bundle, {
+                'config.yaml': b'accounts:\n- name: Alice\n  groups: []\n',
+                'sessions/..session.json': b'{"origins": [], "cookies": []}',
+            })
+            with self.assertRaises(ValueError):
+                migration.import_cloud_bundle(bundle, base_dir=root / 'target', cloud_adapt=False)
+
+            # Successful import must clean up any .pre-import.bak temporary backup files
+            target_dir = root / 'target_ok'
+            target_dir.mkdir(parents=True)
+            (target_dir / 'config.yaml').write_text('accounts: []\n', encoding='utf-8')
+            (target_dir / 'history').mkdir()
+            (target_dir / 'history' / '2026-12.csv').write_text('time,account,group,status,detail\n', encoding='utf-8')
+            good_bundle = root / 'good.zip'
+            _write_bundle(good_bundle, {
+                'config.yaml': b'accounts:\n- name: Alice\n  groups: []\n',
+                'history/2026-12.csv': b'time,account,group,status,detail\n2026-12-17,Alice,-1,\xe6\x88\x90\xe5\x8a\x9f,ok\n',
+            })
+            res = migration.import_cloud_bundle(good_bundle, base_dir=target_dir, cloud_adapt=False)
+            self.assertTrue(res['ok'])
+            self.assertEqual(list(target_dir.rglob('*.pre-import.bak*')), [])
+
+    def test_runner_60s_open_timeout_triggers_retry(self):
+        FakeEngine.instances = []
+        cfg = {'accounts': [{'name': 'RetryAcc', 'groups': [{'chat': '-101', 'title': 'G', 'message': '签到'}]}]}
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            open_calls = {'count': 0}
+
+            class RetryTimeoutEngine(FakeEngine):
+                async def open_chat(self, *args, **kwargs):
+                    open_calls['count'] += 1
+                    if open_calls['count'] == 1:
+                        raise RuntimeError('打开会话并定位最新消息超时（超过 60 秒）')
+
+            RetryTimeoutEngine.confirmation = ['签到成功']
+            with patch.object(runner, 'BASE_DIR', root), \
+                 patch.object(state, 'STATE_PATH', root / 'state.json'), \
+                 patch.object(history, 'HISTORY_DIR', root / 'history'), \
+                 patch.object(runner, 'append_history'), \
+                 patch.object(runner, 'record_title'), \
+                 patch.object(state, 'save_state'), \
+                 patch.object(runner, 'load_state', return_value={}), \
+                 patch.object(web_engine, 'WebEngine', RetryTimeoutEngine):
+                run_state = {}
+                retries = asyncio.run(runner.run_web_round(cfg, run_state, only='RetryAcc'))
+            self.assertEqual(open_calls['count'], 2)
+            self.assertEqual(retries, {})
+            self.assertEqual(run_state['_last']['RetryAcc']['-101']['confirm'], 'success')
+
+    def test_updater_async_preserves_pre_start_cancel_signal(self):
+        from core import updater
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            app_dir = root / 'app'
+            app_dir.mkdir()
+            updater._CANCEL_EVENT.clear()
+            check_data = {
+                'ok': True, 'current_version': '1.0.0', 'latest_version': '1.0.1',
+                'update_available': True, 'asset_url': 'https://example.invalid/pkg.zip',
+                'sha256_url': 'https://example.invalid/pkg.zip.sha256',
+                'mode': 'source', 'target': updater.current_target(), 'app_dir': str(app_dir), 'app_writable': True,
+            }
+            updater._CANCEL_EVENT.set()
+            try:
+                with self.assertRaises(updater.UpdateCancelledError):
+                    updater.apply_update({}, base_dir=root, app_dir=app_dir, check_data=check_data, _from_async=True)
+            finally:
+                updater._CANCEL_EVENT.clear()
+
+    def test_qr_submit_password_resets_password_submitting_on_wrong_password(self):
+        session = web_engine.HeadlessQrLoginSession({'name': 'TwoFA'}, {})
+        session.status = 'awaiting_password'
+        session.password_submitting = False
+        fake_page = AsyncMock()
+        fake_input = AsyncMock()
+        fake_input.count = AsyncMock(return_value=1)
+        fake_page.locator = lambda sel: fake_input
+        fake_page.evaluate = AsyncMock(return_value='PASSWORD_HASH_INVALID')
+        session.engine = AsyncMock()
+        session.engine.page = fake_page
+        session.engine._looks_logged_in_now = AsyncMock(return_value=False)
+
+        async def _run():
+            return await session.submit_password('wrongpass')
+
+        with patch.object(session, '_visible_first', AsyncMock(return_value=fake_input)):
+            snap = asyncio.run(_run())
+        self.assertFalse(snap['password_submitting'])
+        self.assertIn('不正确', snap['password_error'])
+
+
 if __name__=='__main__': unittest.main()

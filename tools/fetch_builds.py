@@ -51,18 +51,23 @@ def _download_target(target, item, headers, version, head):
                         reported=got
         with ZipFile(tmp_zip) as z:
             if set(z.namelist())!={p.name for p in paths}:raise ValueError('Unexpected build artifact files')
+            staged=[]
             for path in paths:
-                part=path.with_name(path.name+'.part')
+                part=path.with_name('.part-'+path.name)
                 with z.open(path.name) as src, part.open('wb') as dst:
                     while blk:=src.read(256*1024):
                         dst.write(blk)
-                os.replace(part, path)
+                staged.append((part, path))
+        pkg_part, sha_part = staged[0][0], staged[1][0]
+        if sha_part.read_text(encoding='ascii').split()[0]!=hashlib.sha256(pkg_part.read_bytes()).hexdigest():
+            raise ValueError('Build checksum mismatch')
+        validate_artifact(pkg_part,version,target,head)
+        for part, path in staged:
+            os.replace(part, path)
     finally:
         tmp_zip.unlink(missing_ok=True)
         for path in paths:
-            path.with_name(path.name+'.part').unlink(missing_ok=True)
-    if paths[1].read_text(encoding='ascii').split()[0]!=hashlib.sha256(paths[0].read_bytes()).hexdigest():raise ValueError('Build checksum mismatch')
-    validate_artifact(paths[0],version,target,head)
+            path.with_name('.part-'+path.name).unlink(missing_ok=True)
     print(f'Verified {paths[0].name}',flush=True)
     return target, paths[0].name
 

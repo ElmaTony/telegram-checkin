@@ -150,9 +150,10 @@ def _cloud_readiness_snapshot(cfg, resources):
         advisories.append(f'当前主机内存约 {mem_total} MB 且未开启足够 Swap（当前 {swap_total} MB），建议启用 1024–2048 MB Swap 防并发 OOM')
     if kernel_mode == 'headless_shell' and not bool(cfg_dict.get('web_headless', False)):
         advisories.append('当前仅安装了无头内核 (headless_shell)，但 web_headless 为 false；建议开启无头模式或执行 --install-browser --no-shell')
-    gui_host = str(cfg_dict.get('gui_host') or os.environ.get('CHECKIN_GUI_HOST') or '127.0.0.1').strip()
-    gui_token = str(cfg_dict.get('gui_token') or os.environ.get('CHECKIN_GUI_TOKEN') or '').strip()
-    if gui_host not in ('127.0.0.1', 'localhost', '::1') and not gui_token:
+    gui_host = str(os.environ.get('CHECKIN_GUI_HOST') or cfg_dict.get('gui_host') or '127.0.0.1').strip()
+    gui_host_norm = gui_host.lower().strip('[]')
+    gui_token = str(os.environ.get('CHECKIN_GUI_TOKEN') or cfg_dict.get('gui_token') or '').strip()
+    if gui_host_norm not in ('127.0.0.1', 'localhost', '::1', '') and not gui_token:
         advisories.append(f'检测到控制台监听非回环地址 ({gui_host}) 且未配置 gui_token / CHECKIN_GUI_TOKEN，远程启动前请先设置访问令牌')
     missing_imgs = []
     for acc in accounts:

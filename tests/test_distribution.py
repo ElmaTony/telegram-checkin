@@ -265,7 +265,8 @@ class DistributionTests(unittest.TestCase):
 
     def test_frozen_login_reexecutes_program_not_a_missing_python_script(self):
         with patch.object(sys,'frozen',True,create=True):
-            self.assertEqual(paths.login_command('Example'),[sys.executable,'--login','Example'])
+            self.assertEqual(paths.login_command('Example'),[sys.executable,'--login=Example'])
+            self.assertEqual(paths.login_command('-LeadingDash'),[sys.executable,'--login=-LeadingDash'])
         command=paths.login_command('Example')
         self.assertEqual(command[-2:],['login','Example'])
         self.assertEqual(Path(command[1]),ROOT/'web_engine.py')

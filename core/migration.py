@@ -526,7 +526,7 @@ async def extract_profile_local_storage(profile_dir, *, lock_base_dir=None, chan
     profile_path = Path(profile_dir).resolve()
     if not profile_path.is_dir():
         return {}
-    lock_root = Path(lock_base_dir or profile_path.parent.parent).resolve()
+    lock_root = Path(lock_base_dir).resolve() if lock_base_dir is not None else (profile_path.parents[2] if len(profile_path.parents) > 2 else profile_path.parent)
     profile_lock = FileLock(account_lock_path(lock_root, profile_path.name)).acquire()
     configure_browser_path()
     pw = None
@@ -983,11 +983,14 @@ def _is_loopback_proxy(proxy_url):
     if not raw or raw.lower() in ('direct', 'none'):
         return False, None, None
     norm = 'http:' + raw if raw.startswith('//') else (raw if '://' in raw else 'http://' + raw)
-    parsed = urllib.parse.urlsplit(norm)
-    host = (parsed.hostname or '').strip().lower()
+    try:
+        parsed = urllib.parse.urlsplit(norm)
+        host = (parsed.hostname or '').strip().lower()
+        port = parsed.port
+    except ValueError:
+        return False, None, None
     if host not in _LOOPBACK_HOSTS:
-        return False, host, parsed.port
-    port = parsed.port
+        return False, host, port
     if port is None:
         port = 1080 if parsed.scheme.startswith('socks') else 8080
     return True, host, port
@@ -1150,13 +1153,18 @@ def import_cloud_bundle(bundle_path, *, base_dir=None, cloud_adapt=True, force_h
     for arcname, data in verified_entries.items():
         if arcname.startswith('sessions/') and arcname.endswith('.session.json'):
             sname = arcname[len('sessions/'):-len('.session.json')]
-            if '/' in sname or not sname:
+            if '/' in sname or '\\' in sname or not sname:
                 raise ValueError(f'无效会话名：{arcname}')
+            try:
+                if safe_name(sname) != sname:
+                    raise ValueError(f'无效会话名：{arcname}')
+            except ValueError as err:
+                raise ValueError(f'无效会话名：{arcname}') from err
             sess = json.loads(data.decode('utf-8'))
             if not isinstance(sess, dict):
                 raise ValueError(f'会话文件格式无效：{arcname}')
             pdir = (profiles_root / sname).resolve()
-            if not pdir.is_relative_to(profiles_root.resolve()):
+            if pdir.parent != profiles_root.resolve():
                 raise ValueError(f'非法会话路径：{sname}')
             parsed_sessions.append((sname, pdir, sess))
             continue
@@ -1228,13 +1236,20 @@ def import_cloud_bundle(bundle_path, *, base_dir=None, cloud_adapt=True, force_h
         except (OSError, ValueError):
             pass
 
-    backup_rels = (*_ROOT_IMPORT_ALLOWED_FILES, *_DATA_JSON_FILES)
+    backup_rels = list(dict.fromkeys([
+        *_ROOT_IMPORT_ALLOWED_FILES,
+        *_DATA_JSON_FILES,
+        *(
+            arc for arc in verified_entries
+            if not (arc.startswith('sessions/') and arc.endswith('.session.json'))
+        ),
+    ]))
     backed_files = []
     created_files = []
     for rel in backup_rels:
-        existing = root / rel
-        if existing.is_file():
-            backup = existing.with_name(existing.name + '.pre-import.bak')
+        existing = (root / rel).resolve()
+        if existing.is_relative_to(root) and existing.is_file() and not existing.is_symlink():
+            backup = existing.with_name('.' + existing.name + '.pre-import.bak')
             shutil.copy2(existing, backup)
             backed_files.append((existing, backup))
 
@@ -1324,15 +1339,40 @@ def import_cloud_bundle(bundle_path, *, base_dir=None, cloud_adapt=True, force_h
                 elif has_fresh_auth and uid_cache_file.is_file():
                     uid_cache_file.unlink(missing_ok=True)
                 if sess.get('topics') is not None:
-                    atomic_write(pdir / 'checkin-topics.json', json.dumps(sess['topics'], ensure_ascii=False, indent=2))
+                    t_dst = pdir / 'checkin-topics.json'
+                    if not has_fresh_auth and t_dst.is_file() and not t_dst.is_symlink():
+                        t_bak = pdir / '.checkin-topics.json.pre-import.bak'
+                        shutil.copy2(t_dst, t_bak)
+                        backed_profile_files.append((t_dst, t_bak))
+                    elif not t_dst.exists():
+                        created_profile_artifacts.append(t_dst)
+                    atomic_write(t_dst, json.dumps(sess['topics'], ensure_ascii=False, indent=2))
                 drafts = sess.get('drafts')
                 if isinstance(drafts, dict) and drafts:
                     ddir = pdir / 'checkin-drafts'
                     ddir.mkdir(parents=True, exist_ok=True)
+                    ddir_res = ddir.resolve()
                     for dname, dval in drafts.items():
-                        clean_dname = Path(str(dname)).name
-                        if clean_dname and isinstance(dval, str):
-                            atomic_write(ddir / clean_dname, dval)
+                        raw_dn = str(dname or '').strip()
+                        clean_dname = Path(raw_dn).name
+                        if (
+                            not clean_dname
+                            or clean_dname in ('.', '..')
+                            or '/' in clean_dname
+                            or '\\' in clean_dname
+                            or not isinstance(dval, str)
+                        ):
+                            continue
+                        d_dst = (ddir / clean_dname).resolve()
+                        if d_dst.parent != ddir_res:
+                            continue
+                        if not has_fresh_auth and d_dst.is_file() and not d_dst.is_symlink():
+                            d_bak = ddir / f'.{clean_dname}.pre-import.bak'
+                            shutil.copy2(d_dst, d_bak)
+                            backed_profile_files.append((d_dst, d_bak))
+                        elif not d_dst.exists():
+                            created_profile_artifacts.append(d_dst)
+                        atomic_write(d_dst, dval)
 
         for arcname, data in verified_entries.items():
             if arcname.startswith('sessions/') and arcname.endswith('.session.json'):
@@ -1392,6 +1432,11 @@ def import_cloud_bundle(bundle_path, *, base_dir=None, cloud_adapt=True, force_h
             if bak_dir.is_dir():
                 shutil.rmtree(bak_dir, ignore_errors=True)
     finally:
+        for _orig_p, bak_p in backed_files:
+            try:
+                bak_p.unlink(missing_ok=True)
+            except OSError:
+                pass
         for _orig_p, bak_p in backed_profile_files:
             try:
                 bak_p.unlink(missing_ok=True)

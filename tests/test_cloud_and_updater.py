@@ -980,6 +980,7 @@ class CloudExperienceEnhancementsTests(unittest.TestCase):
                 patch.object(gui, '_RUNTIME_LISTEN', {'host': '127.0.0.1', 'token': ''}),
                 patch.object(gui, '_UPDATE_RESTART_CALLBACK', lambda res: restarted_payloads.append(res)),
                 patch.dict(gui.BOT, {'busy': False, 'scanning': False, 'qr_session': None, 'login_process': None, 'job': None}),
+                patch.dict(gui._RESTART_STATE, {'closing': False, 'pending': False}),
                 patch('core.config.CONFIG_PATH', cfg_path),
             ):
                 # Reject mixing account and chats_by_account
@@ -1252,6 +1253,7 @@ class CloudExperienceEnhancementsTests(unittest.TestCase):
                 patch.object(gui, 'MESSAGER', imsg),
                 patch('core.config.CONFIG_PATH', cfg_path),
                 patch.dict(gui.BOT, {'busy': False, 'scanning': False}),
+                patch.dict(gui._RESTART_STATE, {'closing': False, 'pending': False}),
             ):
                 g_before = client.get('/api/automation').get_json()
                 self.assertTrue(g_before['schedule_extra']['auto_retry_failed'])
@@ -1751,6 +1753,7 @@ class ProxyAndDeferredSwapTests(unittest.TestCase):
                 patch.dict(gui.BOT, {'busy': False, 'scanning': True, 'job': {}}),
                 patch.object(gui, 'load_state', return_value={}),
                 patch.object(gui, '_UPDATE_RESTART_CALLBACK', lambda p: None),
+                patch.dict(gui._RESTART_STATE, {'closing': False, 'pending': False}),
             ):
                 updater._save_update_status({'applied_version': '1.6.6', 'deferred_swap': True, 'restart_required': True}, base_dir=root)
                 st = client.get('/api/status').get_json()

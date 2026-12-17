@@ -232,11 +232,8 @@ export function maxMessagesForDuration(durSec,minGapSec,maxPerMin=0){
  const gapCap=gap>0?(Math.floor(d/gap)+1):1000000;
  const mpm=Math.floor(Number(maxPerMin)||0);
  if(mpm>0){
-  const fullMin=Math.floor(d/60);
-  const rem=d-fullMin*60;
-  const remCap=rem>=0?(Math.floor(rem/(gap>0?gap:0.001))+1):0;
-  const rateCap=fullMin*mpm+Math.min(mpm,remCap);
-  return Math.min(gapCap,rateCap);
+  const slots=Math.max(1,Math.ceil(Math.max(0,d-0.05)/60));
+  return Math.min(gapCap,slots*mpm);
  }
  return gapCap;
 }

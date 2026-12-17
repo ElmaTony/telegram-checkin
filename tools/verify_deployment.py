@@ -36,6 +36,7 @@ def main(binary):
                       'Group=telegram-checkin':'Group='+grp.getgrgid(os.getgid()).gr_name,
                       'WorkingDirectory=/opt/telegram-checkin':'WorkingDirectory='+str(binary.parent),
                       'Environment=CHECKIN_HOME=/var/lib/telegram-checkin':'Environment=CHECKIN_HOME='+str(home),
+                      'Environment=PLAYWRIGHT_BROWSERS_PATH=/var/lib/telegram-checkin/data/browsers':'Environment=PLAYWRIGHT_BROWSERS_PATH='+str(home/'data'/'browsers'),
                       'StateDirectory=telegram-checkin':'StateDirectory=',
                       'EnvironmentFile=-/etc/telegram-checkin.env':'EnvironmentFile=',
                       'ExecStart=/opt/telegram-checkin/telegram-checkin --gui':'ExecStart='+str(binary)+' --gui'}

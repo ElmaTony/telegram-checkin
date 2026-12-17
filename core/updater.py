@@ -726,7 +726,7 @@ def _default_download(url, dest_path, cfg=None, *, on_progress=None, cancel_even
                     raise UpdateCancelledError("用户已取消更新下载")
                 if total > 0 and downloaded != total:
                     raise OSError(f"下载内容被截断（预期 {total} 字节，实际 {downloaded} 字节）")
-                os.replace(part_file, dest)
+                _with_win_lock_retry(lambda: os.replace(part_file, dest))
                 return chosen_proxy, via_label
             except UpdateCancelledError:
                 raise
@@ -1419,6 +1419,11 @@ def _stage_deferred_swap(
     }
     plan_path = stage_dir / "swap-plan.json"
     atomic_write(plan_path, json.dumps(plan, ensure_ascii=False, indent=2))
+    if os.name != "nt":
+        try:
+            plan_path.chmod(0o600)
+        except OSError:
+            pass
     return plan_path
 
 
@@ -1930,7 +1935,18 @@ def apply_update(
     downloader = download_fn or _default_download
 
     with FileLock(updater_lock_path(bdir), busy_message=UPDATER_BUSY_MESSAGE):
-        _CANCEL_EVENT.clear()
+        if _from_async:
+            if _CANCEL_EVENT.is_set():
+                _set_progress(
+                    "cancelled",
+                    "已取消版本更新下载",
+                    in_progress=False,
+                    cancellable=False,
+                    cancelling=False,
+                )
+                raise UpdateCancelledError("用户已取消版本更新")
+        else:
+            _CANCEL_EVENT.clear()
         _set_progress(
             "checking",
             "正在连接 GitHub 检查并核验新版本发布信息…",
@@ -2151,13 +2167,19 @@ def apply_update(
                 pip_env = dict(os.environ)
                 pip_proxy = _resolve_pip_proxy_url(chosen_proxy, cfg=cfg)
                 if pip_proxy:
+                    for old_pk in ("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "http_proxy", "https_proxy", "all_proxy"):
+                        pip_env.pop(old_pk, None)
                     psch = urllib.parse.urlsplit(pip_proxy).scheme.lower()
                     if psch in ("http", "https"):
                         pip_env["HTTP_PROXY"] = pip_proxy
                         pip_env["HTTPS_PROXY"] = pip_proxy
+                        pip_env["http_proxy"] = pip_proxy
+                        pip_env["https_proxy"] = pip_proxy
                     elif psch.startswith("socks"):
                         pip_env["ALL_PROXY"] = pip_proxy
                         pip_env["HTTPS_PROXY"] = pip_proxy
+                        pip_env["all_proxy"] = pip_proxy
+                        pip_env["https_proxy"] = pip_proxy
                 try:
                     if pip_runner is not None:
                         pip_runner(cmd)
@@ -2354,7 +2376,7 @@ def start_async_update(cfg=None, *, base_dir=None, app_dir=None, on_complete=Non
 
     def _worker():
         try:
-            res = apply_update(cfg, base_dir=base_dir, app_dir=app_dir, _from_async=callable(on_complete))
+            res = apply_update(cfg, base_dir=base_dir, app_dir=app_dir, _from_async=True)
             if callable(on_complete):
                 try:
                     on_complete(res)

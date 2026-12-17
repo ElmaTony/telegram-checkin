@@ -13,6 +13,7 @@ import urllib.error
 from pathlib import Path
 
 from . import BASE_DIR as CORE_BASE_DIR
+from .paths import RESOURCE_DIR
 from .config import safe_name
 from .ed25519 import b64u_decode, verify
 from .proxy import open_url_with_proxy
@@ -871,10 +872,14 @@ class MessagerAuthService:
         }
         return self._lic_cache
 
+    def _bundled_revocation_file(self):
+        return RESOURCE_DIR / 'auth' / 'revocation.json'
+
     def _load_revocation_locked(self):
         path = self._revocation_cache_file()
         bak = path.with_suffix(path.suffix + '.bak')
-        sig = (self._file_sig(path), self._file_sig(bak))
+        bundled = self._bundled_revocation_file()
+        sig = (self._file_sig(path), self._file_sig(bak), self._file_sig(bundled))
         if self._rev_cache['sig'] == sig:
             return self._rev_cache
 
@@ -904,6 +909,19 @@ class MessagerAuthService:
             synced_at = int(raw_synced) if isinstance(raw_synced, int) and not isinstance(raw_synced, bool) else 0
             max_seen_utc = int(raw_max_seen) if isinstance(raw_max_seen, int) and not isinstance(raw_max_seen, bool) else 0
             last_error = str(raw_doc.get('last_error') or '').strip()[:240]
+
+        if bundled.is_file() and not bundled.is_symlink():
+            try:
+                bundled_doc = json.loads(bundled.read_text(encoding='utf-8'))
+                b_ver = verify_revocation_payload(bundled_doc, public_keys=self._public_keys)
+                if b_ver['seq'] > seq:
+                    seq = b_ver['seq']
+                    revoked_jti = frozenset(b_ver['revoked_jti'])
+                    revoked_uid_hashes = frozenset(b_ver['revoked_uid_hashes'])
+                    valid_until = b_ver['valid_until']
+                    etag = ''
+            except (OSError, ValueError):
+                pass
 
         self._rev_cache = {
             'sig': sig,

@@ -27,15 +27,15 @@ export function syncLinkedMessagerDom(mainEl,linked,mSummary,mActive,queuedIds,b
  const patch=(a,b)=>{
   if(!a||!b)return;
   if(a.isEqualNode(b))return;
-  if(!a.querySelector('button')&&!b.querySelector('button')){
-   if(!hasSelFn(a))a.replaceWith(b.cloneNode(true));
-   return;
-  }
   if(a.tagName==='BUTTON'&&b.tagName==='BUTTON'){
    if(hasSelFn(a))return;
    for(const {name,value} of [...b.attributes])if(a.getAttribute(name)!==value)a.setAttribute(name,value);
    for(const {name} of [...a.attributes])if(!b.hasAttribute(name))a.removeAttribute(name);
    if(a.innerHTML!==b.innerHTML)a.innerHTML=b.innerHTML;
+   return;
+  }
+  if(!a.querySelector('button')&&!b.querySelector('button')){
+   if(!hasSelFn(a))a.replaceWith(b.cloneNode(true));
    return;
   }
   if(a.tagName===b.tagName&&a.children.length===b.children.length&&a.children.length>0){

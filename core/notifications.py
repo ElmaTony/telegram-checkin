@@ -151,7 +151,7 @@ def _post(key, title, description, *, short='', cfg=None):
                         cm = _open_direct_notif(req, timeout=10)
                     else:
                         raise
-                except (ssl.SSLError, TimeoutError, socket.timeout, urllib.error.URLError, http.client.HTTPException, OSError):
+                except (ValueError, ssl.SSLError, TimeoutError, socket.timeout, urllib.error.URLError, http.client.HTTPException, OSError):
                     cm = _open_direct_notif(req, timeout=10)
             else:
                 return {'ok': False, 'error': '推送网络请求失败（代理地址格式无效），请检查代理设置'}
@@ -172,6 +172,15 @@ def _post(key, title, description, *, short='', cfg=None):
                 ssl_ctx = build_ssl_context()
                 try:
                     cm = urllib.request.urlopen(req, timeout=10, context=ssl_ctx)
+                except urllib.error.HTTPError as http_exc:
+                    if has_http_proxy and http_exc.code in (407, 502, 503, 504):
+                        try:
+                            http_exc.close()
+                        except Exception:
+                            pass
+                        cm = _open_direct_notif(req, timeout=10)
+                    else:
+                        raise
                 except (ssl.SSLError, TimeoutError, socket.timeout, urllib.error.URLError, http.client.HTTPException, OSError) as err:
                     if _is_pre_http_handshake_error(err, has_http_proxy=has_http_proxy):
                         if has_http_proxy:

@@ -1,6 +1,6 @@
 import {
  api,notify,copy,esc,icon,button,flatten,keyOf,option,field,empty,
- statusInfo,badge,resultHint,methodLabel,conversationLabels,conversationKind,
+ statusInfo,badge,resultHint,sendLabel,sendUncertain,methodLabel,conversationLabels,conversationKind,
  formatTime,isRunnableTodo,getSavedToken,saveToken,consumeHashToken,clearSavedToken,syncLockButton,
  proxyCheckResultHtml,
 } from './core.js';
@@ -31,6 +31,7 @@ const MOBILE_HIGHLIGHT_SELECTOR=[
  '.m-row-card',
  '.messager-preset-card',
  '.messager-runtime-slot',
+ '#m-tabbar',
  '#m-tabbar button',
 ].join(', ');
 const MOBILE_PRESS_SELECTOR='button, .m-kpi, #m-tabbar button';
@@ -42,6 +43,8 @@ const state={
  status:null,
  messager:null,
  automation:null,
+ automationDraft:null,
+ automationDirty:false,
  netCheck:null,
  netChecking:false,
  logsText:'',
@@ -84,11 +87,21 @@ let pollFailCount=0;
 let statusReqSeq=0;
 let qrPollInFlight=false;
 let qrPasswordSubmitting=false;
+let qrStateEpoch=0;
 let composing=false;
+let isPointerDown=false;
 let tabReqSeq=0;
 let pendingDeferredRender=false;
 const activeActionLocks=new Set();
 
+function hasSelectionIn(root){
+ const sel=window.getSelection?.();
+ if(!sel||sel.isCollapsed||!root)return false;
+ return Boolean((sel.anchorNode&&root.contains(sel.anchorNode))||(sel.focusNode&&root.contains(sel.focusNode)));
+}
+function isResendRisk(row){
+ return Boolean(row?.confirm&&!(row.confirm==='failed'&&row.sent===false));
+}
 function normalizeHmTime(v){
  return normalizeHhmmInput(v);
 }
@@ -289,7 +302,7 @@ function overviewView(){
  const quickHtml=`<section class="m-card">
   <div class="m-card-head"><div><div class="eyebrow">一键远程调度</div><h2>快捷执行操作</h2></div><span class="small-note mono">${esc(s.today||'')}</span></div>
   <div class="m-quick-actions">
-   ${button('run-todo',todoRows.length?`运行待办签到 (${todoRows.length})`:'全部签到检查',{primary:true,iconName:'play',disabled:busy||!accs.length})}
+   ${button('run-todo',todoRows.length?`运行待办签到 (${todoRows.length})`:'今日已全部完成',{primary:todoRows.length>0,iconName:todoRows.length?'play':'check',disabled:busy||!accs.length||!todoRows.length})}
    ${button('recheck-all','全部只读补查',{iconName:'refresh',disabled:busy||!accs.length||!recheckableCount})}
    ${linkedTasks.length?button('run-checkin-messager',`执行签到联动发言 (${linkedTasks.length})`,{kind:'m-span-2',iconName:'send',disabled:busy}):''}
   </div>
@@ -348,7 +361,7 @@ function checkinListHtml(){
  const filtered=rows.filter(r=>{
   if(state.accountFilter&&r.account!==state.accountFilter)return false;
   if(state.statusFilter==='todo'&&!isRunnableTodo(r,rows))return false;
-  if(state.statusFilter==='attention'&&(r.enabled===false||r.account_enabled===false||(r.confirm!=='failed'&&r.confirm!=='unconfirmed')))return false;
+  if(state.statusFilter==='attention'&&(r.enabled===false||r.account_enabled===false||(r.confirm!=='failed'&&r.confirm!=='unconfirmed'&&!r.draft_warning)))return false;
   if(state.statusFilter==='success'&&r.confirm!=='success')return false;
   if(q){
    const hay=[r.name,r.chat,r.account,r.topic,r.share_group].map(x=>String(x||'').toLowerCase()).join(' ');
@@ -377,7 +390,7 @@ function checkinListHtml(){
       ${button('inspect-chat','详情与证据',{kind:'small ghost',extra:`data-key="${esc(rk)}"`})}
       <div class="actions">
        ${button('recheck-chat','补查',{kind:'small',iconName:'refresh',disabled:busy||!canRecheck,extra:`data-key="${esc(rk)}"`})}
-       ${button('run-chat','立即签到',{kind:'small',primary:r.confirm!=='success',iconName:'play',disabled:busy||!runnable,extra:`data-key="${esc(rk)}"`})}
+       ${button('run-chat',sendLabel(r),{kind:'small',primary:r.confirm!=='success',iconName:'play',disabled:busy||!runnable,extra:`data-key="${esc(rk)}"`})}
       </div>
      </div>
     </article>`;
@@ -545,17 +558,23 @@ function systemView(){
  const s=state.status;
  const sch=a?.settings||{};
  const noti=a?.notifications||{};
+ const draft=state.automationDraft||(a?{enabled:Boolean(sch.enabled),time:sch.time||'09:00',notiEnabled:Boolean(noti.enabled),notiIssues:Boolean(noti.only_on_issues)}:null);
  const upd=state.updateStatus||a?.update_status||s?.update_status||{};
  const prog=upd.progress||{};
  const busy=Boolean(s?.busy||extractMessagerRuns(state.messager,s?.messager).some(isMessagerSlotActive));
+ const canRestart=upd.can_self_restart!==false;
+ const appWritable=upd.app_writable!==false;
+ const hasReleaseAssets=Boolean(upd.asset_url&&upd.sha256_url);
+ const swapRes=String(upd.last_swap_result||'');
+ const swapErr=String(upd.last_swap_error||upd.last_error||'');
 
  const schHtml=`<section class="m-card">
-  <div class="m-card-head"><div><div class="eyebrow">自动调度与手机通知</div><h2>定时签到与推送</h2></div><span class="tag">${esc(sch.timezone||'Asia/Hong_Kong')}</span></div>
-  ${a?`<form id="m-automation-form" class="m-list">
-   <label class="m-switch-row"><span>启用每日定时签到</span><input id="m-sch-enabled" type="checkbox" ${sch.enabled?'checked':''}></label>
-   ${field('每日签到触发时间（HH:MM）',`<input id="m-sch-time" class="mono" type="text" inputmode="numeric" maxlength="5" value="${esc(sch.time||'09:00')}" required>`)}
-   <label class="m-switch-row"><span>启用 Server酱 推送通知</span><input id="m-noti-enabled" type="checkbox" ${noti.enabled?'checked':''} ${a.key?.configured?'':'disabled'}></label>
-   <label class="m-switch-row"><span>仅存在失败或待确认时推送</span><input id="m-noti-issues" type="checkbox" ${noti.only_on_issues?'checked':''} ${a.key?.configured?'':'disabled'}></label>
+  <div class="m-card-head"><div><div class="eyebrow">自动调度与手机通知</div><h2>定时签到与推送</h2></div><span class="tag">${esc(sch.timezone||'Asia/Hong_Kong')}${state.automationDirty?' · 未保存':''}</span></div>
+  ${a&&draft?`<form id="m-automation-form" class="m-list">
+   <label class="m-switch-row"><span>启用每日定时签到</span><input id="m-sch-enabled" type="checkbox" ${draft.enabled?'checked':''}></label>
+   ${field('每日签到触发时间（HH:MM）',`<input id="m-sch-time" class="mono" type="text" inputmode="numeric" maxlength="5" value="${esc(draft.time||'09:00')}" required>`)}
+   <label class="m-switch-row"><span>启用 Server酱 推送通知</span><input id="m-noti-enabled" type="checkbox" ${draft.notiEnabled?'checked':''} ${a.key?.configured?'':'disabled'}></label>
+   <label class="m-switch-row"><span>仅存在失败或待确认时推送</span><input id="m-noti-issues" type="checkbox" ${draft.notiIssues?'checked':''} ${a.key?.configured?'':'disabled'}></label>
    ${a.key?.configured?'':`<p class="small-note">尚未配置 SendKey，请在桌面版工作台填写并保存密钥后再启用推送。</p>`}
    <div class="actions">
     <button type="submit" class="primary small" ${busy?'disabled':''}>保存设置</button>
@@ -571,6 +590,7 @@ function systemView(){
    ${button('check-update',state.checkingUpdate?'检查中…':'检查版本更新',{kind:'small',iconName:'refresh',disabled:state.checkingUpdate||prog.in_progress})}
   </div>
   ${state.netCheck?proxyCheckResultHtml(state.netCheck):''}
+  ${swapErr&&!prog.in_progress?`<div class="dialog-error update-error-box ${swapRes==='succeeded_with_warning'?'is-warn':''}" role="alert">${esc(swapErr)}</div>`:''}
   ${(state.applyingUpdate||prog.in_progress||state.reconnectingUntil>Date.now())?(()=>{
    const reconnecting=state.reconnectingUntil>Date.now()||['restarting','swapping','deferred_swap'].includes(String(prog.phase||''));
    const rawPct=Number(prog.percent);
@@ -584,9 +604,12 @@ function systemView(){
   })():''}
   ${upd.restart_required?`<div class="update-progress-box">
    <div class="update-progress-head"><strong>新版本 v${esc(upd.applied_version||upd.latest_version||'')} 已就绪</strong></div>
-   <div class="actions">${button('restart-service','立即平滑重启启用',{kind:'small',primary:true})}</div>
-  </div>`:(upd.update_available?`<div class="update-progress-box">
-   <div class="update-progress-head"><strong>发现新版本 v${esc(upd.latest_version||'')}</strong>${button('apply-update','下载并重启更新',{kind:'small',primary:true,disabled:state.applyingUpdate||busy})}</div>
+   <div class="actions">${button('restart-service','立即平滑重启启用',{kind:'small',primary:true,disabled:!canRestart||busy})}</div>
+   ${canRestart?'':`<p class="small-note">当前嵌入运行环境不支持远程自重启，请在服务器终端手动重启进程后生效。</p>`}
+  </div>`:(upd.update_available&&!prog.in_progress&&!state.applyingUpdate?`<div class="update-progress-box">
+   <div class="update-progress-head"><strong>发现新版本 v${esc(upd.latest_version||'')}</strong>${button('apply-update','下载并重启更新',{kind:'small',primary:true,disabled:state.applyingUpdate||busy||!appWritable||!hasReleaseAssets})}</div>
+   ${!appWritable?`<p class="small-note">当前程序目录只读，无法在线覆盖安装；请手动下载并替换程序目录。</p>`:(!hasReleaseAssets?`<p class="small-note">此版本尚未匹配到完整可下载附件，请前往 GitHub Releases 页手动下载。</p>`:'')}
+   ${(!appWritable&&upd.asset_url)?`<div class="actions"><a class="btn-link small" href="${esc(upd.asset_url)}" target="_blank" rel="noopener noreferrer">前往下载更新包</a></div>`:''}
   </div>`:'')}
  </section>`;
 
@@ -633,12 +656,65 @@ function renderMessagerRuntimeOnly(){
  if(state.tab!=='messager'||!main)return;
  const box=main.querySelector('#m-messager-runtime');
  if(!box)return;
- const editingAdjust=document.activeElement?.closest('.messager-adjust-box');
- const hasDirtyAdjust=Object.values(state.adjustDrafts||{}).some(d=>Boolean(d?.dirty));
- if(editingAdjust||hasDirtyAdjust){
-  const runs=extractMessagerRuns(state.messager,state.status?.messager);
+ if(isPointerDown||hasSelectionIn(box))return;
+ const runs=extractMessagerRuns(state.messager,state.status?.messager);
+ const ae=document.activeElement;
+ const aeSlot=ae&&box.contains(ae)&&ae.closest('.messager-adjust-box')&&ae.matches('input,select,textarea')
+  ?ae.closest('.messager-adjust-box')
+  :null;
+ const protectedAccounts=new Set();
+ runs.forEach(r=>{
+  const acc=String(r?.account||'');
+  const sk=messagerAdjustSlotKey(r);
+  const slotEditing=Boolean(aeSlot&&((runs.length===1)||(aeSlot.closest('.messager-runtime-slot')?.dataset.runAccount===acc)));
+  if(slotEditing||state.adjustDrafts[sk]?.dirty)protectedAccounts.add(acc);
+ });
+ const rtHtml=renderMessagerRuntimeHtml();
+ if(protectedAccounts.size>0&&runs.length===1){
+  const r=runs[0];
+  const pNum=box.querySelector('.messager-progress-num');
+  if(pNum){
+   const pendingCnt=Number(r.pending_delete_count??(r.pending_deletes||[]).length??0);
+   const delCnt=Number(r.deleted_count||0);
+   const delStat=delCnt>0||pendingCnt>0||r.delete_after_enabled?` · 已删 ${delCnt}${pendingCnt>0?` · 待删 ${pendingCnt}`:''}`:'';
+   pNum.textContent=`${Number(r.sent_count||0)} / ${Number(r.total_count||0)}${delStat}`;
+  }
+  const ph=box.querySelector('.messager-phase-line');
+  if(ph&&r.phase)ph.textContent=r.phase;
+  return;
+ }
+ if(protectedAccounts.size>0&&runs.length>1){
+  const tpl=document.createElement('template');
+  tpl.innerHTML=rtHtml;
+  const freshSlots=[...tpl.content.querySelectorAll('.messager-runtime-slot')];
+  const curSlots=[...box.querySelectorAll('.messager-runtime-slot')];
+  if(freshSlots.length===curSlots.length&&freshSlots.every((fs,i)=>fs.dataset.runAccount===curSlots[i].dataset.runAccount)){
+   runs.forEach((r,idx)=>{
+    const acc=String(r?.account||'');
+    const curSlot=curSlots[idx];
+    const freshSlot=freshSlots[idx];
+    if(protectedAccounts.has(acc)){
+     const pNum=curSlot.querySelector('.messager-progress-num');
+     if(pNum){
+      const pendingCnt=Number(r.pending_delete_count??(r.pending_deletes||[]).length??0);
+      const delCnt=Number(r.deleted_count||0);
+      const delStat=delCnt>0||pendingCnt>0||r.delete_after_enabled?` · 已删 ${delCnt}${pendingCnt>0?` · 待删 ${pendingCnt}`:''}`:'';
+      pNum.textContent=`${Number(r.sent_count||0)} / ${Number(r.total_count||0)}${delStat}`;
+     }
+     const ph=curSlot.querySelector('.messager-phase-line');
+     if(ph&&r.phase)ph.textContent=r.phase;
+     return;
+    }
+    const wasOpen=Boolean(curSlot.querySelector('.messager-logs')?.open);
+    const prevScroll=curSlot.querySelector('.messager-log-list')?.scrollTop||0;
+    curSlot.replaceWith(freshSlot);
+    if(wasOpen){const d=freshSlot.querySelector('.messager-logs');if(d)d.open=true;}
+    const lst=freshSlot.querySelector('.messager-log-list');if(lst&&prevScroll)lst.scrollTop=prevScroll;
+   });
+   return;
+  }
   runs.forEach(r=>{
-   const slotEl=runs.length===1?box:[...box.querySelectorAll('.messager-runtime-slot')].find(el=>el.dataset.runAccount===String(r.account||''));
+   const slotEl=curSlots.find(el=>el.dataset.runAccount===String(r.account||''));
    if(!slotEl)return;
    const pNum=slotEl.querySelector('.messager-progress-num');
    if(pNum)pNum.textContent=`${Number(r.sent_count||0)} / ${Number(r.total_count||0)}`;
@@ -647,7 +723,6 @@ function renderMessagerRuntimeOnly(){
   });
   return;
  }
- const rtHtml=renderMessagerRuntimeHtml();
  const logStates={};
  [...box.querySelectorAll('.messager-logs')].forEach((d,idx)=>{
   const slot=d.closest('.messager-runtime-slot');
@@ -674,6 +749,7 @@ function renderMessagerRuntimeOnly(){
 function computeStatusSig(s,m){
  const runs=extractMessagerRuns(m,s?.messager);
  const upd=state.updateStatus||s?.update_status;
+ const upRes=Array.isArray(m?.upcoming_reservations)?m.upcoming_reservations:(Array.isArray(s?.messager?.upcoming_reservations)?s.messager.upcoming_reservations:[]);
  return JSON.stringify([
   s?.today,
   s?.busy,
@@ -682,13 +758,13 @@ function computeStatusSig(s,m){
   s?.progress,
   s?.job?.mode,
   s?.job?.status,
-  (s?.accounts||[]).map(a=>[a.name,a.status,(a.groups||[]).map(g=>[g.chat,g.confirm,g.date,g.error,g.can_recheck])]),
-  runs.map(r=>[r.account,r.run_id,r.status,r.sent_count,r.total_count,r.pause_requested,r.stop_time,r.hard_stop_time,r.max_per_minute,r.recoverable_failure,r.auto_retry_count,String(r.next_auto_retry_at||'')]),
-  (m?.tasks||[]).map(t=>[t.id,t.name,t.stop_time,t.max_per_minute,t.corpus_file,t.join_checkin,t.total_count,t.reservation]),
+  (s?.accounts||[]).map(a=>[a.name,a.status,(a.groups||[]).map(g=>[g.chat,g.confirm,g.date,g.error,g.can_recheck,g.draft_warning])]),
+  runs.map(r=>[r.account,r.run_id,r.status,r.phase,r.sent_count,r.total_count,Number(r.deleted_count||0),Number(r.pending_delete_count??(r.pending_deletes||[]).length??0),Boolean(r.can_continue),r.pause_requested,r.stop_time,r.hard_stop_time,r.max_per_minute,r.recoverable_failure,r.auto_retry_count,String(r.next_auto_retry_at||'')]),
+  (m?.tasks||[]).map(t=>[t.id,t.name,t.stop_time,t.max_per_minute,t.corpus_file,t.join_checkin,t.total_count,t.batch_size,t.interval_min_seconds,t.interval_max_seconds,t.delete_after_enabled,t.delete_after_seconds,t.reservation]),
   m?.today_task_counts||{},
   m?.auth,
   s?.messager?.queued_ids||[],
-  m?.upcoming_reservations?.length||0,
+  upRes.map(r=>`${r.task_id||''}:${r.window_id||''}:${r.active_now?1:0}:${r.start_time||''}`),
   upd?.update_available,
   upd?.latest_version,
   upd?.progress?.in_progress,
@@ -696,6 +772,11 @@ function computeStatusSig(s,m){
   upd?.progress?.phase_text,
   upd?.progress?.percent||0,
   upd?.restart_required,
+  upd?.last_error||'',
+  upd?.last_swap_result||'',
+  upd?.app_writable,
+  upd?.can_self_restart,
+  state.checkingUpdate,
   state.reconnectingUntil>Date.now(),
  ]);
 }
@@ -806,7 +887,17 @@ function prevVersionMatched(prevVer,curVer){
 
 async function ensureTabData(tab){
  if(tab==='system'){
-  const tasks=[api('/api/automation').then(d=>{state.automation=d;}).catch(()=>{})];
+  const tasks=[api('/api/automation').then(d=>{
+   state.automation=d;
+   if(!state.automationDirty||!state.automationDraft){
+    state.automationDraft={
+     enabled:Boolean(d?.settings?.enabled),
+     time:d?.settings?.time||'09:00',
+     notiEnabled:Boolean(d?.notifications?.enabled),
+     notiIssues:Boolean(d?.notifications?.only_on_issues),
+    };
+   }
+  }).catch(()=>{})];
   if(!state.logsText)tasks.push(loadLogs(true));
   await Promise.allSettled(tasks);
  }else if(tab==='messager'){
@@ -856,6 +947,10 @@ function openChatSheet(row){
  const runnable=row.enabled!==false&&row.account_enabled!==false;
  const canRecheck=Boolean(runnable&&row.confirm!=='success'&&row.can_recheck);
  const ev=(row.evidence||[]).slice(-5).reverse();
+ const replies=Array.isArray(row.replies)?row.replies:[];
+ const candidates=Array.isArray(row.candidate_replies)?row.candidate_replies:[];
+ const fh=typeof row.feedback_hint==='string'?row.feedback_hint:(row.feedback_hint?.message||row.feedback_hint?.detail||'');
+ const risk=isResendRisk(row);
  showSheet(`
   <div class="dialog-heading"><h2>${esc(row.name||row.chat)}</h2>${button('close-sheet','关闭',{kind:'small ghost',iconName:'close'})}</div>
   <div class="m-detail-grid">
@@ -864,13 +959,33 @@ function openChatSheet(row){
    <div class="m-detail-item"><span>签到方式</span><span>${esc(methodLabel(row))}</span></div>
    <div class="m-detail-item"><span>今日状态</span><span>${esc(statusInfo(row).label)}</span></div>
   </div>
-  ${(()=>{const fh=typeof row.feedback_hint==='string'?row.feedback_hint:(row.feedback_hint?.message||row.feedback_hint?.detail||'');return fh?`<div class="evidence-block"><div class="eyebrow">判定说明</div><p class="small-note">${esc(fh)}</p></div>`:'';})()}
+  ${row.error?`<div class="evidence-block error-block"><div class="eyebrow">异常详情</div><pre>${esc(row.error)}</pre></div>`:''}
+  ${row.draft_warning?`<div class="evidence-block draft-warning"><div class="eyebrow">原草稿恢复提醒</div><p class="small-note">${esc(row.draft_warning)}</p></div>`:''}
+  ${risk?`<div class="evidence-block draft-warning"><div class="eyebrow">防重发安全提醒</div><p class="small-note">${row.confirm==='success'?'今日已确认签到完成，非必要请勿重复发送。':'今日已尝试发送或发送状态尚未明确，建议优先点击下方「只读补查此群」核对，避免重复触发。'}</p></div>`:''}
+  ${fh?`<div class="evidence-block"><div class="eyebrow">判定说明</div><p class="small-note">${esc(fh)}</p></div>`:''}
+  ${replies.length?`<div class="evidence-block"><div class="eyebrow">已确认回复</div>${replies.map(r=>`<p class="small-note">${esc(typeof r==='string'?r:(r?.t||''))}</p>`).join('')}</div>`:''}
+  ${candidates.length?`<div class="evidence-block"><div class="eyebrow">候选未归属反馈（仅供核对）</div>${candidates.map(c=>`<p class="small-note">${esc(typeof c==='string'?c:(c?.t||''))}</p>`).join('')}</div>`:''}
   ${ev.length?`<div class="evidence-block"><div class="eyebrow">最近回复证据</div>${ev.map(item=>`<p class="small-note">${esc(item.t||'')}</p>`).join('')}</div>`:''}
   <div class="dialog-actions">
    ${button('recheck-chat','只读补查此群',{iconName:'refresh',disabled:busy||!canRecheck,extra:`data-key="${esc(keyOf(row))}"`})}
-   ${button('run-chat','立即签到此群',{primary:true,iconName:'play',disabled:busy||!runnable,extra:`data-key="${esc(keyOf(row))}"`})}
+   ${risk
+    ?button('run-chat-confirm-prompt',sendLabel(row),{primary:false,iconName:'play',disabled:busy||!runnable,extra:`data-key="${esc(keyOf(row))}"`})
+    :button('run-chat','立即签到此群',{primary:true,iconName:'play',disabled:busy||!runnable,extra:`data-from-sheet="1" data-key="${esc(keyOf(row))}"`})}
   </div>
  `,'会话详情');
+}
+
+function openCheckinConfirmSheet({title,summaryHtml,riskWarn='',confirmAction,confirmLabel,confirmPrimary=true,extraAttr='',recheckAction='',recheckAttr=''}){
+ showSheet(`
+  <div class="dialog-heading"><h2>${esc(title)}</h2>${button('close-sheet','关闭',{kind:'small ghost',iconName:'close'})}</div>
+  <div class="plan-list">${summaryHtml}</div>
+  ${riskWarn?`<div class="evidence-block draft-warning"><div class="eyebrow">防重发风险确认</div><p class="small-note">${esc(riskWarn)}</p></div>`:''}
+  <div class="dialog-actions">
+   ${button('close-sheet','取消')}
+   ${recheckAction?button(recheckAction,'先只读补查',{iconName:'refresh',extra:recheckAttr}):''}
+   ${button(confirmAction,confirmLabel,{primary:confirmPrimary,kind:riskWarn?'danger':'',iconName:'play',extra:extraAttr})}
+  </div>
+ `,title);
 }
 
 function stopQrPoll(){
@@ -922,10 +1037,15 @@ function renderQrSheetBody(snap){
 
 async function pollQrLogin(){
  if(!sheet?.open||qrPollInFlight||qrPasswordSubmitting)return;
+ const epoch=qrStateEpoch;
  qrPollInFlight=true;
  try{
   const snap=await api('/api/web_login/state');
-  if(!sheet?.open||qrPasswordSubmitting)return;
+  if(epoch!==qrStateEpoch||!sheet?.open||qrPasswordSubmitting)return;
+  if(!snap.password_error&&state.qrLogin?._localPwdErr&&snap.status==='awaiting_password'){
+   snap.password_error=state.qrLogin._localPwdErr;
+   snap._localPwdErr=state.qrLogin._localPwdErr;
+  }
   state.qrLogin=snap;
   renderQrSheetBody(snap);
   if(['starting','waiting_qr','awaiting_password'].includes(snap.status)){
@@ -936,7 +1056,7 @@ async function pollQrLogin(){
    await refreshAll(true);
   }
  }catch{
-  if(sheet?.open&&state.qrLogin&&['starting','waiting_qr','awaiting_password'].includes(state.qrLogin.status)){
+  if(epoch===qrStateEpoch&&!qrPasswordSubmitting&&sheet?.open&&state.qrLogin&&['starting','waiting_qr','awaiting_password'].includes(state.qrLogin.status)){
    stopQrPoll();
    qrPollTimer=setTimeout(()=>pollQrLogin().catch(()=>{}),2500);
   }
@@ -950,11 +1070,12 @@ function openPresetEditSheet(task){
  const hasStop=Boolean(stopVal);
  const mpmVal=Number(task.max_per_minute||0);
  const hasMpm=mpmVal>0;
+ const maxTotal=Number(state.messager?.guardrails?.max_total_count)||MESSAGER_MAX_TOTAL;
  showSheet(`<form id="m-preset-edit-form" data-preset-id="${esc(task.id)}">
   <div class="dialog-heading"><h2>快捷编辑 · ${esc(task.name||task.title||task.chat)}</h2>${button('close-sheet','关闭',{kind:'small ghost',iconName:'close'})}</div>
   <div class="fields">
    <label class="field span-full"><span>方案名称</span><input name="name" maxlength="80" value="${esc(task.name||task.title||task.chat)}" required></label>
-   <label class="field"><span>计划总条数（1–${MESSAGER_MAX_TOTAL}）</span><input name="total_count" type="number" min="1" max="${MESSAGER_MAX_TOTAL}" value="${Number(task.total_count||30)}" required></label>
+   <label class="field"><span>计划总条数（1–${maxTotal}）</span><input name="total_count" type="number" min="1" max="${maxTotal}" value="${Number(task.total_count||30)}" required></label>
    <label class="field"><span>每批连续条数（1–${MESSAGER_MAX_BATCH}）</span><input name="batch_size" type="number" min="1" max="${MESSAGER_MAX_BATCH}" value="${Number(task.batch_size||10)}" required></label>
    <label class="field"><span>句间最短（秒 ≥${MESSAGER_MIN_INTERVAL}）</span><input name="interval_min_seconds" type="number" min="${MESSAGER_MIN_INTERVAL}" max="${MESSAGER_MAX_INTERVAL}" value="${Number(task.interval_min_seconds||5)}" required></label>
    <label class="field"><span>句间最长（秒）</span><input name="interval_max_seconds" type="number" min="${MESSAGER_MIN_INTERVAL}" max="${MESSAGER_MAX_INTERVAL}" value="${Number(task.interval_max_seconds||15)}" required></label>
@@ -1113,21 +1234,58 @@ async function handleAction(el){
   return;
  }
  if(act==='run-todo'){
+  const rows=flatten(state.status);
+  const todos=rows.filter(r=>isRunnableTodo(r,rows));
+  if(!todos.length){notify('当前没有待办签到会话');return;}
+  const unconf=todos.filter(r=>r.confirm==='unconfirmed').length;
+  const riskWarn=unconf?`包含 ${unconf} 个「已发未确认」会话，如只是尚未收到回执建议先点只读补查。`:'';
+  openCheckinConfirmSheet({
+   title:'确认执行待办签到',
+   summaryHtml:`<p>本次将运行 <strong>${todos.length}</strong> 个待办会话（已自动跳过今日已完成及同系统屏蔽项），后台浏览器静默执行。</p>`,
+   riskWarn,
+   confirmAction:'confirm-run-todo',
+   confirmLabel:`确认运行 (${todos.length})`,
+   confirmPrimary:true,
+   recheckAction:todos.some(r=>r.confirm!=='success'&&r.can_recheck)?'recheck-all':'',
+  });
+  return;
+ }
+ if(act==='confirm-run-todo'){
+  closeSheet();
   await api('/api/checkin_now',{show_browser:false});
   await refreshAll(true);
-  notify('已启动签到任务');
+  notify('已启动待办签到任务');
   return;
  }
  if(act==='recheck-all'){
+  closeSheet();
   await api('/api/recheck',{show_browser:false});
   await refreshAll(true);
   notify('已启动全量只读补查');
   return;
  }
  if(act==='run-account'){
-  await api('/api/checkin_now',{account:el.dataset.account,show_browser:false});
+  const accName=el.dataset.account||'';
+  const accObj=(state.status?.accounts||[]).find(a=>a.name===accName);
+  const accRows=(accObj?.groups||[]).filter(g=>g.enabled!==false);
+  const hasUncertain=accRows.some(g=>g.confirm==='unconfirmed'||g.confirm==='success');
+  const okCnt=accRows.filter(g=>g.confirm==='success').length;
+  openCheckinConfirmSheet({
+   title:`确认签到账号「${accName}」`,
+   summaryHtml:`<p>账号「<strong>${esc(accName)}</strong>」共有 ${accRows.length} 个已启用会话（今日已确认 ${okCnt} 个），将自动跳过已确认成功项。</p>`,
+   riskWarn:accRows.some(g=>g.confirm==='unconfirmed')?'存在今日「已发未确认」会话，为防重复触发请确认需要继续执行。':(hasUncertain&&okCnt===accRows.length?'该账号全部启用会话今日均已确认完成。':''),
+   confirmAction:'confirm-run-account',
+   confirmLabel:`确认签到「${accName}」`,
+   extraAttr:`data-account="${esc(accName)}"`,
+  });
+  return;
+ }
+ if(act==='confirm-run-account'){
+  const accName=el.dataset.account||'';
+  closeSheet();
+  await api('/api/checkin_now',{account:accName,show_browser:false});
   await refreshAll(true);
-  notify(`已启动账号「${el.dataset.account}」签到`);
+  notify(`已启动账号「${accName}」签到`);
   return;
  }
  if(act==='probe-account'){
@@ -1139,6 +1297,24 @@ async function handleAction(el){
  if(act==='inspect-chat'){
   const row=rowByKey(el.dataset.key);
   if(row)openChatSheet(row);
+  return;
+ }
+ if(act==='run-chat-confirm-prompt'||(act==='run-chat'&&el.dataset.fromSheet!=='1')){
+  const row=rowByKey(el.dataset.key);
+  if(!row)throw new Error('找不到目标会话');
+  const risk=isResendRisk(row);
+  const canRecheck=Boolean(row.enabled!==false&&row.account_enabled!==false&&row.confirm!=='success'&&row.can_recheck);
+  openCheckinConfirmSheet({
+   title:risk?`确认单群重签「${row.name||row.chat}」`:`确认立即签到「${row.name||row.chat}」`,
+   summaryHtml:`<p>账号：<strong>${esc(row.account)}</strong><br>目标：${esc(row.name||row.chat)}（<span class="mono">${esc(row.chat)}</span>）</p>`,
+   riskWarn:risk?(row.confirm==='success'?'该群今日已确认签到完成，继续执行会再次发送签到消息。':'该群今日已有发送记录或发送状态待确认；除非已在 Telegram 核实未发出，否则建议先点击「先只读补查」。'):'',
+   confirmAction:'run-chat',
+   confirmLabel:risk?'确认仍要重签':'确认立即签到',
+   confirmPrimary:!risk,
+   extraAttr:`data-from-sheet="1" data-key="${esc(keyOf(row))}"`,
+   recheckAction:risk&&canRecheck?'recheck-chat':'',
+   recheckAttr:risk&&canRecheck?`data-key="${esc(keyOf(row))}"`:'',
+  });
   return;
  }
  if(act==='run-chat'){
@@ -1202,7 +1378,7 @@ async function handleAction(el){
   state.messagerAuthErr='';
   renderMessagerAuthUi();
   try{
-   const res=await api('/api/messager/auth/detect_uid',{account:acc});
+   const res=await api('/api/messager/auth/detect_uid',{account:acc},{timeoutMs:75000});
    if(res.auth){if(!state.messager)state.messager={};state.messager.auth=res.auth;state.lastRenderSig='';}
    notify(`已识别账号「${acc}」真实 UID：${res.uid}`);
   }catch(err){
@@ -1313,7 +1489,11 @@ async function handleAction(el){
  if(act==='resume-messager'){
   const scope=scopeFromBtn(el);
   await api('/api/messager/resume',scope);
-  if(scope.account&&state.adjustDrafts[scope.account])delete state.adjustDrafts[scope.account];
+  if(!scope.account||scope.account==='__all__')state.adjustDrafts={};
+  else{
+   const prefix=scope.account+'::';
+   Object.keys(state.adjustDrafts||{}).forEach(k=>{if(k===scope.account||k.startsWith(prefix))delete state.adjustDrafts[k];});
+  }
   await refreshAll(true);
   render({force:true});
   notify('已恢复发言');
@@ -1322,8 +1502,11 @@ async function handleAction(el){
  if(act==='stop-messager'){
   const scope=scopeFromBtn(el);
   await api('/api/messager/stop',scope);
-  if(scope.account===''||scope.account==='__all__')state.adjustDrafts={};
-  else if(scope.account&&state.adjustDrafts[scope.account])delete state.adjustDrafts[scope.account];
+  if(!scope.account||scope.account==='__all__')state.adjustDrafts={};
+  else{
+   const prefix=scope.account+'::';
+   Object.keys(state.adjustDrafts||{}).forEach(k=>{if(k===scope.account||k.startsWith(prefix))delete state.adjustDrafts[k];});
+  }
   await refreshAll(true);
   render({force:true});
   notify('已请求停止发言任务');
@@ -1470,7 +1653,12 @@ async function handleAction(el){
  if(act==='refresh-logs'){await loadLogs(false);return;}
 }
 
-const MOBILE_UI_ONLY_ACTIONS=new Set(['set-theme','close-sheet','go-tab','filter-checkin','set-status-filter','inspect-chat','m-start-preset','m-edit-preset','messager-preset-reserve','messager-adjust-step','reset-messager-adjust','messager-open-auth-modal','messager-copy-uid']);
+const MOBILE_UI_ONLY_ACTIONS=new Set(['set-theme','close-sheet','go-tab','filter-checkin','set-status-filter','inspect-chat','run-chat-confirm-prompt','m-start-preset','m-edit-preset','messager-preset-reserve','messager-adjust-step','reset-messager-adjust','messager-open-auth-modal','messager-copy-uid']);
+document.addEventListener('pointerdown',()=>{isPointerDown=true;},true);
+const endMobilePointer=()=>{isPointerDown=false;};
+document.addEventListener('pointerup',endMobilePointer,true);
+document.addEventListener('pointercancel',endMobilePointer,true);
+window.addEventListener('blur',endMobilePointer);
 document.addEventListener('click',ev=>{
  if(ev.target===sheet){closeSheet();return;}
  const btn=ev.target.closest('button');
@@ -1516,6 +1704,11 @@ document.addEventListener('input',ev=>{
   }
   return;
  }
+ if(el.closest('#m-automation-form')&&state.automationDraft){
+  if(el.id==='m-sch-time')state.automationDraft.time=el.value;
+  state.automationDirty=true;
+  return;
+ }
  if(el.dataset.adjustField){
   const ctx=findAdjustContext(el.dataset.adjustSlot||'');
   if(!ctx)return;
@@ -1538,6 +1731,14 @@ document.addEventListener('change',ev=>{
  if(el.closest('#m-reserve-form')&&el.name==='schedule_mode'){
   const w=sheet?.querySelector('#m-reserve-weekdays');
   if(w)w.hidden=el.value!=='weekly';
+  return;
+ }
+ if(el.closest('#m-automation-form')&&state.automationDraft){
+  if(el.id==='m-sch-enabled')state.automationDraft.enabled=el.checked;
+  else if(el.id==='m-sch-time')state.automationDraft.time=el.value;
+  else if(el.id==='m-noti-enabled')state.automationDraft.notiEnabled=el.checked;
+  else if(el.id==='m-noti-issues')state.automationDraft.notiIssues=el.checked;
+  state.automationDirty=true;
   return;
  }
  if(el.dataset.adjustField){
@@ -1599,21 +1800,47 @@ document.addEventListener('submit',ev=>{
    const list=copy(state.messager?.tasks||[]);
    const idx=list.findIndex(t=>t.id===pid);
    if(idx<0)return showErr('找不到目标方案');
+   const maxTotal=Number(state.messager?.guardrails?.max_total_count)||MESSAGER_MAX_TOTAL;
+   const totVal=Number(fd.get('total_count'));
+   const batchVal=Number(fd.get('batch_size'));
+   const iMin=Number(fd.get('interval_min_seconds'));
+   const iMax=Number(fd.get('interval_max_seconds'));
+   const rMin=Number(fd.get('rest_min_seconds'));
+   const rMax=Number(fd.get('rest_max_seconds'));
+   if(!Number.isInteger(totVal)||totVal<1||totVal>maxTotal)return showErr(`计划总条数须为 1–${maxTotal} 之间的整数`);
+   if(!Number.isInteger(batchVal)||batchVal<1||batchVal>MESSAGER_MAX_BATCH)return showErr(`每批连续条数须为 1–${MESSAGER_MAX_BATCH} 之间的整数`);
+   if(!Number.isFinite(iMin)||iMin<MESSAGER_MIN_INTERVAL||iMin>MESSAGER_MAX_INTERVAL)return showErr(`句间最短时间须在 ${MESSAGER_MIN_INTERVAL}–${MESSAGER_MAX_INTERVAL} 秒之间`);
+   if(!Number.isFinite(iMax)||iMax<iMin||iMax>MESSAGER_MAX_INTERVAL)return showErr('句间最长时间必须大于等于最短时间');
+   if(!Number.isFinite(rMin)||rMin<MESSAGER_REST_MIN_FLOOR||rMin>MESSAGER_MAX_REST_SECONDS)return showErr(`批间最短休息须在 ${MESSAGER_REST_MIN_FLOOR}–${MESSAGER_MAX_REST_SECONDS} 秒之间`);
+   if(!Number.isFinite(rMax)||rMax<rMin||rMax>MESSAGER_MAX_REST_SECONDS)return showErr('批间最长休息必须大于等于最短休息');
+   if(list[idx].windows_enabled&&Array.isArray(list[idx].windows)&&list[idx].windows.length){
+    const winSum=list[idx].windows.reduce((acc,w)=>acc+Math.max(0,Number(w?.count)||0),0);
+    if(totVal<winSum)return showErr(`总发送条数（${totVal}）不能小于各时间段配额之和（${winSum}）`);
+   }
    const delOn=Boolean(form.querySelector('#m-edit-del-enabled')?.checked);
+   let delSec=list[idx].delete_after_seconds;
+   if(delOn){
+    const rawDel=String(fd.get('delete_after_seconds')??'').trim();
+    const parsedDel=rawDel===''?NaN:Number(rawDel);
+    if(!Number.isInteger(parsedDel)||parsedDel<MESSAGER_MIN_DELETE_AFTER||parsedDel>MESSAGER_MAX_DELETE_AFTER){
+     return showErr(`发送后自动撤回秒数须为 ${MESSAGER_MIN_DELETE_AFTER}–${MESSAGER_MAX_DELETE_AFTER} 之间的整数`);
+    }
+    delSec=parsedDel;
+   }
    const updated={
     ...list[idx],
     name:String(fd.get('name')||'').trim()||list[idx].name,
-    total_count:Number(fd.get('total_count')),
-    batch_size:Number(fd.get('batch_size')),
-    interval_min_seconds:Number(fd.get('interval_min_seconds')),
-    interval_max_seconds:Number(fd.get('interval_max_seconds')),
-    rest_min_seconds:Number(fd.get('rest_min_seconds')),
-    rest_max_seconds:Number(fd.get('rest_max_seconds')),
+    total_count:totVal,
+    batch_size:batchVal,
+    interval_min_seconds:iMin,
+    interval_max_seconds:iMax,
+    rest_min_seconds:rMin,
+    rest_max_seconds:rMax,
     max_per_minute:mpmOn?mpmVal:0,
     stop_time_enabled:stopOn,
     stop_time:stopVal,
     delete_after_enabled:delOn,
-    delete_after_seconds:delOn?Number(fd.get('delete_after_seconds')||MESSAGER_DEFAULT_DELETE_AFTER):list[idx].delete_after_seconds,
+    delete_after_seconds:delSec,
     join_checkin:Boolean(form.querySelector('input[name="join_checkin"]')?.checked),
    };
    if(updated.reservation&&typeof updated.reservation==='object')updated.reservation={...updated.reservation,stop_time:stopVal};
@@ -1674,7 +1901,14 @@ document.addEventListener('submit',ev=>{
     revision:a.revision,
    };
    await api('/api/automation',payload);
+   state.automationDirty=false;
    state.automation=await api('/api/automation');
+   state.automationDraft={
+    enabled:Boolean(state.automation?.settings?.enabled),
+    time:state.automation?.settings?.time||'09:00',
+    notiEnabled:Boolean(state.automation?.notifications?.enabled),
+    notiIssues:Boolean(state.automation?.notifications?.only_on_issues),
+   };
    await refreshAll(true);
    render({force:true});
    notify('定时与通知设置已保存');
@@ -1708,11 +1942,16 @@ document.addEventListener('submit',ev=>{
   if(fid==='m-qr-pwd-form'){
    const pwd=String(form.querySelector('#m-qr-pwd-input')?.value||'');
    if(!pwd)throw new Error('请输入两步验证密码');
+   const sessionRef=state.qrLogin;
+   qrStateEpoch++;
+   stopQrPoll();
    qrPasswordSubmitting=true;
-   if(state.qrLogin){state.qrLogin.password_submitting=true;state.qrLogin.password_error='';}
+   if(state.qrLogin){state.qrLogin.password_submitting=true;state.qrLogin.password_error='';delete state.qrLogin._localPwdErr;}
    renderQrSheetBody(state.qrLogin);
    try{
-    const snap=await api('/api/web_login/password',{password:pwd});
+    const snap=await api('/api/web_login/password',{password:pwd},{timeoutMs:35000});
+    if(!sheet?.open||state.qrLogin!==sessionRef)return;
+    if(['starting','waiting_qr','awaiting_password'].includes(snap.status))snap.password_submitting=false;
     state.qrLogin=snap;
     qrPasswordSubmitting=false;
     renderQrSheetBody(snap);
@@ -1720,14 +1959,22 @@ document.addEventListener('submit',ev=>{
      if(snap.password_error){
       const inp=sheet?.querySelector('#m-qr-pwd-input');if(inp){inp.value='';inp.focus();}
      }
-     pollQrLogin().catch(()=>{});
+     stopQrPoll();
+     qrPollTimer=setTimeout(()=>pollQrLogin().catch(()=>{}),1200);
     }else{
      await refreshAll(true);
     }
    }catch(err){
     qrPasswordSubmitting=false;
-    if(state.qrLogin){state.qrLogin.password_submitting=false;state.qrLogin.password_error=err.message;}
+    if(!sheet?.open||state.qrLogin!==sessionRef)return;
+    if(state.qrLogin){state.qrLogin.password_submitting=false;state.qrLogin.password_error=err.message;state.qrLogin._localPwdErr=err.message;}
     renderQrSheetBody(state.qrLogin);
+    if(state.qrLogin&&['starting','waiting_qr','awaiting_password'].includes(state.qrLogin.status)){
+     stopQrPoll();
+     qrPollTimer=setTimeout(()=>pollQrLogin().catch(()=>{}),1200);
+    }
+   }finally{
+    qrPasswordSubmitting=false;
    }
   }
  })().catch(err=>notify(err.message,true)).finally(()=>{
@@ -1749,6 +1996,7 @@ if(main)main.addEventListener('focusout',()=>{
 if(sheet)sheet.addEventListener('close',()=>{
  const activeQr=state.qrLogin&&['starting','waiting_qr','awaiting_password'].includes(state.qrLogin.status);
  const wasAuthOpen=Boolean(state.messagerAuthOpen);
+ qrStateEpoch++;
  qrPasswordSubmitting=false;
  stopQrPoll();
  state.qrLogin=null;
@@ -1812,6 +2060,13 @@ setInterval(()=>{
 initTheme(()=>syncLiquidGlassLenses(true));
 handleMobileHash();
 await Promise.allSettled([refreshAll(true),ensureTabData(state.tab)]);
+try{
+ const upgradedVer=sessionStorage.getItem('checkin_upgraded_ver');
+ if(upgradedVer){
+  sessionStorage.removeItem('checkin_upgraded_ver');
+  notify(`已更新并重连至 v${upgradedVer}`);
+ }
+}catch{}
 render({force:true});
 initLiquidGlass({lensSpecs:MOBILE_LENS_SPECS,highlightSelector:MOBILE_HIGHLIGHT_SELECTOR,pressSelector:MOBILE_PRESS_SELECTOR});
 syncLiquidGlassLenses(true);
