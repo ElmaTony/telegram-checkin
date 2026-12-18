@@ -1675,5 +1675,119 @@ class V1120AuditFixTests(unittest.TestCase):
         self.assertFalse(snap['password_submitting'])
         self.assertIn('不正确', snap['password_error'])
 
+    def test_v1121_recheck_skips_disabled_and_scan_isolation(self):
+        import threading
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            profiles_root = root / 'data' / 'profiles'
+            (profiles_root / 'AccScan').mkdir(parents=True)
+            (profiles_root / 'AccEnabled').mkdir(parents=True)
+            cfg_path = root / 'config.yaml'
+            cfg_data = {
+                'accounts': [
+                    {
+                        'name': 'AccDisabled',
+                        'enabled': False,
+                        'groups': [{'chat': '-101', 'title': 'G1', 'message': '签到'}],
+                    },
+                    {
+                        'name': 'AccEnabled',
+                        'groups': [
+                            {'chat': '-201', 'title': 'G2_Off', 'enabled': False, 'message': '签到'},
+                            {'chat': '-202', 'title': 'G2_On', 'message': '签到'},
+                        ],
+                    },
+                    {
+                        'name': 'AccScan',
+                        'groups': [{'chat': '-301', 'title': 'G3', 'message': '签到'}],
+                    },
+                ]
+            }
+            cfg_path.write_text(json.dumps(cfg_data, ensure_ascii=False), encoding='utf-8')
+            today_str = f'{gui.local_now(cfg_data):%Y-%m-%d}'
+            state_data = {
+                '_last': {
+                    'AccDisabled': {
+                        '-101': {
+                            'date': today_str, 'confirm': 'unconfirmed', 'sent': True,
+                            'actions': [{'confirm': 'unconfirmed', 'sent': True, 'sent_mids': ['100'], 'boundary': {'peer': '-101'}}],
+                        }
+                    },
+                    'AccEnabled': {
+                        '-201': {
+                            'date': today_str, 'confirm': 'unconfirmed', 'sent': True,
+                            'actions': [{'confirm': 'unconfirmed', 'sent': True, 'sent_mids': ['101'], 'boundary': {'peer': '-201'}}],
+                        },
+                        '-202': {
+                            'date': today_str, 'confirm': 'unconfirmed', 'sent': True,
+                            'actions': [{'confirm': 'unconfirmed', 'sent': True, 'sent_mids': ['102'], 'boundary': {'peer': '-202'}}],
+                        },
+                    },
+                }
+            }
+            msg_svc = gui.messager.MessagerService(gui.read_cfg, lambda: False, base_dir=root, recover_on_init=False)
+            client = gui.app.test_client()
+            loop = asyncio.new_event_loop()
+            observed_modes = []
+            trig_ev = threading.Event()
+
+            def run_coro(coro, timeout=90):
+                if gui.BOT.get('job'):
+                    observed_modes.append(gui.BOT['job'].get('mode'))
+                return loop.run_until_complete(coro)
+
+            try:
+                with (
+                    patch.object(gui, 'BASE_DIR', root),
+                    patch.object(web_engine, 'PROFILES_DIR', profiles_root),
+                    patch.object(gui, 'CONFIG_PATH', cfg_path),
+                    patch.object(gui, 'MESSAGER', msg_svc),
+                    patch('core.config.CONFIG_PATH', cfg_path),
+                    patch.object(gui, 'load_state', return_value=state_data),
+                    patch.dict(gui.BOT, {'busy': False, 'scanning': False, 'cancel_requested': False, 'loop': loop, 'job': None, 'task': None}),
+                    patch.dict(gui.TRIGGER, {'event': trig_ev, 'chats_by_account': None, 'only': None, 'chats': None, 'mode': 'checkin'}),
+                    patch.dict(gui._RUNTIME_LISTEN, {'host': '127.0.0.1', 'token': ''}),
+                    patch.dict(gui._RESTART_STATE, {'closing': False, 'pending': False}),
+                    patch.object(gui, 'call', side_effect=run_coro),
+                    patch.object(msg_svc, 'probe_target', AsyncMock(return_value={'ok': True, 'composer': True})),
+                    patch.object(gui.migration, 'extract_profile_local_storage', AsyncMock(return_value={'user_auth': json.dumps({'id': 711111})})),
+                    patch.object(gui, 'write_account_uid_cache', return_value=None),
+                ):
+                    gui._invalidate_cfg_cache()
+                    r_rec = client.post('/api/recheck', json={})
+                    self.assertEqual(r_rec.status_code, 202, r_rec.get_data(as_text=True))
+                    self.assertEqual(gui.TRIGGER['chats_by_account'], {'AccEnabled': ['-202']})
+                    gui.BOT.update(busy=False, scanning=False, job=None, task=None, cancel_requested=False)
+
+                    r_probe = client.post('/api/messager/probe', json={'account': 'AccEnabled', 'chat': '-202'})
+                    self.assertEqual(r_probe.status_code, 200, r_probe.get_data(as_text=True))
+                    r_uid = client.post('/api/messager/auth/detect_uid', json={'account': 'AccScan'})
+                    self.assertEqual(r_uid.status_code, 200, r_uid.get_data(as_text=True))
+                    self.assertEqual(observed_modes, ['messager_probe', 'detect_uid'])
+
+                    r_sync_bad = client.post('/api/messager/auth/sync', data='["bad"]', content_type='application/json')
+                    self.assertEqual(r_sync_bad.status_code, 400)
+
+                    # Continue by run_id while AccScan is scanning must not falsely block unrelated account
+                    gui.BOT.update(busy=True, scanning=True, job={'id': 'scan-1', 'mode': 'scan', 'scan_account': 'AccScan'})
+                    summary_runs = {
+                        'runs': [
+                            {'run_id': 'run-enabled', 'account': 'AccEnabled'},
+                            {'run_id': 'run-scan', 'account': 'AccScan'},
+                        ]
+                    }
+                    with (
+                        patch.object(msg_svc, 'summary', return_value=summary_runs),
+                        patch.object(msg_svc, 'continue_unfinished', return_value='run-enabled'),
+                    ):
+                        r_cont_ok = client.post('/api/messager/continue', json={'run_id': 'run-enabled'})
+                        self.assertEqual(r_cont_ok.status_code, 202, r_cont_ok.get_data(as_text=True))
+                        r_cont_blk = client.post('/api/messager/continue', json={'run_id': 'run-scan'})
+                        self.assertEqual(r_cont_blk.status_code, 409)
+                        self.assertIn('AccScan', r_cont_blk.get_json()['error'])
+            finally:
+                loop.close()
+
 
 if __name__=='__main__': unittest.main()

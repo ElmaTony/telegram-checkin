@@ -170,8 +170,10 @@ async def main():
 
     qr_state = {'account': '示例账号乙', 'status': 'awaiting_password', 'phase': '请输入两步验证密码', 'password_hint': '4位数字', 'remaining_seconds': 240}
     messager_data['corpus_files'] = [{'id': 'cf_a', 'name': '默认语料包.txt', 'line_count': 20}, {'id': 'cf_b', 'name': '备用语料包.txt', 'line_count': 50}]
+    checkin_fail_once = False
 
     async def intercept(route):
+        nonlocal checkin_fail_once
         req = route.request
         url = urlparse(req.url)
         tok = req.headers.get('x-token', '')
@@ -242,6 +244,9 @@ async def main():
                     'github': {'ok': True, 'latency_ms': 85},
                 })
             if url.path in ('/api/checkin_now', '/api/recheck', '/api/probe'):
+                if checkin_fail_once and url.path == '/api/checkin_now':
+                    checkin_fail_once = False
+                    return await route.fulfill(status=200, json={'ok': False, 'error': '模拟并发冲突，请稍后重试'})
                 return await route.fulfill(status=202, json={'ok': True, 'job_id': 'm-job'})
             if url.path == '/api/messager/auth/import':
                 auth_obj = messager_data['auth']
@@ -698,6 +703,26 @@ async def main():
             await page.locator('#m-refresh-btn').click()
         assert await page.locator('#m-sch-time').input_value() == '11:25'
         assert await page.evaluate("Boolean(document.querySelector('#lg-optical-defs #lg-refract-pill') && document.querySelector('#lg-optical-defs #lg-refract-rim'))")
+
+        # v1.12.1 mobile fixes: sheet stays open when API fails, quick-edit rejects non-integer interval, and time normalizes on focusout
+        await page.locator('#m-sch-time').fill('9:05')
+        await page.locator('#m-sch-time').dispatch_event('focusout')
+        assert await page.locator('#m-sch-time').input_value() == '09:05'
+        await page.locator('#tab-overview').click()
+        checkin_fail_once = True
+        await page.locator('[data-action="run-todo"]').click()
+        await page.locator('#sheet [data-action="confirm-run-todo"]').click()
+        await page.locator('.toast.error').filter(has_text='模拟并发冲突').wait_for(state='visible')
+        assert await page.evaluate("Boolean(document.querySelector('#sheet')?.open)")
+        await page.locator('#sheet [data-action="close-sheet"]').first.click()
+        await page.locator('#tab-messager').click()
+        await page.locator('[data-preset-id="preset-m1"] [data-action="m-edit-preset"]').click()
+        await page.evaluate("() => { const f = document.querySelector('#m-preset-edit-form'); if (f) f.noValidate = true; }")
+        await page.locator('#m-preset-edit-form input[name="interval_min_seconds"]').fill('5.5')
+        await page.locator('#m-preset-edit-form button[type="submit"]').click()
+        await page.locator('#m-preset-edit-err').filter(has_text='整数').wait_for(state='visible')
+        assert await page.evaluate("Boolean(document.querySelector('#sheet')?.open)")
+        await page.locator('#sheet [data-action="close-sheet"]').first.click()
 
         assert not errors, errors
         await browser.close()

@@ -199,10 +199,10 @@
   border-bottom: 1px solid var(--line);
   border-top-left-radius: var(--r-2xl);
   border-top-right-radius: var(--r-2xl);
-  background: color-mix(in srgb, var(--glass) 88%, var(--panel-solid) 12%);
+  background: var(--glass-sheen), color-mix(in srgb, var(--glass) 88%, var(--panel-solid) 12%);
   backdrop-filter: blur(var(--glass-blur)) saturate(var(--glass-sat));
   -webkit-backdrop-filter: blur(var(--glass-blur)) saturate(var(--glass-sat));
-  box-shadow: var(--glass-rim);
+  box-shadow: var(--glass-rim), var(--shadow-xs);
   font-size: 13px;
 }
 .breadcrumb {
@@ -427,6 +427,13 @@ button:not(.primary) .btn-count {
   -webkit-backdrop-filter: blur(var(--glass-blur-sm)) saturate(var(--glass-sat));
   overflow: hidden;
   box-shadow: var(--glass-rim), var(--shadow-sm);
+  transition: border-color 0.22s ease, box-shadow 0.22s ease;
+}
+.overview-summary:hover,
+.task-surface:hover,
+.messager-checkin-surface:hover,
+.inspector:hover {
+  box-shadow: var(--glass-rim), var(--shadow-md);
 }
 .overview-summary::before,
 .task-surface::before,
@@ -995,6 +1002,7 @@ button.filter-chip:hover:not(:disabled) { background: var(--accent-fill); border
   -webkit-backdrop-filter: blur(var(--glass-blur-sm)) saturate(var(--glass-sat));
   overflow-wrap: anywhere;
   box-shadow: var(--glass-rim), var(--shadow-sm);
+  transition: border-color 0.22s ease, box-shadow 0.22s ease;
   scroll-margin-top: 12px;
 }
 .inspector > .eyebrow {
@@ -2066,11 +2074,11 @@ button.stats-row:hover:not(:disabled) {
     grid-template-columns: repeat(7, minmax(0, 1fr));
     gap: 0;
     padding: 4px 2px max(4px, env(safe-area-inset-bottom));
-    border-top: 1px solid var(--glass-border);
-    background: color-mix(in srgb, var(--panel) 88%, transparent);
+    border-top: 1px solid var(--glass-border-strong);
+    background: var(--glass-sheen), var(--raised);
     backdrop-filter: blur(var(--glass-blur)) saturate(var(--glass-sat));
     -webkit-backdrop-filter: blur(var(--glass-blur)) saturate(var(--glass-sat));
-    box-shadow: var(--shadow-lg);
+    box-shadow: var(--glass-rim), var(--shadow-lg);
   }
   .sidebar nav button {
     position: relative;
@@ -2091,17 +2099,15 @@ button.stats-row:hover:not(:disabled) {
   .sidebar nav button .nav-badge { position: absolute; top: 3px; right: 3px; margin-left: 0; padding: 0 4px; font-size: 9px; line-height: 1.4; }
   .sidebar nav button span { max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .sidebar nav button .icon { margin: 0; width: 18px; height: 18px; }
-  .sidebar nav button[aria-current="page"] { background: transparent; color: var(--accent-text); box-shadow: none; }
-  .sidebar nav button[aria-current="page"]::before {
-    content: "";
-    position: absolute;
-    top: 0;
-    left: 28%;
-    right: 28%;
-    height: 2.5px;
-    border-radius: 0 0 3px 3px;
-    background: var(--accent);
+  .sidebar nav button[aria-current="page"] { background: transparent; color: var(--accent-text); font-weight: 660; box-shadow: none; }
+}
+@media (max-width: 650px) and (prefers-reduced-motion: reduce) {
+  .sidebar nav button[aria-current="page"] {
+    background: var(--seg-active);
+    box-shadow: var(--glass-rim), var(--shadow-xs);
   }
+}
+@media (max-width: 650px) {
 
   .main-shell { padding-bottom: 72px; }
   .topbar { min-height: 44px; padding: 6px 14px; }

@@ -61,6 +61,7 @@ async def main():
   await page.locator('[data-action="pick-hour"][data-hour="08"]').click()
   await page.locator('[data-action="pick-minute"][data-minute="30"]').click()
   assert await page.get_by_label('每天执行时间',exact=True).input_value()=='08:30'
+  assert '08:30' in await page.locator('.pipeline-strip').inner_text()
   await page.locator('[data-action="close-picker"]').click()
   await page.get_by_label('每天执行时间',exact=True).fill('00:10')
   await page.locator('[data-action="toggle-tz-picker"]').click()

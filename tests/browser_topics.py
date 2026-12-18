@@ -15,7 +15,7 @@ OUT=ROOT/'audit/ui-topics';OUT.mkdir(parents=True,exist_ok=True)
 async def main():
  cfg={'accounts':[{'name':'示例账号','groups':[{'chat':'-101','title':'原有会话','method':'text','message':'签到'}]}]}
  status={'today':'2026-11-06','busy':False,'job':None,'progress':{},'probe':{},'accounts':[{'name':'示例账号','status':'上次已登录','done':0,'total':1,'groups':[{'chat':'-101','name':'原有会话','method':'text','confirm':None}]}]}
- posts=[];reads=[];errors=[];topic_error=False;dialog_error=True
+ posts=[];reads=[];errors=[];topic_error=False;dialog_error=True;topic_gate=None
  async def intercept(route):
   nonlocal cfg
   request=route.request;url=urlparse(request.url);query=parse_qs(url.query)
@@ -32,6 +32,9 @@ async def main():
    {'id':'601','title':'签到助手','type':'私聊/机器人','is_forum':False}], 'folders':[],'cached':True})
   if url.path=='/api/topics':
    reads.append(query)
+   if topic_gate is not None:
+    try:await asyncio.wait_for(topic_gate.wait(),timeout=3.0)
+    except asyncio.TimeoutError:pass
    if topic_error:return await route.fulfill(status=409,json={'ok':False,'error':'话题读取暂时失败'})
    return await route.fulfill(json={'ok':True,'is_forum':query['chat']==['-201'],'topics':[{'id':'21','title':'讨论区'},{'id':'22','title':'讨论区'},{'id':'23','title':'公告'}] if query['chat']==['-201'] else []})
   raise AssertionError(url.path)
@@ -106,6 +109,25 @@ async def main():
   await page.wait_for_function("document.querySelector('#draft-indicator').hidden")
   group=cfg['accounts'][0]['groups'][-1]
   assert group['method']=='button_only' and group['click_button']=='✅ 点我签到' and 'message' not in group,group
+  # v1.12.1: closing judge sandbox does not emit /api/cancel, and editing chat mid-loading immediately unlocks topic field
+  await page.get_by_role('button',name='编辑',exact=True).first.click()
+  await page.locator('#modal summary').filter(has_text='高级规则与专属判定词').click()
+  await page.get_by_role('button',name='测试判定词',exact=True).click()
+  await page.locator('#judge-form').wait_for(state='visible')
+  await page.locator('#chooser [data-action="close-chooser"]').first.click()
+  await page.locator('#chooser').wait_for(state='hidden')
+  await page.locator('#modal [data-action="close-modal"]').first.click()
+  await page.locator('#modal').wait_for(state='hidden')
+  topic_gate=asyncio.Event()
+  await page.get_by_role('button',name='添加群',exact=True).click()
+  await editor.locator('[data-editor="chat"]').fill('-201')
+  await editor.locator('[data-editor="chat"]').dispatch_event('change')
+  await editor.locator('.topic-loading').wait_for(state='visible')
+  await editor.locator('[data-editor="chat"]').fill('705')
+  await editor.locator('.topic-normal').wait_for(state='visible')
+  assert await editor.locator('.topic-loading').count()==0
+  topic_gate.set()
+  await editor.get_by_role('button',name='取消',exact=True).click()
   await browser.close()
  assert not errors,errors
  result={'passed':True,'api_writes_intercepted':len(posts),'topic_reads_intercepted':len(reads),'js_errors':errors,'checks':['forum_auto_detection','required_topic','exact_duplicate_title_id','topic_round_trip','ordinary_chat_clears_stale_topic','failed_scan_blocks_save','private_chat_has_no_topics','button_only_rule','mobile_dialog']}

@@ -168,7 +168,7 @@ export function workbench(state){
  const checkedSet=state.checkedOverview instanceof Set?state.checkedOverview:new Set();
  const validRowKeys=new Set(rows.map(r=>keyOf(r)));
  for(const k of [...checkedSet]){if(!validRowKeys.has(k))checkedSet.delete(k);}
- const checkedRows=rows.filter(r=>checkedSet.has(keyOf(r)));
+ const checkedRows=filtered.filter(r=>checkedSet.has(keyOf(r)));
  const checkedAccCount=new Set(checkedRows.map(r=>r.account)).size;
  const checkedRecheckRows=checkedRows.filter(r=>r.confirm!=='success'&&r.can_recheck);
  const filteredUnfinished=filtered.filter(r=>r.enabled!==false&&r.account_enabled!==false&&r.confirm!=='success');

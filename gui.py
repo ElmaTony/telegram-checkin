@@ -1264,14 +1264,24 @@ def _queue(mode):
             else:
                 chats_by_account = {}
                 for item in chosen:
-                    acc_last = state_last.get(item['name'], {})
-                    eligible = [
-                        str(g['chat']) for g in item.get('groups', [])
-                        if isinstance(acc_last.get(str(g['chat']), {}), dict)
-                        and acc_last[str(g['chat'])].get('date') == today_str
-                        and acc_last[str(g['chat'])].get('confirm') != 'success'
-                        and recheck_eligible(acc_last[str(g['chat'])], today_str)
-                    ]
+                    if not account and item.get('enabled') is False:
+                        continue
+                    acc_last = state_last.get(item['name'])
+                    if not isinstance(acc_last, dict):
+                        continue
+                    eligible = []
+                    for g in item.get('groups', []):
+                        if not isinstance(g, dict) or g.get('enabled') is False:
+                            continue
+                        chat_key = str(g['chat'])
+                        rec = acc_last.get(chat_key)
+                        if (
+                            isinstance(rec, dict)
+                            and rec.get('date') == today_str
+                            and rec.get('confirm') != 'success'
+                            and recheck_eligible(rec, today_str)
+                        ):
+                            eligible.append(chat_key)
                     if eligible:
                         chats_by_account[item['name']] = eligible
                 if not chats_by_account:
@@ -1933,6 +1943,35 @@ def api_messager_reserve():
         return jsonify(ok=True, **res)
 
 
+def _scan_conflict_message(scan_acc, job=None, *, suffix='后再启动发言'):
+    mode = str((job or {}).get('mode') or '').strip()
+    action_label = {
+        'messager_probe': '预检目标群',
+        'detect_uid': '识别账号 UID',
+        'qr_login': '进行扫码登录',
+        'login': '进行扫码登录',
+    }.get(mode, '读取会话列表')
+    return f'账号「{scan_acc}」正在{action_label}，请等待完成{suffix}'
+
+
+def _messager_slot_account_for_run_id(cfg, run_id):
+    rid = str(run_id or '').strip()
+    if not rid:
+        return ''
+    try:
+        summary = MESSAGER.summary(cfg)
+    except Exception:
+        return ''
+    if not isinstance(summary, dict):
+        return ''
+    for item in summary.get('runs') or []:
+        if isinstance(item, dict) and str(item.get('run_id') or '') == rid:
+            return str(item.get('account') or '').strip()
+    if str(summary.get('run_id') or '') == rid:
+        return str(summary.get('account') or '').strip()
+    return ''
+
+
 @app.post('/api/messager/start')
 def api_messager_start():
     data = body()
@@ -1947,13 +1986,14 @@ def api_messager_start():
         if error:
             raise ValueError(error)
         normalize_config(cfg)
-        scan_acc = str((BOT.get('job') or {}).get('scan_account') or '') if BOT['scanning'] else ''
+        active_job = BOT.get('job') or {}
+        scan_acc = str(active_job.get('scan_account') or '') if BOT['scanning'] else ''
         if data.get('preset_id'):
             if scan_acc:
                 pid_str = str(data.get('preset_id') or '').strip()
                 t_match = next((t for t in messager.load_tasks(cfg, base_dir=BASE_DIR) if isinstance(t, dict) and str(t.get('id') or '') == pid_str), None)
                 if t_match and t_match.get('account') == scan_acc:
-                    raise RuntimeError(f'账号「{scan_acc}」正在读取会话或预检目标群，请等待完成后再启动发言')
+                    raise RuntimeError(_scan_conflict_message(scan_acc, active_job, suffix='后再启动发言'))
             show_browser = data.get('show_browser')
             ignore_windows = data.get('ignore_windows', False)
             if not isinstance(ignore_windows, bool):
@@ -1968,7 +2008,7 @@ def api_messager_start():
             )
         else:
             if scan_acc and str(data.get('account') or '').strip() == scan_acc:
-                raise RuntimeError(f'账号「{scan_acc}」正在读取会话或预检目标群，请等待完成后再启动发言')
+                raise RuntimeError(_scan_conflict_message(scan_acc, active_job, suffix='后再启动发言'))
             run_id = MESSAGER.start(data, cfg, BOT['loop'], visible_ok=visible_browser_available())
     return jsonify(ok=True, run_id=run_id), 202
 
@@ -1998,14 +2038,17 @@ def api_messager_continue():
         _refresh_login()
         if BOT['busy'] and not BOT['scanning']:
             raise RuntimeError('当前正在执行签到或体检任务，请等待完成后再继续群聊发言')
-        scan_acc = str((BOT.get('job') or {}).get('scan_account') or '') if BOT['scanning'] else ''
-        if scan_acc and (not account or account == scan_acc):
-            raise RuntimeError(f'账号「{scan_acc}」正在读取会话或预检目标群，请等待完成后再继续发言')
         cfg = read_cfg()
         error = validate_config(cfg)
         if error:
             raise ValueError(error)
         normalize_config(cfg)
+        active_job = BOT.get('job') or {}
+        scan_acc = str(active_job.get('scan_account') or '') if BOT['scanning'] else ''
+        if scan_acc:
+            target_acc = account or _messager_slot_account_for_run_id(cfg, run_id)
+            if not target_acc or target_acc == scan_acc:
+                raise RuntimeError(_scan_conflict_message(scan_acc, active_job, suffix='后再继续发言'))
         run_id_res = MESSAGER.continue_unfinished(
             cfg,
             BOT['loop'],
@@ -2032,9 +2075,10 @@ def api_messager_run_checkin_linked():
         _refresh_login()
         if BOT['busy'] and not BOT['scanning']:
             raise RuntimeError('当前正在执行签到或体检任务，请等待完成后再启动群聊发言')
-        scan_acc = str((BOT.get('job') or {}).get('scan_account') or '') if BOT['scanning'] else ''
+        active_job = BOT.get('job') or {}
+        scan_acc = str(active_job.get('scan_account') or '') if BOT['scanning'] else ''
         if scan_acc and (not account or account == scan_acc):
-            raise RuntimeError(f'账号「{scan_acc}」正在读取会话或预检目标群，请等待完成后再启动发言')
+            raise RuntimeError(_scan_conflict_message(scan_acc, active_job, suffix='后再启动发言'))
         cfg = read_cfg()
         error = validate_config(cfg)
         if error:
@@ -2454,7 +2498,7 @@ def api_messager_probe():
         if error:
             raise ValueError(error)
         normalize_config(cfg)
-        job_id = _reserve('scan', scanning=True, show_browser=False, scan_account=str(data.get('account') or '').strip())
+        job_id = _reserve('messager_probe', scanning=True, show_browser=False, scan_account=str(data.get('account') or '').strip())
 
     probe_entered = threading.Event()
 
@@ -2554,6 +2598,7 @@ def api_messager_auth_remove():
 
 @app.post('/api/messager/auth/sync')
 def api_messager_auth_sync():
+    body()
     cfg = read_cfg()
     normalize_config(cfg)
     sync_res = MESSAGER.auth_service.sync_revocation(cfg, force=True)
@@ -2602,7 +2647,7 @@ def api_messager_auth_detect_uid():
             return jsonify(ok=True, uid=off_uid, source=off_src, auth=MESSAGER.auth_service.get_status_summary(cfg))
         if not profile_dir.is_dir():
             raise ValueError(f'账号「{acc_name}」尚未扫码登录或无本地会话，请先登录账号')
-        job_id = _reserve('scan', scanning=True, show_browser=False, scan_account=acc_name)
+        job_id = _reserve('detect_uid', scanning=True, show_browser=False, scan_account=acc_name)
 
     detect_entered = threading.Event()
 

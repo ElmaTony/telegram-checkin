@@ -326,6 +326,15 @@ async def main():
    await page.get_by_role('button',name='清空选择',exact=True).click()
   await page.locator('#select-unfinished-chats').click()
   assert '已选 3 个群聊' in await page.locator('#overview-bulk-bar').inner_text()
+  # v1.12.1: overview filtered selection ignores hidden checked rows
+  await page.locator('[data-control="search"]').fill('开发者')
+  await page.locator('#overview-bulk-bar').get_by_text('已选 1 个群聊',exact=False).wait_for()
+  await page.locator('[data-action="run-selected-chats"]').click()
+  await page.locator('#modal').get_by_role('heading',name='确认批量补签（已选 1 个会话）',exact=True).wait_for()
+  await page.locator('#modal [data-action="close-modal"]').first.click()
+  await page.locator('#modal').wait_for(state='hidden')
+  await page.locator('[data-control="search"]').fill('')
+  await page.locator('#overview-bulk-bar').get_by_text('已选 3 个群聊',exact=False).wait_for()
   # Deleting filtered account clears stale accountFilter
   await page.get_by_role('combobox',name='筛选账号',exact=True).select_option('备用账号')
   await page.get_by_role('button',name='账号与规则',exact=True).click()

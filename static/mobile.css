@@ -120,11 +120,12 @@ button.icon-only,
   padding: 10px 13px 10px 15px;
   border: 1px solid var(--accent-line);
   border-radius: var(--r-lg);
-  background: var(--raised);
+  background: var(--glass-sheen), var(--raised);
   backdrop-filter: blur(var(--glass-blur-sm)) saturate(var(--glass-sat));
   -webkit-backdrop-filter: blur(var(--glass-blur-sm)) saturate(var(--glass-sat));
   box-shadow: var(--glass-rim), var(--shadow-sm), inset 3px 0 0 var(--accent);
 }
+.m-banner:hover { background-image: var(--glass-specular), var(--glass-sheen); }
 .m-banner[hidden] { display: none; }
 .m-banner-text {
   min-width: 0;
@@ -160,7 +161,9 @@ button.icon-only,
   backdrop-filter: blur(var(--glass-blur-sm)) saturate(var(--glass-sat));
   -webkit-backdrop-filter: blur(var(--glass-blur-sm)) saturate(var(--glass-sat));
   box-shadow: var(--glass-rim), var(--shadow-sm);
+  transition: border-color 0.22s ease, box-shadow 0.22s ease;
 }
+.m-card:hover { background-image: var(--glass-specular), var(--glass-sheen); box-shadow: var(--glass-rim), var(--shadow-md); }
 .m-card::before,
 .m-kpi::before,
 .m-row-card::before,
@@ -424,6 +427,13 @@ html.lg-refract-ready .m-tabbar {
   font-size: 11px;
   font-weight: 560;
   line-height: 1.15;
+  transition: color 0.16s ease, transform 0.18s cubic-bezier(0.22, 1.28, 0.36, 1);
+}
+@media (prefers-reduced-motion: reduce) {
+  .m-tabbar button[aria-current="page"] {
+    background: var(--seg-active);
+    box-shadow: var(--glass-rim), var(--shadow-xs);
+  }
 }
 .m-tabbar button .icon {
   width: 18px;

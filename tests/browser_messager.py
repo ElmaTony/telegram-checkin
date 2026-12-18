@@ -1261,6 +1261,20 @@ async def main():
         await page.locator('#messager-auth-tokens-input').fill('')
         await page.locator('#messager-auth-import-form [data-action="close-modal"]').first.click()
 
+        # v1.12.1: running preset with dirty draft & unchecked save_before submits edited draft payload
+        await page.locator('#messager-presets .messager-preset-card').first.locator('[data-action="load-messager-preset"]').click()
+        cur_tot = int(await page.locator('#messager-total').input_value() or '10')
+        dirty_tot = cur_tot + 3
+        await page.locator('#messager-total').fill(str(dirty_tot))
+        await page.locator('#messager-presets .messager-preset-card').first.locator('[data-action="run-messager-preset"]').click()
+        await page.locator('#messager-save-before-start').wait_for(state='visible')
+        await page.locator('#messager-save-before-start').uncheck()
+        await page.locator('#modal [data-action="confirm-start-messager"]').click()
+        await page.locator('#modal').wait_for(state='hidden')
+        last_dirty_start = [p['body'] for p in posts if p['path'] == '/api/messager/start'][-1]
+        assert last_dirty_start.get('total_count') == dirty_tot and 'preset_id' not in last_dirty_start, last_dirty_start
+        await page.locator('[data-action="stop-messager"]').first.click()
+
         await browser.close()
 
     assert not errors, errors

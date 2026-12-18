@@ -1,5 +1,15 @@
 # 更新记录
 
+## 1.12.1 — 2026-12-18
+
+- **全栈交互链路 BUG 排查与闭环修复**（`gui.py`、`static/app.js`、`static/workbench.js`、`static/views.js`、`static/messager.js`、`static/mobile.js`）：
+  - **后端接口与全量补查**：修复 `_queue('recheck')` 遍历未判断停用账号（`account.enabled === False`）与停用群（`group.enabled === False`），以及当今日状态 `_last` 缺少某账号或群键时因默认空字典误判触发 `KeyError` 500 崩溃的缺陷；重构 `_messager_slot_account_for_run_id()` 与 `_scan_conflict_message()`，修复 `/api/messager/continue` 仅传 `run_id` 时被其他无关账号扫描状态误拦的问题；为 `/api/messager/probe` 与 `/api/messager/auth/detect_uid` 分配独立任务类型标识（`messager_probe` / `detect_uid`），并补充 `/api/messager/auth/sync` 请求体严格校验。
+  - **桌面端 `/` 全链路交互**：工作台勾选批量操作及执行预览严格按当前可见筛选结果过滤并随切换账号筛选器自动收敛，`recheck-from-plan` 与批量补查统一放宽至全部非成功且 `can_recheck` 会话；修复规则编辑器在话题加载中修改会话 ID 卡死在加载态、判定词沙盒弹窗关闭误向后台发送 `/api/cancel`、批量复制全部跳过仍清选/未重绘、`clear-system` 留空字符串与未清空输入框、账号改名卡片标题不实时更新、`messagerRunsSig` 序列化结构与空跑长度解析不一致、暂停/停止微调草稿残留及多账号续发误传 `show_browser`；修复脏表单启动/预约预览所见即所得与实际提交脱节、手改目标会话未清话题列表、批间休息说明文案滞后、时间点选未联动 6 步闭环预览、`accounts` 数组乱序误判脏以及自动化保存未同步更新 `effectiveLowResourceMode`。
+  - **手机端 `/m` 交互与局部刷新**：将 `computeStatusSig` 拆分为结构签名与运行时签名，结合增量 DOM 同步在单/多账号发言轮询期间局部更新进度条、相位、倒计时与 ETA 而不再整页重绘导致已展开日志折叠或滚动条复位；修复 `overviewView()` 联动发言按钮过滤未生效预约与已完成预设、停用账号禁用与待办数精确提示；系统页输入实时刷新未保存徽章与测试推送禁用态并在失焦补零时间；快捷编辑联动停止时间禁用框并严格校验全整数参数；扫码弹窗失败态补齐重取二维码、2FA 提交成功后补发提示，所有确认抽屉统一改为请求成功后再关闭以防失败丢失操作上下文。
+- **双端 Liquid Glass 视觉深化与统一体验优化**（`static/design-tokens.css`、`static/app.css`、`static/mobile.css`、`static/liquid-glass.js`）：
+  - 同步升级日间、夜间及跟随系统三段玻璃材质参数（微调毛玻璃模糊度与色彩饱和度、升级 `--lens-bg` / `--lens-shadow` 焦散阴影与四级景深对比），为 `.lg-lens` 补充 1px 动态菲涅尔边缘棱线高光并提升各玻璃表面的镜面追踪范围与丝滑淡出动画（`--lg-active: 0`）。
+  - 为桌面模态弹窗新增弹性玻璃入场与顶缘棱光、统一按钮弹簧微馈与桌面/手机双端悬浮卡片棱线响应；移除桌面 `< 650px` 窄屏底栏冗余顶蓝条，改由滑动玻璃透镜统一承担视觉焦点，并同步更新视觉审阅后的公开匿名截图与哈希清单。
+
 ## 1.12.0 — 2026-12-18
 
 - **桌面端与手机端 Liquid Glass 光学视觉深化与布局修复**（`static/design-tokens.css`、`static/liquid-glass.js`、`static/app.css`、`static/mobile.css`）：

@@ -24,9 +24,16 @@ const DEFAULT_HIGHLIGHT_SELECTOR = [
  '.panel',
  '.inspector',
  '.sidebar-footer',
+ '.job-banner',
+ '.save-bar.is-dirty',
+ '.toast',
+ 'dialog[open]',
+ '.m-topbar',
+ '.m-banner',
  '.m-card',
  '.m-kpi',
  '.m-row-card',
+ '.m-seg',
  '#m-tabbar',
 ].join(',');
 
@@ -296,7 +303,7 @@ function clearGlowTarget(){
  clearTimeout(touchGlowTimer);
  touchGlowTimer=0;
  if(activeGlowTarget){
-  activeGlowTarget.style.removeProperty('--lg-active');
+  activeGlowTarget.style.setProperty('--lg-active','0');
   activeGlowTarget=null;
  }
 }
