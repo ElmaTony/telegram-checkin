@@ -18,7 +18,7 @@ import urllib.request
 from core import paths
 from core import messager_auth
 from tools import maintenance, privacy_check, publish_release, package_release, stage_release, prune_old_releases
-from tools.build_portable import validate_artifact, copy_deployment_files, DEPLOY_FILES
+from tools.build_portable import validate_artifact, copy_deployment_files, DEPLOY_FILES, _iter_archive_files, _is_skipped_junk
 
 ROOT=Path(__file__).resolve().parents[1]
 
@@ -437,6 +437,64 @@ class DistributionTests(unittest.TestCase):
         self.assertEqual(releases[0]['body'], 'Note v1.9.0')
         self.assertEqual(len(releases[1]['assets']), 1)
         self.assertEqual(len(releases[2]['assets']), 1)
+
+    def test_iter_archive_files_and_validate_artifact_manifest_sync(self):
+        import tarfile
+        with tempfile.TemporaryDirectory(prefix='dist-sym-') as tmp:
+            root = Path(tmp)
+            folder = root / 'pkg'
+            ver_res = folder / '_internal' / 'Python.framework' / 'Versions' / '3.12' / 'Resources'
+            ver_res.mkdir(parents=True)
+            (ver_res / 'Info.plist').write_bytes(b'plist-data')
+            (folder / '.DS_Store').write_bytes(b'junk')
+            (folder / '._meta').write_bytes(b'junk')
+            (folder / 'app.bin').write_bytes(b'bin')
+
+            symlink_ok = False
+            link_path = folder / '_internal' / 'Python.framework' / 'Resources'
+            try:
+                os.symlink(ver_res, link_path, target_is_directory=True)
+                symlink_ok = True
+            except (OSError, NotImplementedError):
+                pass
+
+            # 跳过垃圾文件
+            non_follow = [p.relative_to(folder).as_posix() for p in _iter_archive_files(folder, follow_symlinks=False)]
+            self.assertIn('app.bin', non_follow)
+            self.assertNotIn('.DS_Store', non_follow)
+            self.assertNotIn('._meta', non_follow)
+
+            # follow_symlinks=True 时 tarfile(dereference=True) 与清单文件集合完全一致
+            follow_files = _iter_archive_files(folder, follow_symlinks=True)
+            rels = [p.relative_to(folder).as_posix() for p in follow_files]
+            if symlink_ok:
+                self.assertIn('_internal/Python.framework/Resources/Info.plist', rels)
+                self.assertIn('_internal/Python.framework/Versions/3.12/Resources/Info.plist', rels)
+
+            sha_map = {p.relative_to(folder).as_posix(): hashlib.sha256(p.read_bytes()).hexdigest() for p in follow_files}
+            manifest = {'version': '1.2.3', 'target': 'macos-arm64', 'commit': 'abc', 'dirty': False, 'sha256': sha_map}
+            (folder / 'NATIVE-MANIFEST.json').write_text(json.dumps(manifest), encoding='utf-8')
+            basename = 'telegram-checkin-v1.2.3-macos-arm64'
+            archive = root / f'{basename}.tar.gz'
+            with tarfile.open(archive, 'w:gz', dereference=True) as t:
+                t.add(folder, arcname=basename, filter=lambda m: None if _is_skipped_junk(Path(m.name)) else m)
+            self.assertEqual(validate_artifact(archive, '1.2.3', 'macos-arm64', 'abc')['version'], '1.2.3')
+
+            # 未登记额外文件仍必须拒绝
+            (folder / 'extra.txt').write_bytes(b'oops')
+            bad_archive = root / f'{basename}-bad.tar.gz'
+            with tarfile.open(bad_archive, 'w:gz', dereference=True) as t:
+                t.add(folder, arcname=basename, filter=lambda m: None if _is_skipped_junk(Path(m.name)) else m)
+            with self.assertRaisesRegex(ValueError, 'unregistered'):
+                validate_artifact(bad_archive, '1.2.3', 'macos-arm64', 'abc')
+
+            # 祖先目录符号链接成环必须拒绝
+            if symlink_ok:
+                cycle_dir = root / 'cycle'
+                cycle_dir.mkdir()
+                os.symlink(cycle_dir, cycle_dir / 'loop', target_is_directory=True)
+                with self.assertRaisesRegex(ValueError, 'cycle'):
+                    _iter_archive_files(cycle_dir, follow_symlinks=True)
 
 
 if __name__=='__main__':unittest.main()

@@ -2,6 +2,7 @@
 import argparse
 import hashlib
 import json
+import os
 import platform
 import shutil
 import subprocess
@@ -136,6 +137,29 @@ def _is_skipped_junk(path):
     return path.name == '.DS_Store' or path.name.startswith('._')
 
 
+def _iter_archive_files(folder, *, follow_symlinks=False):
+    root = Path(folder)
+    root_real = os.path.realpath(root)
+    results = []
+
+    def _walk(cur_dir, active_reals):
+        with os.scandir(cur_dir) as it:
+            entries = sorted(it, key=lambda e: e.name)
+        for entry in entries:
+            if _is_skipped_junk(Path(entry.name)):
+                continue
+            if entry.is_dir(follow_symlinks=follow_symlinks):
+                real = os.path.realpath(entry.path)
+                if real in active_reals:
+                    raise ValueError(f'Standalone directory contains symlink cycle: {entry.path}')
+                _walk(Path(entry.path), active_reals | {real})
+            elif entry.is_file(follow_symlinks=follow_symlinks):
+                results.append(Path(entry.path))
+
+    _walk(root, {root_real})
+    return results
+
+
 def _sha256_path(path):
     h = hashlib.sha256()
     with open(path, 'rb') as fh:
@@ -175,20 +199,23 @@ def build(allow_dirty=False):
         '配置和登录资料保存在系统用户数据目录；用 --home 路径自定义。\n'
         '升级时只替换程序目录；不要删除原数据目录。\n\n'
         '使用说明：https://github.com/ElmaTony/telegram-checkin#readme\n',encoding='utf-8')
-    files = {p.relative_to(folder).as_posix(): _sha256_path(p)
-             for p in sorted(folder.rglob('*')) if p.is_file() and not _is_skipped_junk(p)}
-    (folder/'NATIVE-MANIFEST.json').write_text(json.dumps(
+    manifest_path = folder / 'NATIVE-MANIFEST.json'
+    manifest_path.unlink(missing_ok=True)
+    # 非 Windows 打包 tar.gz 时启用 dereference=True，清单遍历必须同步跟随目录符号链接以确保严格一致
+    follow_symlinks = not target.startswith('windows')
+    archive_files = _iter_archive_files(folder, follow_symlinks=follow_symlinks)
+    files = {p.relative_to(folder).as_posix(): _sha256_path(p) for p in archive_files}
+    manifest_path.write_text(json.dumps(
         {'version':version,'target':target,'commit':commit,'dirty':dirty,'sha256':files},ensure_ascii=False,indent=2),encoding='utf-8')
     output = ROOT/'dist';output.mkdir(exist_ok=True)
     basename = 'telegram-checkin-v'+version+'-'+target
-    import os
     if target.startswith('windows'):
         archive = output/(basename+'.zip')
         tmp_archive = archive.with_name('.tmp-' + archive.name)
         try:
             with ZipFile(tmp_archive,'w',compression=ZIP_DEFLATED) as z:
-                for p in sorted(folder.rglob('*')):
-                    if p.is_file() and not _is_skipped_junk(p):z.write(p, basename+'/'+p.relative_to(folder).as_posix())
+                for p in [*archive_files, manifest_path]:
+                    z.write(p, basename+'/'+p.relative_to(folder).as_posix())
             os.replace(tmp_archive, archive)
         finally:
             tmp_archive.unlink(missing_ok=True)
@@ -206,6 +233,8 @@ def build(allow_dirty=False):
     tmp_sha = sha_path.with_name('.tmp-' + sha_path.name)
     tmp_sha.write_text(_sha256_path(archive)+'  '+archive.name+'\n',encoding='ascii')
     os.replace(tmp_sha, sha_path)
+    if not dirty:
+        validate_artifact(archive, version, target, commit)
     return archive
 
 
