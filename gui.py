@@ -61,6 +61,8 @@ BOT = {'loop': None, 'busy': False, 'scanning': False, 'cfg_error': None, 'task'
        'cancel_requested': False, 'login_process': None, 'qr_session': None, 'job': None}
 TRIGGER = {'event': threading.Event(), 'only': None, 'chats': None, 'chats_by_account': None, 'mode': 'checkin', 'notify': True, 'run_messager': True}
 _lock = threading.RLock()
+_ACCOUNT_BUSY_LOCK = threading.Lock()
+_ACCOUNT_BUSY_SNAPSHOT = {'scanning': False, 'scan_account': '', 'login_active': False, 'login_account': '', 'login_process': None, 'qr_session': None}
 _test_push_lock = threading.Lock()
 SCHEDULER = None
 _RUNTIME_LISTEN = {'host': None, 'port': None, 'token': '', 'dual_stack': False}
@@ -161,22 +163,54 @@ def _fast_load_state():
     return loaded
 
 
+def _sync_account_busy_snapshot():
+    """在持有 _lock 或更新 BOT 状态后同步不可变快照，供 MESSAGER 无锁读取避免 AB-BA 互锁。"""
+    job = BOT.get('job') or {}
+    qr = BOT.get('qr_session')
+    proc = BOT.get('login_process')
+    snap = {
+        'scanning': bool(BOT.get('scanning')),
+        'scan_account': str(job.get('scan_account') or '').strip(),
+        'login_active': bool(qr is not None or proc is not None),
+        'login_account': str(job.get('scan_account') or job.get('account') or '').strip(),
+        'login_process': proc,
+        'qr_session': qr,
+    }
+    with _ACCOUNT_BUSY_LOCK:
+        _ACCOUNT_BUSY_SNAPSHOT.clear()
+        _ACCOUNT_BUSY_SNAPSHOT.update(snap)
+
+
 def _is_account_busy_for_messager(account_name):
     """Return True when the given account is occupied by web scanning, QR login, or interactive login."""
     acc = str(account_name or '').strip()
     if not acc:
         return False
-    with _lock:
-        _refresh_login()
-        job = BOT.get('job') or {}
-        if BOT.get('scanning'):
-            scan_acc = str(job.get('scan_account') or '').strip()
-            if not scan_acc or scan_acc == acc:
-                return True
-        if BOT.get('qr_session') is not None or BOT.get('login_process') is not None:
-            login_acc = str(job.get('scan_account') or job.get('account') or '').strip()
-            if not login_acc or login_acc == acc:
-                return True
+    # 仅读取轻锁快照，严禁获取 gui._lock，彻底消除 gui._lock ↔ MESSAGER._lock 互锁死锁
+    with _ACCOUNT_BUSY_LOCK:
+        snap = dict(_ACCOUNT_BUSY_SNAPSHOT)
+    if snap['scanning']:
+        scan_acc = snap['scan_account']
+        if not scan_acc or scan_acc == acc:
+            return True
+    proc = snap.get('login_process')
+    qr = snap.get('qr_session')
+    proc_alive = False
+    if proc is not None:
+        try:
+            proc_alive = proc.poll() is None
+        except Exception:
+            proc_alive = False
+    qr_alive = False
+    if qr is not None:
+        try:
+            qr_alive = not qr.is_finished()
+        except Exception:
+            qr_alive = False
+    if proc_alive or qr_alive:
+        login_acc = snap['login_account']
+        if not login_acc or login_acc == acc:
+            return True
     return False
 
 
@@ -206,11 +240,13 @@ def _busy_msg():
 
 
 def _refresh_login():
+    changed = False
     process = BOT.get('login_process')
     if process is not None and process.poll() is not None:
         returncode = process.returncode
         cancelled = bool(BOT.get('cancel_requested'))
         BOT.update(busy=False, scanning=False, login_process=None, cancel_requested=False)
+        changed = True
         if BOT.get('job'):
             status = 'completed' if returncode == 0 else ('cancelled' if cancelled else 'failed')
             error = '' if status != 'failed' else '登录未完成，请重试扫码'
@@ -219,11 +255,14 @@ def _refresh_login():
     if qr is not None and qr.is_finished():
         snap = qr.snapshot()
         BOT.update(busy=False, scanning=False, qr_session=None, cancel_requested=False)
+        changed = True
         if BOT.get('job'):
             st = snap.get('status')
             status = 'completed' if st == 'completed' else ('cancelled' if st == 'cancelled' else 'failed')
             error = snap.get('error') or ('' if status != 'failed' else '登录未完成，请重试扫码')
             BOT['job'].update(status=status, error=error, ended=f'{_safe_now():%H:%M:%S}')
+    if changed:
+        _sync_account_busy_snapshot()
 
 
 def _assert_not_restarting():
@@ -298,15 +337,27 @@ def _reserve(mode, scanning=False, show_browser=True, scan_account=''):
     with _UI_LOCK:
         ACTIVITY.update(act='', accounts={})
     BOT.update(busy=True, scanning=scanning, job=job, cancel_requested=False)
+    _sync_account_busy_snapshot()
     return job['id']
+
+
+def _release_trigger_round_lock():
+    lk = TRIGGER.pop('round_lock', None)
+    if lk is not None:
+        try:
+            lk.release()
+        except Exception:
+            pass
 
 
 def _release(job_id, status='completed', error=''):
     with _lock:
         job = BOT.get('job')
         if job and job['id'] == job_id and (BOT['busy'] or job.get('status') in ('queued', 'running', 'cancelling')):
+            _release_trigger_round_lock()
             BOT.update(busy=False, scanning=False, task=None)
             job.update(status=status, error=error, ended=f'{_safe_now():%H:%M:%S}')
+            _sync_account_busy_snapshot()
             if job.get('scheduled'):
                 try:
                     scheduler.complete(job_id, status, error, read_cfg())
@@ -337,7 +388,9 @@ async def _submit_scheduled(cfg, current):
                 BOT['job']['scheduled'] = False
                 _release(job_id, 'cancelled')
                 return False
-            TRIGGER.update(only=None, chats=None, chats_by_account=None, mode='checkin', scheduled_accounts=schedule.get('accounts', []), notify=True, run_messager=True)
+            _release_trigger_round_lock()
+            TRIGGER.update(only=None, chats=None, chats_by_account=None, mode='checkin', scheduled_accounts=schedule.get('accounts', []), notify=True, run_messager=True, round_lock=round_lock)
+            round_lock = None
             TRIGGER['event'].set()
         except BaseException:
             if job_id is not None:
@@ -346,7 +399,8 @@ async def _submit_scheduled(cfg, current):
                 _release(job_id, 'failed', '定时任务未能持久化，未执行')
             raise
         finally:
-            round_lock.release()
+            if round_lock is not None:
+                round_lock.release()
     return True
 
 
@@ -377,6 +431,7 @@ async def bot_loop():
             job_id = BOT['job']['id']
             scheduled = bool(BOT['job'].get('scheduled'))
             scheduled_accounts = list(TRIGGER.get('scheduled_accounts') or []) if scheduled else []
+            held_round_lock = TRIGGER.pop('round_lock', None)
             TRIGGER['event'].clear()
             BOT['job']['status'] = 'running'
         source = '每日定时签到' if scheduled else '手动签到'
@@ -392,16 +447,27 @@ async def bot_loop():
             cfg['web_headless'] = not job_show_browser
             BOT['cfg_error'] = None
             async def _run_operation():
+                nonlocal held_round_lock
                 await MESSAGER.wait_until_idle_slot(timeout=90.0)
                 if mode == 'probe':
                     return await run_probe_round(cfg, only, chats)
-                round_res = await run_web_round(
-                    cfg, load_state(), only, chats,
-                    chats_by_account=chats_by_account,
-                    recheck=mode == 'recheck',
-                    accounts=scheduled_accounts,
-                    today=round_date,
-                )
+                lock_already_held = held_round_lock is not None
+                try:
+                    round_res = await run_web_round(
+                        cfg, load_state(), only, chats,
+                        chats_by_account=chats_by_account,
+                        recheck=mode == 'recheck',
+                        accounts=scheduled_accounts,
+                        today=round_date,
+                        lock_held=lock_already_held,
+                    )
+                finally:
+                    if held_round_lock is not None:
+                        try:
+                            held_round_lock.release()
+                        except Exception:
+                            pass
+                        held_round_lock = None
                 if mode == 'checkin' and scheduled and round_res and not BOT.get('cancel_requested') and not BOT.get('stopping'):
                     from checkin import maybe_auto_recheck, maybe_auto_retry_unsent
                     _, round_res = await maybe_auto_retry_unsent(
@@ -469,6 +535,13 @@ async def bot_loop():
                 with _lock:
                     BOT['job']['notification'] = notification
             _release(job_id, 'failed', str(error))
+        finally:
+            if held_round_lock is not None:
+                try:
+                    held_round_lock.release()
+                except Exception:
+                    pass
+                held_round_lock = None
 
 
 async def _notify_job(cfg, **kwargs):
@@ -630,6 +703,8 @@ def api_status():
         cfg_read_err = str(err)
     try:
         state = _fast_load_state()
+        if not isinstance(state, dict):
+            state = {}
     except Exception:
         state = {}
     try:
@@ -640,29 +715,45 @@ def api_status():
     profiles_dir = BASE_DIR / 'data' / 'web_profiles'
     accounts = []
     raw_accounts = cfg.get('accounts') if isinstance(cfg.get('accounts'), list) else []
+    raw_last_all = state.get('_last') if isinstance(state.get('_last'), dict) else {}
+    raw_chat_cache_all = state.get('_chat_cache') if isinstance(state.get('_chat_cache'), dict) else {}
+    raw_titles = state.get('_titles') if isinstance(state.get('_titles'), dict) else {}
     for account in raw_accounts:
         if not isinstance(account, dict) or not isinstance(account.get('name'), str) or not account['name'].strip():
             continue
         raw_groups = [g for g in (account.get('groups') or []) if isinstance(g, dict) and g.get('chat') is not None]
         groups = []
         blocked = _blocked_systems(raw_groups, state, account['name'], today)
-        chat_cache = state.get('_chat_cache', {}).get(account['name'], {})
-        forum_ids = {str(item['id']) for dialogs in chat_cache.get('lists', {}).values() for item in dialogs if isinstance(item, dict) and item.get('is_forum')}
-        forum_ids.update(chat for chat, item in chat_cache.get('topics', {}).items() if isinstance(item, dict) and item.get('is_forum'))
+        chat_cache = raw_chat_cache_all.get(account['name']) if isinstance(raw_chat_cache_all.get(account['name']), dict) else {}
+        cache_lists = chat_cache.get('lists') if isinstance(chat_cache.get('lists'), dict) else {}
+        cache_topics = chat_cache.get('topics') if isinstance(chat_cache.get('topics'), dict) else {}
+        forum_ids = {str(item['id']) for dialogs in cache_lists.values() if isinstance(dialogs, list) for item in dialogs if isinstance(item, dict) and item.get('is_forum') and item.get('id') is not None}
+        forum_ids.update(str(chat) for chat, item in cache_topics.items() if isinstance(item, dict) and item.get('is_forum'))
+        acc_last_map = raw_last_all.get(account['name']) if isinstance(raw_last_all.get(account['name']), dict) else {}
+        acc_done_map = state.get(account['name']) if isinstance(state.get(account['name']), dict) else {}
+        acc_last_error = ''
+        acc_last_error_ts = ''
         for group in raw_groups:
             chat = str(group['chat'])
-            latest = state.get('_last', {}).get(account['name'], {}).get(chat, {})
-            if latest.get('date') != today:
-                latest = {}
-            done = state.get(account['name'], {}).get(chat) == today
+            raw_latest = acc_last_map.get(chat)
+            latest = raw_latest if isinstance(raw_latest, dict) and raw_latest.get('date') == today else {}
+            done = acc_done_map.get(chat) == today
             actions = group_actions(group)
-            candidates=[item for item in latest.get('evidence',[]) if item.get('source')=='unrelated'
-                        and any(word in item.get('t','') for word in ('签到','打卡','积分'))
-                        and judge_replies({},cfg,[item.get('t','')])!='unconfirmed']
+            raw_ev = latest.get('evidence') if isinstance(latest.get('evidence'), list) else []
+            candidates=[item for item in raw_ev if isinstance(item, dict) and item.get('source')=='unrelated'
+                        and any(word in str(item.get('t','')) for word in ('签到','打卡','积分'))
+                        and judge_replies({},cfg,[str(item.get('t',''))])!='unconfirmed']
+            g_confirm = latest.get('confirm') or ('success' if done else None)
+            if g_confirm in ('failed', 'unconfirmed'):
+                g_err = str(latest.get('error') or latest.get('recheck_error') or latest.get('detail') or '').strip()
+                g_ts = str(latest.get('time') or '')
+                if g_err and g_ts >= acc_last_error_ts:
+                    acc_last_error = g_err[:180]
+                    acc_last_error_ts = g_ts
             groups.append({**latest, 'actions': _slim_actions(latest.get('actions')),
-                           'evidence': _slim_evidence(latest.get('evidence')), 'chat': chat,
+                           'evidence': _slim_evidence(raw_ev), 'chat': chat,
                            'candidate_replies': candidates, 'feedback_hint': feedback_hint(group, cfg, latest),
-                           'name': group.get('title') or state.get('_titles', {}).get(chat) or chat,
+                           'name': group.get('title') or raw_titles.get(chat) or chat,
                            'method': infer_method(actions[0]), 'methods': [infer_method(action) for action in actions], 'action_count': len(actions),
                            'share_group': group.get('share_group', ''), 'topic': group.get('topic', ''),
                            'enabled': group.get('enabled') is not False,
@@ -670,7 +761,7 @@ def api_status():
                            'system_blocked': bool(group.get('share_group') and group.get('share_group') in blocked and not done and not latest.get('confirm')),
                            'topic_id': group.get('topic_id'), 'is_forum': bool(group.get('is_forum') or group.get('topic') or chat in forum_ids),
                            'source': latest.get('source') or ('legacy' if latest or done else 'unknown'),
-                           'done': done, 'confirm': latest.get('confirm') or ('success' if done else None),
+                           'done': done, 'confirm': g_confirm,
                            'can_recheck': recheck_eligible(latest, today)})
         try:
             prof = safe_name(account['name'])
@@ -683,6 +774,7 @@ def api_status():
                          'enabled': account.get('enabled') is not False,
                          'web_proxy': str(account.get('web_proxy') or ''),
                          'staged_session': staged_session,
+                         'last_error': acc_last_error,
                          'done': sum(g['confirm'] == 'success' for g in groups), 'total': len(groups), 'groups': groups})
     with _lock:
         _refresh_login()
@@ -1336,12 +1428,17 @@ def api_cancel():
         if not BOT['busy']:
             return jsonify(ok=True)
         BOT['cancel_requested'] = True
-        BOT['job']['status'] = 'cancelling'
+        if BOT.get('job'):
+            BOT['job']['status'] = 'cancelling'
+        job_mode = (BOT.get('job') or {}).get('mode')
         if BOT['task']:
             BOT['loop'].call_soon_threadsafe(BOT['task'].cancel)
         elif TRIGGER['event'].is_set():
             TRIGGER['event'].clear()
+            _release_trigger_round_lock()
             _release(BOT['job']['id'], 'cancelled')
+        elif job_mode in ('cloud_export', 'cloud_diagnose'):
+            return jsonify(ok=True, note='已标记取消，当前同步步骤收尾后自动释放占用')
     return jsonify(ok=True)
 
 
@@ -1367,6 +1464,7 @@ def api_web_login():
                                            cwd=BASE_DIR, creationflags=0x08000000 if os.name == 'nt' else 0)
                 BOT.update(login_process=process)
                 BOT['job'].update(status='running', account=account)
+                _sync_account_busy_snapshot()
             except Exception:
                 _release(job_id, 'failed', '登录浏览器启动失败')
                 raise
@@ -1385,10 +1483,12 @@ def api_web_login():
         session = HeadlessQrLoginSession(acc_obj, cfg, on_done=_on_qr_done)
         BOT.update(qr_session=session)
         BOT['job'].update(status='running', account=account)
+        _sync_account_busy_snapshot()
         try:
             BOT['loop'].call_soon_threadsafe(lambda: BOT['loop'].create_task(session.run()))
         except Exception:
             BOT.update(qr_session=None)
+            _sync_account_busy_snapshot()
             _release(job_id, 'failed', '网页扫码会话启动失败')
             raise
     return jsonify(ok=True, job_id=job_id, login_mode='qr'), 202
@@ -1847,7 +1947,7 @@ def _collect_log_records(stream_lines, records, level='', query=''):
     flush()
 
 
-def _read_log_tail(path, records, max_bytes=262144):
+def _read_log_tail(path, records, max_bytes=262144, level='', query=''):
     with path.open('rb') as stream:
         size = stream.seek(0, os.SEEK_END)
         offset = max(0, size - max_bytes)
@@ -1858,7 +1958,7 @@ def _read_log_tail(path, records, max_bytes=262144):
         split_lines = split_lines[1:]
         first_head = next((i for i, line in enumerate(split_lines) if _LOG_HEAD.match(line)), None)
         split_lines = split_lines[first_head:] if first_head is not None else []
-    _collect_log_records(split_lines, records)
+    _collect_log_records(split_lines, records, level=level, query=query)
 
 
 @app.get('/api/logs')
@@ -1867,22 +1967,29 @@ def api_logs():
     if level not in ('', 'INFO', 'WARNING', 'ERROR', 'CRITICAL'):
         raise ValueError('日志级别无效')
     records = deque(maxlen=500)
-    if LOG_PATH.exists():
-        rotated = LOG_PATH.with_name(LOG_PATH.name + '.1')
-        if not level and not query:
-            if LOG_PATH.stat().st_size > 262144:
-                _read_log_tail(LOG_PATH, records)
+    max_scan_bytes = 4 * 1024 * 1024
+    try:
+        if LOG_PATH.exists():
+            rotated = LOG_PATH.with_name(LOG_PATH.name + '.1')
+            if not level and not query:
+                if LOG_PATH.stat().st_size > 262144:
+                    _read_log_tail(LOG_PATH, records)
+                else:
+                    if rotated.exists():
+                        try:
+                            _read_log_tail(rotated, records)
+                        except FileNotFoundError:
+                            pass
+                    _read_log_tail(LOG_PATH, records, max_bytes=max_scan_bytes)
             else:
                 if rotated.exists():
-                    _read_log_tail(rotated, records)
-                with LOG_PATH.open(encoding='utf-8', errors='replace') as stream:
-                    _collect_log_records(stream, records)
-        else:
-            if rotated.exists():
-                with rotated.open(encoding='utf-8', errors='replace') as stream:
-                    _collect_log_records(stream, records, level=level, query=query)
-            with LOG_PATH.open(encoding='utf-8', errors='replace') as stream:
-                _collect_log_records(stream, records, level=level, query=query)
+                    try:
+                        _read_log_tail(rotated, records, max_bytes=max_scan_bytes, level=level, query=query)
+                    except FileNotFoundError:
+                        pass
+                _read_log_tail(LOG_PATH, records, max_bytes=max_scan_bytes, level=level, query=query)
+    except FileNotFoundError:
+        pass
     return jsonify(ok=True, text=''.join(line for rec in records for line in rec))
 
 
@@ -2351,7 +2458,9 @@ def api_update_restart():
     deferred = bool(snap.get('deferred_swap'))
     updater._set_progress('restarting', f'正在平滑重启控制台服务（v{target_ver}）…', in_progress=True, percent=100, cancellable=False, target_version=target_ver)
     payload = {'applied_version': target_ver, 'swap_plan_path': swap_plan}
-    _schedule_graceful_restart(cb, payload, 0.8, target_ver)
+    scheduled = _schedule_graceful_restart(cb, payload, 0.8, target_ver)
+    if not scheduled:
+        return jsonify(ok=False, restarting=False, deferred_swap=deferred, target_version=target_ver, error='已有重启流程正在进行，请稍候刷新页面'), 409
     return jsonify(ok=True, restarting=True, deferred_swap=deferred, target_version=target_ver), 202
 
 
@@ -2364,11 +2473,18 @@ def api_cloud_export():
         if BOT['busy'] or BOT['scanning'] or MESSAGER.active:
             raise RuntimeError('当前有正在执行的签到或群聊发言任务，请等待完成后再导出迁移数据包')
         job_id = _reserve('cloud_export', scanning=False, show_browser=False)
+        BOT['job']['status'] = 'running'
     tmp_dir = Path(tempfile.mkdtemp(prefix='tg_cloud_exp_'))
     bundle_path = tmp_dir / 'cloud-migration-bundle.zip'
     failed = None
+    cancelled = False
     try:
         with FileLock(BASE_DIR / 'data' / 'locks' / 'round.lock'):
+            with _lock:
+                if BOT.get('cancel_requested'):
+                    cancelled = True
+            if cancelled:
+                return jsonify(ok=False, error='导出任务已取消'), 409
             asyncio.run(
                 migration.export_cloud_bundle_async(
                     bundle_path,
@@ -2377,13 +2493,18 @@ def api_cloud_export():
                     include_history=include_history,
                 )
             )
+            with _lock:
+                if BOT.get('cancel_requested'):
+                    cancelled = True
+            if cancelled:
+                return jsonify(ok=False, error='导出任务已取消'), 409
             payload_bytes = bundle_path.read_bytes()
     except BaseException as err:
         failed = err
         raise
     finally:
         shutil.rmtree(tmp_dir, ignore_errors=True)
-        _release(job_id, 'failed' if failed else 'completed', str(failed) if failed else '')
+        _release(job_id, 'cancelled' if cancelled else ('failed' if failed else 'completed'), '' if cancelled else (str(failed) if failed else ''))
     ver_tag = _app_version() or 'latest'
     return Response(
         payload_bytes,
@@ -2451,15 +2572,27 @@ def api_cloud_diagnose():
         except ValueError:
             cfg = {}
         job_id = _reserve('cloud_diagnose', scanning=False, show_browser=False)
+        BOT['job']['status'] = 'running'
     from core.diagnostics import diagnose
     failed = None
+    cancelled = False
     try:
+        with _lock:
+            if BOT.get('cancel_requested'):
+                cancelled = True
+        if cancelled:
+            return jsonify(ok=False, error='自检任务已取消'), 409
         report = asyncio.run(diagnose(browser=True, network=True, cfg=cfg))
+        with _lock:
+            if BOT.get('cancel_requested'):
+                cancelled = True
+        if cancelled:
+            return jsonify(ok=False, error='自检任务已取消'), 409
     except BaseException as err:
         failed = err
         raise
     finally:
-        _release(job_id, 'failed' if failed else 'completed', str(failed) if failed else '')
+        _release(job_id, 'cancelled' if cancelled else ('failed' if failed else 'completed'), '' if cancelled else (str(failed) if failed else ''))
     return jsonify(**report)
 
 
@@ -2510,6 +2643,8 @@ def api_messager_probe():
                 BOT['task'] = asyncio.current_task()
                 if BOT['cancel_requested']:
                     raise asyncio.CancelledError()
+                if BOT.get('job') and BOT['job'].get('id') == job_id:
+                    BOT['job']['status'] = 'running'
             return await MESSAGER.probe_target(data, cfg, caller_reserved=True)
         except BaseException as err:
             failed = err
@@ -2659,6 +2794,8 @@ def api_messager_auth_detect_uid():
                 BOT['task'] = asyncio.current_task()
                 if BOT['cancel_requested']:
                     raise asyncio.CancelledError()
+                if BOT.get('job') and BOT['job'].get('id') == job_id:
+                    BOT['job']['status'] = 'running'
             return await migration.extract_profile_local_storage(
                 profile_dir,
                 lock_base_dir=PROFILES_DIR.parent.parent,
@@ -2769,8 +2906,22 @@ def _discover_lan_ips():
     return [ip for ip, _score in sorted(candidates.items(), key=lambda item: item[1])]
 
 
+def _is_loopback_peer(addr):
+    raw = str(addr or '').strip().lower().strip('[]')
+    if not raw:
+        return False
+    if raw == 'localhost':
+        return True
+    try:
+        return ipaddress.ip_address(raw).is_loopback
+    except ValueError:
+        return False
+
+
 def _external_request_mobile_url():
-    fwd_host = str(request.headers.get('X-Forwarded-Host') or '').split(',')[0].strip()
+    # 仅信任来自本机回环反代的 X-Forwarded-Host / X-Forwarded-Proto，防止公网直连伪造
+    from_loopback = _is_loopback_peer(request.remote_addr)
+    fwd_host = str(request.headers.get('X-Forwarded-Host') or '').split(',')[0].strip() if from_loopback else ''
     raw_host = fwd_host or str(request.host or '').strip()
     if not raw_host or any(ch in raw_host for ch in ('/', '\\', '@', ' ', '\r', '\n')):
         return ''
@@ -2787,7 +2938,7 @@ def _external_request_mobile_url():
             return ''
     except ValueError:
         pass
-    fwd_proto = str(request.headers.get('X-Forwarded-Proto') or '').split(',')[0].strip().lower()
+    fwd_proto = str(request.headers.get('X-Forwarded-Proto') or '').split(',')[0].strip().lower() if from_loopback else ''
     scheme = fwd_proto if fwd_proto in ('http', 'https') else (request.scheme if request.scheme in ('http', 'https') else 'http')
     return _normalize_public_mobile_url(f'{scheme}://{raw_host}/m')
 
@@ -2955,6 +3106,8 @@ def api_remote_access():
     req_token = data.get('token')
     if req_token is not None and not isinstance(req_token, str):
         raise ValueError('token 必须是字符串')
+    if isinstance(req_token, str):
+        _validate_ascii_token(req_token)
     generate_token = data.get('generate_token', True)
     if not isinstance(generate_token, bool):
         raise ValueError('generate_token 必须是布尔值')
@@ -3067,6 +3220,13 @@ def api_remote_access():
     ), (202 if restarting else 200)
 
 
+def _validate_ascii_token(tok):
+    text = str(tok or '').strip()
+    if text and any(ord(c) < 0x21 or ord(c) > 0x7E for c in text):
+        raise ValueError('访问令牌仅允许可见 ASCII 字符（不能包含中文、空格或控制字符）')
+    return text
+
+
 def _gui_listen():
     cfg = read_cfg()
     env_host = os.environ.get('CHECKIN_GUI_HOST', '').strip()
@@ -3080,7 +3240,7 @@ def _gui_listen():
         raise ValueError(f'gui_port 必须是 1–65535 的整数（当前：{raw_port}）') from err
     if not 1 <= port <= 65535:
         raise ValueError(f'gui_port 必须是 1–65535 的整数（当前：{port}）')
-    token = env_token or str(cfg.get('gui_token') or '').strip()
+    token = _validate_ascii_token(env_token or str(cfg.get('gui_token') or '').strip())
     return host, port, token
 
 
@@ -3098,6 +3258,8 @@ def _current_token():
     listen_host = str(_RUNTIME_LISTEN.get('host') or '').strip().lower().strip('[]')
     if listen_host and listen_host not in ('127.0.0.1', 'localhost', '::1') and _RUNTIME_LISTEN.get('token'):
         return _RUNTIME_LISTEN['token']
+    # 回环模式下配置已清空令牌时同步清掉内存残留，避免误锁本机
+    _RUNTIME_LISTEN['token'] = ''
     return ''
 
 
@@ -3117,9 +3279,11 @@ def _allowed_origin_netlocs():
     req_host = str(request.host or '').strip().lower()
     if req_host:
         allowed.add(req_host)
-    fwd_host = str(request.headers.get('X-Forwarded-Host') or '').split(',')[0].strip().lower()
-    if fwd_host:
-        allowed.add(fwd_host)
+    # 仅在回环反代且已启用令牌保护时接受 X-Forwarded-Host，避免外部伪造污染白名单
+    if _is_loopback_peer(request.remote_addr) and bool(_current_token()):
+        fwd_host = str(request.headers.get('X-Forwarded-Host') or '').split(',')[0].strip().lower()
+        if fwd_host and not any(ch in fwd_host for ch in ('/', '\\', '@', ' ', '\r', '\n')):
+            allowed.add(fwd_host)
     try:
         pub = str(read_cfg().get('gui_public_url') or '').strip()
         if pub:
@@ -3157,15 +3321,7 @@ def _require_token():
     if listen_host in ('127.0.0.1', 'localhost', '::1', ''):
         req_hostname = _extract_host_only(request.host)
         if req_hostname and req_hostname not in ('127.0.0.1', 'localhost', '::1'):
-            pub_host = ''
-            try:
-                pub = str(read_cfg().get('gui_public_url') or '').strip()
-                if pub:
-                    pub_host = (urllib.parse.urlsplit(pub).hostname or '').strip().lower()
-            except Exception:
-                pub_host = ''
-            if not pub_host or req_hostname != pub_host:
-                return jsonify(ok=False, error='本机模式拒绝非回环 Host 访问（请配置访问令牌 gui_token 后再远程或反代访问）'), 403
+            return jsonify(ok=False, error='本机模式拒绝非回环 Host 访问（请配置访问令牌 gui_token 后再远程或反代访问）'), 403
 
 
 @app.after_request
@@ -3466,6 +3622,7 @@ def run():
                 BOT['task'].cancel()
             if TRIGGER['event'].is_set() and BOT.get('job'):
                 TRIGGER['event'].clear()
+                _release_trigger_round_lock()
                 _release(BOT['job']['id'], 'cancelled')
             for idx in range(max(0, len(workers) - 1)):
                 workers[idx].cancel()

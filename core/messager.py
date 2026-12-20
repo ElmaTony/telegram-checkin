@@ -2767,8 +2767,59 @@ class MessagerService:
         await self._sleep(val)
 
     def _save_state(self):
-        atomic_write(_state_file(self._base_dir), json.dumps(self._state, ensure_ascii=False, indent=2))
-        self._state_mtime_ns = self._read_state_mtime_ns()
+        # 跨进程读写合并，防止多进程并发发言相互覆写待删队列或限速滑窗
+        path = _state_file(self._base_dir)
+        lock_path = self._base_dir / 'data' / 'locks' / 'messager-state.lock'
+        lock = None
+        try:
+            lock_path.parent.mkdir(parents=True, exist_ok=True)
+            lock = FileLock(lock_path).acquire(timeout=5.0)
+        except Exception:
+            lock = None
+        try:
+            if path.is_file() and getattr(self, '_state_mtime_ns', 0):
+                try:
+                    cur_mtime = path.stat().st_mtime_ns
+                except OSError:
+                    cur_mtime = 0
+                if cur_mtime and cur_mtime != self._state_mtime_ns:
+                    try:
+                        disk_st = load_runtime_state(base_dir=self._base_dir, recover=False)
+                        if isinstance(disk_st, dict):
+                            own_runs = set(self._ctxs.keys())
+                            disk_runs = disk_st.get('runs')
+                            if isinstance(disk_runs, dict):
+                                cur_runs = self._state.setdefault('runs', {})
+                                for rk, rv in disk_runs.items():
+                                    if rk not in own_runs and rk not in cur_runs:
+                                        cur_runs[rk] = rv
+                            disk_pd = disk_st.get('pending_deletes')
+                            if isinstance(disk_pd, list) and disk_pd:
+                                cur_pd = self._state.setdefault('pending_deletes', [])
+                                seen_pd = {(str(x.get('id') or ''), str(x.get('mid') or '')) for x in cur_pd if isinstance(x, dict)}
+                                for item in disk_pd:
+                                    if isinstance(item, dict):
+                                        sig = (str(item.get('id') or ''), str(item.get('mid') or ''))
+                                        if sig not in seen_pd:
+                                            cur_pd.append(item)
+                                            seen_pd.add(sig)
+                            disk_ts = disk_st.get('recent_send_timestamps')
+                            if isinstance(disk_ts, dict):
+                                cur_ts = self._state.setdefault('recent_send_timestamps', {})
+                                for tk, tv in disk_ts.items():
+                                    if isinstance(tv, list):
+                                        merged_ts = sorted({float(x) for x in [*(cur_ts.get(tk) or []), *tv] if isinstance(x, (int, float)) and not isinstance(x, bool)})
+                                        cur_ts[tk] = merged_ts[-200:]
+                    except Exception:
+                        pass
+            atomic_write(path, json.dumps(self._state, ensure_ascii=False, indent=2))
+            self._state_mtime_ns = self._read_state_mtime_ns()
+        finally:
+            if lock is not None:
+                try:
+                    lock.release()
+                except Exception:
+                    pass
 
     def _ledger_copy(self, today_str=None):
         with self._lock:
@@ -4336,11 +4387,19 @@ class MessagerService:
                     tzinfo=now_dt.tzinfo,
                 )
             elif triggered_by_checkin and is_sched and checkin_schedule_info(cfg).get('enabled'):
+                sched_info = checkin_schedule_info(cfg)
+                sched_hm = str(sched_info.get('time') or '')
+                anchor_dt = now_dt.date()
+                # 跨午夜签到（例如 23:55 定时触发，实际进入发言已过 00:00）回退一天作为锚点日期
+                if re.fullmatch(r'(?:[01]\d|2[0-3]):[0-5]\d', sched_hm):
+                    sh_h, sh_m = int(sched_hm[:2]), int(sched_hm[3:])
+                    if sh_h >= 20 and now_dt.hour < 4:
+                        anchor_dt = anchor_dt - timedelta(days=1)
                 hard_stop_dt = resolve_task_stop_dt(
                     eff_stop_time,
                     now_dt,
-                    anchor_date=now_dt.date(),
-                    anchor_start_hhmm=str(checkin_schedule_info(cfg).get('time') or ''),
+                    anchor_date=anchor_dt,
+                    anchor_start_hhmm=sched_hm,
                     tzinfo=now_dt.tzinfo,
                 )
             else:
@@ -5014,7 +5073,7 @@ class MessagerService:
         _consume_once_markers(self, once_markers_to_consume)
         return started
 
-    def enqueue_checkin_tasks(self, cfg, loop, *, accounts=None, visible_ok=True, show_browser=None, triggered_by_checkin=True):
+    def enqueue_checkin_tasks(self, cfg, loop, *, accounts=None, visible_ok=True, show_browser=None, triggered_by_checkin=True, scheduled_run=True):
         if loop is None or not loop.is_running():
             raise RuntimeError('后台事件循环尚未就绪，请稍后重试')
         self._sync_external_state()
@@ -5180,7 +5239,7 @@ class MessagerService:
                         if show_browser is not None:
                             run_task['show_browser'] = bool(show_browser)
                         run_task['show_browser'] = bool(run_task.get('show_browser', True) and visible_ok)
-                        by_account.setdefault(run_task['account'], []).append((run_task, bool(triggered_by_checkin), True, {}))
+                        by_account.setdefault(run_task['account'], []).append((run_task, bool(triggered_by_checkin), bool(scheduled_run), {}))
                         acc_task_ids.setdefault(run_task['account'], []).append(clean['id'])
                     if added_win or imm_rem > 0:
                         existing_ids.add(clean['id'])
@@ -5207,7 +5266,7 @@ class MessagerService:
                 if show_browser is not None:
                     run_task['show_browser'] = bool(show_browser)
                 run_task['show_browser'] = bool(run_task.get('show_browser', True) and visible_ok)
-                by_account.setdefault(run_task['account'], []).append((run_task, bool(triggered_by_checkin), True, {}))
+                by_account.setdefault(run_task['account'], []).append((run_task, bool(triggered_by_checkin), bool(scheduled_run), {}))
                 acc_task_ids.setdefault(run_task['account'], []).append(clean['id'])
                 existing_ids.add(clean['id'])
                 all_ids.append(clean['id'])
@@ -5259,10 +5318,10 @@ class MessagerService:
                         once_windows_to_consume.append((acc, consume_win[0], consume_win[1]))
                 except BaseException as err:
                     del q[prev_len:]
-                    if not started_ids and not succeeded_accounts:
+                    if isinstance(err, (KeyboardInterrupt, SystemExit)):
                         raise
                     failed_task_ids.update(acc_task_ids.get(acc, ()))
-                    log.warning('[签到联动发言] 账号「%s」启动失败，已保留其余账号执行：%s', acc, err)
+                    log.warning('[签到联动发言] 账号「%s」启动失败，已继续尝试其余账号：%s', acc, err)
             if failed_task_ids:
                 all_ids = [tid for tid in all_ids if tid not in failed_task_ids]
         for acc, tid in once_schemes_to_consume:
@@ -5426,7 +5485,7 @@ class MessagerService:
                 continue
 
             # 若仅因处于签到保护期暂缓，且保护期结束时预约启动窗依然宽裕（剩余 >60 秒），则等保护期过后再准点启动；
-            # 若同账号正在执行其他发言任务、或签到正在执行、或启动窗即将结束，立即认领并加入该账号待执行队列防漏发！
+            # 若同账号正在执行其他发言任务或签到正在执行，排入该账号内存队列并在真正出队启动后再消费单次预约标记。
             if in_buffer and not checkin_or_cleanup_busy and _elapsed_sec(win_end, now_dt) > (buf_wait + 60.0):
                 continue
 
@@ -5441,17 +5500,6 @@ class MessagerService:
                     continue
                 if sys_blocked or self._is_account_active_locked(task['account']) or self._is_account_busy(task['account']):
                     should_queue = True
-                    q_run_id = uuid.uuid4().hex[:12]
-                    ledger = self._ledger_copy(today_str=now_dt.strftime('%Y-%m-%d'))
-                    ledger['daily_runs'][scheme_run_key] = {
-                        'last_date': anchor_date,
-                        'run_id': q_run_id,
-                        'started_at': now_dt.isoformat(timespec='seconds'),
-                        'status': 'queued',
-                    }
-                    self._mark_scheme_subwindows_claimed(ledger, task, anchor_date, now_dt, q_run_id)
-                    self._state.update(ledger)
-                    daily_runs[scheme_run_key] = ledger['daily_runs'][scheme_run_key]
                     queued_kw = {
                         'scheduled_anchor': anchor_date,
                         'scheduled_run_key': scheme_run_key,
@@ -5466,6 +5514,7 @@ class MessagerService:
                         True,
                         queued_kw,
                     ))
+                    # 仅在内存队列中排队时暂不落盘 daily_runs 认领，避免进程重启或异常清队列导致永久漏发
                     self._save_state()
             if should_queue:
                 mode_lbl = '单次方案预约' if smode == 'once' else ('每日方案预约' if smode == 'daily' else f"{format_weekdays_label(res_cfg.get('weekdays'))}方案预约")
@@ -5624,13 +5673,6 @@ class MessagerService:
                         break
                     if sys_blocked or self._is_account_active_locked(task['account']) or self._is_account_busy(task['account']):
                         queued_sub = True
-                        runs = self._state.setdefault('daily_runs', {})
-                        runs[run_key] = {
-                            'last_date': anchor_date,
-                            'status': 'queued',
-                            'started_at': now_dt.isoformat(timespec='seconds'),
-                        }
-                        daily_runs[run_key] = runs[run_key]
                         queued_sub_kw = {
                             'scheduled_anchor': anchor_date,
                             'scheduled_run_key': run_key,
@@ -5645,6 +5687,7 @@ class MessagerService:
                             True,
                             queued_sub_kw,
                         ))
+                        # 仅排入待启动队列，实际启动后再落盘 daily_runs 认领，避免重启丢失
                         self._save_state()
                 if queued_sub:
                     log.info('[群聊定时发言] 时段任务「%s」（%s–%s · %d 条）已到点认领并排入该账号队列', task['name'], win['start_time'], win['end_time'], target_here)
@@ -6155,16 +6198,27 @@ class MessagerService:
                     if rem_cut > 0:
                         raise ValueError('当前分段已完成进度与剩余数量冲突，无法继续调少')
 
+                if not isinstance(segments, list) or not segments:
+                    pass
+                else:
+                    # 提前校验目标段与当前段窗口容量
+                    if delta > 0 and target_idx != cur_idx and new_segments[target_idx].get('kind') == 'window':
+                        t_win_end = new_segments[target_idx].get('window_end')
+                        if t_win_end is not None:
+                            t_sec = _elapsed_sec(t_win_end, now_dt)
+                            t_cap = _max_messages_for_duration(t_sec, float(max(MIN_INTERVAL_SECONDS, new_int_min)), new_mpm)
+                            if int(new_segments[target_idx].get('count') or 0) > t_cap:
+                                raise ValueError(f'目标时间段剩余时间按当前间隔最多可发 {t_cap} 条，请调小剩余条数')
                 new_cur_rem = max(0, int(new_segments[cur_idx].get('count') or 0) - cur_seg_sent)
                 has_more = any(int(s.get('count') or 0) > 0 for s in new_segments[cur_idx + 1:])
                 if ctx.get('window_end_ts') is not None:
                     eff_sec = float(ctx['window_end_ts']) - now_dt.timestamp()
                     eff_min = float(max(MIN_INTERVAL_SECONDS, new_int_min))
                     win_cap = _max_messages_for_duration(eff_sec, eff_min, new_mpm)
-                    if new_cur_rem > 0 and eff_sec < 5 and not has_more:
+                    if new_cur_rem > 0 and eff_sec < 5 and (not has_more or new_segments[cur_idx].get('kind') == 'window'):
                         raise ValueError('当前设定时间段已结束或即将结束，无法继续；请停止任务后调整')
-                    if new_cur_rem > win_cap and not has_more:
-                        if new_cur_rem > old_cur_rem or new_int_min > old_int_min or new_mpm != old_mpm:
+                    if new_cur_rem > win_cap:
+                        if not has_more or new_cur_rem > old_cur_rem or new_int_min > old_int_min or new_mpm != old_mpm:
                             hint = f'≥{int(eff_min)} 秒间隔' + (f'且每分钟≤{new_mpm} 条' if new_mpm > 0 else '')
                             raise ValueError(
                                 f'当前时间段剩余时间按{hint}最多可再发 {win_cap} 条，请调小剩余条数或放宽限制'
@@ -6542,8 +6596,12 @@ class MessagerService:
                 if not t.done():
                     t.cancel()
             await asyncio.gather(*tasks, return_exceptions=True)
-        except BaseException:
-            pass
+        except asyncio.CancelledError:
+            for t in tasks:
+                if not t.done():
+                    t.cancel()
+            await asyncio.gather(*tasks, return_exceptions=True)
+            raise
         finally:
             self._release_all_run_locks()
             self._auth.shutdown(timeout=1.5)
@@ -7102,7 +7160,7 @@ class MessagerService:
             if gate is None:
                 return 0, 0
             with self._lock:
-                if ctrl_acc != CLEANUP_SLOT and ctx['pause_requested']:
+                if ctrl_acc != CLEANUP_SLOT and (ctx['pause_requested'] or ctx['stop_requested']):
                     return 0, 0
                 ctx['sending_now'] = True
             zone_token = set_timezone(run_cfg)
@@ -7168,7 +7226,12 @@ class MessagerService:
                         log.warning('[群聊发言] [%s] 清理待删消息时网络或代理未通，已保留记录稍后重试：%s', acc_name, err)
                         for it in grp_items:
                             self._apply_delete_outcome(it['id'], it['mid'], {'ok': False, 'status': 'deferred_retry', 'reason': str(err)}, account=acc_name)
-                    except (AccountFrozenError, ChatRestrictedError, TopicSelectionError) as err:
+                    except TopicSelectionError as err:
+                        # 话题切换可能因短暂 DOM 未就绪失败，保留待删条目待后续重试而非永久弃删
+                        log.warning('[群聊发言] [%s] 清理待删消息时话题定位暂未完成，已保留待重试：%s', acc_name, err)
+                        for it in grp_items:
+                            self._apply_delete_outcome(it['id'], it['mid'], {'ok': False, 'status': 'deferred_retry', 'reason': str(err)}, account=acc_name)
+                    except (AccountFrozenError, ChatRestrictedError) as err:
                         for it in grp_items:
                             self._apply_delete_outcome(it['id'], it['mid'], {'ok': False, 'status': 'skipped_mismatch', 'reason': str(err)}, account=acc_name)
                             total_skipped += 1
@@ -7243,12 +7306,17 @@ class MessagerService:
             prev_total = int(self._state.get('total_count') or 0)
             prev_risk_error = str(self._state.get('risk_error') or '')
             preserve_unfinished = bool(
-                prev_status in {'stopped', 'failed', 'interrupted'}
-                and isinstance(prev_task, dict)
-                and bool(prev_task.get('messages') or prev_task.get('corpus_file'))
-                and prev_total > 0
-                and prev_sent < prev_total
-                and (prev_sent > 0 or prev_status in {'failed', 'interrupted'})
+                prev_status in {'stopped', 'failed', 'interrupted', 'halted_risk'}
+                and (
+                    prev_status == 'halted_risk'
+                    or (
+                        isinstance(prev_task, dict)
+                        and bool(prev_task.get('messages') or prev_task.get('corpus_file'))
+                        and prev_total > 0
+                        and prev_sent < prev_total
+                        and (prev_sent > 0 or prev_status in {'failed', 'interrupted'})
+                    )
+                )
             )
             cleanup_slot = {
                 'run_id': run_id,
@@ -7502,6 +7570,10 @@ class MessagerService:
             if gate is None:
                 return {'sent': 0, 'paused_early': True}
             with self._lock:
+                if ctx['stop_requested']:
+                    raise asyncio.CancelledError()
+                if ctx['pause_requested']:
+                    return {'sent': 0, 'paused_early': True}
                 ctx['sending_now'] = True
                 slot = (self._state.get('runs') or {}).get(acc_name)
                 if isinstance(slot, dict):
@@ -7769,9 +7841,10 @@ class MessagerService:
                                 if composer_still_has_text:
                                     in_dispatch_zone = False
                                     deck.rewind(message_text)
-                                    log.warning('[群聊发言] [%s] 输入框尚未完成提交，安全退出本批并重连继续：%s', acc_name, err)
-                                    early_result = {'sent': sent_in_batch, 'transient_error': '发送动作未完成提交，将自动重连继续'}
-                                    break
+                                    log.warning('[群聊发言] [%s] 发送提交结果不明且输入框未清空，停止自动重发等待人工核对：%s', acc_name, err)
+                                    uncertain_err = RuntimeError('发送提交结果不明且输入框尚未清空，为避免重复发言与草稿污染已停止自动重发，请先在 Telegram 核对')
+                                    uncertain_err.uncertain = True
+                                    raise uncertain_err from err
                                 uncertain_submitted = True
                                 await self._best_effort_align_bottom(engine, timeout=1.5)
                                 if hasattr(engine, 'recover_sent_mids'):
@@ -7909,6 +7982,13 @@ class MessagerService:
                             slot = (self._state.get('runs') or {}).get(acc_name)
                             if isinstance(slot, dict) and slot.get('status') in ACTIVE_STATUSES:
                                 slot['sent_count'] = sent_so_far + sent_in_batch
+                                c_idx_now = int(ctx.get('cur_seg_idx') or 0)
+                                s_prog_now = slot.get('segment_progress')
+                                if isinstance(s_prog_now, list) and 0 <= c_idx_now < len(s_prog_now) and isinstance(s_prog_now[c_idx_now], dict):
+                                    s_prog_now[c_idx_now]['sent'] = int(seg_sent + sent_in_batch)
+                                ctx_sp = ctx.get('segment_progress')
+                                if isinstance(ctx_sp, list) and 0 <= c_idx_now < len(ctx_sp) and isinstance(ctx_sp[c_idx_now], dict):
+                                    ctx_sp[c_idx_now]['sent'] = int(seg_sent + sent_in_batch)
                                 self._append_log(entry, account=acc_name)
                                 self._sync_primary_state_locked()
                             else:
@@ -8499,7 +8579,9 @@ class MessagerService:
                     if _past_hard_stop(delay):
                         hit_hard_stop = True
                         break
-                    eff_deadline_ts = _min_ts(window_end_ts, hard_stop_ts)
+                    with self._lock:
+                        dyn_hs_now = ctx.get('hard_stop_ts')
+                    eff_deadline_ts = _min_ts(window_end_ts, dyn_hs_now)
                     if tag == 'rest_break':
                         await self._sleep_rest_with_cleanup(delay, task, cfg_after, run_id=run_id, window_end_ts=eff_deadline_ts, account=account)
                     else:

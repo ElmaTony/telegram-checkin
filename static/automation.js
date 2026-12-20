@@ -444,7 +444,7 @@ export function automationView(state){
      <label class="check-label"><input id="cloud-export-include-history" type="checkbox" data-cloud-include-history="1" ${state.cloudExportIncludeHistory!==false?'checked':''}>附带历史记录 CSV</label>
      <label class="check-label"><input id="cloud-export-include-messager" type="checkbox" data-cloud-include-messager="1" ${state.cloudExportIncludeMessager?'checked':''}>附带发言预设与语料</label>
     </div>
-    ${proxyCheckResultHtml(state.cloudProxyCheckResult)}
+    <div id="cloud-proxy-check-result">${proxyCheckResultHtml(state.cloudProxyCheckResult)}</div>
     ${diagHtml}
    </div>
   </div>

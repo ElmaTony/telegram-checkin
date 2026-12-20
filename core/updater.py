@@ -1514,10 +1514,14 @@ try {{
     $filesDir = [string]$plan.files_dir
     Add-SwapLog "等待旧进程退出（PID=$parentPid）..."
     $deadline = [DateTime]::UtcNow.AddSeconds(45)
+    $parentExited = $false
     while ([DateTime]::UtcNow -lt $deadline) {{
         $alive = Get-Process -Id $parentPid -ErrorAction SilentlyContinue
-        if (-not $alive) {{ break }}
+        if (-not $alive) {{ $parentExited = $true; break }}
         Start-Sleep -Milliseconds 200
+    }}
+    if (-not $parentExited) {{
+        throw "等待旧进程（PID=$parentPid）退出超时（超过 45 秒），已中止覆盖并禁止启动重复实例"
     }}
     $appPrefix = $appDir.TrimEnd([char[]]@([char]92, [char]47)) + [char]92
     $waitChildDeadline = [DateTime]::UtcNow.AddSeconds(6)
@@ -1655,40 +1659,49 @@ try {{
     $pipWarn = ''
     if ($plan.pip_cmd -and @($plan.pip_cmd).Count -ge 3) {{
         Add-SwapLog "检测到依赖变化，同步更新 Python 依赖..."
-        $pCmd = @($plan.pip_cmd)
-        $pExe = [string]$pCmd[0]
-        $pArgs = ($pCmd[1..($pCmd.Count - 1)] | ForEach-Object {{ Format-WinArg ([string]$_) }}) -join ' '
-        $pipPsi = New-Object System.Diagnostics.ProcessStartInfo
-        $pipPsi.FileName = $pExe
-        $pipPsi.Arguments = $pArgs
-        $pipPsi.WorkingDirectory = $appDir
-        $pipPsi.UseShellExecute = $false
-        $pipPsi.CreateNoWindow = $true
-        $pipPsi.RedirectStandardOutput = $true
-        $pipPsi.RedirectStandardError = $true
-        $rawProxy = if ($plan.proxy_url) {{ ([string]$plan.proxy_url).Trim() }} else {{ '' }}
-        if ($rawProxy -match '^https?://') {{
-            $pipPsi.EnvironmentVariables['HTTP_PROXY'] = $rawProxy
-            $pipPsi.EnvironmentVariables['HTTPS_PROXY'] = $rawProxy
-        }} elseif ($rawProxy -match '^socks') {{
-            $pipPsi.EnvironmentVariables['ALL_PROXY'] = $rawProxy
-            $pipPsi.EnvironmentVariables['HTTPS_PROXY'] = $rawProxy
-        }}
-        $pipProc = [System.Diagnostics.Process]::Start($pipPsi)
-        $outTask = $pipProc.StandardOutput.ReadToEndAsync()
-        $errTask = $pipProc.StandardError.ReadToEndAsync()
-        if ($pipProc -and -not $pipProc.WaitForExit(300000)) {{
-            try {{ $pipProc.Kill() }} catch {{}}
-            $pipWarn = "代码已升级，但 pip 依赖同步超时（超过 300 秒），请手动执行 pip install -r requirements.lock.txt"
-            Add-SwapLog $pipWarn
-        }} elseif ($pipProc -and $pipProc.ExitCode -ne 0) {{
-            $errSnippet = ''
-            try {{
-                $combined = ($outTask.GetAwaiter().GetResult() + "`n" + $errTask.GetAwaiter().GetResult()) -replace '([a-zA-Z0-9]+://)[^@\\s]+@', '$1***@'
-                $lines = @($combined -split '\\r?\\n' | Where-Object {{ $_.Trim() -ne '' }})
-                if ($lines.Count -gt 0) {{ $errSnippet = ' · ' + $lines[$lines.Count - 1].Substring(0, [Math]::Min(160, $lines[$lines.Count - 1].Length)) }}
-            }} catch {{}}
-            $pipWarn = "代码已升级，但 pip 依赖同步失败（退出码 $($pipProc.ExitCode)$errSnippet），请手动执行 pip install -r requirements.lock.txt"
+        try {{
+            $pCmd = @($plan.pip_cmd)
+            $pExe = [string]$pCmd[0]
+            $pArgs = ($pCmd[1..($pCmd.Count - 1)] | ForEach-Object {{ Format-WinArg ([string]$_) }}) -join ' '
+            $pipPsi = New-Object System.Diagnostics.ProcessStartInfo
+            $pipPsi.FileName = $pExe
+            $pipPsi.Arguments = $pArgs
+            $pipPsi.WorkingDirectory = $appDir
+            $pipPsi.UseShellExecute = $false
+            $pipPsi.CreateNoWindow = $true
+            $pipPsi.RedirectStandardOutput = $true
+            $pipPsi.RedirectStandardError = $true
+            foreach ($pk in @('HTTP_PROXY','HTTPS_PROXY','ALL_PROXY','http_proxy','https_proxy','all_proxy')) {{
+                try {{ $pipPsi.EnvironmentVariables.Remove($pk) }} catch {{}}
+            }}
+            $rawProxy = if ($plan.proxy_url) {{ ([string]$plan.proxy_url).Trim() }} else {{ '' }}
+            if ($rawProxy -match '^https?://') {{
+                $pipPsi.EnvironmentVariables['HTTP_PROXY'] = $rawProxy
+                $pipPsi.EnvironmentVariables['HTTPS_PROXY'] = $rawProxy
+            }} elseif ($rawProxy -match '^socks') {{
+                $pipPsi.EnvironmentVariables['ALL_PROXY'] = $rawProxy
+                $pipPsi.EnvironmentVariables['HTTPS_PROXY'] = $rawProxy
+            }}
+            $pipProc = [System.Diagnostics.Process]::Start($pipPsi)
+            $outTask = $pipProc.StandardOutput.ReadToEndAsync()
+            $errTask = $pipProc.StandardError.ReadToEndAsync()
+            if ($pipProc -and -not $pipProc.WaitForExit(300000)) {{
+                try {{ $pipProc.Kill() }} catch {{}}
+                $pipWarn = "代码已升级，但 pip 依赖同步超时（超过 300 秒），请手动执行 pip install -r requirements.lock.txt"
+                Add-SwapLog $pipWarn
+            }} elseif ($pipProc -and $pipProc.ExitCode -ne 0) {{
+                $errSnippet = ''
+                try {{
+                    $combined = ($outTask.GetAwaiter().GetResult() + "`n" + $errTask.GetAwaiter().GetResult()) -replace '([a-zA-Z0-9]+://)[^@\\s]+@', '$1***@'
+                    $lines = @($combined -split '\\r?\\n' | Where-Object {{ $_.Trim() -ne '' }})
+                    if ($lines.Count -gt 0) {{ $errSnippet = ' · ' + $lines[$lines.Count - 1].Substring(0, [Math]::Min(160, $lines[$lines.Count - 1].Length)) }}
+                }} catch {{}}
+                $pipWarn = "代码已升级，但 pip 依赖同步失败（退出码 $($pipProc.ExitCode)$errSnippet），请手动执行 pip install -r requirements.lock.txt"
+                Add-SwapLog $pipWarn
+            }}
+        }} catch {{
+            $pipExMsg = ($_.Exception.Message -replace '([a-zA-Z0-9]+://)[^@\\s]+@', '$1***@')
+            $pipWarn = "代码已升级，但 pip 依赖同步启动异常（$pipExMsg），请手动执行 pip install -r requirements.lock.txt"
             Add-SwapLog $pipWarn
         }}
     }}
@@ -1767,7 +1780,7 @@ try {{
     if ($plan -and $plan.staging_dir) {{ Remove-DirTree ([string]$plan.staging_dir) }}
 }} finally {{
     Remove-DirTree $backupDir
-    if ($ShouldRelaunch -and $plan -and $plan.relaunch_cmd -and @($plan.relaunch_cmd).Count -ge 1) {{
+    if ($parentExited -and $ShouldRelaunch -and $plan -and $plan.relaunch_cmd -and @($plan.relaunch_cmd).Count -ge 1) {{
         try {{
             $cmdArr = @($plan.relaunch_cmd)
             $reExe = [string]$cmdArr[0]
@@ -1998,7 +2011,18 @@ def apply_update(
         asset_url = str(info.get("asset_url") or "")
         sha_url = str(info.get("sha256_url") or "")
         default_ext = ".zip" if (not frozen or str(tgt).startswith("windows")) else ".tar.gz"
-        asset_name = str(info.get("asset_name") or f"telegram-checkin-v{latest_ver}{default_ext}")
+        asset_name = str(info.get("asset_name") or f"telegram-checkin-v{latest_ver}{default_ext}").strip()
+        if (
+            not asset_name
+            or "/" in asset_name
+            or "\\" in asset_name
+            or ".." in asset_name
+            or Path(asset_name).name != asset_name
+            or any(ch in asset_name for ch in ("\r", "\n", "\t", "\x00"))
+        ):
+            msg_bad_name = f"安装包文件名无效（存在路径穿越风险）：{asset_name}"
+            _set_progress("failed", msg_bad_name, in_progress=False, cancellable=False, target_version=latest_ver, error=msg_bad_name)
+            raise ValueError(msg_bad_name)
         if not asset_url or not sha_url:
             msg_missing = f"新版本 v{latest_ver} 缺少安装包或 .sha256 校验文件，已拒绝升级"
             _set_progress("failed", msg_missing, in_progress=False, cancellable=False, target_version=latest_ver, error=msg_missing)

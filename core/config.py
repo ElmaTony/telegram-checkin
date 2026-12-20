@@ -93,10 +93,32 @@ def validate_config(cfg):
         if not isinstance(raw_value, str):
             return f'{field_label} 必须是字符串'
         val = raw_value.strip()
-        if val and val.lower() not in ('direct', 'none'):
-            from core.proxy import _build_proxy_dict
-            if _build_proxy_dict(val) is None:
-                return f'{field_label} 格式无效，请填写 http(s):// 或 socks5:// 代理地址'
+        if not val or val.lower() in ('direct', 'none'):
+            return None
+        if any(c in val for c in ('\r', '\n', '\t', ' ')):
+            return f'{field_label} 不能包含空白或换行符'
+        low = val.lower()
+        if low.startswith('socks4'):
+            return f'{field_label} 暂不支持 socks4 协议，请使用 http(s):// 或 socks5://'
+        cand = val if '://' in val else f'http://{val}'
+        try:
+            parsed = urllib.parse.urlsplit(cand)
+            port = parsed.port
+        except ValueError:
+            return f'{field_label} 格式无效，请填写 http(s):// 或 socks5:// 代理地址'
+        host = parsed.hostname or ''
+        if not host or (parsed.scheme or '').lower() not in ('http', 'https', 'socks5', 'socks5h'):
+            return f'{field_label} 格式无效，请填写 http(s):// 或 socks5:// 代理地址'
+        if '[' in (parsed.netloc or '') and ']' in (parsed.netloc or ''):
+            try:
+                ipaddress.ip_address(host)
+            except ValueError:
+                return f'{field_label} 方括号内必须是有效的 IPv6 地址'
+        if port is not None and not 1 <= port <= 65535:
+            return f'{field_label} 端口必须在 1–65535 之间'
+        from core.proxy import _build_proxy_dict
+        if _build_proxy_dict(val) is None:
+            return f'{field_label} 格式无效，请填写 http(s):// 或 socks5:// 代理地址'
         return None
     if 'auto_update' in cfg:
         upd = cfg['auto_update']
@@ -131,6 +153,10 @@ def validate_config(cfg):
     for key in ('web_proxy', 'web_proxy_host', 'gui_host', 'gui_token', 'gui_public_url', 'messager_auth_revocation_url'):
         if key in cfg and not isinstance(cfg[key], str):
             return f'{key} 必须是字符串'
+    if 'gui_token' in cfg:
+        raw_tok = cfg['gui_token'].strip()
+        if raw_tok and any(ord(c) < 0x21 or ord(c) > 0x7E for c in raw_tok):
+            return 'gui_token 仅允许可见 ASCII 字符（不能包含中文、空格或控制字符）'
     if 'gui_public_url' in cfg:
         pub_url = cfg['gui_public_url'].strip()
         if pub_url:
@@ -141,18 +167,33 @@ def validate_config(cfg):
                 return 'gui_public_url 必须以 http:// 或 https:// 开头'
             try:
                 parsed_pub = urllib.parse.urlsplit(pub_url)
+                pub_port = parsed_pub.port
             except ValueError:
                 return 'gui_public_url 格式无效'
             if not parsed_pub.netloc or not parsed_pub.hostname:
                 return 'gui_public_url 缺少有效主机名或 IP'
+            if pub_port is not None and not 1 <= pub_port <= 65535:
+                return 'gui_public_url 端口必须在 1–65535 之间'
     if 'messager_auth_revocation_url' in cfg:
         rev_url = cfg['messager_auth_revocation_url'].strip()
         if rev_url:
             if any(c in rev_url for c in ('\r', '\n', '\t', ' ')):
                 return 'messager_auth_revocation_url 不能包含空白或换行符'
-            low_rev = rev_url.lower()
-            if not (low_rev.startswith('https://') or low_rev.startswith(('http://127.0.0.1:', 'http://127.0.0.1/', 'http://localhost:', 'http://localhost/'))):
-                return 'messager_auth_revocation_url 必须是 https:// 或本机回环地址'
+            try:
+                parsed_rev = urllib.parse.urlsplit(rev_url)
+            except ValueError:
+                return 'messager_auth_revocation_url 格式无效'
+            rev_scheme = (parsed_rev.scheme or '').lower()
+            rev_host = (parsed_rev.hostname or '').lower()
+            rev_allowed = bool(
+                parsed_rev.netloc
+                and rev_host
+                and parsed_rev.username is None
+                and parsed_rev.password is None
+                and (rev_scheme == 'https' or (rev_scheme == 'http' and rev_host in ('127.0.0.1', 'localhost', '::1')))
+            )
+            if not rev_allowed:
+                return 'messager_auth_revocation_url 必须是 https:// 或本机回环地址（不允许内嵌凭据）'
     if 'web_proxy' in cfg:
         proxy_err = _validate_proxy_text(cfg['web_proxy'], 'web_proxy')
         if proxy_err:
@@ -355,10 +396,10 @@ def save_config(cfg):
         raise ValueError(error)
     normalize_config(cfg)
     if CONFIG_PATH.exists():
-        previous = CONFIG_PATH.read_text(encoding="utf-8")
         try:
+            previous = CONFIG_PATH.read_text(encoding="utf-8")
             if isinstance(yaml.safe_load(previous), dict):
                 atomic_write(CONFIG_PATH.with_suffix(".yaml.bak"), previous)
-        except yaml.YAMLError:
+        except (OSError, UnicodeDecodeError, yaml.YAMLError):
             pass
     atomic_write(CONFIG_PATH, yaml.safe_dump(cfg, allow_unicode=True, sort_keys=False))

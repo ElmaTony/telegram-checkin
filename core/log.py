@@ -69,6 +69,23 @@ class _SafeRotatingFileHandler(RotatingFileHandler):
                 self.stream = self._open()
 
 
+class _ProxyRedactFilter(logging.Filter):
+    """统一对根日志输出中的代理密码进行脱敏。"""
+
+    def filter(self, record):
+        try:
+            msg = record.getMessage()
+            if '://' in msg and '@' in msg:
+                from core.proxy import _sanitize_err_text
+                safe_msg = _sanitize_err_text(msg)
+                if safe_msg != msg:
+                    record.msg = safe_msg
+                    record.args = ()
+        except Exception:
+            pass
+        return True
+
+
 def setup_logging():
     """初始化根日志器（文件 + 控制台，UTF-8）。"""
     if sys.platform == "win32":
@@ -80,13 +97,19 @@ def setup_logging():
     fmt = logging.Formatter("%(asctime)s [%(levelname)s] %(message)s")
     root = logging.getLogger()
     root.setLevel(logging.INFO)
-    if root.handlers:  # 幂等：重复调用（GUI/CLI 混用）不重复挂 handler
-        return
-    if os.environ.get("CHECKIN_NO_FILE_LOG") != "1":
+    has_managed_file = any(getattr(h, '_checkin_managed', '') == 'file' for h in root.handlers)
+    has_managed_console = any(getattr(h, '_checkin_managed', '') == 'console' for h in root.handlers)
+    redact_filter = _ProxyRedactFilter()
+    if not has_managed_file and os.environ.get("CHECKIN_NO_FILE_LOG") != "1":
         LOG_PATH.parent.mkdir(parents=True, exist_ok=True)
         file_handler = _SafeRotatingFileHandler(LOG_PATH, maxBytes=5*1024*1024, backupCount=3, encoding="utf-8")
         file_handler.setFormatter(fmt)
+        file_handler.addFilter(redact_filter)
+        file_handler._checkin_managed = 'file'
         root.addHandler(file_handler)
-    console = logging.StreamHandler(sys.stdout)
-    console.setFormatter(fmt)
-    root.addHandler(console)
+    if not has_managed_console:
+        console = logging.StreamHandler(sys.stdout)
+        console.setFormatter(fmt)
+        console.addFilter(redact_filter)
+        console._checkin_managed = 'console'
+        root.addHandler(console)

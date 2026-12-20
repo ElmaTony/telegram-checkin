@@ -108,14 +108,29 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--apply', action='store_true')
     args = parser.parse_args()
-    lock = FileLock(ROOT/'data'/'locks'/'round.lock')
-    upd_lock = FileLock(ROOT/'data'/'locks'/'updater.lock')
+    locks_dir = ROOT / 'data' / 'locks'
+    lock = FileLock(locks_dir / 'round.lock')
+    upd_lock = FileLock(locks_dir / 'updater.lock')
+    extra_locks = []
     try:
         lock.acquire()
     except RuntimeError:
         lock = None
         if args.apply:
             raise RuntimeError('当前有签到或清理任务正在运行，请等待结束后再执行清理')
+    if args.apply and locks_dir.is_dir():
+        for lp in sorted([*locks_dir.glob('account-*.lock'), locks_dir / 'messager-state.lock']):
+            if lp.is_file():
+                el = FileLock(lp)
+                try:
+                    el.acquire()
+                    extra_locks.append(el)
+                except RuntimeError:
+                    for held in reversed(extra_locks):
+                        held.release()
+                    if lock is not None:
+                        lock.release()
+                    raise RuntimeError(f'当前有账号会话或状态写入任务正在运行（{lp.name}），请等待结束后再执行清理')
     try:
         try:
             upd_lock.acquire()
@@ -128,6 +143,8 @@ def main():
         if args.apply:
             apply(items)
     finally:
+        for held in reversed(extra_locks):
+            held.release()
         if upd_lock is not None:
             upd_lock.release()
         if lock is not None:

@@ -2,10 +2,26 @@
    手机端 /m 专属布局样式 — 全部视觉 Token、材质与基础组件均继承 design-tokens.css
    ========================================================================== */
 
+.messager-runtime-head {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+.messager-runtime-head > * {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+.messager-log-item {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
 .m-body {
   min-height: 100vh;
   min-height: 100dvh;
   overflow-x: clip;
+}
+body.m-body:has(dialog[open]) {
+  overflow: hidden;
 }
 
 .m-shell {
@@ -402,7 +418,7 @@ button.icon-only,
   background: var(--glass-sheen), var(--raised);
   backdrop-filter: blur(var(--glass-blur)) saturate(var(--glass-sat));
   -webkit-backdrop-filter: blur(var(--glass-blur)) saturate(var(--glass-sat));
-  box-shadow: var(--glass-rim), var(--shadow-lg), inset 0 1px 1px rgba(255, 255, 255, 0.32);
+  box-shadow: var(--glass-rim), var(--shadow-lg), inset 0 1.5px 0 rgba(255, 255, 255, 0.48), 0 0 24px color-mix(in srgb, var(--accent) 8%, transparent);
 }
 html.lg-refract-ready .m-tabbar {
   backdrop-filter: blur(var(--glass-blur)) saturate(var(--glass-sat)) url(#lg-refract-rim);
@@ -460,6 +476,7 @@ dialog.m-sheet {
   padding: 14px 16px calc(18px + env(safe-area-inset-bottom, 0px));
   border-radius: 24px 24px 0 0;
   border-bottom: 0;
+  overscroll-behavior: contain;
 }
 @media (prefers-reduced-motion: no-preference) {
   dialog.m-sheet[open] {
@@ -467,12 +484,12 @@ dialog.m-sheet {
   }
 }
 .m-sheet-grab {
-  width: 40px;
-  height: 4px;
+  width: 44px;
+  height: 4.5px;
   margin: 0 auto 12px;
   border-radius: 999px;
-  background: color-mix(in srgb, var(--glass-border-strong) 80%, var(--line-strong));
-  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.35);
+  background: color-mix(in srgb, var(--glass-border-strong) 84%, var(--line-strong));
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.55), 0 1px 2px rgba(15, 23, 42, 0.08);
 }
 
 .m-detail-grid {

@@ -236,6 +236,30 @@ function renderBanner(){
   bannerEl.hidden=false;
   return;
  }
+ if(s.cfg_error){
+  bannerEl.innerHTML=`<div class="m-banner-text"><strong>配置文件存在异常</strong><span>${esc(s.cfg_error)}</span></div>${button('go-tab','检查系统',{kind:'small',extra:'data-tab="system"'})}`;
+  bannerEl.hidden=false;
+  return;
+ }
+ if(!s.busy&&job.status==='failed'&&job.error){
+  bannerEl.innerHTML=`<div class="m-banner-text"><strong>上次后台任务执行失败</strong><span>${esc(job.error)}</span></div>${button('go-tab','查看日志',{kind:'small',extra:'data-tab="system"'})}`;
+  bannerEl.hidden=false;
+  return;
+ }
+ if(!activeRuns.length){
+  const riskRun=runs.find(r=>['halted_risk','interrupted','failed'].includes(String(r?.status||''))&&(r.risk_error||r.stop_reason));
+  if(riskRun){
+   const rTitle=riskRun.status==='halted_risk'?'群聊发言触发风控熔断':riskRun.status==='interrupted'?'群聊发言中断待核对':'群聊发言异常停止';
+   bannerEl.innerHTML=`<div class="m-banner-text"><strong>${esc(rTitle)}</strong><span>${esc(riskRun.risk_error||riskRun.stop_reason||'请前往发言页核对')}</span></div>${button('go-tab','前往处理',{kind:'small',extra:'data-tab="messager"'})}`;
+   bannerEl.hidden=false;
+   return;
+  }
+ }
+ if(state.authBlockedMsg){
+  bannerEl.innerHTML=`<div class="m-banner-text"><strong>需要访问令牌或权限校验失败</strong><span>${esc(state.authBlockedMsg)}</span></div>${button('reopen-token-dialog','输入令牌',{kind:'small primary'})}`;
+  bannerEl.hidden=false;
+  return;
+ }
  state.maxUpdatePct=0;
  bannerEl.hidden=true;
  bannerEl.innerHTML='';
@@ -358,7 +382,7 @@ function overviewView(){
      ${button('qr-login',loggedIn?'扫码重登':'扫码登录',{kind:'small',primary:!loggedIn,disabled:busy,extra:`data-account="${esc(a.name)}"`})}
     </div>
    </article>`;
-  }).join('')}</div>`:empty('尚未配置账号','请先在桌面端工作台「账号与规则」中添加账号。')}
+  }).join('')}</div>`:(s.cfg_error?empty('配置文件读取失败','当前配置存在格式或校验错误，请检查桌面端配置或日志。'):empty('尚未配置账号','请先在桌面端工作台「账号与规则」中添加账号。'))}
  </section>`;
 
  return kpiHtml+quickHtml+activeMsgHtml+accHtml;
@@ -595,9 +619,9 @@ function systemView(){
   ${a&&draft?`<form id="m-automation-form" class="m-list">
    <label class="m-switch-row"><span>启用每日定时签到</span><input id="m-sch-enabled" type="checkbox" ${draft.enabled?'checked':''}></label>
    ${field('每日签到触发时间（HH:MM）',`<input id="m-sch-time" class="mono" type="text" inputmode="numeric" maxlength="5" value="${esc(draft.time||'09:00')}" required>`)}
-   <label class="m-switch-row"><span>启用 Server酱 推送通知</span><input id="m-noti-enabled" type="checkbox" ${draft.notiEnabled?'checked':''} ${a.key?.configured?'':'disabled'}></label>
-   <label class="m-switch-row"><span>仅存在失败或待确认时推送</span><input id="m-noti-issues" type="checkbox" ${draft.notiIssues?'checked':''} ${a.key?.configured?'':'disabled'}></label>
-   ${a.key?.configured?'':`<p class="small-note">尚未配置 SendKey，请在桌面版工作台填写并保存密钥后再启用推送。</p>`}
+   <label class="m-switch-row"><span>启用 Server酱 推送通知</span><input id="m-noti-enabled" type="checkbox" ${draft.notiEnabled?'checked':''} ${(a.key?.configured||draft.notiEnabled)?'':'disabled'}></label>
+   <label class="m-switch-row"><span>仅存在失败或待确认时推送</span><input id="m-noti-issues" type="checkbox" ${draft.notiIssues?'checked':''} ${(a.key?.configured||draft.notiIssues)?'':'disabled'}></label>
+   ${a.key?.configured?'':`<p class="small-note">${draft.notiEnabled?'当前未检测到有效 SendKey，可先取消勾选并保存，或在桌面端补充密钥。':'尚未配置 SendKey，请在桌面版工作台填写并保存密钥后再启用推送。'}</p>`}
    <div class="actions">
     <button type="submit" class="primary small" ${busy?'disabled':''}>保存设置</button>
     ${button('test-notification','测试推送',{kind:'small',disabled:state.automationDirty||!a.key?.configured})}
@@ -626,7 +650,7 @@ function systemView(){
   })():''}
   ${upd.restart_required?`<div class="update-progress-box">
    <div class="update-progress-head"><strong>新版本 v${esc(upd.applied_version||upd.latest_version||'')} 已就绪</strong></div>
-   <div class="actions">${button('restart-service','立即平滑重启启用',{kind:'small',primary:true,disabled:!canRestart||busy})}</div>
+   <div class="actions">${button('restart-service','立即平滑重启启用',{kind:'small',primary:true,disabled:!canRestart||busy||state.reconnectingUntil>Date.now()})}</div>
    ${canRestart?'':`<p class="small-note">当前嵌入运行环境不支持远程自重启，请在服务器终端手动重启进程后生效。</p>`}
   </div>`:(upd.update_available&&!prog.in_progress&&!state.applyingUpdate?`<div class="update-progress-box">
    <div class="update-progress-head"><strong>发现新版本 v${esc(upd.latest_version||'')}</strong>${button('apply-update','下载并重启更新',{kind:'small',primary:true,disabled:state.applyingUpdate||busy||!appWritable||!hasReleaseAssets})}</div>
@@ -778,6 +802,13 @@ function computeStructSig(s,m){
   s?.scanning,
   s?.job?.mode,
   s?.job?.status,
+  s?.job?.error||'',
+  s?.cfg_error||'',
+  Boolean(state.automation?.settings?.enabled),
+  state.automation?.settings?.time||'',
+  Boolean(state.automation?.notifications?.enabled),
+  Boolean(state.automation?.notifications?.only_on_issues),
+  Boolean(state.automation?.key?.configured),
   (s?.accounts||[]).map(a=>[a.name,a.enabled!==false,a.status,(a.groups||[]).map(g=>[g.chat,g.enabled!==false,g.confirm,g.date,g.error,g.can_recheck,g.draft_warning])]),
   runs.map(r=>[r.account,r.run_id,r.status,Boolean(r.pause_requested),Boolean(r.can_continue),Number(r.queued_count||0),Boolean(r.recoverable_failure),Number(r.pending_delete_count??(r.pending_deletes||[]).length??0)>0,Boolean(r.cleanup_mode),r.can_adjust!==false,Boolean(r.sending_now)]),
   (m?.tasks||[]).map(t=>[t.id,t.name,t.stop_time,t.max_per_minute,t.corpus_file,t.join_checkin,t.total_count,t.batch_size,t.interval_min_seconds,t.interval_max_seconds,t.delete_after_enabled,t.delete_after_seconds,t.reservation]),
@@ -810,6 +841,13 @@ function computeStatusSig(s,m){
   s?.progress,
   s?.job?.mode,
   s?.job?.status,
+  s?.job?.error||'',
+  s?.cfg_error||'',
+  Boolean(state.automation?.settings?.enabled),
+  state.automation?.settings?.time||'',
+  Boolean(state.automation?.notifications?.enabled),
+  Boolean(state.automation?.notifications?.only_on_issues),
+  Boolean(state.automation?.key?.configured),
   (s?.accounts||[]).map(a=>[a.name,a.enabled!==false,a.status,(a.groups||[]).map(g=>[g.chat,g.enabled!==false,g.confirm,g.date,g.error,g.can_recheck,g.draft_warning])]),
   runs.map(r=>[r.account,r.run_id,r.status,r.phase,r.sent_count,r.total_count,Number(r.deleted_count||0),Number(r.pending_delete_count??(r.pending_deletes||[]).length??0),Boolean(r.can_continue),r.pause_requested,r.stop_time,r.hard_stop_time,r.max_per_minute,r.recoverable_failure,r.auto_retry_count,String(r.next_auto_retry_at||''),(r.logs||[]).slice(-15).map(l=>[l.time,l.index,l.ok,l.text,l.mid,l.delete_status])]),
   (m?.tasks||[]).map(t=>[t.id,t.name,t.stop_time,t.max_per_minute,t.corpus_file,t.join_checkin,t.total_count,t.batch_size,t.interval_min_seconds,t.interval_max_seconds,t.delete_after_enabled,t.delete_after_seconds,t.reservation]),
@@ -855,10 +893,12 @@ async function refreshAll(silent=false){
     const swapFailed=swapRes==='failed'||Boolean(updInfo.restart_required&&((prevVersionMatched(prevVer,st.version))||(targetVer&&st.version!==targetVer)));
     if(swapFailed){
      notify(`服务已重连（v${st.version}），但更新未完全生效${swapErr?'：'+swapErr:''}`,true);
-    }else if(prevVer&&st.version!==prevVer&&!isUserEditingInMain()){
-     try{sessionStorage.setItem('checkin_upgraded_ver',String(st.version));}catch{}
-     location.reload();
-     return true;
+    }else if(swapRes==='succeeded_with_warning'){
+     notify(`服务已更新至 v${st.version}（附带警告）：${swapErr||'请检查运行日志'}`,'warn');
+    }else if(prevVer&&st.version!==prevVer){
+     // 原地同步新状态，避免整页 location.reload() 丢失正在编辑的草稿或吞掉警告信息
+     notify(`服务已更新并平滑重连至 v${st.version}`);
+     ensureTabData(state.tab).then(()=>render({force:true})).catch(()=>{});
     }else{
      notify(`服务已重启并连接至 v${st.version}`);
     }
@@ -877,6 +917,15 @@ async function refreshAll(silent=false){
    }
   }
   state.status=st;
+  if(state.pendingProbeView&&!st?.busy&&st?.job?.mode==='probe'&&st?.probe?.result){
+   state.pendingProbeView=false;
+   const pr=st.probe.result;
+   const sum=pr.summary||{};
+   const rowsHtml=(pr.accounts||[]).flatMap(a=>(a.chats||[]).length
+    ?a.chats.map(c=>`<div class="m-detail-item"><span>${esc(a.account)} / ${esc(c.name)}</span><span>${c.ok?'可用':'不可用'}${c.error?` · ${esc(c.error)}`:''}</span></div>`)
+    :[`<div class="m-detail-item"><span>${esc(a.account)}</span><span>${a.error?esc(a.error):'登录有效'}</span></div>`]).join('');
+   showSheet(`<div class="dialog-heading"><h2>只读体检结果</h2>${button('close-sheet','关闭',{kind:'small ghost',iconName:'close'})}</div><p class="small-note">共 ${Number(sum.total||0)} 个会话 · 可用 ${Number(sum.ok||0)} · 不可用 ${Number(sum.bad||0)}</p><div class="m-detail-grid">${rowsHtml}</div><div class="dialog-actions">${button('close-sheet','关闭',{primary:true})}</div>`,'只读体检结果');
+  }
   if(msg)state.messager=msg;
   pruneMobileAdjustDrafts(extractMessagerRuns(state.messager,state.status?.messager));
   if(st?.update_status){
@@ -933,9 +982,15 @@ async function refreshAll(silent=false){
    state.reconnectingUntil=state.reconnectingDeadline;
   }
   const reconnecting=state.reconnectingUntil>Date.now()&&(!state.reconnectingDeadline||Date.now()<=state.reconnectingDeadline);
+  const errText=String(err?.message||'');
+  if(/403|拒绝跨站|非回环/.test(errText)){
+   state.authBlockedMsg=errText;
+   renderBanner();
+   notify(errText,true);
+  }
   setConnectionUi(false,reconnecting?'服务重启中 · 自动重连…':`重连中（第 ${pollFailCount} 次）`);
   if(reconnecting)renderBanner();
-  if(!silent&&!reconnecting)notify(err.message,true);
+  if(!silent&&!reconnecting&&!(/403|拒绝跨站|非回环/.test(errText)))notify(err.message,true);
   return false;
  }
 }
@@ -965,15 +1020,19 @@ async function ensureTabData(tab){
  }
 }
 
+let logReqSeq=0;
+let authRefreshSeq=0;
 async function loadLogs(silent=false){
+ const seq=++logReqSeq;
  state.logLoading=true;
  if(state.tab==='system'){
   const btn=main?.querySelector('[data-action="refresh-logs"]');
-  if(btn)btn.textContent='加载中';
+  if(btn){btn.disabled=true;btn.setAttribute('aria-busy','true');}
  }
  try{
   const q=state.logLevel?`?level=${encodeURIComponent(state.logLevel)}`:'';
   const res=await api(`/api/logs${q}`);
+  if(seq!==logReqSeq)return;
   const lines=String(res?.text||'').trim().split(/\r?\n/);
   state.logsText=lines.slice(-120).join('\n');
   const box=main?.querySelector('#m-log-output');
@@ -982,11 +1041,13 @@ async function loadLogs(silent=false){
    box.scrollTop=box.scrollHeight;
   }
  }catch(err){
-  if(!silent)notify(err.message,true);
+  if(seq===logReqSeq&&!silent)notify(err.message,true);
  }finally{
-  state.logLoading=false;
-  const btn=main?.querySelector('[data-action="refresh-logs"]');
-  if(btn)btn.textContent='刷新';
+  if(seq===logReqSeq){
+   state.logLoading=false;
+   const btn=main?.querySelector('[data-action="refresh-logs"]');
+   if(btn){btn.disabled=false;btn.removeAttribute('aria-busy');}
+  }
  }
 }
 
@@ -1071,6 +1132,13 @@ function renderQrSheetBody(snap){
   if(btn){btn.disabled=sub;btn.textContent=sub?'验证中…':'验证密码';}
   return;
  }
+ if(sheet?.open&&!needPwd&&!isDone&&!isErr&&sheet.querySelector('.qr-frame')&&snap?.status===state.qrPrevStatus&&snap?.qr_seq===state.qrPrevSeq&&sheet.querySelector('#m-qr-phase')){
+  const ph=sheet.querySelector('#m-qr-phase');if(ph)ph.textContent=snap?.phase||'请打开手机 Telegram → 设置 → 设备 → 链接桌面设备 扫描二维码';
+  const rem=sheet.querySelector('#m-qr-remaining');if(rem)rem.textContent=snap?.remaining_seconds?`剩余有效时间 ${Number(snap.remaining_seconds)} 秒`:'';
+  return;
+ }
+ state.qrPrevStatus=snap?.status;
+ state.qrPrevSeq=snap?.qr_seq;
  const qrBox=snap?.qr_image
   ?`<div class="qr-frame"><img class="qr-img" src="${esc(snap.qr_image)}" alt="Telegram 登录二维码"></div>`
   :`<div class="qr-frame"><div class="qr-placeholder">${isDone?'登录成功！':'正在生成二维码…'}</div></div>`;
@@ -1261,7 +1329,7 @@ async function handleAction(el){
  }
  if(act==='refresh'||act==='refresh-messager'){
   const ok=await refreshAll(false);
-  if(ok&&state.tab==='system')await ensureTabData('system');
+  if(ok&&state.tab==='system'){await ensureTabData('system');render({force:true});}
   if(ok)notify('状态已同步');
   return;
  }
@@ -1350,9 +1418,21 @@ async function handleAction(el){
   return;
  }
  if(act==='probe-account'){
-  await api('/api/probe',{account:el.dataset.account,show_browser:false});
+  const acc=el.dataset.account||'';
+  showSheet(`
+   <div class="dialog-heading"><h2>确认只读体检</h2>${button('close-sheet','取消',{kind:'small ghost',iconName:'close'})}</div>
+   <p>将检查账号「<strong>${esc(acc)}</strong>」的登录态与各会话可发送性，不发送任何消息（打开会话可能标记为已读）。</p>
+   <div class="dialog-actions">${button('close-sheet','取消')}${button('confirm-probe-account','开始体检',{primary:true,iconName:'shield',extra:`data-account="${esc(acc)}"`})}</div>
+  `,'确认只读体检');
+  return;
+ }
+ if(act==='confirm-probe-account'){
+  const acc=el.dataset.account||'';
+  await api('/api/probe',{account:acc,show_browser:false});
+  state.pendingProbeView=true;
+  closeSheet();
   await refreshAll(true);
-  notify(`已启动账号「${el.dataset.account}」只读风控体检`);
+  notify(`已启动账号「${acc}」只读风控体检`);
   return;
  }
  if(act==='inspect-chat'){
@@ -1424,7 +1504,8 @@ async function handleAction(el){
   state._lastAuthSheetHtml=sheetHtml;
   showSheet(sheetHtml,'自动发言账号授权管理');
   if(hadAuth){
-   api('/api/messager').then(res=>{state.messager=res;if(sheet?.open&&state.messagerAuthOpen)renderMessagerAuthUi();}).catch(()=>{});
+   const aSeq=++authRefreshSeq;
+   api('/api/messager').then(res=>{if(aSeq!==authRefreshSeq)return;state.messager=res;if(sheet?.open&&state.messagerAuthOpen)renderMessagerAuthUi();}).catch(()=>{});
   }
   return;
  }
@@ -1684,7 +1765,8 @@ async function handleAction(el){
   try{
    const res=await api('/api/update/apply',{async:true,auto_restart:true});
    if(res.progress)state.updateStatus={...(state.updateStatus||{}),progress:res.progress};
-   if(res.target_version)state.reconnectingTargetVer=String(res.target_version);
+   const nextTarget=res.target_version||res.progress?.target_version||state.updateStatus?.latest_version||'';
+   if(nextTarget)state.reconnectingTargetVer=String(nextTarget);
    await refreshAll(true);
    render({force:true});
    scheduleNextPoll();
@@ -1714,17 +1796,37 @@ async function handleAction(el){
   notify('服务正在平滑重启，稍后将自动重连');
   return;
  }
+ if(act==='reopen-token-dialog'){
+  const dlg=document.querySelector('#token-dialog');
+  if(dlg&&!dlg.open)dlg.showModal();
+  return;
+ }
  if(act==='refresh-logs'){await loadLogs(false);return;}
 }
 
-const MOBILE_UI_ONLY_ACTIONS=new Set(['set-theme','close-sheet','go-tab','filter-checkin','set-status-filter','inspect-chat','run-chat-confirm-prompt','m-start-preset','m-edit-preset','messager-preset-reserve','messager-adjust-step','reset-messager-adjust','messager-open-auth-modal','messager-copy-uid']);
-document.addEventListener('pointerdown',()=>{isPointerDown=true;},true);
+const MOBILE_UI_ONLY_ACTIONS=new Set(['set-theme','close-sheet','go-tab','filter-checkin','set-status-filter','inspect-chat','run-chat-confirm-prompt','probe-account','reopen-token-dialog','m-start-preset','m-edit-preset','messager-preset-reserve','messager-adjust-step','reset-messager-adjust','messager-open-auth-modal','messager-copy-uid']);
+let sheetBackdropDown=false;
+document.addEventListener('pointerdown',ev=>{
+ isPointerDown=true;
+ if(sheet?.open&&ev.target===sheet){
+  const rect=sheet.getBoundingClientRect();
+  sheetBackdropDown=(ev.clientX<rect.left||ev.clientX>rect.right||ev.clientY<rect.top||ev.clientY>rect.bottom);
+ }else{
+  sheetBackdropDown=false;
+ }
+},true);
 const endMobilePointer=()=>{isPointerDown=false;};
 document.addEventListener('pointerup',endMobilePointer,true);
 document.addEventListener('pointercancel',endMobilePointer,true);
-window.addEventListener('blur',endMobilePointer);
+window.addEventListener('blur',()=>{endMobilePointer();sheetBackdropDown=false;});
 document.addEventListener('click',ev=>{
- if(ev.target===sheet){closeSheet();return;}
+ if(sheet?.open&&ev.target===sheet&&sheetBackdropDown){
+  const rect=sheet.getBoundingClientRect();
+  const outside=(ev.clientX<rect.left||ev.clientX>rect.right||ev.clientY<rect.top||ev.clientY>rect.bottom);
+  sheetBackdropDown=false;
+  if(outside){closeSheet();return;}
+ }
+ sheetBackdropDown=false;
  const btn=ev.target.closest('button');
  if(!btn||btn.disabled)return;
  if(btn.dataset.tab){
@@ -1740,7 +1842,14 @@ document.addEventListener('click',ev=>{
   handleAction(btn).catch(e=>notify(e.message,true)).finally(()=>{
    if(needLock){
     activeActionLocks.delete(actKey);
-    if(btn.isConnected)btn.disabled=wasDisabled;
+    if(btn.isConnected){
+     if(actKey==='restart-service'||actKey==='apply-update'||actKey==='check-update'){
+      const uBusy=Boolean(state.checkingUpdate||state.applyingUpdate||state.reconnectingUntil>Date.now()||state.updateStatus?.progress?.in_progress);
+      btn.disabled=uBusy||Boolean(state.status?.busy);
+     }else{
+      btn.disabled=wasDisabled;
+     }
+    }
    }
   });
  }
@@ -1966,7 +2075,18 @@ document.addEventListener('submit',ev=>{
     notifications:{...a.notifications,enabled:Boolean(form.querySelector('#m-noti-enabled')?.checked),only_on_issues:Boolean(form.querySelector('#m-noti-issues')?.checked)},
     revision:a.revision,
    };
-   await api('/api/automation',payload);
+   try{
+    await api('/api/automation',payload);
+   }catch(err){
+    if(String(err?.message||'').includes('其他页面')||String(err?.message||'').includes('409')||String(err?.message||'').includes('冲突')){
+     state.automationDirty=false;
+     await ensureTabData('system');
+     render({force:true});
+     notify('检测到配置已被其他端更新，已自动重载最新配置，请核对后再保存','warn');
+     return;
+    }
+    throw err;
+   }
    state.automationDirty=false;
    state.automation=await api('/api/automation');
    state.automationDraft={
@@ -2000,7 +2120,7 @@ document.addEventListener('submit',ev=>{
     notify(notes.join(' · ')||'已校验授权码');
    }catch(err){
     state.messagerAuthErr=err.message;
-    if(errEl){errEl.textContent=err.message;errEl.hidden=false;}
+    if(errEl){errEl.textContent=err.message;errEl.hidden=false;errEl.scrollIntoView({block:'nearest'});}
     else notify(err.message,true);
    }
    return;
@@ -2063,7 +2183,7 @@ if(main)main.addEventListener('focusout',ev=>{
  }
  if(!pendingDeferredRender)return;
  setTimeout(()=>{
-  if(!pendingDeferredRender||isUserEditingInMain())return;
+  if(!pendingDeferredRender||isPointerDown||isUserEditingInMain())return;
   pendingDeferredRender=false;
   state.lastRenderSig=computeStatusSig(state.status,state.messager);
   state.lastStructSig=computeStructSig(state.status,state.messager);
@@ -2119,13 +2239,15 @@ document.addEventListener('visibilitychange',()=>{
 
 window.addEventListener('hashchange',()=>{
  const hadTok=handleMobileHash();
+ const seq=++tabReqSeq;
  syncTabbarUi();
  if(hadTok){
+  state.authBlockedMsg='';
   const dlg=document.querySelector('#token-dialog');
   if(dlg?.open)dlg.close();
-  Promise.allSettled([refreshAll(true),ensureTabData(state.tab)]).then(()=>render({force:true}));
+  Promise.allSettled([refreshAll(true),ensureTabData(state.tab)]).then(()=>{if(seq===tabReqSeq)render({force:true});});
  }else{
-  ensureTabData(state.tab).then(()=>render({force:true}));
+  ensureTabData(state.tab).then(()=>{if(seq===tabReqSeq)render({force:true});});
  }
 });
 
@@ -2135,6 +2257,10 @@ setInterval(()=>{
  }
 },1000);
 
+const tokDlgEl=document.querySelector('#token-dialog');
+if(tokDlgEl)tokDlgEl.addEventListener('close',()=>{
+ if(!getSavedToken()&&state.authBlockedMsg)renderBanner();
+});
 initTheme(()=>syncLiquidGlassLenses(true));
 handleMobileHash();
 await Promise.allSettled([refreshAll(true),ensureTabData(state.tab)]);

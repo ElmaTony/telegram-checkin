@@ -292,12 +292,15 @@ async def main(only=None):
                 visible_ok=vis_ok,
                 show_browser=show_br,
                 triggered_by_checkin=True,
+                scheduled_run=False,
             )
             if enqueue_res.get('queued'):
                 log.info('[签到联动发言] 签到已完成，已启动 %d 个关联发言任务', enqueue_res['queued'])
                 await msg_svc.wait_all_done()
             elif enqueue_res.get('deferred'):
                 log.info('[签到联动发言] %d 个关联发言方案已配置预约时段，请保持后台定时服务（--gui 或 --schedule）运行以按预约时间自动发送', enqueue_res['deferred'])
+        except Exception as msg_err:
+            log.warning('[签到联动发言] 关联发言执行异常，不影响本轮签到结果：%s', msg_err)
         finally:
             await msg_svc.shutdown()
     return 1 if retry_map else 0
@@ -639,8 +642,16 @@ async def scheduled_main():
             for item in results:
                 if isinstance(item, BaseException) and not isinstance(item, asyncio.CancelledError):
                     raise item
+    except BaseException:
+        for t in (sched_task, msg_task, upd_task):
+            if t is not None and not t.done():
+                t.cancel()
+        await asyncio.gather(sched_task, msg_task, upd_task, return_exceptions=True)
+        raise
     finally:
-        await msg_svc.shutdown()
+        if upd_svc is not None:
+            upd_svc.stop()
+        await msg_svc.shutdown(timeout=15.0)
     if restart_exit and not updater.is_systemd_managed():
         try:
             swap_plan = restart_res.get('swap_plan_path')

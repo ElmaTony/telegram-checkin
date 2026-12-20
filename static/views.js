@@ -83,7 +83,8 @@ export function topicEditor(editor){
  if(g.is_forum||topics?.is_forum){
   const items=topics?.topics||[];
   const exists=items.some(item=>item.id===g.topic_id&&item.title===g.topic);
-  const choices=option('','请选择发送话题',g.topic_id||'')+(!exists&&g.topic?option('__existing',g.topic+'（原配置，待刷新核对）','__existing'):'')+items.map(item=>option(item.id,item.title+(items.filter(other=>other.title===item.title).length>1?' · #'+item.id:'')+(item.closed?' · 已关闭':''),exists?g.topic_id:'')).join('');
+  const placeholderSel=(!exists&&g.topic)?'__none__':(g.topic_id||'');
+  const choices=option('','请选择发送话题',placeholderSel)+(!exists&&g.topic?option('__existing',g.topic+'（原配置，待刷新核对）','__existing'):'')+items.map(item=>option(item.id,item.title+(items.filter(other=>other.title===item.title).length>1?' · #'+item.id:'')+(item.closed?' · 已关闭':''),exists?g.topic_id:'')).join('');
   return `<div class="field topic-field"><span>发送到论坛话题 <span class="required-mark">必选</span></span><select id="editor-topic" data-topic-choice aria-label="签到发送话题">${choices}</select>${refresh}${topics?.is_forum?`<small role="status">已读取 ${items.length} 个话题</small>`:''}<small>${esc(g.title||g.chat)}${g.topic?' → '+esc(g.topic):'：请先选择具体话题'}</small>${editor.topicsError?`<small role="alert" class="topic-error">${esc(editor.topicsError)}</small>`:''}</div>`;
  }
  return `<div class="field topic-field"><span>发送位置</span>${topics&&!topics.is_forum?'<span class="topic-normal" role="status">已识别为普通会话 · 无话题</span>':input(g.topic||'','data-editor="topic" aria-label="论坛话题" placeholder="可选，可先识别话题"')}${refresh}${editor.topicsError?`<small role="alert" class="topic-error">${esc(editor.topicsError)}</small>`:'<small>论坛群需选择话题；普通群和私聊直接发送。</small>'}</div>`;

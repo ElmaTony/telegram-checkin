@@ -205,6 +205,11 @@ class WebEngine:
                 if self.headless:
                     args.extend(["--disable-dev-shm-usage", "--no-first-run", "--no-default-browser-check", "--disable-gpu"])
             viewport = {"width": 1120, "height": 720} if (self.headless and use_lite) else {"width": 1280, "height": 800}
+            if proxy is None:
+                acc_raw_p = str(self.acc.get("web_proxy") or "").strip().lower() if isinstance(self.acc, dict) else ""
+                cfg_raw_p = str(self.cfg.get("web_proxy") or "").strip().lower() if isinstance(self.cfg, dict) else ""
+                if (acc_raw_p or cfg_raw_p) in ("direct", "none") and "--no-proxy-server" not in args:
+                    args = [*args, "--no-proxy-server"]
             options = {"headless": self.headless, "proxy": proxy,
                        "viewport": viewport,
                        "args": args}
@@ -876,6 +881,8 @@ class WebEngine:
             composer_peer = info.get('composer_peer')
             if not self._expected_topic_id or info.get('topic_id') != self._expected_topic_id or ((need_comp or composer_peer is not None) and composer_peer != str(self._expected_peer)):
                 _fail_dest(f"话题 ID 核对失败：配置 {self._expected_topic_id or '未解析'}，当前 {info.get('topic_id') or '无'}；未发送")
+        elif info.get('topic_id'):
+            _fail_dest(f"话题核对失败：当前规则未指定话题，但页面仍停留在话题 {info.get('topic_id')}；未发送")
         return actual
 
     _SCROLL_FIND_JS = r"""(ref) => {
@@ -1913,6 +1920,22 @@ class WebEngine:
             raise RuntimeError('当前输入框正处于编辑历史消息状态，已停止发送并保留原编辑内容')
         composer = await self._first(SEL_COMPOSER)
         text, html = await composer.inner_text(), await composer.inner_html()
+        # 仅当输入框包含 img[alt] 表情图片时才克隆还原 alt，避免破坏纯文本多行换行语义
+        if hasattr(composer, 'evaluate'):
+            try:
+                has_img_alt = await composer.locator('img[alt]').count() > 0
+                if has_img_alt:
+                    rich_text = await composer.evaluate("""el => {
+                        const clone = el.cloneNode(true);
+                        clone.querySelectorAll('img[alt]').forEach(img => {
+                            img.replaceWith(document.createTextNode(img.getAttribute('alt') || ''));
+                        });
+                        return clone.innerText || '';
+                    }""")
+                    if isinstance(rich_text, str) and rich_text.strip() and len(rich_text) >= len(text):
+                        text = rich_text
+            except Exception:
+                pass
         has_atoms = await composer.locator('img,custom-emoji-element,[data-type="mention"]').count()
         if not text.strip() and not has_atoms:
             try:
@@ -1959,8 +1982,15 @@ class WebEngine:
     async def _restore_draft(self, record, backup):
         try:
             await self.assert_destination()
-            if str(self._expected_peer)!=record['peer'] or self._expected_topic_id!=record['topic_id']:
+            live_info = await self.opened_chat_info()
+            live_peer = str(live_info.get('composer_peer') or live_info.get('pid') or '')
+            live_topic = str(live_info.get('topic_id') or '')
+            if str(self._expected_peer) != record['peer'] or str(self._expected_topic_id or '') != str(record.get('topic_id') or ''):
                 raise RuntimeError('当前会话或话题已改变')
+            if live_peer and live_peer != str(record['peer']):
+                raise RuntimeError('实时输入框目标与原草稿会话不一致')
+            if live_topic != str(record.get('topic_id') or ''):
+                raise RuntimeError('实时输入框话题与原草稿话题不一致')
             composer=await self._first(SEL_COMPOSER,timeout=2000)
             current, current_plain, current_non_emoji_atoms, current_atoms = await self._composer_residue_info(composer)
             orig_cmp = _normalize_draft_cmp(record['text'])
@@ -2005,6 +2035,13 @@ class WebEngine:
                 await composer.evaluate("el => el.dispatchEvent(new Event('input', {bubbles: true}))")
             except Exception:
                 pass
+            if hasattr(self.page, 'evaluate'):
+                try:
+                    is_online = await self.page.evaluate("() => navigator.onLine !== false")
+                except Exception:
+                    is_online = True
+                if not is_online:
+                    raise RuntimeError('当前浏览器处于离线状态，无法确认草稿已同步到 Telegram 云端，已保留本地备份')
             await asyncio.sleep(1.6)  # Allow Telegram Web enough time to sync restored draft to cloud.
             backup.unlink(missing_ok=True)
             log.info('[%s] 已恢复原会话草稿',self.name)
@@ -2270,7 +2307,8 @@ class WebEngine:
         self._automation_text = str(text)
         composer = await self._focus_composer()
         pre_mid = await self._last_out_mid()
-        for index, line in enumerate(str(text).split("\n")):
+        norm_text = str(text).replace("\r\n", "\n").replace("\r", "\n")
+        for index, line in enumerate(norm_text.split("\n")):
             if index:
                 await self.page.keyboard.press("Shift+Enter")
             await self.page.keyboard.type(line, delay=random_delay(30, 80))
@@ -2343,7 +2381,7 @@ class WebEngine:
             if not dom_text:
                 try:
                     await self._focus_composer(composer)
-                    for index, line in enumerate(str(text).split("\n")):
+                    for index, line in enumerate(norm_text.split("\n")):
                         if index:
                             await self.page.keyboard.press("Shift+Enter")
                         await self.page.keyboard.type(line, delay=random_delay(15, 35))
@@ -2360,11 +2398,11 @@ class WebEngine:
 
         enter_pressed = False
         try:
-            if cur_text and cur_text != str(text).strip() and hasattr(composer, 'press'):
+            if cur_text and cur_text != norm_text.strip() and hasattr(composer, 'press'):
                 await self._focus_composer(composer)
                 await composer.press('ControlOrMeta+a')
                 await composer.press('Backspace')
-                for index, line in enumerate(str(text).split("\n")):
+                for index, line in enumerate(norm_text.split("\n")):
                     if index:
                         await self.page.keyboard.press("Shift+Enter")
                     await self.page.keyboard.type(line, delay=random_delay(15, 35))
@@ -2552,7 +2590,7 @@ class WebEngine:
             el = await self._media_control(preview,['[contenteditable="true"]','textarea','input[placeholder]'],'说明输入框')
             try:
                 await el.click(timeout=1500)
-                for index, line in enumerate(str(caption).split("\n")):
+                for index, line in enumerate(str(caption).replace("\r\n", "\n").replace("\r", "\n").split("\n")):
                     if index:
                         await self.page.keyboard.press("Shift+Enter")
                     await self.page.keyboard.type(line, delay=random_delay(30, 80))
@@ -3833,7 +3871,10 @@ class WebEngine:
         const hasLoader = [...root.querySelectorAll('.bubbles .preloader, .bubbles .bubbles-loading, .bubbles .preloader-container')].some(e => !e.closest('.bubble') && visible(e));
         const hasLoadedSlice = !!(root.querySelector('.bubbles .bubble[data-mid]') || root.querySelector('.no-messages, .empty-placeholder, .bubbles-empty'));
         const chatReady = !!(pane && !hasLoader && hasLoadedSlice);
-        if (!allBubbles.length) return {found: false, chatReady, minMid, maxMid, visibleCount: visibleNodes.length};
+        const goDownVisible = [...root.querySelectorAll('.bubbles-go-down')].some(visible);
+        const scrollable = pane ? (pane.scrollHeight - pane.clientHeight) : 0;
+        const atBottom = !goDownVisible && (!pane || scrollable <= 24 || (pane.scrollHeight - pane.clientHeight - pane.scrollTop) <= 80);
+        if (!allBubbles.length) return {found: false, chatReady, atBottom, minMid, maxMid, visibleCount: visibleNodes.length};
         if (allBubbles.length > 1) return {found: true, match: false, reason: '存在多个同 ID 气泡，安全拒绝删除'};
         const b = allBubbles[0];
         if (!b.classList.contains('is-out')) return {found: true, match: false, reason: '目标气泡非本人发出（缺少 is-out），绝对禁止删除'};
@@ -4119,6 +4160,8 @@ class WebEngine:
                                 target_cmp = mid_num + 4294967296
                         if cur_min is not None and target_cmp < cur_min:
                             return {'ok': False, 'status': 'error', 'reason': '跳转历史切片未到达目标位置，暂缓重试'}
+                        if cur_max is not None and target_cmp > cur_max and not prep.get('atBottom', True):
+                            return {'ok': False, 'status': 'error', 'reason': '当前停留在较旧历史切片，未覆盖目标消息，暂缓重试'}
                         return {'ok': True, 'status': 'already_gone', 'reason': '消息已不存在，安全跳过'}
                     return {'ok': False, 'status': 'error', 'reason': '未能定位待删除消息所在列表，暂缓重试'}
 

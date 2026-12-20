@@ -127,9 +127,18 @@ if [[ -n "$PLAYWRIGHT_HOST" ]]; then
   export PLAYWRIGHT_DOWNLOAD_HOST="$PLAYWRIGHT_HOST"
 fi
 GH_AUTH_TOKEN="${GITHUB_TOKEN:-${GH_TOKEN:-}}"
+CURL_GH_CFG=""
+cleanup_gh_cfg() {
+  if [[ -n "${CURL_GH_CFG:-}" && -f "$CURL_GH_CFG" ]]; then
+    rm -f "$CURL_GH_CFG"
+  fi
+}
 API_HEADERS=(-H "Accept: application/vnd.github+json")
 if [[ -n "$GH_AUTH_TOKEN" ]]; then
-  API_HEADERS+=(-H "Authorization: Bearer ${GH_AUTH_TOKEN}")
+  CURL_GH_CFG="$(mktemp /tmp/tg-gh-hdr.XXXXXX)"
+  chmod 600 "$CURL_GH_CFG"
+  printf 'header = "Authorization: Bearer %s"\n' "$GH_AUTH_TOKEN" > "$CURL_GH_CFG"
+  API_HEADERS+=(-K "$CURL_GH_CFG")
 fi
 
 # 低配云主机内存与 Swap 检测 / 自动初始化
@@ -172,7 +181,9 @@ fi
 if [[ -z "$TARGET_TAG" ]]; then
   API_URL="https://api.github.com/repos/${REPO}/releases/latest"
 else
-  TAG_NORM="v${TARGET_TAG#v}"
+  TAG_CLEAN_IN="${TARGET_TAG#v}"
+  TAG_CLEAN_IN="${TAG_CLEAN_IN#V}"
+  TAG_NORM="v${TAG_CLEAN_IN}"
   API_URL="https://api.github.com/repos/${REPO}/releases/tags/${TAG_NORM}"
 fi
 
@@ -200,13 +211,16 @@ fi
 
 if [[ -z "$PARSED_INFO" ]]; then
   if [[ -n "$TARGET_TAG" ]]; then
-    TAG_FALLBACK="v${TARGET_TAG#v}"
+    TAG_CLEAN_FB="${TARGET_TAG#v}"
+    TAG_CLEAN_FB="${TAG_CLEAN_FB#V}"
+    TAG_FALLBACK="v${TAG_CLEAN_FB}"
   else
     REDIRECT_URL="$(curl -sI --connect-timeout 15 ${PROXY_URL:+-x "$PROXY_URL"} -o /dev/null -w '%{redirect_url}' "https://github.com/${REPO}/releases/latest" || true)"
     TAG_FALLBACK="${REDIRECT_URL##*/}"
   fi
-  if [[ "$TAG_FALLBACK" =~ ^v?[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+  if [[ "$TAG_FALLBACK" =~ ^[vV]?[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
     VER_FALLBACK="${TAG_FALLBACK#v}"
+    VER_FALLBACK="${VER_FALLBACK#V}"
     TAG_CLEAN="v${VER_FALLBACK}"
     PKG_FALLBACK="telegram-checkin-v${VER_FALLBACK}-${TARGET}.tar.gz"
     PKG_URL_FALLBACK="https://github.com/${REPO}/releases/download/${TAG_CLEAN}/${PKG_FALLBACK}"
@@ -247,6 +261,10 @@ rollback_on_error() {
   fi
   if [[ -n "${TMP_BUNDLE:-}" && -f "$TMP_BUNDLE" ]]; then
     rm -f "$TMP_BUNDLE"
+  fi
+  cleanup_gh_cfg
+  if [[ -n "${CURL_TOKEN_CFG:-}" && -f "$CURL_TOKEN_CFG" ]]; then
+    rm -f "$CURL_TOKEN_CFG"
   fi
   rm -rf "$TMP_DIR"
   exit $rc
@@ -450,7 +468,7 @@ else
     CREATED_ENV=1
   fi
   python3 - "$ENV_FILE" "$HOST_SET" "$GUI_HOST_CLEAN" "$PORT_SET" "$GUI_PORT" "$HOME_SET" "$DATA_DIR" "$GEN_EXTRA_TOKEN" <<'PY'
-import sys
+import os, sys, tempfile
 from pathlib import Path
 env_p = Path(sys.argv[1])
 host_set, host_v, port_set, port_v, home_set, home_v, new_tok = sys.argv[2:]
@@ -483,7 +501,18 @@ for line in lines:
 for k, v in updates.items():
     if k not in seen:
         out.append(f'{k}={v}')
-env_p.write_text('\n'.join(out) + '\n', encoding='utf-8')
+fd, tmp_name = tempfile.mkstemp(prefix='.env.tmp.', dir=str(env_p.parent))
+try:
+    os.write(fd, ('\n'.join(out) + '\n').encode('utf-8'))
+    os.close(fd)
+    os.chmod(tmp_name, 0o600)
+    os.replace(tmp_name, env_p)
+except BaseException:
+    try: os.close(fd)
+    except OSError: pass
+    try: os.unlink(tmp_name)
+    except OSError: pass
+    raise
 PY
 fi
 
@@ -504,15 +533,15 @@ After=network-online.target
 Type=simple
 User=${SERVICE_USER}
 Group=${SERVICE_GROUP}
-WorkingDirectory=${INSTALL_DIR}
-Environment=PYTHONUNBUFFERED=1
-Environment=PYTHONUTF8=1
-Environment=CHECKIN_NO_BROWSER=1
-Environment=CHECKIN_MANAGED_BY=systemd
-Environment=CHECKIN_HOME=${DATA_DIR}
-Environment=PLAYWRIGHT_BROWSERS_PATH=${DATA_DIR}/data/browsers
+WorkingDirectory="${INSTALL_DIR}"
+Environment="PYTHONUNBUFFERED=1"
+Environment="PYTHONUTF8=1"
+Environment="CHECKIN_NO_BROWSER=1"
+Environment="CHECKIN_MANAGED_BY=systemd"
+Environment="CHECKIN_HOME=${DATA_DIR}"
+Environment="PLAYWRIGHT_BROWSERS_PATH=${DATA_DIR}/data/browsers"
 EnvironmentFile=-${ENV_FILE}
-ExecStart=${INSTALL_DIR}/telegram-checkin --gui
+ExecStart="${INSTALL_DIR}/telegram-checkin" --gui
 Restart=always
 RestartSec=3
 TimeoutStopSec=90
@@ -540,8 +569,12 @@ if [[ $AUTO_START -eq 1 ]]; then
     *) PROBE_ADDR="$GUI_HOST_CLEAN" ;;
   esac
   CURL_AUTH=()
+  CURL_TOKEN_CFG=""
   if [[ -n "$TOKEN_VAL" ]]; then
-    CURL_AUTH=(-H "X-Token: ${TOKEN_VAL}")
+    CURL_TOKEN_CFG="$(mktemp /tmp/tg-tok-hdr.XXXXXX)"
+    chmod 600 "$CURL_TOKEN_CFG"
+    printf 'header = "X-Token: %s"\n' "$TOKEN_VAL" > "$CURL_TOKEN_CFG"
+    CURL_AUTH=(-K "$CURL_TOKEN_CFG")
   fi
   HEALTH_MSG="等待服务端口响应超时，请用 journalctl 查看日志"
   HEALTH_OK=0

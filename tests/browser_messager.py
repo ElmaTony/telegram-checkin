@@ -416,42 +416,46 @@ async def main():
                     'elapsed': 0.85,
                 })
             if url.path == '/api/messager/start':
+                pid = body.get('preset_id')
+                task_obj = copy.deepcopy(next((t for t in messager_data['tasks'] if t.get('id') == pid), None) or body) if pid else copy.deepcopy(body)
+                if 'show_browser' in body:
+                    task_obj['show_browser'] = bool(body['show_browser'])
                 rt = {
                     'run_id': 'run-1',
                     'status': 'waiting',
                     'phase': '本批已发完 · 批间自然休息中（约 120 秒）',
-                    'task': copy.deepcopy(body),
+                    'task': copy.deepcopy(task_obj),
                     'sent_count': 1,
-                    'total_count': body['total_count'],
+                    'total_count': task_obj['total_count'],
                     'next_send_at': '1970-01-01T00:18:40Z',
                     'estimated_finish_at': '1970-01-01T01:00:00Z',
                     'estimated_remaining_seconds': 2400,
                     'stop_reason': '',
                     'risk_error': '',
-                    'logs': [{'index': 1, 'time': '2026-12-01T20:00:00+08:00', 'text': (body.get('messages') or [f"语料:{body.get('corpus_file_name','')}"])[0], 'mid': '881', 'ok': True}],
-                    'batch_size': int(body.get('batch_size') or 10),
-                    'interval_min_seconds': int(body.get('interval_min_seconds') or 5),
-                    'interval_max_seconds': int(body.get('interval_max_seconds') or 15),
-                    'rest_min_seconds': int(body.get('rest_min_seconds') or 300),
-                    'rest_max_seconds': int(body.get('rest_max_seconds') or 600),
-                    'delete_after_enabled': bool(body.get('delete_after_enabled')),
-                    'delete_after_seconds': int(body.get('delete_after_seconds') or 60),
-                    'show_browser': bool(body.get('show_browser', True)),
+                    'logs': [{'index': 1, 'time': '2026-12-01T20:00:00+08:00', 'text': (task_obj.get('messages') or [f"语料:{task_obj.get('corpus_file_name','')}"])[0], 'mid': '881', 'ok': True}],
+                    'batch_size': int(task_obj.get('batch_size') or 10),
+                    'interval_min_seconds': int(task_obj.get('interval_min_seconds') or 5),
+                    'interval_max_seconds': int(task_obj.get('interval_max_seconds') or 15),
+                    'rest_min_seconds': int(task_obj.get('rest_min_seconds') or 300),
+                    'rest_max_seconds': int(task_obj.get('rest_max_seconds') or 600),
+                    'delete_after_enabled': bool(task_obj.get('delete_after_enabled')),
+                    'delete_after_seconds': int(task_obj.get('delete_after_seconds') or 60),
+                    'show_browser': bool(task_obj.get('show_browser', True)),
                     'can_adjust': True,
-                    'adjustable_remaining': max(1, int(body['total_count']) - 1),
-                    'corpus_file': str(body.get('corpus_file') or ''),
-                    'corpus_file_name': str(body.get('corpus_file_name') or ''),
+                    'adjustable_remaining': max(1, int(task_obj['total_count']) - 1),
+                    'corpus_file': str(task_obj.get('corpus_file') or ''),
+                    'corpus_file_name': str(task_obj.get('corpus_file_name') or ''),
                 }
                 messager_data['state'] = rt
                 status['messager'] = {
                     'run_id': 'run-1', 'active': True, 'paused': False, 'status': 'waiting',
-                    'phase': rt['phase'], 'sent_count': 1, 'total_count': body['total_count'],
-                    'task_id': body.get('id', ''),
+                    'phase': rt['phase'], 'sent_count': 1, 'total_count': task_obj['total_count'],
+                    'task_id': task_obj.get('id', ''),
                     'queued_count': 0,
                     'queued_ids': [],
                     'tasks_summary': status['messager'].get('tasks_summary', []),
-                    'account': body['account'], 'chat': body['chat'], 'target_name': body.get('title') or body['chat'],
-                    'topic': body.get('topic', ''), 'next_send_at': '1970-01-01T00:18:40Z',
+                    'account': task_obj['account'], 'chat': task_obj['chat'], 'target_name': task_obj.get('title') or task_obj['chat'],
+                    'topic': task_obj.get('topic', ''), 'next_send_at': '1970-01-01T00:18:40Z',
                     'estimated_finish_at': '1970-01-01T01:00:00Z',
                     'estimated_remaining_seconds': 2400,
                     'batch_size': rt['batch_size'],
@@ -899,7 +903,8 @@ async def main():
         async with page.expect_response('**/api/messager/start'):
             await page.get_by_role('button', name='确认启动', exact=True).click()
         start_post = next(p['body'] for p in posts if p['path'] == '/api/messager/start')
-        assert start_post['delete_after_enabled'] is True and start_post['delete_after_seconds'] == 60, start_post
+        started_task = next(t for t in messager_data['tasks'] if t['id'] == start_post['preset_id']) if 'preset_id' in start_post else start_post
+        assert started_task['delete_after_enabled'] is True and started_task['delete_after_seconds'] == 60, (start_post, started_task)
         await page.locator('#messager-runtime-card').wait_for(state='visible')
         await page.get_by_text('距离下次动作：约 2 分', exact=False).wait_for()
         await page.locator('#messager-runtime-card .messager-eta-badge').wait_for(state='visible')

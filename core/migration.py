@@ -221,11 +221,15 @@ def _prepare_export_config_and_images(root, cfg, *, missing_out=None):
         norm = _normalize_rel_image_str(text)
         src = resolve_image_path(text, base_dir=root_resolved)
         try:
+            # 先检查原路径与父级是否存在符号链接，再 resolve，防止 symlink 指向外部被放行
+            if src.is_symlink():
+                _record_missing(text)
+                return norm
             resolved = src.resolve()
         except OSError:
             _record_missing(text)
             return norm
-        if not resolved.is_file() or resolved.is_symlink() or resolved.suffix.lower() not in _ALLOWED_IMAGE_EXTS:
+        if not resolved.is_file() or resolved.suffix.lower() not in _ALLOWED_IMAGE_EXTS:
             _record_missing(text)
             return norm
         try:
@@ -671,8 +675,10 @@ async def _export_single_account_session(sname, profiles_root, root, channel, se
                     storage = staged_fallback
                 else:
                     raise
-    if not storage:
-        storage = _read_staged_storage()
+    if not storage or not has_telegram_auth_storage(storage):
+        staged_fallback = _read_staged_storage()
+        if staged_fallback and (not storage or has_telegram_auth_storage(staged_fallback)):
+            storage = staged_fallback
     has_auth = has_telegram_auth_storage(storage)
     extracted_uid, _ = extract_uid_from_local_storage(storage)
     topics_data = None
@@ -850,14 +856,34 @@ def _validate_arcname(name):
     return '/'.join(parts)
 
 
+def _read_zip_member_capped(archive, info, limit_bytes, label):
+    """流式读取 zip 条目并施加硬字节上限，避免伪造 file_size 头引发 Zip Bomb OOM。"""
+    total = 0
+    chunks = []
+    with archive.open(info, 'r') as fp:
+        while True:
+            chunk = fp.read(65536)
+            if not chunk:
+                break
+            total += len(chunk)
+            if total > limit_bytes:
+                raise ValueError(f'迁移包内容超过安全上限：{label}')
+            chunks.append(chunk)
+    return b''.join(chunks)
+
+
 def _verify_bundle_entries(bundle_path):
     src = Path(bundle_path).resolve()
     if not src.is_file():
         raise FileNotFoundError(f'找不到迁移数据包：{src}')
     with ZipFile(src, 'r') as archive:
-        if 'BUNDLE-MANIFEST.json' not in archive.namelist():
+        manifest_infos = [i for i in archive.infolist() if not i.is_dir() and _validate_arcname(i.filename) == 'BUNDLE-MANIFEST.json']
+        if not manifest_infos:
             raise ValueError('迁移包缺少 BUNDLE-MANIFEST.json 清单')
-        manifest = json.loads(archive.read('BUNDLE-MANIFEST.json').decode('utf-8'))
+        if len(manifest_infos) > 1:
+            raise ValueError('迁移包包含重复的 BUNDLE-MANIFEST.json 清单')
+        manifest_bytes = _read_zip_member_capped(archive, manifest_infos[0], 4 * 1024 * 1024, 'BUNDLE-MANIFEST.json')
+        manifest = json.loads(manifest_bytes.decode('utf-8'))
         if not isinstance(manifest, dict) or manifest.get('format') != BUNDLE_FORMAT:
             raise ValueError('不支持的迁移包格式')
         files_sha = manifest.get('files')
@@ -874,14 +900,15 @@ def _verify_bundle_entries(bundle_path):
             clean_name = _validate_arcname(info.filename)
             if clean_name == 'BUNDLE-MANIFEST.json':
                 continue
+            if clean_name in verified_entries:
+                raise ValueError(f'迁移包包含重复条目：{clean_name}')
             if clean_name not in files_sha:
                 raise ValueError(f'迁移包包含未登记文件：{clean_name}')
-            if total_uncompressed + int(info.file_size or 0) > _MAX_BUNDLE_UNCOMPRESSED_BYTES:
+            remaining_budget = _MAX_BUNDLE_UNCOMPRESSED_BYTES - total_uncompressed
+            if remaining_budget <= 0:
                 raise ValueError('迁移包解压体积超过安全上限（128 MB）')
-            data = archive.read(info.filename)
+            data = _read_zip_member_capped(archive, info, remaining_budget, clean_name)
             total_uncompressed += len(data)
-            if total_uncompressed > _MAX_BUNDLE_UNCOMPRESSED_BYTES:
-                raise ValueError('迁移包解压体积超过安全上限（128 MB）')
             if hashlib.sha256(data).hexdigest() != files_sha[clean_name]:
                 raise ValueError(f'迁移包文件校验失败（SHA-256 不匹配）：{clean_name}')
             verified_entries[clean_name] = data
@@ -1176,14 +1203,23 @@ def import_cloud_bundle(bundle_path, *, base_dir=None, cloud_adapt=True, force_h
                 or bool(re.fullmatch(r'[a-z0-9][a-z0-9_-]{2,40}\.txt', Path(arcname).name))
             )
         )
+        is_allowed_image = (
+            arcname.startswith('images/')
+            and Path(arcname).suffix.lower() in _ALLOWED_IMAGE_EXTS
+        )
+        is_allowed_history = (
+            arcname.startswith('history/')
+            and Path(arcname).suffix.lower() in ('.csv', '.json', '.jsonl')
+        )
         allowed_prefix = (
             arcname in _ROOT_IMPORT_ALLOWED_FILES
             or arcname in _DATA_JSON_FILES
-            or arcname.startswith(('history/', 'images/'))
+            or is_allowed_history
+            or is_allowed_image
             or is_corpus_txt_file
         )
         if not allowed_prefix:
-            raise ValueError(f'不允许写入路径：{arcname}')
+            raise ValueError(f'不允许写入路径或不支持的文件类型：{arcname}')
         dst = (root / arcname).resolve()
         if not dst.is_relative_to(root):
             raise ValueError(f'目标路径越界：{arcname}')
@@ -1216,13 +1252,19 @@ def import_cloud_bundle(bundle_path, *, base_dir=None, cloud_adapt=True, force_h
     if parsed_cfg is not None and existing_cfg:
         for host_key in ('gui_token', 'gui_host', 'gui_port', 'gui_public_url'):
             old_val = existing_cfg.get(host_key)
-            has_old = (isinstance(old_val, str) and bool(old_val.strip())) or (host_key == 'gui_port' and isinstance(old_val, int))
+            has_old = (
+                (isinstance(old_val, str) and bool(old_val.strip()))
+                or (host_key == 'gui_port' and isinstance(old_val, int) and not isinstance(old_val, bool) and 1 <= old_val <= 65535)
+            )
             if has_old and parsed_cfg.get(host_key) != old_val:
                 parsed_cfg[host_key] = old_val
                 if host_key == 'gui_token':
                     host_adapt_notes.append('已保留当前主机的控制台访问令牌以确保远程连接不中断')
                 elif host_key in ('gui_host', 'gui_port', 'gui_public_url'):
                     host_adapt_notes.append(f'已保留当前主机的控制台监听配置 ({host_key})')
+        recheck_err = validate_config(parsed_cfg)
+        if recheck_err:
+            raise ValueError(f'合并当前主机控制台配置后校验失败：{recheck_err}')
 
     skip_empty_secrets = False
     if 'data/secrets.json' in verified_entries and (root / 'data' / 'secrets.json').is_file():
@@ -1246,13 +1288,6 @@ def import_cloud_bundle(bundle_path, *, base_dir=None, cloud_adapt=True, force_h
     ]))
     backed_files = []
     created_files = []
-    for rel in backup_rels:
-        existing = (root / rel).resolve()
-        if existing.is_relative_to(root) and existing.is_file() and not existing.is_symlink():
-            backup = existing.with_name('.' + existing.name + '.pre-import.bak')
-            shutil.copy2(existing, backup)
-            backed_files.append((existing, backup))
-
     restored_files = 0
     sessions_staged = 0
     sessions_with_auth = 0
@@ -1261,6 +1296,15 @@ def import_cloud_bundle(bundle_path, *, base_dir=None, cloud_adapt=True, force_h
     backed_profile_files = []
     created_profile_artifacts = []
     try:
+        for rel in backup_rels:
+            raw_existing = root / rel
+            if raw_existing.is_symlink():
+                raise ValueError(f'不允许覆盖符号链接目标：{rel}')
+            existing = raw_existing.resolve()
+            if existing.is_relative_to(root) and existing.is_file():
+                backup = existing.with_name('.' + existing.name + '.pre-import.bak')
+                shutil.copy2(existing, backup)
+                backed_files.append((existing, backup))
         for sname, pdir, sess in parsed_sessions:
             profiles_root.mkdir(parents=True, exist_ok=True)
             account_names.append(sname)

@@ -16,6 +16,7 @@ from . import BASE_DIR as CORE_BASE_DIR
 from .paths import RESOURCE_DIR
 from .config import safe_name
 from .ed25519 import b64u_decode, verify
+from .locks import FileLock
 from .proxy import open_url_with_proxy
 from .storage import atomic_write
 
@@ -746,10 +747,17 @@ def _is_allowed_revocation_url(url):
     text = str(url or '').strip()
     if not text or any(c in text for c in ('\r', '\n', '\t', ' ')):
         return False
-    low = text.lower()
-    if low.startswith('https://'):
+    try:
+        parsed = urllib.parse.urlsplit(text)
+    except ValueError:
+        return False
+    scheme = (parsed.scheme or '').lower()
+    host = (parsed.hostname or '').lower()
+    if not parsed.netloc or not host or parsed.username is not None or parsed.password is not None:
+        return False
+    if scheme == 'https':
         return True
-    if low.startswith(('http://127.0.0.1:', 'http://127.0.0.1/', 'http://localhost:', 'http://localhost/')):
+    if scheme == 'http' and host in ('127.0.0.1', 'localhost', '::1'):
         return True
     return False
 
@@ -940,25 +948,53 @@ class MessagerAuthService:
         if self._closed or not self._base_dir.is_dir():
             return
         path = self._revocation_cache_file()
-        existing, _ = self._read_json_with_backup(path)
-        doc = dict(existing) if isinstance(existing, dict) else {}
-        if signed_list is not ...:
-            doc['signed_list'] = signed_list
-        if etag is not None:
-            doc['etag'] = str(etag)
-        if synced_at is not None:
-            doc['synced_at'] = int(synced_at)
-        if max_seen_utc is not None:
-            raw_prev = doc.get('max_seen_utc')
-            prev_seen = int(raw_prev) if isinstance(raw_prev, int) and not isinstance(raw_prev, bool) else 0
-            doc['max_seen_utc'] = max(prev_seen, int(max_seen_utc))
-        if last_error is not None:
-            doc['last_error'] = str(last_error)[:240]
+        lock_path = self._base_dir / 'data' / 'locks' / 'messager-auth.lock'
+        lock = None
         try:
-            self._write_json_with_backup(path, doc)
-        except OSError as err:
-            log.debug('[发言授权] 写入吊销状态缓存失败：%s', err)
-        self._rev_cache['sig'] = None
+            lock_path.parent.mkdir(parents=True, exist_ok=True)
+            lock = FileLock(lock_path).acquire(timeout=5.0) if hasattr(FileLock, 'acquire') else None
+        except Exception:
+            lock = None
+        try:
+            existing, _ = self._read_json_with_backup(path)
+            doc = dict(existing) if isinstance(existing, dict) else {}
+            if signed_list is not ...:
+                cand_seq = 0
+                if isinstance(signed_list, dict):
+                    try:
+                        cand_seq = int((signed_list.get('payload') or signed_list).get('seq') or 0)
+                    except (TypeError, ValueError):
+                        cand_seq = 0
+                prev_signed = doc.get('signed_list')
+                prev_seq = 0
+                if isinstance(prev_signed, dict):
+                    try:
+                        prev_seq = int((prev_signed.get('payload') or prev_signed).get('seq') or 0)
+                    except (TypeError, ValueError):
+                        prev_seq = 0
+                if prev_seq <= 0 or cand_seq >= prev_seq:
+                    doc['signed_list'] = signed_list
+            if etag is not None:
+                doc['etag'] = str(etag)
+            if synced_at is not None:
+                doc['synced_at'] = int(synced_at)
+            if max_seen_utc is not None:
+                raw_prev = doc.get('max_seen_utc')
+                prev_seen = int(raw_prev) if isinstance(raw_prev, int) and not isinstance(raw_prev, bool) else 0
+                doc['max_seen_utc'] = max(prev_seen, int(max_seen_utc))
+            if last_error is not None:
+                doc['last_error'] = str(last_error)[:240]
+            try:
+                self._write_json_with_backup(path, doc)
+            except OSError as err:
+                log.debug('[发言授权] 写入吊销状态缓存失败：%s', err)
+            self._rev_cache['sig'] = None
+        finally:
+            if lock is not None:
+                try:
+                    lock.release()
+                except Exception:
+                    pass
 
     def _effective_now_locked(self, now_ts=None):
         if now_ts is not None:
@@ -1534,8 +1570,8 @@ class MessagerAuthService:
                 prev_seq = rev['seq']
                 prev_etag = rev['etag']
             url = self._resolve_revocation_url(cfg)
-            low_url = url.lower()
-            is_loopback = low_url.startswith(('http://127.0.0.1:', 'http://127.0.0.1/', 'http://localhost:', 'http://localhost/'))
+            parsed_url = urllib.parse.urlsplit(url)
+            is_loopback = (parsed_url.scheme or '').lower() == 'http' and (parsed_url.hostname or '').lower() in ('127.0.0.1', 'localhost', '::1')
             headers = {'Accept': 'application/json', 'User-Agent': 'telegram-checkin-auth-sync'}
             if prev_etag and prev_seq > 0:
                 headers['If-None-Match'] = prev_etag
@@ -1622,7 +1658,7 @@ class MessagerAuthService:
             self._sync_lock.release()
 
     def maybe_schedule_background_sync(self, cfg=None):
-        """Trigger a non-blocking daemon sync at most once per SYNC_INTERVAL_SECONDS."""
+        """Trigger a non-blocking daemon sync at most once per SYNC_INTERVAL_SECONDS (with backoff on failures)."""
         if not self._sync_enabled or self._closed:
             return False
         with self._lock:
@@ -1632,14 +1668,26 @@ class MessagerAuthService:
             now_ts = int(self._wall_ts())
             if rev['synced_at'] > 0 and 0 <= (now_ts - rev['synced_at']) < SYNC_INTERVAL_SECONDS:
                 return False
+            fail_until = int(getattr(self, '_next_bg_retry_ts', 0) or 0)
+            if fail_until > now_ts:
+                return False
             self._bg_sync_running = True
             cfg_copy = copy.deepcopy(cfg) if isinstance(cfg, dict) else None
 
             def _worker():
+                res = None
                 try:
-                    self.sync_revocation(cfg_copy, force=False)
+                    res = self.sync_revocation(cfg_copy, force=False)
                 finally:
                     with self._lock:
+                        if isinstance(res, dict) and not res.get('ok'):
+                            fails = int(getattr(self, '_bg_sync_fails', 0) or 0) + 1
+                            self._bg_sync_fails = fails
+                            backoff = min(3600, 60 * (2 ** min(fails - 1, 6)))
+                            self._next_bg_retry_ts = int(self._wall_ts()) + backoff
+                        elif isinstance(res, dict) and res.get('ok') and not res.get('skipped'):
+                            self._bg_sync_fails = 0
+                            self._next_bg_retry_ts = 0
                         self._bg_sync_running = False
                         if self._bg_thread is threading.current_thread():
                             self._bg_thread = None

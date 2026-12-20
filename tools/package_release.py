@@ -14,12 +14,18 @@ FILES = ('VERSION', 'CHANGELOG.md', 'README.md', 'README_EN.md', 'LICENSE', '.gi
          'docs/assets/icon.svg', 'docs/assets/workbench.png', 'docs/assets/automation.png', 'docs/assets/topic-picker.png', 'docs/assets/manifest.json')
 DIRECTORIES = ('core', 'static', 'tests', 'tools', 'deploy', '.github')
 SUFFIXES = {'.py', '.js', '.css', '.html', '.svg', '.txt', '.md', '.yml', '.yaml', '.service', '.example', '.sh'}
-SECRETS = re.compile(rb'\b(?:SCT[A-Za-z0-9]{16,}|sctp\d+t[A-Za-z0-9]{16,}|gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,})\b|"private_seed_b64"\s*:\s*"[A-Za-z0-9_-]{40,}"')
+SECRETS = re.compile(rb'\b(?:SCT[A-Za-z0-9]{10,}|sctp\d+t[A-Za-z0-9]{10,}|gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,})\b|"private_seed_b64"\s*:\s*"[A-Za-z0-9_-]{40,}"')
 
 
-def source_files(root=ROOT):
+def source_files(root=ROOT, *, strict=False):
     root = root.resolve()
-    result = [root/name for name in FILES if (root/name).is_file()]
+    result = []
+    for name in FILES:
+        fp = root / name
+        if fp.is_file():
+            result.append(fp)
+        elif strict:
+            raise FileNotFoundError(f'发布清单文件缺失：{name}')
     for name in DIRECTORIES:
         for path in (root/name).rglob('*'):
             if path.is_file() and path.suffix in SUFFIXES and '__pycache__' not in path.parts:
@@ -32,8 +38,9 @@ def source_files(root=ROOT):
     return sorted(set(result))
 
 
-def build(root=ROOT):
+def build(root=ROOT, *, strict=None):
     root = root.resolve()
+    use_strict = (root == ROOT.resolve()) if strict is None else bool(strict)
     version = (root/'VERSION').read_text(encoding='utf-8').strip()
     if not re.fullmatch(r'\d+\.\d+\.\d+', version):
         raise ValueError('VERSION 必须为 x.y.z')
@@ -42,7 +49,7 @@ def build(root=ROOT):
     directory.mkdir(exist_ok=True)
     path = directory/f'{prefix}.zip'
     manifest = {}
-    sources = source_files(root)
+    sources = source_files(root, strict=use_strict)
     with ZipFile(path, 'w', compression=ZIP_DEFLATED) as archive:
         def add(name, data):
             info = ZipInfo(prefix+'/'+name, date_time=(2020,1,1,0,0,0))

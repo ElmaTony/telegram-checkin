@@ -51,6 +51,10 @@ def private_values(root=ROOT):
                 host=(parsed.hostname or '').strip().lower()
                 if (host and host not in ('127.0.0.1','localhost','::1')) or parsed.username or parsed.password:
                     values.add(proxy_str)
+                    if host and host not in ('127.0.0.1','localhost','::1') and len(host)>=6:
+                        values.add(host)
+                    if parsed.password and len(parsed.password)>=6:
+                        values.add(parsed.password)
         _add_proxy(cfg.get('web_proxy'))
         gui_tok=cfg.get('gui_token')
         if isinstance(gui_tok, str) and gui_tok.strip():
@@ -161,12 +165,16 @@ def check(root=ROOT, history=False, additional_private_values=()):
     tracked=subprocess.check_output(['git','ls-files','-z'],cwd=root).decode().split('\0')
     for name in tracked:
         if not name:continue
-        if name.startswith(('audit/','data/','history/','logs/','images/')) or name in ('config.yaml','config.yaml.bak','state.json','state.json.bak'):
+        if name.startswith(('audit/','data/','history/','logs/','images/')) or name in ('config.yaml','config.yaml.bak','state.json','state.json.bak') or name.endswith('.uid.json'):
             issues.append(name+': runtime file tracked by Git')
             continue
         if name in scanned_names:continue
         p=root/name
-        if not p.is_file() or p.is_symlink() or p.suffix.lower() in ('.png','.jpg','.jpeg','.gif','.ico','.webp'):continue
+        if not p.is_file() or p.is_symlink():continue
+        if p.suffix.lower() in ('.png','.jpg','.jpeg','.gif','.ico','.webp'):
+            if name.startswith('docs/assets/') and manifest.get(p.name,{}).get('sha256')!=hashlib.sha256(p.read_bytes()).hexdigest():
+                issues.append(name+': public image is not in the reviewed manifest')
+            continue
         data=p.read_bytes()
         if findings(data,name,values):issues.append(name+': tracked file contains private identifier or key')
     objects=0

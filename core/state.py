@@ -74,7 +74,12 @@ def record_last(state, account, chat, r, *, mark_date=None, today=None, cfg=None
                           "actions": r.get("actions") or [],
                           "expected_peer": r.get("expected_peer"),
                           "actual_peer": r.get("actual_peer")}
-        if mark_date is not None:
+        # 注意 bool 是 int 子类且 False is not None，必须先判定 False 分支，避免把布尔值写入状态
+        if mark_date is False:
+            acc_map = state.get(account)
+            if isinstance(acc_map, dict) and chat in acc_map and acc_map.get(chat) == today:
+                del acc_map[chat]
+        elif mark_date is not None:
             state.setdefault(account, {})[chat] = mark_date
         save_state(state)
 

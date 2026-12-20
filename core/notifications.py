@@ -96,6 +96,8 @@ def _error_kind(error):
         return '连接被拒绝（请检查本机代理）'
     if isinstance(cause, ConnectionResetError):
         return '连接被重置'
+    if isinstance(cause, str):
+        return '网络或代理异常'
     return type(cause).__name__
 
 
@@ -157,9 +159,14 @@ def _post(key, title, description, *, short='', cfg=None):
                 return {'ok': False, 'error': '推送网络请求失败（代理地址格式无效），请检查代理设置'}
         if cm is None:
             proxies = urllib.request.getproxies()
-            has_http_proxy = any(str(proxies.get(k, '')).lower().startswith(('http://', 'https://')) for k in ('https', 'http'))
-            has_socks_only = any(str(v).lower().startswith('socks') for v in proxies.values()) and not has_http_proxy
-            if has_socks_only:
+            https_proxy_val = str(proxies.get('https') or '').strip()
+            http_proxy_val = str(proxies.get('http') or '').strip()
+            target_proxy_val = https_proxy_val or http_proxy_val
+            has_http_proxy = target_proxy_val.lower().startswith(('http://', 'https://'))
+            has_socks_proxy = target_proxy_val.lower().startswith('socks') or (
+                not has_http_proxy and any(str(v).lower().startswith('socks') for v in proxies.values())
+            )
+            if has_socks_proxy:
                 try:
                     cm = _open_direct_notif(req, timeout=10)
                 except (ssl.SSLError, TimeoutError, socket.timeout, urllib.error.URLError, http.client.HTTPException, OSError) as err:
@@ -413,6 +420,7 @@ def send_preview(cfg, state):
 
 
 _MESSAGER_SENT_KEYS = []
+_MESSAGER_INFLIGHT_KEYS = set()
 _MESSAGER_SENT_LOCK = threading.Lock()
 
 
@@ -465,8 +473,10 @@ def notify_messager_event(cfg, run_info):
     run_id = str(run_info.get('run_id') or '').strip()
     dedup_key = f'{run_id}:{status}:{bool(unmet)}' if run_id else ''
     with _MESSAGER_SENT_LOCK:
-        if dedup_key and dedup_key in _MESSAGER_SENT_KEYS:
+        if dedup_key and (dedup_key in _MESSAGER_SENT_KEYS or dedup_key in _MESSAGER_INFLIGHT_KEYS):
             return {'skipped': True, 'duplicate': True}
+        if dedup_key:
+            _MESSAGER_INFLIGHT_KEYS.add(dedup_key)
 
     current = now(cfg)
     account = _md(run_info.get('account') or '未知账号', 50)
@@ -502,11 +512,16 @@ def notify_messager_event(cfg, run_info):
         res = send(title, _fit_description(lines), kind='messager', cfg=cfg, short=short)
         if dedup_key:
             with _MESSAGER_SENT_LOCK:
-                if dedup_key not in _MESSAGER_SENT_KEYS:
-                    _MESSAGER_SENT_KEYS.append(dedup_key)
-                if len(_MESSAGER_SENT_KEYS) > 500:
-                    del _MESSAGER_SENT_KEYS[:-500]
+                if res.get('ok'):
+                    if dedup_key not in _MESSAGER_SENT_KEYS:
+                        _MESSAGER_SENT_KEYS.append(dedup_key)
+                    if len(_MESSAGER_SENT_KEYS) > 500:
+                        del _MESSAGER_SENT_KEYS[:-500]
         return res
     except Exception:
         log.warning('群聊发言通知未完成，任务状态已保留')
         return {'ok': False, 'error': '群聊发言通知未完成'}
+    finally:
+        if dedup_key:
+            with _MESSAGER_SENT_LOCK:
+                _MESSAGER_INFLIGHT_KEYS.discard(dedup_key)

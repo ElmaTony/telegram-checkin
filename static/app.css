@@ -177,7 +177,7 @@
   min-width: 0;
   min-height: calc(100dvh - var(--shell-gap) * 2);
   margin: var(--shell-gap) var(--shell-gap) var(--shell-gap) 0;
-  border: 1px solid var(--glass-border);
+  border: 1px solid var(--glass-border-strong);
   border-radius: var(--r-2xl);
   background: var(--glass-sheen), var(--paper);
   backdrop-filter: blur(var(--glass-blur)) saturate(var(--glass-sat));
@@ -196,10 +196,10 @@
   gap: 12px;
   min-height: 54px;
   padding: 8px 28px;
-  border-bottom: 1px solid var(--line);
+  border-bottom: 1px solid var(--glass-border);
   border-top-left-radius: var(--r-2xl);
   border-top-right-radius: var(--r-2xl);
-  background: var(--glass-sheen), color-mix(in srgb, var(--glass) 88%, var(--panel-solid) 12%);
+  background: var(--glass-sheen), color-mix(in srgb, var(--glass) 84%, var(--panel-solid) 16%);
   backdrop-filter: blur(var(--glass-blur)) saturate(var(--glass-sat));
   -webkit-backdrop-filter: blur(var(--glass-blur)) saturate(var(--glass-sat));
   box-shadow: var(--glass-rim), var(--shadow-xs);
@@ -567,9 +567,13 @@ button:not(.primary) .btn-count {
   gap: 2px;
   overflow: hidden;
   border-radius: var(--r-pill);
-  background: var(--line);
+  background: color-mix(in srgb, var(--line-strong) 80%, transparent);
+  box-shadow: inset 0 1px 2px rgba(15, 23, 42, 0.08);
 }
-.completion-track span { border-radius: var(--r-pill); }
+.completion-track span {
+  border-radius: var(--r-pill);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.45);
+}
 .completion-track .ok { background: var(--ok); }
 .completion-track .warn { background: var(--warn); }
 .completion-track .bad { background: var(--bad); }

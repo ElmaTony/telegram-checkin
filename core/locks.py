@@ -1,5 +1,6 @@
 """OS-held locks: automatically released on exit, shared by GUI and CLI."""
 import os
+import time
 from pathlib import Path
 
 if os.name == "nt":
@@ -64,25 +65,37 @@ class FileLock:
         self.busy_message = str(busy_message or DEFAULT_BUSY_MESSAGE)
         self.stream = None
 
-    def acquire(self):
+    def acquire(self, timeout=0.0, poll_interval=0.05):
         if self.stream is not None:
             return self
         self.path.parent.mkdir(parents=True, exist_ok=True)
-        stream = self.path.open("a+b")
-        try:
-            if os.name == "nt":
-                handle = msvcrt.get_osfhandle(stream.fileno())
-                ov = _OVERLAPPED()
-                if not _LockFileEx(handle, _LOCKFILE_EXCLUSIVE_LOCK | _LOCKFILE_FAIL_IMMEDIATELY, 0, 1, 0, ctypes.byref(ov)):
-                    raise OSError(ctypes.get_last_error(), "lock busy")
-            else:
-                import fcntl
-                fcntl.flock(stream.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except OSError as error:
-            stream.close()
-            raise RuntimeError(self.busy_message) from error
-        self.stream = stream
-        return self
+        deadline = (time.monotonic() + float(timeout)) if timeout and float(timeout) > 0 else None
+        while True:
+            stream = self.path.open("a+b")
+            try:
+                if os.name == "nt":
+                    handle = msvcrt.get_osfhandle(stream.fileno())
+                    ov = _OVERLAPPED()
+                    if not _LockFileEx(handle, _LOCKFILE_EXCLUSIVE_LOCK | _LOCKFILE_FAIL_IMMEDIATELY, 0, 1, 0, ctypes.byref(ov)):
+                        raise OSError(ctypes.get_last_error(), "lock busy")
+                else:
+                    import fcntl
+                    fcntl.flock(stream.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except OSError as error:
+                stream.close()
+                if deadline is not None and time.monotonic() < deadline:
+                    time.sleep(min(float(poll_interval), max(0.01, deadline - time.monotonic())))
+                    continue
+                raise RuntimeError(self.busy_message) from error
+            self.stream = stream
+            return self
+
+    def __del__(self):
+        if getattr(self, "stream", None) is not None:
+            try:
+                self.release()
+            except Exception:
+                pass
 
     def try_acquire(self):
         try:

@@ -79,12 +79,13 @@ async def main():
    await button.click()
   assert (await pending.value).ok
 
- async def confirm_scoped_job(page,account,chats):
+ async def confirm_scoped_job(page,account,chats=None):
   assert await page.get_by_role('checkbox',name='显示签到过程',exact=False).is_checked()
   await click_api(page,page.get_by_role('button',name='确认发送',exact=True),'/api/checkin_now')
   await page.get_by_role('button',name='取消任务',exact=True).first.wait_for()
   submitted=[p for p in posts if p['path']=='/api/checkin_now'][-1]['body']
-  assert submitted=={'account':account,'chats':chats,'show_browser':True},submitted
+  expected={'account':account,'show_browser':True} if chats is None else {'account':account,'chats':chats,'show_browser':True}
+  assert submitted==expected,submitted
   assert await page.locator('[data-action="run-account"],[data-action="run-chat"],[data-action="run-account-filter"]').evaluate_all('(els)=>els.every(el=>el.disabled)')
   await page.get_by_role('button',name='取消任务',exact=True).first.click()
   await page.wait_for_function("document.querySelector('#job-banner').hidden")
@@ -200,6 +201,14 @@ async def main():
   await click_api(page,page.get_by_role('button',name='保存所有配置',exact=True),'/api/config')
   await page.wait_for_timeout(100)
   assert cfg['accounts'][0]['groups'][-1]['title']=="O'Reilly <group>"
+  # 验证「复制签到规则 → 勾选作为新群模板打开规则编辑」不崩溃且状态保留
+  await page.locator('[data-action="copy-group"][data-index="0"]').click()
+  await page.locator('#modal input[name="as_template"]').check()
+  await page.get_by_role('button',name='确认复制',exact=True).click()
+  await page.locator('#modal #group-form').wait_for()
+  await page.locator('#modal [data-editor="chat"]').fill('-999')
+  await page.locator('#modal').get_by_role('button',name='取消',exact=True).click()
+  await page.locator('#modal').wait_for(state='hidden')
   await page.get_by_role('spinbutton',name='反馈窗口上限（秒）').fill('77')
   await page.locator('.brand').click()
   await page.get_by_role('heading',name='今天的签到').wait_for()
@@ -213,13 +222,13 @@ async def main():
   await page.screenshot(path=str(OUT/'accounts-desktop.png'),full_page=True)
   await page.get_by_role('button',name='账号签到：主账号',exact=True).click()
   assert await page.locator('.plan-list').inner_text()=='主账号 · 2 个目标\n开发者社区、读书小组'
-  await confirm_scoped_job(page,'主账号',['-101','-103'])
+  await confirm_scoped_job(page,'主账号',None)
   await page.get_by_role('button',name='单群签到：主账号 / 开发者社区',exact=True).click()
   await confirm_scoped_job(page,'主账号',['-101'])
   await page.get_by_role('button',name='签到工作台',exact=True).click()
   await page.get_by_role('combobox',name='筛选账号',exact=True).select_option('备用账号')
   await page.get_by_role('button',name='签到此账号',exact=True).click()
-  await confirm_scoped_job(page,'备用账号',['-201'])
+  await confirm_scoped_job(page,'备用账号',None)
   await page.get_by_role('combobox',name='筛选账号',exact=True).select_option('')
   await page.get_by_role('button',name='单群重签：工作账号 / 英语角',exact=True).click()
   assert await page.locator('.plan-list').inner_text()=='工作账号 · 1 个目标\n英语角'

@@ -77,11 +77,15 @@ _DEFAULT_REPO_URL='https://github.com/ElmaTony/telegram-checkin'
 
 def _repository():
     remote=subprocess.check_output(['git','remote','get-url','origin'],cwd=ROOT,text=True).strip()
-    for url in (remote, _DEFAULT_REPO_URL):
-        match=re.fullmatch(r'https://github\.com/([\w.-]+/[\w.-]+?)(?:\.git)?',url)
+    for pat in (
+        r'https://github\.com/([\w.-]+/[\w.-]+?)(?:\.git)?',
+        r'git@github\.com:([\w.-]+/[\w.-]+?)(?:\.git)?',
+        r'ssh://git@github\.com/([\w.-]+/[\w.-]+?)(?:\.git)?',
+    ):
+        match=re.fullmatch(pat,remote)
         if match:
             return match[1]
-    raise RuntimeError('无法解析 GitHub 仓库地址')
+    raise RuntimeError(f'无法解析 GitHub 仓库地址：{remote}')
 
 
 def main():

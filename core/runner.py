@@ -130,7 +130,11 @@ def _result(group, actions, engine=None, error=None, cfg=None):
 
 def _store(state, name, group, result, today, history=True):
     # An unconfirmed send is remembered to prevent accidental duplicate sends.
-    mark_date = today if result['confirm'] in ('success', 'unconfirmed') or result.get('sent') is not False else None
+    # 当确凿未发送（sent is False 且未达成功/待核对）时，传入 mark_date=False 回滚此前 checkpoint 预写的当日标记。
+    if result['confirm'] in ('success', 'unconfirmed') or result.get('sent') is not False:
+        mark_date = today
+    else:
+        mark_date = False
     record_last(state, name, result['chat'], result, mark_date=mark_date, today=today)
     if history:
         append_history(name, result)
@@ -606,16 +610,18 @@ def _group_selected_for_web_round(group, name, state, today, blocked, selected, 
     chat = str(group['chat'])
     if selected is not None:
         return chat in selected
-    if state.get(name, {}).get(chat) == today:
-        return False
     if recheck:
         last_rec = state.get('_last', {}).get(name, {}).get(chat, {})
-        return (
+        if (
             isinstance(last_rec, dict)
             and last_rec.get('date') == today
             and last_rec.get('confirm') != 'success'
             and recheck_eligible(last_rec, today)
-        )
+        ):
+            return True
+        return False
+    if state.get(name, {}).get(chat) == today:
+        return False
     return group.get('enabled') is not False and group.get('share_group') not in blocked
 
 
@@ -653,10 +659,30 @@ async def _web_account_worker(account, cfg, state, today, lo, hi, wait_seconds, 
         if launch_sem is not None:
             async with launch_sem:
                 _progress(name, '启动浏览器')
-                await engine.launch()
+                for _lock_try in range(4):
+                    try:
+                        await engine.launch()
+                        break
+                    except RuntimeError as _lerr:
+                        if '已有另一个进程' in str(_lerr) or '被占用' in str(_lerr) or 'lock' in str(_lerr).lower():
+                            if _lock_try < 3:
+                                _progress(name, f'等待账号会话锁释放（{_lock_try + 1}/3）')
+                                await asyncio.sleep(1.5 * (_lock_try + 1))
+                                continue
+                        raise
         else:
             _progress(name, '启动浏览器')
-            await engine.launch()
+            for _lock_try in range(4):
+                try:
+                    await engine.launch()
+                    break
+                except RuntimeError as _lerr:
+                    if '已有另一个进程' in str(_lerr) or '被占用' in str(_lerr) or 'lock' in str(_lerr).lower():
+                        if _lock_try < 3:
+                            _progress(name, f'等待账号会话锁释放（{_lock_try + 1}/3）')
+                            await asyncio.sleep(1.5 * (_lock_try + 1))
+                            continue
+                    raise
         _progress(name, '校验登录状态')
         await engine.ensure_login()
         if recheck:
@@ -777,9 +803,12 @@ async def _web_account_worker(account, cfg, state, today, lo, hi, wait_seconds, 
                         append_history(name, result)
                         flushed_pending.add(p_idx)
             finally:
-                for p_idx, (_, res_item) in enumerate(pending):
+                for p_idx, (p_group, res_item) in enumerate(pending):
                     if p_idx not in flushed_pending:
-                        append_history(name, res_item)
+                        try:
+                            append_history(name, res_item)
+                        except Exception:
+                            log.exception('[%s] 退出时写入待核对历史失败：%s', name, p_group.get('chat'))
 
     try:
         if worker_sem is not None:

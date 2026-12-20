@@ -129,8 +129,8 @@ function installOpticalSvgDefs(){
  if(prefersReducedMotion())return;
  const supported=typeof CSS!=='undefined'&&CSS.supports&&CSS.supports('backdrop-filter','url(#lg-refract-pill)');
  if(!supported)return;
- const pillUrl=buildDisplacementDataUrl(220,64,30,16);
- const rimUrl=buildDisplacementDataUrl(256,96,24,14);
+   const pillUrl=buildDisplacementDataUrl(220,64,30,18);
+   const rimUrl=buildDisplacementDataUrl(256,96,26,16);
  if(!pillUrl||!rimUrl)return;
 
  const ns='http://www.w3.org/2000/svg';
@@ -178,12 +178,14 @@ function applyLensTransform(st){
  st.el.style.width=`${st.w.toFixed(2)}px`;
  st.el.style.height=`${st.h.toFixed(2)}px`;
  if(st.animating){
-  const ax=Math.min(0.042,Math.abs(st.vx)/1800);
-  const ay=Math.min(0.042,Math.abs(st.vy)/1800);
+  const ax=Math.min(0.048,Math.abs(st.vx)/1700);
+  const ay=Math.min(0.048,Math.abs(st.vy)/1700);
   const sx=1+ax-ay*0.58;
   const sy=1+ay-ax*0.58;
+  st.el.classList.add('is-traveling');
   st.el.style.transform=`translate3d(${st.x.toFixed(2)}px, ${st.y.toFixed(2)}px, 0) scale(${sx.toFixed(4)}, ${sy.toFixed(4)})`;
  }else{
+  st.el.classList.remove('is-traveling');
   st.el.style.transform=`translate3d(${st.x.toFixed(2)}px, ${st.y.toFixed(2)}px, 0)`;
  }
  st.el.style.opacity='1';
@@ -273,6 +275,13 @@ export function syncLiquidGlassLenses(immediate=false){
   const ty=btn.offsetTop;
   const tw=btn.offsetWidth;
   const th=btn.offsetHeight;
+  // 横向滚动分段器（如移动端 .m-seg）激活按钮离开可视区时轻柔滚入居中
+  if(container.scrollWidth>container.clientWidth+2){
+   const targetLeft=Math.max(0,tx-(container.clientWidth-tw)/2);
+   if(Math.abs(container.scrollLeft-targetLeft)>container.clientWidth*0.28){
+    try{container.scrollTo({left:targetLeft,behavior:snap?'auto':'smooth'});}catch{}
+   }
+  }
   const largeJump=st.hasInit&&(Math.abs(tw-st.tw)>tw*1.4||Math.abs(ty-st.ty)>400);
   const shouldSnap=!st.hasInit||!wasVisible||snap||largeJump||(!hadEl&&!sameContainer);
 

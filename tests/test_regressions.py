@@ -3,6 +3,7 @@ import asyncio
 from contextlib import asynccontextmanager
 import copy
 import csv
+import hashlib
 import json
 import os
 import tempfile
@@ -10,6 +11,7 @@ import time
 import unittest
 from pathlib import Path
 from unittest.mock import AsyncMock, patch
+import yaml
 
 import gui
 import core.config as config
@@ -1788,6 +1790,131 @@ class V1120AuditFixTests(unittest.TestCase):
                         self.assertIn('AccScan', r_cont_blk.get_json()['error'])
             finally:
                 loop.close()
+
+
+class V1122AuditFixTests(unittest.TestCase):
+    def test_gui_token_ascii_and_loopback_security(self):
+        cfg_bad_tok = copy.deepcopy(FIXTURE)
+        cfg_bad_tok['gui_token'] = '中文令牌'
+        self.assertIn('ASCII', config.validate_config(cfg_bad_tok) or '')
+        cfg_bad_tok['gui_token'] = 'bad token'
+        self.assertIn('ASCII', config.validate_config(cfg_bad_tok) or '')
+
+        cfg_bad_rev = copy.deepcopy(FIXTURE)
+        cfg_bad_rev['messager_auth_revocation_url'] = 'http://127.0.0.1:80@attacker.example/rev.json'
+        self.assertTrue(bool(config.validate_config(cfg_bad_rev)))
+
+        from core.messager_auth import _is_allowed_revocation_url
+        self.assertFalse(_is_allowed_revocation_url('http://127.0.0.1:80@attacker.example/rev.json'))
+        self.assertTrue(_is_allowed_revocation_url('https://example.invalid/rev.json'))
+        self.assertTrue(_is_allowed_revocation_url('http://127.0.0.1:8577/rev.json'))
+
+        with tempfile.TemporaryDirectory(prefix='v1122-sec-') as directory:
+            root = Path(directory)
+            (root / 'data' / 'locks').mkdir(parents=True)
+            cfg = copy.deepcopy(FIXTURE)
+            cfg['gui_public_url'] = 'https://pub.example.invalid/m'
+            with patch.object(config, 'BASE_DIR', root), \
+                 patch.object(config, 'CONFIG_PATH', root / 'config.yaml'), \
+                 patch.object(gui, 'BASE_DIR', root), \
+                 patch.object(gui, 'CONFIG_PATH', root / 'config.yaml'), \
+                 patch.dict(gui._RUNTIME_LISTEN, {'host': '127.0.0.1', 'port': 8577, 'token': '', 'dual_stack': False}):
+                config.save_config(cfg)
+                gui._invalidate_cfg_cache()
+                client = gui.app.test_client()
+                # 无 token 本机模式即便配置了 gui_public_url，也拒绝非回环 Host
+                r_host = client.get('/api/status', headers={'Host': 'pub.example.invalid'})
+                self.assertEqual(r_host.status_code, 403)
+                # 拒绝无 token 时伪造的 X-Forwarded-Host 污染 Origin 白名单
+                r_origin = client.get(
+                    '/api/status',
+                    headers={'Origin': 'https://evil.example.invalid', 'X-Forwarded-Host': 'evil.example.invalid'},
+                )
+                self.assertEqual(r_origin.status_code, 403)
+                # remote-access 拒绝中文 token
+                r_tok = client.post('/api/remote-access', json={'token': '非ASCII令牌', 'restart': False})
+                self.assertEqual(r_tok.status_code, 400)
+
+    def test_account_busy_snapshot_avoids_gui_lock_deadlock(self):
+        import threading
+        gui._sync_account_busy_snapshot()
+        done = threading.Event()
+        result = []
+
+        def _worker():
+            # 即使其他线程正持有 gui._lock，快照检查也必须立刻返回不死锁
+            result.append(gui._is_account_busy_for_messager('AnyAccount'))
+            done.set()
+
+        with gui._lock:
+            t = threading.Thread(target=_worker)
+            t.start()
+            finished = done.wait(timeout=1.5)
+            t.join(timeout=1.5)
+        self.assertTrue(finished)
+        self.assertEqual(len(result), 1)
+
+    def test_proxy_redaction_and_corrupt_config_overwrite(self):
+        from core.proxy import _redact_proxy_url, _sanitize_err_text
+        self.assertNotIn('s/ec:ret', _redact_proxy_url('http://user:s/ec:ret@proxy.example:8080'))
+        self.assertNotIn('s/ec:ret', _sanitize_err_text('connect failed via http://user:s/ec:ret@proxy.example:8080/path'))
+
+        with tempfile.TemporaryDirectory(prefix='v1122-cfg-') as directory:
+            cfg_path = Path(directory) / 'config.yaml'
+            cfg_path.write_bytes(b'\xff\xfe\x00broken')
+            with patch.object(config, 'CONFIG_PATH', cfg_path):
+                config.save_config(copy.deepcopy(FIXTURE))
+                reloaded = yaml.safe_load(cfg_path.read_text(encoding='utf-8'))
+                self.assertEqual(reloaded['accounts'][0]['name'], FIXTURE['accounts'][0]['name'])
+
+    def test_migration_rejects_duplicate_entries_and_executable_images(self):
+        from core import migration
+        from zipfile import ZipFile
+        with tempfile.TemporaryDirectory(prefix='v1122-mig-') as directory:
+            root = Path(directory)
+            # 重复 zip 条目
+            dup_zip = root / 'dup.zip'
+            manifest_data = {'format': migration.BUNDLE_FORMAT, 'files': {'config.yaml': hashlib.sha256(b'a').hexdigest()}}
+            with ZipFile(dup_zip, 'w') as z:
+                z.writestr('BUNDLE-MANIFEST.json', json.dumps(manifest_data))
+                z.writestr('config.yaml', b'a')
+                z.writestr('config.yaml', b'a')
+            with self.assertRaisesRegex(ValueError, '重复'):
+                migration._verify_bundle_entries(dup_zip)
+            # 非白名单 images/ 扩展名
+            exe_zip = root / 'exe.zip'
+            payload = b'MZ'
+            manifest_exe = {'format': migration.BUNDLE_FORMAT, 'files': {'images/evil.exe': hashlib.sha256(payload).hexdigest()}}
+            with ZipFile(exe_zip, 'w') as z:
+                z.writestr('BUNDLE-MANIFEST.json', json.dumps(manifest_exe))
+                z.writestr('images/evil.exe', payload)
+            with self.assertRaisesRegex(ValueError, '不允许|不支持'):
+                migration.import_cloud_bundle(exe_zip, base_dir=root / 'dst', cloud_adapt=False)
+
+    def test_updater_rejects_path_traversal_asset_name(self):
+        from core import updater
+        fake_info = {
+            'ok': True, 'update_available': True, 'latest_version': '9.9.9',
+            'current_version': '1.0.0', 'asset_url': 'https://example.invalid/a.zip',
+            'sha256_url': 'https://example.invalid/a.zip.sha256',
+            'asset_name': '../../evil.zip',
+        }
+        with tempfile.TemporaryDirectory(prefix='v1122-upd-') as directory:
+            (Path(directory) / 'VERSION').write_text('1.0.0\n', encoding='utf-8')
+            with patch.object(updater, 'check_for_updates', return_value=fake_info):
+                with self.assertRaisesRegex(ValueError, '路径穿越'):
+                    updater.apply_update({}, base_dir=Path(directory), app_dir=Path(directory))
+
+    def test_runner_store_rolls_back_today_mark_when_unsent(self):
+        from core import runner, state as state_mod
+        today = '2026-12-20'
+        with tempfile.TemporaryDirectory(prefix='v1122-rb-') as directory:
+            sp = Path(directory) / 'state.json'
+            with patch.object(state_mod, 'STATE_PATH', sp):
+                st = {'AccA': {'-101': today}, '_last': {}}
+                res = {'chat': '-101', 'name': 'G', 'ok': False, 'clicked': False, 'confirm': 'failed', 'sent': False, 'error': '未发送'}
+                runner._store(st, 'AccA', {'chat': '-101'}, res, today, history=False)
+                self.assertNotIn('-101', st.get('AccA', {}))
 
 
 if __name__=='__main__': unittest.main()

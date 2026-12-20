@@ -73,7 +73,7 @@ def configure_browser_path():
     if os.environ.get('PLAYWRIGHT_BROWSERS_PATH', '').strip():
         return
     if getattr(sys, 'frozen', False):
-        os.environ.setdefault('PLAYWRIGHT_BROWSERS_PATH', str(BASE_DIR/'data'/'browsers'))
+        os.environ['PLAYWRIGHT_BROWSERS_PATH'] = str(BASE_DIR/'data'/'browsers')
         return
     if _has_chromium(_default_playwright_cache()):
         return

@@ -123,8 +123,9 @@ def _cloud_readiness_snapshot(cfg, resources):
         if (profiles_dir / f'{sname}.session.json').is_file():
             staged += 1
 
-    raw_conc = cfg_dict.get('messager_max_concurrency')
-    max_conc = int(raw_conc) if isinstance(raw_conc, int) and not isinstance(raw_conc, bool) else 3
+    from core.migration import resolve_max_concurrency
+    from core.proxy import _redact_proxy_url
+    max_conc = resolve_max_concurrency(cfg_dict)
     browsers = detect_installed_browsers(BASE_DIR)
     if browsers['full_chromium'] and browsers['headless_shell']:
         kernel_mode = 'dual'
@@ -141,7 +142,8 @@ def _cloud_readiness_snapshot(cfg, resources):
     proxy_raw = str(cfg_dict.get('web_proxy') or '').strip()
     is_loop, host, port = _is_loopback_proxy(proxy_raw)
     if is_loop and not _port_listening(host, port):
-        advisories.append(f'当前配置了本地回环代理 ({proxy_raw}) 但端口 {port} 未监听，可执行 --adapt-cloud 或在全局设置中清空代理以恢复自动探测')
+        safe_proxy = _redact_proxy_url(proxy_raw)
+        advisories.append(f'当前配置了本地回环代理 ({safe_proxy}) 但端口 {port} 未监听，可执行 --adapt-cloud 或在全局设置中清空代理以恢复自动探测')
     mem_total = resources.get('memory_total_mb')
     swap_total = resources.get('swap_total_mb')
     if isinstance(mem_total, int) and mem_total <= 2600 and max_conc > 2:

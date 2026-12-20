@@ -274,14 +274,21 @@ def main():
         if locks_dir.is_dir():
             for p in sorted(locks_dir.glob('messager-run-*.lock')):
                 lock_checks.append((p.name, '当前有群聊发言任务正在运行，请先停止后再执行 --update'))
-        for lock_name, msg in lock_checks:
-            probe_lock = FileLock(locks_dir / lock_name)
-            if probe_lock.try_acquire():
-                probe_lock.release()
-            else:
-                print(json.dumps({'ok': False, 'updated': False, 'error': msg}, ensure_ascii=False, indent=2))
-                return 1
-        result = updater.apply_update(cfg)
+            for p in sorted(locks_dir.glob('account-*.lock')):
+                lock_checks.append((p.name, '当前有账号浏览器会话正在运行，请先停止后再执行 --update'))
+        held_upd_locks = []
+        try:
+            for lock_name, msg in lock_checks:
+                probe_lock = FileLock(locks_dir / lock_name)
+                if probe_lock.try_acquire():
+                    held_upd_locks.append(probe_lock)
+                else:
+                    print(json.dumps({'ok': False, 'updated': False, 'error': msg}, ensure_ascii=False, indent=2))
+                    return 1
+            result = updater.apply_update(cfg)
+        finally:
+            for lk in reversed(held_upd_locks):
+                lk.release()
         print(json.dumps({
             'ok': bool(result.get('ok')),
             'updated': bool(result.get('updated')),
@@ -320,13 +327,20 @@ def main():
         if mig_locks_dir.is_dir():
             for p in sorted(mig_locks_dir.glob('messager-run-*.lock')):
                 mig_lock_checks.append((p.name, f'当前有群聊发言任务正在运行，请先停止后再执行 {mig_op}'))
+            for p in sorted(mig_locks_dir.glob('account-*.lock')):
+                mig_lock_checks.append((p.name, f'当前有账号浏览器会话正在运行，请先停止后再执行 {mig_op}'))
+        held_mig_locks = []
         for lock_name, msg in mig_lock_checks:
             probe_lock = FileLock(mig_locks_dir / lock_name)
             if probe_lock.try_acquire():
-                probe_lock.release()
+                held_mig_locks.append(probe_lock)
             else:
+                for lk in reversed(held_mig_locks):
+                    lk.release()
                 print(json.dumps({'ok': False, 'error': msg}, ensure_ascii=False, indent=2))
                 return 1
+        import atexit as _atexit
+        _atexit.register(lambda: [lk.release() for lk in reversed(held_mig_locks)])
         if args.adapt_cloud:
             adapts = migration.adapt_config_for_host(CONFIG_PATH, force_headless=args.headless)
             print(json.dumps({

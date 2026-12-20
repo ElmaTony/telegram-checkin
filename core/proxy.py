@@ -729,6 +729,9 @@ class _ExplicitProxyHandler(urllib.request.ProxyHandler):
     """Apply an explicit candidate proxy without silently bypassing via env no_proxy."""
 
     def proxy_open(self, req, proxy, type):
+        # 若请求已绑定代理则直接返回 None，避免 https:// 代理自环 CONNECT 递归
+        if req.has_proxy():
+            return None
         orig_type = req.type
         parsed = urllib.parse.urlsplit(proxy)
         proxy_type = (parsed.scheme or orig_type).lower()
@@ -771,14 +774,18 @@ def _connect_dual_stack(host, port, timeout):
         return socket.create_connection((clean_host, int(port)), timeout=float(timeout))
 
     per_family = float(timeout) if len(buckets) == 1 else max(2.0, float(timeout) / len(buckets))
+    deadline = time.monotonic() + float(timeout)
     last_err = None
     for bucket in buckets:
         per_addr = max(1.0, per_family / max(1, min(len(bucket), 3))) if len(bucket) > 1 else per_family
         for fam, socktype, proto, _canon, sockaddr in bucket[:4]:
+            rem_total = deadline - time.monotonic()
+            if rem_total <= 0.1:
+                break
             sock = None
             try:
                 sock = socket.socket(fam, socktype, proto)
-                sock.settimeout(per_addr)
+                sock.settimeout(min(per_addr, rem_total))
                 sock.connect(sockaddr)
                 sock.settimeout(float(timeout))
                 return sock
@@ -868,16 +875,37 @@ def _is_github_rate_limit_http(url, http_err):
 
 def _sanitize_err_text(err):
     txt = str(err)
-    return re.sub(r'([a-zA-Z][a-zA-Z0-9+.-]*://)([^\s/]+)@', r'\1***@', txt)
+    # 兼容密码中包含 `/` 或 `:` 等特殊字符的 URL 凭据脱敏
+    def _mask_match(m):
+        scheme = m.group(1)
+        body = m.group(2)
+        if '@' not in body:
+            return m.group(0)
+        _creds, rest = body.rsplit('@', 1)
+        return f'{scheme}***@{rest}'
+    return re.sub(r'([a-zA-Z][a-zA-Z0-9+.-]*://)([^\s]+)', _mask_match, txt)
 
 
 def _redact_proxy_url(raw_url):
     txt = str(raw_url or "").strip()
     if not txt:
         return ""
+    try:
+        cand = txt if '://' in txt else f'http://{txt}'
+        parsed = urllib.parse.urlsplit(cand)
+        if parsed.username is not None or parsed.password is not None:
+            host = _format_host(parsed.hostname or '')
+            port_part = f':{parsed.port}' if parsed.port else ''
+            path_part = parsed.path or ''
+            if '://' in txt:
+                return f'{parsed.scheme}://***@{host}{port_part}{path_part}'
+            return f'***@{host}{port_part}{path_part}'
+    except ValueError:
+        pass
     masked = _sanitize_err_text(txt)
     if "@" in masked and "://" not in masked:
-        masked = re.sub(r'^([^\s/]+)@', '***@', masked)
+        _c, rest = masked.rsplit("@", 1)
+        masked = f"***@{rest}"
     return masked
 
 

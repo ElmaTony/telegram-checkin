@@ -45,12 +45,23 @@ def validate_artifact(path, version, target, commit):
             h.update(chunk)
         return h.hexdigest()
 
+    def _check_safe_member(name):
+        if not name or name.startswith(('/', '\\')) or '\\' in name or '..' in Path(name).parts:
+            raise ValueError(f'Standalone package contains unsafe path: {name}')
+
     if path.suffix == '.zip':
         with ZipFile(path) as z:
+            seen_names = set()
             for info in z.infolist():
+                if info.is_dir():
+                    continue
+                _check_safe_member(info.filename)
+                if info.filename in seen_names:
+                    raise ValueError(f'Standalone package contains duplicate entry: {info.filename}')
+                seen_names.add(info.filename)
                 if ((info.external_attr >> 16) & 0o170000) == 0o120000:
                     raise ValueError(f'Standalone package must not contain symlinks: {info.filename}')
-            names = [n for n in z.namelist() if n.endswith('/NATIVE-MANIFEST.json')]
+            names = [n for n in seen_names if n.endswith('/NATIVE-MANIFEST.json')]
             if len(names) != 1:
                 raise ValueError('Missing standalone manifest')
             manifest_name = names[0]
@@ -59,16 +70,28 @@ def validate_artifact(path, version, target, commit):
             sha_map = manifest.get('sha256')
             if not isinstance(sha_map, dict) or not sha_map:
                 raise ValueError('Standalone manifest missing sha256 map')
+            expected_entries = {f'{prefix}/{rel}' for rel in sha_map}
+            expected_entries.add(manifest_name)
+            unregistered = sorted(seen_names - expected_entries)
+            if unregistered:
+                raise ValueError(f'Standalone package contains unregistered files: {unregistered[0]}')
             for rel, expected in sha_map.items():
+                _check_safe_member(rel)
                 with z.open(f'{prefix}/{rel}', 'r') as fp:
                     if _sha_stream(fp) != str(expected).lower():
                         raise ValueError(f'Standalone package checksum mismatch: {rel}')
     else:
         with tarfile.open(path) as t:
             members = t.getmembers()
+            seen_names = set()
             for m in members:
+                _check_safe_member(m.name)
                 if m.issym() or m.islnk() or not (m.isdir() or m.isfile()):
                     raise ValueError(f'Standalone package must not contain symlinks or special files: {m.name}')
+                if m.isfile():
+                    if m.name in seen_names:
+                        raise ValueError(f'Standalone package contains duplicate entry: {m.name}')
+                    seen_names.add(m.name)
             names = [m for m in members if m.isfile() and m.name.endswith('/NATIVE-MANIFEST.json')]
             if len(names) != 1:
                 raise ValueError('Missing standalone manifest')
@@ -81,8 +104,14 @@ def validate_artifact(path, version, target, commit):
             sha_map = manifest.get('sha256')
             if not isinstance(sha_map, dict) or not sha_map:
                 raise ValueError('Standalone manifest missing sha256 map')
-            by_name = {m.name: m for m in members}
+            expected_entries = {f'{prefix}/{rel}' for rel in sha_map}
+            expected_entries.add(manifest_member.name)
+            unregistered = sorted(seen_names - expected_entries)
+            if unregistered:
+                raise ValueError(f'Standalone package contains unregistered files: {unregistered[0]}')
+            by_name = {m.name: m for m in members if m.isfile()}
             for rel, expected in sha_map.items():
+                _check_safe_member(rel)
                 m_obj = by_name.get(f'{prefix}/{rel}')
                 if m_obj is None or not m_obj.isfile():
                     raise ValueError(f'Standalone package missing manifest file: {rel}')
@@ -152,17 +181,31 @@ def build(allow_dirty=False):
         {'version':version,'target':target,'commit':commit,'dirty':dirty,'sha256':files},ensure_ascii=False,indent=2),encoding='utf-8')
     output = ROOT/'dist';output.mkdir(exist_ok=True)
     basename = 'telegram-checkin-v'+version+'-'+target
+    import os
     if target.startswith('windows'):
         archive = output/(basename+'.zip')
-        with ZipFile(archive,'w',compression=ZIP_DEFLATED) as z:
-            for p in sorted(folder.rglob('*')):
-                if p.is_file() and not _is_skipped_junk(p):z.write(p, basename+'/'+p.relative_to(folder).as_posix())
+        tmp_archive = archive.with_name('.tmp-' + archive.name)
+        try:
+            with ZipFile(tmp_archive,'w',compression=ZIP_DEFLATED) as z:
+                for p in sorted(folder.rglob('*')):
+                    if p.is_file() and not _is_skipped_junk(p):z.write(p, basename+'/'+p.relative_to(folder).as_posix())
+            os.replace(tmp_archive, archive)
+        finally:
+            tmp_archive.unlink(missing_ok=True)
     else:
         archive = output/(basename+'.tar.gz')
-        # Dereference PyInstaller shared-library/framework symlinks so updater _safe_extract_archive accepts every member cleanly.
-        with tarfile.open(archive,'w:gz',dereference=True) as t:
-            t.add(folder,arcname=basename,filter=lambda m: None if Path(m.name).name in ('.DS_Store',) or Path(m.name).name.startswith('._') else m)
-    archive.with_name(archive.name+'.sha256').write_text(_sha256_path(archive)+'  '+archive.name+'\n',encoding='ascii')
+        tmp_archive = archive.with_name('.tmp-' + archive.name)
+        try:
+            # Dereference PyInstaller shared-library/framework symlinks so updater _safe_extract_archive accepts every member cleanly.
+            with tarfile.open(tmp_archive,'w:gz',dereference=True) as t:
+                t.add(folder,arcname=basename,filter=lambda m: None if Path(m.name).name in ('.DS_Store',) or Path(m.name).name.startswith('._') else m)
+            os.replace(tmp_archive, archive)
+        finally:
+            tmp_archive.unlink(missing_ok=True)
+    sha_path = archive.with_name(archive.name+'.sha256')
+    tmp_sha = sha_path.with_name('.tmp-' + sha_path.name)
+    tmp_sha.write_text(_sha256_path(archive)+'  '+archive.name+'\n',encoding='ascii')
+    os.replace(tmp_sha, sha_path)
     return archive
 
 

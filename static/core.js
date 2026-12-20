@@ -185,6 +185,7 @@ export async function uploadFile(path,file){
  return result;
 }
 const _authImgCache=new Map();
+const _authImgInFlight=new Map();
 export async function hydrateAuthImages(root){
  if(!root)return;
  const imgs=[...root.querySelectorAll('img[data-auth-src]')];
@@ -194,18 +195,26 @@ export async function hydrateAuthImages(root){
   const cached=_authImgCache.get(src);
   if(cached){img.src=cached;img.dataset.loaded='1';return;}
   try{
-   const tok=getSavedToken();
-   const resp=await fetch(src,{headers:{'X-Requested-With':'fetch','X-Token':tok}});
-   if(resp.status===401){handleUnauthorized(tok);throw new Error('HTTP 401');}
-   if(!resp.ok)throw new Error(`HTTP ${resp.status}`);
-   const url=URL.createObjectURL(await resp.blob());
-   const existing=_authImgCache.get(src);
-   if(existing){try{URL.revokeObjectURL(existing);}catch{}_authImgCache.delete(src);}
-   if(_authImgCache.size>=60){
-    const firstKey=_authImgCache.keys().next().value;
-    if(firstKey){try{URL.revokeObjectURL(_authImgCache.get(firstKey));}catch{}_authImgCache.delete(firstKey);}
+   let pending=_authImgInFlight.get(src);
+   if(!pending){
+    pending=(async()=>{
+     const tok=getSavedToken();
+     const resp=await fetch(src,{headers:{'X-Requested-With':'fetch','X-Token':tok}});
+     if(resp.status===401){handleUnauthorized(tok);throw new Error('HTTP 401');}
+     if(!resp.ok)throw new Error(`HTTP ${resp.status}`);
+     const url=URL.createObjectURL(await resp.blob());
+     const existing=_authImgCache.get(src);
+     if(existing&&existing!==url){try{URL.revokeObjectURL(existing);}catch{}_authImgCache.delete(src);}
+     if(_authImgCache.size>=60){
+      const firstKey=_authImgCache.keys().next().value;
+      if(firstKey){try{URL.revokeObjectURL(_authImgCache.get(firstKey));}catch{}_authImgCache.delete(firstKey);}
+     }
+     _authImgCache.set(src,url);
+     return url;
+    })().finally(()=>{_authImgInFlight.delete(src);});
+    _authImgInFlight.set(src,pending);
    }
-   _authImgCache.set(src,url);
+   const url=await pending;
    if(img.isConnected){img.src=url;img.dataset.loaded='1';}
   }catch{
    if(img.isConnected){img.hidden=true;const holder=img.parentElement?.querySelector('.image-preview-fallback');if(holder)holder.hidden=false;}

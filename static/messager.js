@@ -1021,6 +1021,18 @@ export function evaluateMessagerRisk(draft,messagerPayload=null,cfg=null,status=
  const stopTime=stopTimeEnabled?normalizeHhmmInput(draft?.stop_time||''):'';
  if(stopTimeEnabled&&!timeRe.test(stopTime)){
   violations.push('最晚停止时间必须为 HH:MM 格式（00:00–23:59）');
+ }else if(stopTimeEnabled&&timeRe.test(stopTime)&&Boolean(draft?.reservation?.enabled)){
+  const rStart=normalizeHhmmInput(draft?.reservation?.start_time||'');
+  const rEnd=normalizeHhmmInput(draft?.reservation?.end_time||'');
+  if(timeRe.test(rStart)&&timeRe.test(rEnd)){
+   const toMin=hm=>Number(hm.slice(0,2))*60+Number(hm.slice(3,5));
+   const sm=toMin(rStart),em=toMin(rEnd),stm=toMin(stopTime);
+   const span=(em>sm)?(em-sm):(em+1440-sm);
+   const stopOff=(stm>=sm)?(stm-sm):(stm+1440-sm);
+   if(stopOff>0&&stopOff<span){
+    violations.push(`最晚停止时间（${stopTime}）早于预约启动窗口结束时间（${rEnd}），请调晚停止时间`);
+   }
+  }
  }
 
  let estimateText='';
@@ -1698,7 +1710,7 @@ export function messagerView(state){
       const cfName = selectedCf?.name || draft.corpus_file_name || selectedCfId;
       const cfLines = Number(selectedCf?.line_count ?? draft.corpus_file_count ?? 0);
       const cfUniq = Number(selectedCf?.unique_count ?? cfLines);
-      const cfBytes = Number(selectedCf?.bytes || 0);
+      const cfBytes = Number(selectedCf?.size ?? selectedCf?.bytes ?? 0);
       const sizeStr = cfBytes >= 1048576 ? `${(cfBytes / 1048576).toFixed(2)} MB` : cfBytes >= 1024 ? `${(cfBytes / 1024).toFixed(1).replace(/\.0$/, '')} KB` : cfBytes > 0 ? `${cfBytes} B` : '';
       const previewItems = Array.isArray(selectedCf?.preview) ? selectedCf.preview.slice(0, 5) : [];
       const cfActions = `${selectedCf ? button('messager-corpus-file-rename', '改名', {kind:'small ghost', disabled:msgActive, extra:`data-file-id="${esc(selectedCfId)}"`}) + button('messager-corpus-file-delete', '删除', {kind:'small danger ghost', disabled:msgActive, extra:`data-file-id="${esc(selectedCfId)}"`}) : ''}${button('messager-corpus-file-manual', '切回手动编辑', {kind:'small', disabled:msgActive})}`;

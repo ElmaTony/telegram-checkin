@@ -1,5 +1,16 @@
 # 更新记录
 
+## 1.12.2 — 2026-12-20
+
+- **桌面端 `/` 与移动端 `/m` 全链路交互 BUG 修复**（`static/app.js`、`static/mobile.js`、`static/core.js`、`static/views.js`、`static/workbench.js`、`static/messager.js`、`static/automation.js`）：
+  - **桌面端 `/`**：修复规则编辑器输入框失焦触发话题读取时同步重建 `#modal` 销毁按钮、以及 `endPointer` 在 `pointerup` 时同步触发 `flushDeferredUiUpdates()` 整页重绘导致吞掉按钮点击的竞态缺陷；修复复制规则模板复用弹窗与 `close` 守卫、单账号签到载荷、切号重置勾选与筛选、暂停调参焦点保护与多槽位差异增删、扫码轮询死锁、`showModal` 弹窗状态隔离、后台体检不强覆弹窗、上传并发锁与上下文校验、测代理局部刷新（补齐 `proxyCheckResultHtml` 导入、`#cloud-proxy-check-result` 容器与按钮图标文案保留）、未改动已保存预设直接按 `preset_id` 启动、以及日志自动跟随与过滤防冲刷等问题。
+  - **移动端 `/m`**：补齐配置异常/任务失败/发言风控横幅与令牌失效重开弹窗入口；修复 SendKey 失效允许取消勾选保存、升级重连期间禁用重启并改为原地更新保留告警、403 提示不被静默吞掉、日志/授权/Tab 请求序号防竞态、Bottom Sheet 遮罩按 `pointerdown`+`click` 矩形外关闭、只读体检确认与结果弹窗、409 自动重载及授权错误滚入视口；同步修复 `hydrateAuthImages` 去重、旧版论坛缺 `topic_id` 双 `selected`、`recheck-all` 排除停用目标与发言预检 `stop_time` 校验。
+- **后端并发安全、核心业务与基础设施加固**（`gui.py`、`app.py`、`checkin.py`、`web_engine.py`、`core/`、`deploy/install-cloud.sh`、`tools/`）：
+  - **并发、锁与状态准确性**：引入 `_ACCOUNT_BUSY_LOCK` 快照彻底消除 `gui._lock ↔ MESSAGER._lock` AB-BA 死锁；`core/locks.py` 支持可选超时等待并补 `__del__` 兜底；`_release_trigger_round_lock()` 覆盖释放/取消/关闭路径消除 `round.lock` 泄漏；修复 `core/state.py` `record_last()` 中 `if mark_date is not None:` 抢先匹配 `False` 的布尔子类缺陷，确保确凿未发时正确回滚当日标记；`core/messager.py` 跨进程加锁合并状态、逐条持久化进度、复核停止/暂停、跨午夜锚点与不连坐联动。
+  - **安全校验与基础设施**：加固 `gui_token` 可见 ASCII 校验、非回环 Host 拦截、仅回环来源信任转发头、`web_proxy` 校验与全链路代理凭据脱敏；修复损坏 `config.yaml` 覆盖写、吊销列表跨进程文件锁防回退、纯文本草稿无损恢复与 `assert_destination` 空话题核对、迁移包重复条目与扩展名白名单、更新器路径穿越校验与 Win 延迟替换超时中止、发布构建严格清单校验及 `install-cloud.sh` 凭据隐匿与原子写；补充 `V1122AuditFixTests` 回归测试并更新浏览器测试夹具。
+- **双端 Liquid Glass 视觉深化与公开截图更新**（`static/design-tokens.css`、`static/app.css`、`static/mobile.css`、`static/liquid-glass.js`、`docs/assets/`）：
+  - 同步升级日间、夜间与跟随系统三段玻璃材质阶梯、多层极光环境光场、微色散置换折射曲率与羽化、动态高光棱线、按钮弹簧微馈、微凹磨砂输入框与液态进度条；补充移动端弹窗滚动穿透锁定与运行日志换行保护，并更新视觉审阅后的 3 张匿名公开截图与 SHA-256 清单。
+
 ## 1.12.1 — 2026-12-18
 
 - **全栈交互链路 BUG 排查与闭环修复**（`gui.py`、`static/app.js`、`static/workbench.js`、`static/views.js`、`static/messager.js`、`static/mobile.js`）：
