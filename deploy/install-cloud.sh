@@ -133,6 +133,7 @@ cleanup_gh_cfg() {
     rm -f "$CURL_GH_CFG"
   fi
 }
+trap cleanup_gh_cfg EXIT
 API_HEADERS=(-H "Accept: application/vnd.github+json")
 if [[ -n "$GH_AUTH_TOKEN" ]]; then
   CURL_GH_CFG="$(mktemp /tmp/tg-gh-hdr.XXXXXX)"
@@ -444,7 +445,16 @@ else
   CREATED_ENV=0
   ENV_HOST="$(grep '^CHECKIN_GUI_HOST=' "$ENV_FILE" 2>/dev/null | tail -n 1 | cut -d= -f2- | tr -d "\"' \r" || true)"
   ENV_PORT="$(grep '^CHECKIN_GUI_PORT=' "$ENV_FILE" 2>/dev/null | tail -n 1 | cut -d= -f2- | tr -d "\"' \r" || true)"
-  if [[ $HOST_SET -eq 0 && -n "$ENV_HOST" ]]; then GUI_HOST="$ENV_HOST"; fi
+  if [[ $HOST_SET -eq 0 ]]; then
+    if [[ -n "$ENV_HOST" ]]; then
+      GUI_HOST="$ENV_HOST"
+    else
+      CFG_HOST="$(read_cfg_gui_field "gui_host")"
+      if [[ -n "$CFG_HOST" ]]; then
+        GUI_HOST="$CFG_HOST"
+      fi
+    fi
+  fi
   GUI_HOST_CLEAN="${GUI_HOST#[}"
   GUI_HOST_CLEAN="${GUI_HOST_CLEAN%]}"
   if [[ $PORT_SET -eq 0 ]]; then
@@ -533,7 +543,7 @@ After=network-online.target
 Type=simple
 User=${SERVICE_USER}
 Group=${SERVICE_GROUP}
-WorkingDirectory="${INSTALL_DIR}"
+WorkingDirectory=${INSTALL_DIR}
 Environment="PYTHONUNBUFFERED=1"
 Environment="PYTHONUTF8=1"
 Environment="CHECKIN_NO_BROWSER=1"

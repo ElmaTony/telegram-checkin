@@ -10,6 +10,7 @@ import struct
 import threading
 import time
 import urllib.error
+import urllib.parse
 from pathlib import Path
 
 from . import BASE_DIR as CORE_BASE_DIR
@@ -1158,9 +1159,23 @@ class MessagerAuthService:
         cached_auth = self._uid_probe_has_auth.get(key)
         if cached_auth is not None and cached_auth[0] == probe_sig:
             return bool(cached_auth[1])
-        _uid, _src, has_auth = self._detect_account_uid_and_auth_offline(account, profiles_dir=profiles_root)
-        self._uid_probe_sigs[key] = probe_sig
+        uid, src, has_auth = self._detect_account_uid_and_auth_offline(account, profiles_dir=profiles_root)
         self._uid_probe_has_auth[key] = (probe_sig, bool(has_auth))
+        if uid:
+            self._uid_probe_sigs[key] = probe_sig
+            clean_src = src if str(src).startswith('offline:') else f'offline:{src}'
+            try:
+                cached = write_account_uid_cache(
+                    account,
+                    uid,
+                    source=clean_src,
+                    base_dir=self._base_dir,
+                    profiles_dir=profiles_root,
+                )
+                uid_path = uid_cache_path(account, base_dir=self._base_dir, profiles_dir=profiles_root)
+                self._uid_caches[key] = {'sig': self._file_sig(uid_path), 'data': cached}
+            except (OSError, ValueError) as err:
+                log.debug('[发言授权] 自动写入账号「%s」UID 缓存失败：%s', account, err)
         return bool(has_auth)
 
     def auto_detect_missing_uids(self, cfg=None):

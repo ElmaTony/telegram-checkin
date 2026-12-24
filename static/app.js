@@ -542,7 +542,7 @@ async function refreshStatus(){
   syncAccountsRuntime();
   if(state.page==='automation')syncAutomationRuntime();
   if(state.page==='messager')syncMessagerRuntime();
-  if(state.page==='logs'&&state.logAutoFollow&&(data.busy||data.messager?.active||data.update_status?.progress?.in_progress||['queued','running','cancelling'].includes(previous?.status)))loadLogs().catch(()=>{});
+  if(state.page==='logs'&&state.logAutoFollow&&(data.busy||data.messager?.active||data.update_status?.progress?.in_progress||['queued','running','cancelling'].includes(previous?.status)))loadLogs({fromPoll:true}).catch(()=>{});
   if(state.page==='overview'&&!composing){
    if(changed){
     if(isPointerDown||hasSelectionIn(main)){pendingOverviewRender=true;syncOverviewMessager();}
@@ -608,7 +608,11 @@ function syncAccountsRuntime(){
  const activeAcc=state.draft.accounts[state.accountIndex];
  const liveActive=activeAcc?accounts.find(x=>x.name===state.origins.get(activeAcc)):null;
  const clearBtn=main.querySelector('[data-action="clear-session"]');
- if(clearBtn)clearBtn.disabled=busy||state.dirty||liveActive?.status!=='上次已登录';
+ if(clearBtn){
+  const liveLoggedIn=liveActive?.status==='上次已登录';
+  clearBtn.hidden=!liveLoggedIn;
+  clearBtn.disabled=busy||state.dirty||!liveLoggedIn;
+ }
  main.querySelectorAll('[data-action="save-config"],[data-action="delete-account"],[data-action="batch-add-groups"]').forEach(el=>el.disabled=busy);
 }
 
@@ -766,6 +770,8 @@ function renderMessagerAuthBarOnly(){
    if(nextInp&&savedDraft)nextInp.value=savedDraft;
    modal.scrollTop=prevScroll;
    if(focusId==='messager-auth-tokens-input'&&nextInp)nextInp.focus({preventScroll:true});
+   const authErr=modal.querySelector('#messager-auth-err');
+   if(authErr&&!authErr.hidden&&authErr.textContent.trim())authErr.scrollIntoView({block:'nearest'});
   }
  }
  if(state.page==='messager'&&state.messager){
@@ -1227,17 +1233,27 @@ async function saveConfig(){
   const old=state.origins.get(a);if(old&&old!==a.name)renames[old]=a.name;
  }
  const saved=await api('/api/config',{cfg:state.draft,revision:state.revision,renames});
- if(state.automation){
-  if(state.automationDirty){
-   state.automation.revision=saved.revision;
-   if(state.automationDraft?.schedule?.accounts?.length&&Object.keys(renames).length){
-    state.automationDraft.schedule.accounts=state.automationDraft.schedule.accounts.map(n=>renames[n]||n);
-   }
-  }else{state.automation=null;state.automationDraft=null;}
- }
+ let prevAutoBase=null;
+ let autoLowResUnchanged=false;
+ if(state.automation&&state.automationDirty){
+  try{prevAutoBase=state.automationExtBaseline?JSON.parse(state.automationExtBaseline):null;}catch{prevAutoBase=null;}
+  autoLowResUnchanged=Boolean(!prevAutoBase||prevAutoBase.lowRes===Boolean(state.lowResourceMode));
+  state.automation.revision=saved.revision;
+  if(state.automationDraft?.schedule?.accounts?.length){
+   const validNames=new Set((state.draft.accounts||[]).map(a=>a.name));
+   state.automationDraft.schedule.accounts=[...new Set(state.automationDraft.schedule.accounts.map(n=>renames[n]||n).filter(n=>validNames.has(n)))];
+  }
+ }else if(state.automation){state.automation=null;state.automationDraft=null;}
  if(state.accountFilter&&renames[state.accountFilter])state.accountFilter=renames[state.accountFilter];
  if(state.messagerDraft?.account&&renames[state.messagerDraft.account])state.messagerDraft.account=renames[state.messagerDraft.account];
- await loadConfig(true);await refreshStatus();
+ await loadConfig(true);
+ if(state.automation&&state.automationDirty&&autoLowResUnchanged){
+  const cfgLowRes=state.cfg?.low_resource_mode!==undefined?Boolean(state.cfg.low_resource_mode):Boolean(state.effectiveLowResourceMode);
+  state.lowResourceMode=cfgLowRes;
+  state.automation.low_resource_mode=cfgLowRes;
+  if(prevAutoBase){prevAutoBase.lowRes=cfgLowRes;state.automationExtBaseline=JSON.stringify(prevAutoBase);}
+ }
+ await refreshStatus();
  if(state.messager||state.messagerDraft)await loadMessager(false);
  render();notify('配置已保存');
  for(const warning of saved.warnings||[])notify(warning,'warn');
@@ -1269,7 +1285,7 @@ function scrollLogsBottom(){
 const historyQuery=()=>new URLSearchParams({...state.historyFilter,page:state.historyPage,limit:100});
 async function loadHistory(){const seq=++reqSeq.history;const data=await api('/api/history?'+historyQuery());if(seq!==reqSeq.history)return;state.history=data;if(state.page==='history')render();}
 async function loadStats(){const seq=++reqSeq.stats;const data=await api('/api/stats?days='+state.statsDays);if(seq!==reqSeq.stats)return;state.stats=data;if(state.page==='stats')render();}
-async function loadLogs(){
+async function loadLogs({fromPoll=false}={}){
  if(composing)return;
  const seq=++reqSeq.logs;
  const data=await api('/api/logs?'+new URLSearchParams({level:state.logLevel,q:state.logQuery}));
@@ -1283,7 +1299,7 @@ async function loadLogs(){
   const ae=document.activeElement,inFilter=Boolean(ae&&main.querySelector('#log-filters')?.contains(ae));
   const qEl=main.querySelector('#log-search');
   const dirtySearch=Boolean(qEl&&qEl.value!==state.logQuery);
-  if(bodyHost&&(inFilter||dirtySearch)){
+  if(fromPoll&&bodyHost&&(inFilter||dirtySearch)){
    bodyHost.innerHTML=logsBodyHtml(state);
    if(state.logAutoFollow)scrollLogsBottom();
    else{const nb=main.querySelector('.log-output');if(nb)nb.scrollTop=prevScroll;}
@@ -1581,8 +1597,7 @@ function drawEditor(){
  if(isPointerDown&&modal.open){pendingEditorRedraw=true;return;}
  pendingEditorRedraw=false;
  const prevScroll=modal.open?modal.scrollTop:0;
- const visibleErr=modal.open?(modal.querySelector('#editor-error:not([hidden])')?.textContent?.trim()||''):'';
- const restoreErr=state.editor.lastError||visibleErr;
+ const restoreErr=String(state.editor.lastError||'').trim();
  showModal(groupEditor(state.editor,state),'编辑签到规则',{keepEditor:true});
  if(restoreErr){
   const errBox=modal.querySelector('#editor-error');
@@ -1604,6 +1619,7 @@ async function loadEditorTopics(refresh=false){
  try{
   const result=/^\d+$/.test(chat)?{is_forum:false,topics:[]}:await api('/api/topics?'+new URLSearchParams({account:name,chat,title:editor.group.title||'',folder:editor.group.folder||'',refresh:refresh?'1':'0'}),undefined,{timeoutMs:310000});
   if(state.editor!==editor||editor.topicRequest!==requestId||String(editor.group.chat).trim().replace(/^#/,'')!==chat)return;
+  editor.lastError='';
   editor.topics=result;editor.group.is_forum=result.is_forum;
   if(!result.is_forum){delete editor.group.topic;delete editor.group.topic_id;}
   else{
@@ -1873,6 +1889,8 @@ function syncMessagerDraftScheduleOnly(reservedTask){
 function updateReserveModalPreview(){
  const form=modal.querySelector('#messager-reserve-form');
  if(!form)return;
+ const errBox=form.querySelector('#reserve-error');
+ if(errBox){errBox.hidden=true;errBox.textContent='';}
  const tasks=state.messager?.tasks||[];
  const pid=form.querySelector('#reserve-preset-id')?.value||'';
  const target=tasks.find(t=>t.id===pid)||tasks[0];
@@ -2157,7 +2175,24 @@ async function onAction(el){
     else delete targetCfg.gui_public_url;
    }
    if(inp){
-    inp.value=res.gui_public_url||rawUrl;
+    const nextUrl=res.gui_public_url||rawUrl;
+    inp.value=nextUrl;
+    const sel=modal.querySelector('#remote-url-select');
+    if(sel){
+     const prevCustom=[...sel.options].filter(o=>o.dataset.custom==='1');
+     prevCustom.forEach(o=>o.remove());
+     if(nextUrl){
+      let match=[...sel.options].find(o=>o.value===nextUrl);
+      if(!match){
+       match=document.createElement('option');
+       match.value=nextUrl;match.textContent=nextUrl;match.dataset.custom='1';
+       sel.appendChild(match);
+      }
+      sel.value=nextUrl;
+     }else if(sel.options.length){
+      sel.selectedIndex=0;
+     }
+    }
     updateRemoteMobileModal();
    }
    notify(rawUrl?'已保存为默认手机访问地址':'已清除默认手机访问地址');
@@ -3359,6 +3394,7 @@ async function onAction(el){
    if(d.chat.startsWith('-'))await loadMessagerTopics(false);
    return;
   }
+  if(state.editor)state.editor.lastError='';
   const dialog=state.chooser.dialogs.find(d=>String(d.id)===el.dataset.id),g=state.editor.group;
   if(String(g.chat)!==String(dialog.id)){delete g.topic;delete g.topic_id;delete g.is_forum;}
   g.chat=String(dialog.id);g.title=dialog.title;g.folder=state.chooser.folder||'';
@@ -3403,20 +3439,22 @@ async function onAction(el){
    if(state.chooser===chooserState&&chooser.open)drawChooser();
   }
  }
- if(action==='add-action'){state.editor.actions.push({method:'text',message:'签到'});drawEditor();}
- if(action==='remove-action'){if(state.editor.actions.length<=1)return;state.editor.actions.splice(index,1);drawEditor();}
+ if(action==='add-action'){if(state.editor)state.editor.lastError='';state.editor.actions.push({method:'text',message:'签到'});drawEditor();}
+ if(action==='remove-action'){if(state.editor.actions.length<=1)return;if(state.editor)state.editor.lastError='';state.editor.actions.splice(index,1);drawEditor();}
  if(action==='upload-action-image'){const fileInput=modal.querySelector(`input[data-action-image-file="${index}"]`);fileInput?.click();return;}
  if(action==='remove-action-image'){
   const act=state.editor?.actions?.[index];
   const imgIdx=Number(el.dataset.imageIndex);
   if(!act||!Number.isFinite(imgIdx))return;
+  if(state.editor)state.editor.lastError='';
   const list=words(lines(act.image||''));
   list.splice(imgIdx,1);
   act.image=list.length===1?list[0]:list.length>1?list:'';
   drawEditor();return;
  }
- if(action==='move-action-up'||action==='move-action-down'){const other=index+(action==='move-action-up'?-1:1);if(other<0||other>=state.editor.actions.length)return;[state.editor.actions[index],state.editor.actions[other]]=[state.editor.actions[other],state.editor.actions[index]];drawEditor();}
+ if(action==='move-action-up'||action==='move-action-down'){const other=index+(action==='move-action-up'?-1:1);if(other<0||other>=state.editor.actions.length)return;if(state.editor)state.editor.lastError='';[state.editor.actions[index],state.editor.actions[other]]=[state.editor.actions[other],state.editor.actions[index]];drawEditor();}
  if(action==='inherit-keywords'){
+  if(state.editor)state.editor.lastError='';
   const normChat=v=>String(v||'').trim().replace(/^#/,'').toLowerCase();
   const g=state.editor.group,chatKey=normChat(g.chat),topicKey=String(g.topic||'').trim();
   const pool=state.draft.accounts.filter((_,i)=>i!==state.accountIndex).flatMap(a=>a.groups).filter(x=>normChat(x.chat)===chatKey&&(x.success_keywords?.length||x.fail_keywords?.length));
@@ -3471,7 +3509,8 @@ async function onAction(el){
  if(action==='import-config')document.querySelector('#config-file').click();
 }
 
-const inFlightActions=new Set(['open-remote-mobile','recheck','probe-chat','save-config','save-automation','reload-automation','confirm-run','confirm-probe','recheck-all','recheck-selected-chats','recheck-from-plan','confirm-delete','confirm-clear-session','confirm-delete-messager-preset','confirm-delete-corpus-file','cancel','login','retry-qr-login','switch-window-login','history-prev','history-next','save-messager-preset','messager-save-new-preset','messager-open-reserve','messager-preset-cancel-reserve','duplicate-messager-preset','toggle-messager-daily','toggle-messager-checkin','run-messager-preset','run-checkin-messager','confirm-start-messager','continue-messager','pause-messager','resume-messager','stop-messager','apply-messager-adjust','apply-resume-messager-adjust','dismiss-messager-run','cleanup-messager-deletes','clear-messager-deletes','messager-probe-target','messager-sync-auth','messager-detect-uid','messager-remove-auth','check-update','cancel-update','apply-update','restart-service','export-cloud-bundle','cloud-diagnose','test-proxy','test-proxy-cloud','import-cloud-bundle']);
+const inFlightActions=new Set(['open-remote-mobile','detect-remote-public-ip','save-remote-public-url','recheck','probe-chat','save-config','save-automation','reload-automation','confirm-run','confirm-probe','recheck-all','recheck-selected-chats','recheck-from-plan','confirm-delete','confirm-clear-session','confirm-delete-messager-preset','confirm-delete-corpus-file','cancel','login','retry-qr-login','switch-window-login','history-prev','history-next','history-reset','history-range','export-history','download-logs','refresh-logs','log-reset','choose-batch','refresh-chooser','save-messager-preset','messager-save-new-preset','messager-open-reserve','messager-preset-reserve','messager-preset-cancel-reserve','duplicate-messager-preset','toggle-messager-daily','toggle-messager-checkin','run-messager-preset','run-checkin-messager','confirm-start-messager','continue-messager','pause-messager','resume-messager','stop-messager','apply-messager-adjust','apply-resume-messager-adjust','dismiss-messager-run','cleanup-messager-deletes','clear-messager-deletes','messager-probe-target','messager-sync-auth','messager-detect-uid','messager-remove-auth','check-update','cancel-update','apply-update','restart-service','export-cloud-bundle','cloud-diagnose','test-proxy','test-proxy-cloud','import-cloud-bundle']);
+const busyAllowedActions=new Set(['open-remote-mobile','detect-remote-public-ip','save-remote-public-url','cancel','cancel-update','history-prev','history-next','history-reset','history-range','export-history','download-logs','refresh-logs','log-reset','pause-messager','resume-messager','stop-messager','apply-messager-adjust','apply-resume-messager-adjust','dismiss-messager-run','messager-sync-auth','messager-detect-uid','messager-remove-auth','messager-probe-target']);
 document.addEventListener('pointerdown',()=>{isPointerDown=true;},true);
 const endPointer=()=>{
  isPointerDown=false;
@@ -3525,8 +3564,8 @@ document.addEventListener('click',event=>{
     const isUpdateBusy=Boolean(state.checkingUpdate||state.applyingUpdate||state.reconnectingUntil>Date.now()||upd.progress?.in_progress);
     const serverBusy=Boolean(state.status?.busy);
     if(el.isConnected){
-     if(actKey==='check-update'||actKey==='apply-update'||actKey==='restart-service')el.disabled=isUpdateBusy||serverBusy;
-     else el.disabled=wasDisabled;
+     if(busyAllowedActions.has(actKey))el.disabled=wasDisabled;
+     else el.disabled=isUpdateBusy||serverBusy||wasDisabled;
     }
     syncExecutionButtons();syncAccountsRuntime();
     if(state.page==='messager')syncMessagerPrecheck();
@@ -3600,7 +3639,7 @@ document.addEventListener('focusout',event=>{
     const win=(state.messagerDraft?.windows||[])[winSpec.index];
     if(win)win[winSpec.field]=pad;
     syncTimePickerDom(pad,el.id);syncMessagerPrecheck();
-   }else if(el.id==='schedule-time'){state.automationDraft.schedule.time=pad;syncTimePickerDom(pad,'time');syncScheduleConflictDom();markAutomationDirty();}
+   }else if(el.id==='schedule-time'){state.automationDraft.schedule.time=pad;syncTimePickerDom(pad,'time');syncScheduleConflictDom();syncAutomationPreviewDom();markAutomationDirty();}
    else if(el.id==='reserve-start-time'||el.id==='reserve-end-time'){updateReserveModalPreview();}
    else if(el.id==='messager-stop-time'){if(state.messagerDraft)state.messagerDraft.stop_time=pad;syncTimePickerDom(pad,'messager-stop');syncMessagerPrecheck();}
    else if(isAdjustStop){
@@ -4049,6 +4088,7 @@ document.addEventListener('change',event=>{
   if(upBtn)upBtn.disabled=true;
   uploadFile('/api/images/upload',file).then(res=>{
    if(state.editor!==targetEditor||!modal.open)return;
+   targetEditor.lastError='';
    const list=words(lines(act.image||''));
    if(!list.includes(res.path))list.push(res.path);
    act.image=list.length===1?list[0]:list;
@@ -4268,7 +4308,7 @@ document.addEventListener('submit',event=>{
    if(added>0||skipped>0)notify(`已复制规则到 ${added} 个账号${skipped?`（跳过 ${skipped} 个已存在会话）`:''}`,added===0?'warn':false);
    return;
   }
-  if(formId==='group-form'){if(state.editor)state.editor.lastError='';await saveEditor();}
+  if(formId==='group-form'){if(state.editor)state.editor.lastError='';const errEl=modal.querySelector('#editor-error');if(errEl){errEl.hidden=true;errEl.textContent='';}await saveEditor();}
   if(formId==='history-filters'){readHistoryForm();state.historyPage=1;await loadHistory();}
   if(formId==='log-filters'){readLogForm();await loadLogs();}
   if(formId==='messager-reserve-form'){
@@ -4276,7 +4316,7 @@ document.addEventListener('submit',event=>{
    const startTime=normalizeHmTime(fd.get('start_time'));
    const endTime=normalizeHmTime(fd.get('end_time'));
    const errBox=form.querySelector('#reserve-error');
-   const showErr=msg=>{if(errBox){errBox.hidden=false;errBox.textContent=msg;}else throw new Error(msg);};
+   const showErr=msg=>{if(errBox){errBox.hidden=false;errBox.textContent=msg;errBox.scrollIntoView({block:'nearest'});}else throw new Error(msg);};
    if(!/^(?:[01]\d|2[0-3]):[0-5]\d$/.test(startTime)||!/^(?:[01]\d|2[0-3]):[0-5]\d$/.test(endTime)){return showErr('开始时间与结束时间须为 HH:MM 格式（00:00–23:59）');}
    if(startTime===endTime){return showErr('预约开始时间与结束时间不能相同');}
    const modeVal=String(fd.get('schedule_mode')||'once');
@@ -4473,5 +4513,5 @@ async function poll(){
  }
 }
 document.addEventListener('visibilitychange',()=>{if(document.hidden)clearTimeout(pollTimer);else poll();});
-setInterval(()=>{if(!document.hidden&&state.page==='messager'&&(state.status?.messager?.active||(state.status?.messager?.runs||[]).some(r=>r?.next_send_at||r?.next_auto_retry_at)))renderMessagerRuntimeCard();},1000);
+setInterval(()=>{if(!document.hidden&&state.page==='messager'&&(state.status?.messager?.active||extractMessagerRuns(state.messager,state.status?.messager).some(r=>r?.next_send_at||r?.next_auto_retry_at)))renderMessagerRuntimeCard();},1000);
 schedulePoll(2000);

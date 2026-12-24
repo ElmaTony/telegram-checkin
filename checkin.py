@@ -317,6 +317,8 @@ def _merge_unresolved_retry_map(cfg, fresh_state, today, prev_retry_map, sub_ret
         if not isinstance(acc, dict):
             continue
         aname = acc.get('name') or ''
+        if not only and acc.get('enabled') is False:
+            continue
         if not aname or (only and aname != only) or (selected_set is not None and aname not in selected_set):
             continue
         done_acc = fresh_state.get(aname) or {}
@@ -326,6 +328,8 @@ def _merge_unresolved_retry_map(cfg, fresh_state, today, prev_retry_map, sub_ret
         prev_set = {str(x) for x in (prev_map.get(aname) or [])}
         unresolved = []
         for grp in acc.get('groups') or []:
+            if not isinstance(grp, dict) or grp.get('enabled') is False:
+                continue
             cid = str(grp.get('chat') or '')
             if not cid:
                 continue

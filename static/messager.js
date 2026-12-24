@@ -220,8 +220,8 @@ const MAX_PER_MINUTE_PRESETS = [
 export function normalizeHhmmInput(val){
  const s=String(val||'').trim();
  if(!s)return '';
- const m=s.match(/^(\d{1,2}):(\d{2})$/);
- if(m)return `${m[1].padStart(2,'0')}:${m[2]}`;
+ const m=s.match(/^(\d{1,2}):(\d{1,2})$/);
+ if(m)return `${m[1].padStart(2,'0')}:${m[2].padStart(2,'0')}`;
  return s;
 }
 

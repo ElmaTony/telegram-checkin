@@ -77,6 +77,8 @@ def _invalidate_cfg_cache():
     with _CACHE_LOCK:
         _CFG_CACHE['sig'] = None
         _CFG_CACHE['data'] = None
+    with _lock:
+        BOT['cfg_error'] = None
 
 
 def _invalidate_state_cache():
@@ -283,11 +285,13 @@ def _assert_not_updating():
         pass
 
 
-def _schedule_graceful_restart(cb, payload, delay_sec, target_ver, *, from_update=True):
+def _schedule_graceful_restart(cb, payload, delay_sec, target_ver, *, from_update=True, progress_msg=''):
     with _lock:
         if _RESTART_STATE.get('pending') or _RESTART_STATE.get('closing'):
             return False
         _RESTART_STATE['pending'] = True
+        if from_update and progress_msg:
+            updater._set_progress('restarting', progress_msg, in_progress=True, percent=100, cancellable=False, target_version=target_ver)
 
     def _fire():
         with _lock:
@@ -315,6 +319,15 @@ def _schedule_graceful_restart(cb, payload, delay_sec, target_ver, *, from_updat
             if not _RESTART_STATE.get('closing'):
                 with _lock:
                     _RESTART_STATE['pending'] = False
+                if from_update:
+                    updater._set_progress(
+                        'restart_deferred',
+                        f'v{target_ver} 重启已暂缓（检测到任务正忙或重启跳过），请在空闲时点击「立即重启启用」',
+                        in_progress=False,
+                        percent=100,
+                        cancellable=False,
+                        target_version=target_ver,
+                    )
 
     threading.Timer(delay_sec, _fire).start()
     return True
@@ -490,7 +503,7 @@ async def bot_loop():
                     BOT['job']['retry_map'] = result
             if mode == 'checkin':
                 if should_notify:
-                    notification = await _notify_job(cfg, only=only, chats=chats, accounts=notify_accounts, source=source, today=round_date)
+                    notification = await _notify_job(cfg, only=only, chats=chats, chats_by_account=chats_by_account, accounts=notify_accounts, source=source, today=round_date)
                 else:
                     notification = {'ok': True, 'skipped': True, 'reason': 'single_chat'}
                 with _lock:
@@ -517,7 +530,7 @@ async def bot_loop():
             notify_accounts = list(chats_by_account.keys()) if chats_by_account else scheduled_accounts
             if cfg is not None and mode == 'checkin' and not BOT.get('stopping'):
                 if should_notify:
-                    notification = await _notify_job(cfg, only=only, chats=chats, accounts=notify_accounts, cancelled=True, source=source, today=round_date)
+                    notification = await _notify_job(cfg, only=only, chats=chats, chats_by_account=chats_by_account, accounts=notify_accounts, cancelled=True, source=source, today=round_date)
                 else:
                     notification = {'ok': True, 'skipped': True, 'reason': 'single_chat'}
                 with _lock:
@@ -529,7 +542,7 @@ async def bot_loop():
             log.exception('任务执行失败')
             if cfg is not None and mode == 'checkin':
                 if should_notify:
-                    notification = await _notify_job(cfg, only=only, chats=chats, accounts=notify_accounts, error=str(error), source=source, today=round_date)
+                    notification = await _notify_job(cfg, only=only, chats=chats, chats_by_account=chats_by_account, accounts=notify_accounts, error=str(error), source=source, today=round_date)
                 else:
                     notification = {'ok': True, 'skipped': True, 'reason': 'single_chat'}
                 with _lock:
@@ -718,6 +731,14 @@ def api_status():
     raw_last_all = state.get('_last') if isinstance(state.get('_last'), dict) else {}
     raw_chat_cache_all = state.get('_chat_cache') if isinstance(state.get('_chat_cache'), dict) else {}
     raw_titles = state.get('_titles') if isinstance(state.get('_titles'), dict) else {}
+    safe_judge_cfg = {
+        'success_keywords': cfg.get('success_keywords') if isinstance(cfg.get('success_keywords'), list) else [],
+        'fail_keywords': cfg.get('fail_keywords') if isinstance(cfg.get('fail_keywords'), list) else [],
+    }
+    if not cfg_read_err:
+        with _lock:
+            if BOT['cfg_error']:
+                BOT['cfg_error'] = None
     for account in raw_accounts:
         if not isinstance(account, dict) or not isinstance(account.get('name'), str) or not account['name'].strip():
             continue
@@ -742,7 +763,7 @@ def api_status():
             raw_ev = latest.get('evidence') if isinstance(latest.get('evidence'), list) else []
             candidates=[item for item in raw_ev if isinstance(item, dict) and item.get('source')=='unrelated'
                         and any(word in str(item.get('t','')) for word in ('签到','打卡','积分'))
-                        and judge_replies({},cfg,[str(item.get('t',''))])!='unconfirmed']
+                        and judge_replies({},safe_judge_cfg,[str(item.get('t',''))])!='unconfirmed']
             g_confirm = latest.get('confirm') or ('success' if done else None)
             if g_confirm in ('failed', 'unconfirmed'):
                 g_err = str(latest.get('error') or latest.get('recheck_error') or latest.get('detail') or '').strip()
@@ -750,9 +771,13 @@ def api_status():
                 if g_err and g_ts >= acc_last_error_ts:
                     acc_last_error = g_err[:180]
                     acc_last_error_ts = g_ts
+            safe_group = group if (
+                (not isinstance(group.get('success_keywords'), (int, float, bool, str)))
+                and (not isinstance(group.get('fail_keywords'), (int, float, bool, str)))
+            ) else {**group, 'success_keywords': [], 'fail_keywords': []}
             groups.append({**latest, 'actions': _slim_actions(latest.get('actions')),
                            'evidence': _slim_evidence(raw_ev), 'chat': chat,
-                           'candidate_replies': candidates, 'feedback_hint': feedback_hint(group, cfg, latest),
+                           'candidate_replies': candidates, 'feedback_hint': feedback_hint(safe_group, safe_judge_cfg, latest),
                            'name': group.get('title') or raw_titles.get(chat) or chat,
                            'method': infer_method(actions[0]), 'methods': [infer_method(action) for action in actions], 'action_count': len(actions),
                            'share_group': group.get('share_group', ''), 'topic': group.get('topic', ''),
@@ -928,7 +953,7 @@ def api_automation_save():
             raise ValueError(error)
         MESSAGER.validate_checkin_schedule(cfg)
         key_change = bool(key or data.get('clear_sendkey'))
-        previous_secret_raw = notifications.SECRETS_PATH.read_text(encoding='utf-8') if key_change and notifications.SECRETS_PATH.exists() else None
+        previous_secret_raw = notifications.SECRETS_PATH.read_bytes() if key_change and notifications.SECRETS_PATH.exists() else None
         try:
             if key_change:
                 notifications.save_key(key)
@@ -939,9 +964,18 @@ def api_automation_save():
         except BaseException:
             if key_change:
                 if previous_secret_raw is not None:
-                    atomic_write(notifications.SECRETS_PATH, previous_secret_raw)
-                    if os.name != 'nt':
-                        notifications.SECRETS_PATH.chmod(0o600)
+                    tmp_sec = notifications.SECRETS_PATH.with_name(f'.{notifications.SECRETS_PATH.name}.{uuid.uuid4().hex}.tmp')
+                    try:
+                        tmp_sec.parent.mkdir(parents=True, exist_ok=True)
+                        tmp_sec.write_bytes(previous_secret_raw)
+                        if os.name != 'nt':
+                            tmp_sec.chmod(0o600)
+                        os.replace(tmp_sec, notifications.SECRETS_PATH)
+                    except OSError:
+                        try:
+                            tmp_sec.unlink(missing_ok=True)
+                        except OSError:
+                            pass
                 elif notifications.SECRETS_PATH.exists():
                     try:
                         notifications.SECRETS_PATH.unlink()
@@ -1141,6 +1175,18 @@ def api_config_save():
             if old not in old_names or new not in new_names:
                 raise ValueError('改名映射中的账号不存在')
         removed_accounts = old_names - new_names - set(active_renames.keys())
+        overwritten_names = (set(active_renames.values()) & old_names) - set(active_renames.keys())
+        if overwritten_names:
+            conflict_list = '、'.join(sorted(overwritten_names))
+            raise ValueError(f'新账号名「{conflict_list}」与正在移除的旧账号冲突，请先删除旧账号并保存配置后再执行改名')
+        removed_profile_cf = {safe_name(n).casefold() for n in removed_accounts}
+        rename_dst_conflict = [
+            f'{old}→{new}'
+            for old, new in active_renames.items()
+            if safe_name(new).casefold() in removed_profile_cf and safe_name(new).casefold() != safe_name(old).casefold()
+        ]
+        if rename_dst_conflict:
+            raise ValueError(f'账号改名目标（{"、".join(rename_dst_conflict)}）与正在移除的旧账号会话文件名冲突，请先删除旧账号并保存后再改名')
         blocked_acc = next((acc for acc in ({*active_renames.keys(), *removed_accounts}) if MESSAGER.uses_account(acc)), None)
         if blocked_acc:
             raise RuntimeError(f'账号「{blocked_acc}」正在执行群聊发言任务，请先停止发言任务后再修改或移除')
@@ -1229,8 +1275,14 @@ def api_config_save():
                 save_state(state)
                 _invalidate_state_cache()
                 messager_snapshot = MESSAGER.apply_account_changes(active_renames, removed_accounts)
-            for rem in sorted(removed_accounts):
-                MESSAGER.auth_service.invalidate_uid_cache(rem)
+            for _uid_src, uid_tmp in removed_uid_moves:
+                if uid_tmp.exists():
+                    try:
+                        uid_tmp.unlink(missing_ok=True)
+                    except OSError:
+                        pass
+            for acc_key in ({*removed_accounts, *active_renames.keys(), *active_renames.values()}):
+                MESSAGER.auth_service.invalidate_uid_cache(acc_key)
         except BaseException:
             if messager_snapshot is not None:
                 MESSAGER.restore_account_snapshot(messager_snapshot)
@@ -1346,12 +1398,18 @@ def _queue(mode):
             state_last = load_state().get('_last', {})
             if req_cba is not None:
                 for acc_k, ch_list in req_cba.items():
-                    if any(not recheck_eligible(state_last.get(acc_k, {}).get(chat, {}), today_str) for chat in ch_list):
+                    acc_last_map = state_last.get(acc_k) if isinstance(state_last, dict) else None
+                    if not isinstance(acc_last_map, dict):
+                        acc_last_map = {}
+                    if any(not recheck_eligible(acc_last_map.get(chat) if isinstance(acc_last_map.get(chat), dict) else {}, today_str) for chat in ch_list):
                         raise ValueError('只能补查今天且保留发送消息 ID 或可靠发送边界的结果；旧记录请先在 Telegram 核对')
             elif chats is not None:
                 if not account:
                     raise ValueError('补查指定会话时必须提供账号')
-                if any(not recheck_eligible(state_last.get(account, {}).get(chat, {}), today_str) for chat in chats):
+                acc_last_map = state_last.get(account) if isinstance(state_last, dict) else None
+                if not isinstance(acc_last_map, dict):
+                    acc_last_map = {}
+                if any(not recheck_eligible(acc_last_map.get(chat) if isinstance(acc_last_map.get(chat), dict) else {}, today_str) for chat in chats):
                     raise ValueError('只能补查今天且保留发送消息 ID 或可靠发送边界的结果；旧记录请先在 Telegram 核对')
             else:
                 chats_by_account = {}
@@ -2231,9 +2289,20 @@ def api_messager_pause():
 def api_messager_resume():
     data = body()
     account, run_id = _parse_messager_scope(data)
-    cfg = read_cfg()
-    normalize_config(cfg)
-    return jsonify(**MESSAGER.resume(cfg=cfg, account=account, run_id=run_id))
+    with _lock:
+        _assert_not_restarting()
+        _assert_not_updating()
+        _refresh_login()
+        if BOT['busy'] and not BOT['scanning']:
+            raise RuntimeError(_busy_msg())
+        active_job = BOT.get('job') or {}
+        scan_acc = str(active_job.get('scan_account') or '') if BOT['scanning'] else ''
+        eff_acc = account or (_messager_slot_account_for_run_id(run_id) if run_id else '')
+        if scan_acc and (not eff_acc or eff_acc == '__all__' or eff_acc == scan_acc):
+            raise RuntimeError(_scan_conflict_message(scan_acc, active_job, suffix='后再恢复发言'))
+        cfg = read_cfg()
+        normalize_config(cfg)
+        return jsonify(**MESSAGER.resume(cfg=cfg, account=account, run_id=run_id))
 
 
 @app.post('/api/messager/adjust')
@@ -2243,16 +2312,28 @@ def api_messager_adjust():
     resume_after = data.get('resume', False)
     if not isinstance(resume_after, bool):
         raise ValueError('resume 必须是布尔值')
-    cfg = read_cfg()
-    normalize_config(cfg)
-    return jsonify(**MESSAGER.adjust_paused(
-        data,
-        cfg=cfg,
-        account=account,
-        run_id=run_id,
-        visible_ok=visible_browser_available(),
-        resume_after=resume_after,
-    ))
+    with _lock:
+        _assert_not_restarting()
+        _assert_not_updating()
+        _refresh_login()
+        if resume_after:
+            if BOT['busy'] and not BOT['scanning']:
+                raise RuntimeError(_busy_msg())
+            active_job = BOT.get('job') or {}
+            scan_acc = str(active_job.get('scan_account') or '') if BOT['scanning'] else ''
+            eff_acc = account or (_messager_slot_account_for_run_id(run_id) if run_id else '')
+            if scan_acc and (not eff_acc or eff_acc == '__all__' or eff_acc == scan_acc):
+                raise RuntimeError(_scan_conflict_message(scan_acc, active_job, suffix='后再应用调整并恢复发言'))
+        cfg = read_cfg()
+        normalize_config(cfg)
+        return jsonify(**MESSAGER.adjust_paused(
+            data,
+            cfg=cfg,
+            account=account,
+            run_id=run_id,
+            visible_ok=visible_browser_available(),
+            resume_after=resume_after,
+        ))
 
 
 @app.post('/api/messager/dismiss')
@@ -2279,23 +2360,29 @@ def api_messager_corpus_upload():
     uploaded = []
     skipped_too_long = 0
     errors = []
-    for f in files:
-        fname = str(getattr(f, 'filename', '') or 'corpus.txt')
-        raw_bytes = f.read(messager.MAX_CORPUS_FILE_BYTES + 1)
-        if len(raw_bytes) > messager.MAX_CORPUS_FILE_BYTES:
-            limit_mb = messager.MAX_CORPUS_FILE_BYTES // (1024 * 1024)
-            errors.append(f'{Path(fname).name}：文件超过 {limit_mb} MiB 上限')
-            continue
-        try:
-            res = messager.save_corpus_txt_file(fname, raw_bytes, base_dir=MESSAGER._base_dir)
-            uploaded.append(res['entry'])
-            skipped_too_long += int(res.get('skipped_too_long') or 0)
-        except ValueError as err:
-            errors.append(f'{Path(fname).name}：{err}')
-    if not uploaded:
-        raise ValueError('；'.join(errors) if errors else '语料 TXT 上传失败')
-    cfg = read_cfg()
-    normalize_config(cfg)
+    with _lock:
+        _assert_not_restarting()
+        _assert_not_updating()
+        _refresh_login()
+        if BOT['busy'] and (BOT.get('job') or {}).get('mode') == 'cloud_export':
+            raise RuntimeError('当前正在导出云端迁移包，请稍后再上传语料')
+        for f in files:
+            fname = str(getattr(f, 'filename', '') or 'corpus.txt')
+            raw_bytes = f.read(messager.MAX_CORPUS_FILE_BYTES + 1)
+            if len(raw_bytes) > messager.MAX_CORPUS_FILE_BYTES:
+                limit_mb = messager.MAX_CORPUS_FILE_BYTES // (1024 * 1024)
+                errors.append(f'{Path(fname).name}：文件超过 {limit_mb} MiB 上限')
+                continue
+            try:
+                res = messager.save_corpus_txt_file(fname, raw_bytes, base_dir=MESSAGER._base_dir)
+                uploaded.append(res['entry'])
+                skipped_too_long += int(res.get('skipped_too_long') or 0)
+            except ValueError as err:
+                errors.append(f'{Path(fname).name}：{err}')
+        if not uploaded:
+            raise ValueError('；'.join(errors) if errors else '语料 TXT 上传失败')
+        cfg = read_cfg()
+        normalize_config(cfg)
     return jsonify(
         ok=True,
         uploaded=uploaded,
@@ -2308,17 +2395,29 @@ def api_messager_corpus_upload():
 @app.post('/api/messager/corpus_files/rename')
 def api_messager_corpus_rename():
     data = body()
-    cfg = read_cfg()
-    normalize_config(cfg)
-    return jsonify(ok=True, **MESSAGER.rename_corpus_file(data.get('id'), data.get('name'), cfg=cfg))
+    with _lock:
+        _assert_not_restarting()
+        _assert_not_updating()
+        _refresh_login()
+        if BOT['busy'] and (BOT.get('job') or {}).get('mode') == 'cloud_export':
+            raise RuntimeError('当前正在导出云端迁移包，请稍后再重命名语料')
+        cfg = read_cfg()
+        normalize_config(cfg)
+        return jsonify(ok=True, **MESSAGER.rename_corpus_file(data.get('id'), data.get('name'), cfg=cfg))
 
 
 @app.post('/api/messager/corpus_files/delete')
 def api_messager_corpus_delete():
     data = body()
-    cfg = read_cfg()
-    normalize_config(cfg)
-    return jsonify(ok=True, **MESSAGER.delete_corpus_file(data.get('id'), cfg=cfg))
+    with _lock:
+        _assert_not_restarting()
+        _assert_not_updating()
+        _refresh_login()
+        if BOT['busy'] and (BOT.get('job') or {}).get('mode') == 'cloud_export':
+            raise RuntimeError('当前正在导出云端迁移包，请稍后再删除语料')
+        cfg = read_cfg()
+        normalize_config(cfg)
+        return jsonify(ok=True, **MESSAGER.delete_corpus_file(data.get('id'), cfg=cfg))
 
 
 @app.get('/api/messager/corpus_files/<file_id>/preview')
@@ -2381,8 +2480,15 @@ def api_update_apply():
                     if res.get('deferred_swap')
                     else f'v{ver} 安装完成，正在平滑重启服务…'
                 )
-                updater._set_progress('restarting', msg_txt, in_progress=True, percent=100, cancellable=False, target_version=ver)
-                _schedule_graceful_restart(cb, res, 1.2, ver)
+                if not _schedule_graceful_restart(cb, res, 1.2, ver, from_update=True, progress_msg=msg_txt):
+                    updater._set_progress(
+                        'restart_deferred',
+                        f'已有其他重启流程正在进行，请在服务恢复后核对 v{ver} 是否已启用',
+                        in_progress=False,
+                        percent=100,
+                        cancellable=False,
+                        target_version=ver,
+                    )
             elif res.get('updated') and res.get('restart_required'):
                 ver = res.get('applied_version', '')
                 updater._set_progress(
@@ -2456,9 +2562,15 @@ def api_update_restart():
         raise RuntimeError('更新暂存替换计划已缺失或过期，请先重新点击「立即更新」下载安装包')
     target_ver = snap.get('applied_version') or snap.get('current_version') or _app_version()
     deferred = bool(snap.get('deferred_swap'))
-    updater._set_progress('restarting', f'正在平滑重启控制台服务（v{target_ver}）…', in_progress=True, percent=100, cancellable=False, target_version=target_ver)
     payload = {'applied_version': target_ver, 'swap_plan_path': swap_plan}
-    scheduled = _schedule_graceful_restart(cb, payload, 0.8, target_ver)
+    scheduled = _schedule_graceful_restart(
+        cb,
+        payload,
+        0.8,
+        target_ver,
+        from_update=True,
+        progress_msg=f'正在平滑重启控制台服务（v{target_ver}）…',
+    )
     if not scheduled:
         return jsonify(ok=False, restarting=False, deferred_swap=deferred, target_version=target_ver, error='已有重启流程正在进行，请稍候刷新页面'), 409
     return jsonify(ok=True, restarting=True, deferred_swap=deferred, target_version=target_ver), 202
@@ -2711,31 +2823,49 @@ def api_messager_auth_import():
     tokens = data.get('tokens')
     if tokens is None and isinstance(data.get('token'), str):
         tokens = data.get('token')
-    res = MESSAGER.auth_service.import_tokens(tokens)
-    if res.get('imported_count', 0) == 0 and not res.get('skipped_duplicates') and res.get('rejected'):
-        first_reason = res['rejected'][0].get('reason') or '授权码无效'
-        return jsonify(ok=False, error=f'未导入任何授权码：{first_reason}', **res), 400
-    cfg = read_cfg()
-    normalize_config(cfg)
-    MESSAGER.auth_service.auto_detect_missing_uids(cfg)
+    with _lock:
+        _assert_not_restarting()
+        _assert_not_updating()
+        _refresh_login()
+        if BOT['busy'] and (BOT.get('job') or {}).get('mode') == 'cloud_export':
+            raise RuntimeError('当前正在导出云端迁移包，请稍后再导入授权码')
+        res = MESSAGER.auth_service.import_tokens(tokens)
+        if res.get('imported_count', 0) == 0 and not res.get('skipped_duplicates') and res.get('rejected'):
+            first_reason = res['rejected'][0].get('reason') or '授权码无效'
+            return jsonify(ok=False, error=f'未导入任何授权码：{first_reason}', **res), 400
+        cfg = read_cfg()
+        normalize_config(cfg)
+        MESSAGER.auth_service.auto_detect_missing_uids(cfg)
     return jsonify(ok=True, **res, auth=MESSAGER.auth_service.get_status_summary(cfg))
 
 
 @app.post('/api/messager/auth/remove')
 def api_messager_auth_remove():
     data = body()
-    res = MESSAGER.auth_service.remove_token(data.get('jti'))
-    cfg = read_cfg()
-    normalize_config(cfg)
-    MESSAGER.auth_service.auto_detect_missing_uids(cfg)
+    with _lock:
+        _assert_not_restarting()
+        _assert_not_updating()
+        _refresh_login()
+        if BOT['busy'] and (BOT.get('job') or {}).get('mode') == 'cloud_export':
+            raise RuntimeError('当前正在导出云端迁移包，请稍后再移除授权码')
+        res = MESSAGER.auth_service.remove_token(data.get('jti'))
+        cfg = read_cfg()
+        normalize_config(cfg)
+        MESSAGER.auth_service.auto_detect_missing_uids(cfg)
     return jsonify(ok=True, **res, auth=MESSAGER.auth_service.get_status_summary(cfg))
 
 
 @app.post('/api/messager/auth/sync')
 def api_messager_auth_sync():
     body()
-    cfg = read_cfg()
-    normalize_config(cfg)
+    with _lock:
+        _assert_not_restarting()
+        _assert_not_updating()
+        _refresh_login()
+        if BOT['busy'] and (BOT.get('job') or {}).get('mode') == 'cloud_export':
+            raise RuntimeError('当前正在导出云端迁移包，请稍后再同步吊销状态')
+        cfg = read_cfg()
+        normalize_config(cfg)
     sync_res = MESSAGER.auth_service.sync_revocation(cfg, force=True)
     return jsonify(ok=True, sync=sync_res, auth=MESSAGER.auth_service.get_status_summary(cfg))
 
@@ -3153,7 +3283,8 @@ def api_remote_access():
 
     cb = _UPDATE_RESTART_CALLBACK
     busy_deferred = False
-    with _lock, FileLock(BASE_DIR / 'data' / 'locks' / 'round.lock'):
+    cfg_lock = FileLock(BASE_DIR / 'data' / 'locks' / 'config.lock')
+    with _lock, cfg_lock.acquire(timeout=5.0):
         _assert_not_restarting()
         _assert_not_updating()
         _refresh_login()
@@ -3655,8 +3786,18 @@ def run():
                             relaunch=bool(restart_plan['spawn_needed']),
                         )
                         log.info('[自动更新] 已在全部锁释放后拉起外部替换器（v%s，辅助 PID=%s）', restart_plan['version'], new_pid)
-                    except Exception:
+                    except Exception as swap_err:
                         log.exception('[自动更新] 启动外部替换器失败，尝试直接拉起接替服务进程（v%s）', restart_plan['version'])
+                        try:
+                            # 记录失败退避并清除失效的 deferred_swap，避免重启后 45 秒周期无限循环
+                            updater._record_update_failure(
+                                BASE_DIR,
+                                str(restart_plan['version'] or ''),
+                                f'启动外部无锁替换器失败：{swap_err}',
+                                clear_deferred=True,
+                            )
+                        except Exception:
+                            pass
                         if restart_plan['spawn_needed']:
                             new_pid = updater.spawn_replacement_process()
                             log.info('[自动更新] 已通过兜底路径拉起接替服务进程（v%s，PID=%s）', restart_plan['version'], new_pid)

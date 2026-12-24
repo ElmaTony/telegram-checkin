@@ -7,6 +7,29 @@ import sys
 from pathlib import Path
 
 
+def _collect_cli_locks(locks_dir, op_label, *, update_mode=False):
+    """枚举系统锁、发言运行锁及全部真实账号锁（兼容 <safe_name>.lock 与旧命名）。"""
+    fixed_locks = [
+        ('gui.lock', '控制台服务正在运行；请在工作台内点击更新，或先退出控制台后再执行 --update' if update_mode else f'控制台服务正在运行，请先停止服务后再执行 {op_label}'),
+        ('round.lock', '当前有签到或体检任务正在运行，请等待结束后再执行 --update' if update_mode else f'当前有签到或体检任务正在运行，请等待结束后再执行 {op_label}'),
+        ('scheduler.lock', '定时签到守护进程正在运行，请先停止后再执行 --update' if update_mode else f'定时签到守护进程正在运行，请先停止后再执行 {op_label}'),
+        ('messager-scheduler.lock', '群聊自动发言定时守护正在运行，请先停止后再执行 --update' if update_mode else f'群聊自动发言定时守护正在运行，请先停止后再执行 {op_label}'),
+    ]
+    skip_names = {name for name, _ in fixed_locks} | {'updater.lock', 'config.lock', 'messager-state.lock', 'messager-auth.lock'}
+    run_locks = []
+    acc_locks = []
+    if locks_dir.is_dir():
+        for p in sorted(locks_dir.glob('*.lock')):
+            pname = p.name
+            if pname in skip_names:
+                continue
+            if pname.startswith('messager-run-'):
+                run_locks.append((pname, f'当前有群聊发言任务正在运行，请先停止后再执行 {op_label}'))
+            else:
+                acc_locks.append((pname, f'当前有账号浏览器会话正在运行，请先停止后再执行 {op_label}'))
+    return fixed_locks, run_locks, acc_locks
+
+
 def main():
     parser = argparse.ArgumentParser(description='Telegram 签到工作台')
     parser.add_argument('--home', help='配置、登录会话和状态的数据目录')
@@ -264,18 +287,9 @@ def main():
                 'last_error': result.get('last_error', ''),
             }, ensure_ascii=False, indent=2))
             return 0 if result.get('ok') else 1
-        lock_checks = [
-            ('gui.lock', '控制台服务正在运行；请在工作台内点击更新，或先退出控制台后再执行 --update'),
-            ('round.lock', '当前有签到或体检任务正在运行，请等待结束后再执行 --update'),
-            ('scheduler.lock', '定时签到守护进程正在运行，请先停止后再执行 --update'),
-            ('messager-scheduler.lock', '群聊自动发言定时守护正在运行，请先停止后再执行 --update'),
-        ]
         locks_dir = BASE_DIR / 'data' / 'locks'
-        if locks_dir.is_dir():
-            for p in sorted(locks_dir.glob('messager-run-*.lock')):
-                lock_checks.append((p.name, '当前有群聊发言任务正在运行，请先停止后再执行 --update'))
-            for p in sorted(locks_dir.glob('account-*.lock')):
-                lock_checks.append((p.name, '当前有账号浏览器会话正在运行，请先停止后再执行 --update'))
+        fixed_locks, run_locks, acc_locks = _collect_cli_locks(locks_dir, '--update', update_mode=True)
+        lock_checks = fixed_locks + run_locks + acc_locks
         held_upd_locks = []
         try:
             for lock_name, msg in lock_checks:
@@ -317,85 +331,83 @@ def main():
             else '--pack-cloud-ready' if args.pack_cloud_ready
             else '--export-data'
         )
-        mig_lock_checks = [
-            ('gui.lock', f'控制台服务正在运行，请先停止服务后再执行 {mig_op}'),
-            ('round.lock', f'当前有签到或体检任务正在运行，请等待结束后再执行 {mig_op}'),
-            ('scheduler.lock', f'定时签到守护进程正在运行，请先停止后再执行 {mig_op}'),
-            ('messager-scheduler.lock', f'群聊自动发言定时守护正在运行，请先停止后再执行 {mig_op}'),
-        ]
         mig_locks_dir = BASE_DIR / 'data' / 'locks'
-        if mig_locks_dir.is_dir():
-            for p in sorted(mig_locks_dir.glob('messager-run-*.lock')):
-                mig_lock_checks.append((p.name, f'当前有群聊发言任务正在运行，请先停止后再执行 {mig_op}'))
-            for p in sorted(mig_locks_dir.glob('account-*.lock')):
-                mig_lock_checks.append((p.name, f'当前有账号浏览器会话正在运行，请先停止后再执行 {mig_op}'))
+        fixed_locks, run_locks, acc_locks = _collect_cli_locks(mig_locks_dir, mig_op, update_mode=False)
         held_mig_locks = []
-        for lock_name, msg in mig_lock_checks:
-            probe_lock = FileLock(mig_locks_dir / lock_name)
-            if probe_lock.try_acquire():
-                held_mig_locks.append(probe_lock)
-            else:
-                for lk in reversed(held_mig_locks):
-                    lk.release()
-                print(json.dumps({'ok': False, 'error': msg}, ensure_ascii=False, indent=2))
-                return 1
-        import atexit as _atexit
-        _atexit.register(lambda: [lk.release() for lk in reversed(held_mig_locks)])
-        if args.adapt_cloud:
-            adapts = migration.adapt_config_for_host(CONFIG_PATH, force_headless=args.headless)
-            print(json.dumps({
-                'ok': True,
-                'config_path': str(CONFIG_PATH),
-                'adaptations_count': len(adapts),
-                'adaptations': adapts,
-            }, ensure_ascii=False, indent=2))
-            return 0
-        if args.pack_cloud_ready:
-            res = migration.build_cloud_ready_package(
-                args.pack_cloud_ready,
-                app_dir=args.app_dir,
-                include_messager=not args.no_messager,
-                include_history=not args.no_history,
-                include_browser=args.with_browser,
-            )
-            print(json.dumps(res, ensure_ascii=False, indent=2))
-            return 0
-        if args.export_data:
-            res = migration.export_cloud_bundle(
-                args.export_data,
-                include_messager=not args.no_messager,
-                include_history=not args.no_history,
+        try:
+            for lock_name, msg in (fixed_locks + run_locks):
+                probe_lock = FileLock(mig_locks_dir / lock_name)
+                if probe_lock.try_acquire():
+                    held_mig_locks.append(probe_lock)
+                else:
+                    print(json.dumps({'ok': False, 'error': msg}, ensure_ascii=False, indent=2))
+                    return 1
+            # 账号锁先探活判忙后立即释放，避免后续 migration 内部再次获取同一账号锁时同进程自死锁
+            for lock_name, msg in acc_locks:
+                probe_lock = FileLock(mig_locks_dir / lock_name)
+                if probe_lock.try_acquire():
+                    probe_lock.release()
+                else:
+                    print(json.dumps({'ok': False, 'error': msg}, ensure_ascii=False, indent=2))
+                    return 1
+            if args.adapt_cloud:
+                adapts = migration.adapt_config_for_host(CONFIG_PATH, force_headless=args.headless)
+                print(json.dumps({
+                    'ok': True,
+                    'config_path': str(CONFIG_PATH),
+                    'adaptations_count': len(adapts),
+                    'adaptations': adapts,
+                }, ensure_ascii=False, indent=2))
+                return 0
+            if args.pack_cloud_ready:
+                res = migration.build_cloud_ready_package(
+                    args.pack_cloud_ready,
+                    app_dir=args.app_dir,
+                    include_messager=not args.no_messager,
+                    include_history=not args.no_history,
+                    include_browser=args.with_browser,
+                )
+                print(json.dumps(res, ensure_ascii=False, indent=2))
+                return 0
+            if args.export_data:
+                res = migration.export_cloud_bundle(
+                    args.export_data,
+                    include_messager=not args.no_messager,
+                    include_history=not args.no_history,
+                )
+                print(json.dumps({
+                    'ok': bool(res.get('ok', True)),
+                    'path': str(res.get('path') or args.export_data),
+                    'size_bytes': int(res.get('size_bytes') or 0),
+                    'files_count': int(res.get('files_count') or 0),
+                    'images_count': int(res.get('images_count') or 0),
+                    'missing_images': res.get('missing_images') or [],
+                    'accounts_total': int(res.get('accounts_total') or 0),
+                    'accounts_with_auth': int(res.get('accounts_with_auth') or 0),
+                    'has_messager': bool(res.get('has_messager')),
+                    'has_history': bool(res.get('has_history')),
+                    'has_secrets': bool(res.get('has_secrets')),
+                }, ensure_ascii=False, indent=2))
+                return 0
+            res = migration.import_cloud_bundle(
+                args.import_data,
+                cloud_adapt=not args.no_cloud_adapt,
+                force_headless=args.headless,
             )
             print(json.dumps({
                 'ok': bool(res.get('ok', True)),
-                'path': str(res.get('path') or args.export_data),
-                'size_bytes': int(res.get('size_bytes') or 0),
-                'files_count': int(res.get('files_count') or 0),
-                'images_count': int(res.get('images_count') or 0),
+                'restored_files': int(res.get('restored_files') or 0),
+                'sessions_staged': int(res.get('sessions_staged') or 0),
+                'sessions_with_auth': int(res.get('sessions_with_auth') or 0),
+                'account_names': res.get('account_names') or [],
                 'missing_images': res.get('missing_images') or [],
-                'accounts_total': int(res.get('accounts_total') or 0),
-                'accounts_with_auth': int(res.get('accounts_with_auth') or 0),
-                'has_messager': bool(res.get('has_messager')),
-                'has_history': bool(res.get('has_history')),
-                'has_secrets': bool(res.get('has_secrets')),
+                'adaptations_count': len(res.get('adaptations') or []),
+                'adaptations': res.get('adaptations') or [],
             }, ensure_ascii=False, indent=2))
             return 0
-        res = migration.import_cloud_bundle(
-            args.import_data,
-            cloud_adapt=not args.no_cloud_adapt,
-            force_headless=args.headless,
-        )
-        print(json.dumps({
-            'ok': bool(res.get('ok', True)),
-            'restored_files': int(res.get('restored_files') or 0),
-            'sessions_staged': int(res.get('sessions_staged') or 0),
-            'sessions_with_auth': int(res.get('sessions_with_auth') or 0),
-            'account_names': res.get('account_names') or [],
-            'missing_images': res.get('missing_images') or [],
-            'adaptations_count': len(res.get('adaptations') or []),
-            'adaptations': res.get('adaptations') or [],
-        }, ensure_ascii=False, indent=2))
-        return 0
+        finally:
+            for lk in reversed(held_mig_locks):
+                lk.release()
     elif args.run or args.schedule or args.recheck or args.probe:
         from checkin import main as checkin_main, probe_main, recheck_main, scheduled_main
         coro = (

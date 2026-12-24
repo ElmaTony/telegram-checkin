@@ -1320,7 +1320,7 @@ def import_cloud_bundle(bundle_path, *, base_dir=None, cloud_adapt=True, force_h
                         shutil.copy2(comp, comp_bak)
                         backed_profile_files.append((comp, comp_bak))
                 storage = sess.get('local_storage') or {}
-                has_fresh_auth = bool(sess.get('has_user_auth') or has_telegram_auth_storage(storage))
+                has_fresh_auth = bool(isinstance(storage, dict) and has_telegram_auth_storage(storage))
                 preserved_topics = None
                 preserved_drafts = {}
                 if has_fresh_auth and pdir.is_dir() and not pdir.is_symlink():
@@ -1589,14 +1589,14 @@ def _windows_cloud_scripts(version):
         'set "BOOT_LOG=%~dp0user_data\\logs\\bootstrap.log"\r\n'
         'if exist "%LOG_FILE%" (\r\n'
         '  echo === 最近运行日志：%LOG_FILE% ===\r\n'
-        '  powershell -NoProfile -Command "Get-Content -LiteralPath \'%LOG_FILE%\' -Encoding UTF8 -Tail 80"\r\n'
+        '  powershell -NoProfile -Command "Get-Content -LiteralPath $env:LOG_FILE -Encoding UTF8 -Tail 80"\r\n'
         ') else (\r\n'
         '  echo 尚未生成运行日志：%LOG_FILE%\r\n'
         ')\r\n'
         'if exist "%BOOT_LOG%" (\r\n'
         '  echo.\r\n'
         '  echo === 后台引导日志：%BOOT_LOG% ===\r\n'
-        '  powershell -NoProfile -Command "Get-Content -LiteralPath \'%BOOT_LOG%\' -Encoding UTF8 -Tail 30"\r\n'
+        '  powershell -NoProfile -Command "Get-Content -LiteralPath $env:BOOT_LOG -Encoding UTF8 -Tail 30"\r\n'
         ')\r\n'
         'echo.\r\n'
         'if not "%CHECKIN_NO_BROWSER%"=="1" pause\r\n'

@@ -138,6 +138,53 @@ def private_values(root=ROOT):
                     values.add(seed_b64)
         except (OSError, ValueError):
             pass
+    # 补充扫描本地账号真实 Telegram 数字 UID 与授权码/台账，避免公开文档或示例混入真实授权凭据
+    public_uid_sentinels = {'123456789', '987654321', '12345678', '87654321'}
+    def _add_real_uid(raw_uid):
+        uid_s = str(raw_uid or '').strip()
+        if uid_s.isdigit() and len(uid_s) >= 7 and uid_s not in public_uid_sentinels:
+            if not (1000000 <= int(uid_s) <= 1000999):
+                values.add(uid_s)
+    profiles_dir = root / 'data' / 'web_profiles'
+    if profiles_dir.is_dir() and not profiles_dir.is_symlink():
+        for uid_file in sorted(profiles_dir.glob('*.uid.json')):
+            if not uid_file.is_file() or uid_file.is_symlink():
+                continue
+            try:
+                udoc = json.loads(uid_file.read_text(encoding='utf-8'))
+                if isinstance(udoc, dict):
+                    _add_real_uid(udoc.get('uid'))
+            except (OSError, ValueError):
+                continue
+    for lic_rel in ('data/messager-license.json', 'data/auth-issuer/issued-ledger.json'):
+        lic_path = root / lic_rel
+        if not lic_path.is_file() or lic_path.is_symlink():
+            continue
+        try:
+            ldoc = json.loads(lic_path.read_text(encoding='utf-8'))
+        except (OSError, ValueError):
+            continue
+        records = []
+        if isinstance(ldoc, dict):
+            for key in ('tokens', 'licenses', 'records', 'issued'):
+                if isinstance(ldoc.get(key), list):
+                    records.extend(ldoc[key])
+            if isinstance(ldoc.get('records'), dict):
+                records.extend(ldoc['records'].values())
+        elif isinstance(ldoc, list):
+            records.extend(ldoc)
+        for rec in records:
+            if isinstance(rec, str) and rec.startswith('TCML1.'):
+                values.add(rec.strip())
+            elif isinstance(rec, dict):
+                jti = str(rec.get('jti') or '').strip()
+                if len(jti) >= 6:
+                    values.add(jti)
+                tok = str(rec.get('token') or '').strip()
+                if tok.startswith('TCML1.'):
+                    values.add(tok)
+                for u in (rec.get('uids') or []):
+                    _add_real_uid(u)
     return [value.encode() for value in values if len(value)>=4]
 
 

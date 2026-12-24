@@ -56,17 +56,23 @@ def _target_time(current, tz, hhmm):
 def describe(cfg, current=None):
     options = _schedule_options(cfg)
     try:
+        tz_name = options.get('timezone')
+        hhmm = options.get('time')
+        if not isinstance(tz_name, str) or not tz_name.strip():
+            raise ValueError('timezone 必须是非空字符串')
+        if not isinstance(hhmm, str) or not hhmm.strip():
+            raise ValueError('time 必须是 HH:MM 字符串')
         runtime = read_runtime()
-        tz = ZoneInfo(options['timezone'])
+        tz = ZoneInfo(tz_name)
         current = (current or now(cfg)).astimezone(tz)
-        target = _target_time(current, tz, options['time'])
+        target = _target_time(current, tz, hhmm)
         claimed = runtime.get('last_date', '') >= current.date().isoformat()
         delay_sec = (current.astimezone(timezone.utc) - target.astimezone(timezone.utc)).total_seconds()
         if claimed or (delay_sec >= 0 and not options['catch_up'] and delay_sec >= 60):
             target = datetime.combine(current.date() + timedelta(days=1), target.time(), tzinfo=tz)
         next_run = (current if target.astimezone(timezone.utc) < current.astimezone(timezone.utc) else target).isoformat(timespec='seconds') if options['enabled'] else None
         return {'settings': options, 'next_run': next_run, 'last_run': runtime, 'error': ''}
-    except (ValueError, RuntimeError, KeyError, ZoneInfoNotFoundError, OSError) as error:
+    except (ValueError, RuntimeError, KeyError, ZoneInfoNotFoundError, OSError, TypeError, AttributeError) as error:
         return {'settings': options, 'next_run': None, 'last_run': {}, 'error': str(error)}
 
 

@@ -202,13 +202,17 @@ def validate_config(cfg):
     if raw_gui_host:
         if any(c in raw_gui_host for c in ('\r', '\n', '\t', ' ', '/', '\\', '@', '?', '#')):
             return 'gui_host 格式无效，请填写纯 IP 或主机名（不要包含端口或空格）'
-        stripped_host = raw_gui_host[1:-1] if (raw_gui_host.startswith('[') and raw_gui_host.endswith(']')) else raw_gui_host
+        has_brackets = raw_gui_host.startswith('[') and raw_gui_host.endswith(']')
+        stripped_host = raw_gui_host[1:-1] if has_brackets else raw_gui_host
         is_valid_ip = False
+        ip_obj = None
         try:
-            ipaddress.ip_address(stripped_host)
+            ip_obj = ipaddress.ip_address(stripped_host)
             is_valid_ip = True
         except ValueError:
             is_valid_ip = False
+        if has_brackets and not isinstance(ip_obj, ipaddress.IPv6Address):
+            return 'gui_host 格式无效，方括号仅可用于包裹合法 IPv6 地址（例如 [::1]）'
         if not is_valid_ip:
             if ':' in raw_gui_host or not re.fullmatch(r'[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?(?:\.[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?)*', stripped_host):
                 return 'gui_host 格式无效，请填写有效的 IPv4、IPv6 或主机名（例如 127.0.0.1 或 0.0.0.0）'
@@ -344,14 +348,16 @@ def normalize_config(cfg):
         return cfg
     if isinstance(cfg.get("web_proxy"), str):
         cfg["web_proxy"] = cfg["web_proxy"].strip()
-    for account in cfg.get("accounts") or []:
+    raw_accounts = cfg.get("accounts")
+    for account in (raw_accounts if isinstance(raw_accounts, list) else ()):
         if not isinstance(account, dict):
             continue
         if isinstance(account.get("web_proxy"), str):
             account["web_proxy"] = account["web_proxy"].strip()
             if not account["web_proxy"]:
                 account.pop("web_proxy", None)
-        for group in account.get("groups") or []:
+        raw_groups = account.get("groups")
+        for group in (raw_groups if isinstance(raw_groups, list) else ()):
             if not isinstance(group, dict):
                 continue
             if group.get("chat") is not None:

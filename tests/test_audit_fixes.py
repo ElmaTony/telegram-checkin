@@ -1867,13 +1867,463 @@ class AuditV1123FixesUnitTests(unittest.TestCase):
 
     def test_frontend_v1123_contracts(self):
         app_js = (ROOT / 'static' / 'app.js').read_text(encoding='utf-8')
-        self.assertIn("actKey==='restart-service'", app_js)
+        self.assertIn('busyAllowedActions', app_js)
+        self.assertIn('isUpdateBusy||serverBusy||wasDisabled', app_js)
         self.assertNotIn("actKey==='restart-update'", app_js)
         self.assertIn('logsBodyHtml', app_js)
         self.assertIn('cancelEditorTopicScan', app_js)
         lg_js = (ROOT / 'static' / 'liquid-glass.js').read_text(encoding='utf-8')
         self.assertIn('ResizeObserver', lg_js)
         self.assertIn('nearPrevContainer', lg_js)
+
+
+class AuditV1124FixesUnitTests(unittest.TestCase):
+    def test_messager_default_base_dir_save_state_and_start_rollback(self):
+        from core import messager
+        real_ms = ROOT / 'data' / 'messager-state.json'
+        before_ms = (real_ms.stat().st_size, real_ms.stat().st_mtime_ns) if real_ms.exists() else None
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            with patch.object(messager, 'BASE_DIR', root), \
+                 patch.object(messager, 'STATE_PATH', root / 'data' / 'messager-state.json'), \
+                 patch.object(messager, 'TASKS_PATH', root / 'data' / 'messager.json'):
+                svc = messager.MessagerService(lambda: {}, lambda: False)
+                svc._state = {'status': 'idle', 'runs': {}, 'pending_deletes': []}
+                svc._save_state()
+                self.assertTrue((root / 'data' / 'locks' / 'messager-state.lock').exists())
+                self.assertTrue((root / 'data' / 'messager-state.json').exists())
+
+                cfg = {'accounts': [{'name': 'AccR', 'groups': []}]}
+                fake_loop = unittest.mock.MagicMock()
+                fake_loop.is_running.return_value = True
+                fake_task = {
+                    'id': 't1', 'account': 'AccR', 'chat': '-1001', 'title': 'G',
+                    'messages': ['hello'], 'total_count': 1, 'batch_size': 1,
+                    'interval_min_seconds': 15, 'interval_max_seconds': 20,
+                    'rest_min_seconds': 60, 'rest_max_seconds': 90,
+                }
+                with patch.object(svc, '_assert_account_authorized_prelaunch'), \
+                     patch.object(svc, '_save_state', side_effect=OSError('disk full')):
+                    with self.assertRaises(OSError):
+                        svc.start(fake_task, cfg, fake_loop, visible_ok=False)
+                self.assertEqual(svc._state.get('runs'), {})
+                self.assertNotIn('AccR', svc._run_locks)
+                self.assertFalse(svc.active)
+        after_ms = (real_ms.stat().st_size, real_ms.stat().st_mtime_ns) if real_ms.exists() else None
+        self.assertEqual(before_ms, after_ms)
+
+    def test_messager_cross_process_tombstones_and_ledger_merge(self):
+        from core import messager
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            state_path = messager._state_file(root)
+            state_path.parent.mkdir(parents=True, exist_ok=True)
+            disk_state = {
+                'status': 'idle',
+                'runs': {
+                    'AccOld': {'run_id': 'rid-gone', 'account': 'AccOld', 'status': 'stopped', 'sent_count': 1, 'total_count': 5},
+                },
+                'pending_deletes': [
+                    {'id': 'pd-gone', 'mid': '111', 'text': '已删消息', 'account': 'AccOld', 'chat': '-1001', 'due_ts': 100},
+                    {'id': 'pd-keep', 'mid': '222', 'text': '待删消息', 'account': 'AccOld', 'chat': '-1001', 'due_ts': 200},
+                ],
+                'daily_runs': {'t1::__scheme__': {'last_date': '2026-12-24', 'run_id': 'r2'}},
+                'task_daily_counts': {'2026-12-24': {'t1': 3}},
+                'daily_counts': {'2026-12-24': {'AccOld|-1001': 3}},
+                'last_sent_by_account': {'AccOld': 100.0},
+                'last_sent_by_target': {'AccOld|-1001': 100.0},
+            }
+            state_path.write_text(json.dumps(disk_state, ensure_ascii=False), encoding='utf-8')
+            svc = messager.MessagerService(lambda: {}, lambda: False, base_dir=root)
+            svc._state = {
+                'status': 'idle',
+                'runs': {},
+                'pending_deletes': [],
+                'daily_runs': {'t1::__scheme__': {'last_date': '2026-12-23', 'run_id': 'r1'}},
+                'task_daily_counts': {'2026-12-24': {'t1': 1}},
+                'daily_counts': {'2026-12-24': {'AccOld|-1001': 1}},
+                'last_sent_by_account': {'AccOld': 50.0},
+                'last_sent_by_target': {'AccOld|-1001': 50.0},
+            }
+            svc._state_mtime_ns = 1
+            with svc._lock:
+                svc._mark_dismissed_run_id_locked('rid-gone')
+                svc._mark_deleted_pd_sig_locked({'id': 'pd-gone', 'mid': '111'})
+            svc._save_state()
+            merged = json.loads(state_path.read_text(encoding='utf-8'))
+            self.assertNotIn('AccOld', merged.get('runs', {}))
+            pd_ids = [it.get('id') for it in merged.get('pending_deletes', [])]
+            self.assertNotIn('pd-gone', pd_ids)
+            self.assertIn('pd-keep', pd_ids)
+            self.assertEqual(merged['daily_runs']['t1::__scheme__']['last_date'], '2026-12-24')
+            self.assertEqual(merged['task_daily_counts']['2026-12-24']['t1'], 3)
+            self.assertEqual(merged['daily_counts']['2026-12-24']['AccOld|-1001'], 3)
+            self.assertEqual(merged['last_sent_by_account']['AccOld'], 100.0)
+            self.assertEqual(merged['last_sent_by_target']['AccOld|-1001'], 100.0)
+
+    def test_messager_send_batch_rechecks_stop_and_pause_before_first_send(self):
+        from core import messager
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            sent_texts = []
+
+            class DummyEngine:
+                def __init__(self, acc, cfg):
+                    self.last_sent_mids = set()
+                    self.last_draft_warning = None
+
+                async def start(self, headless=True):
+                    pass
+
+                async def close(self):
+                    pass
+
+                async def open_chat(self, *args, **kwargs):
+                    pass
+
+                async def send_text(self, text):
+                    sent_texts.append(text)
+                    return {'ok': True, 'mid': '1'}
+
+                from contextlib import asynccontextmanager
+
+                @asynccontextmanager
+                async def preserve_draft(self):
+                    yield
+
+            cfg = {'accounts': [{'name': 'A', 'groups': []}]}
+            task = {
+                'id': 't-pre', 'account': 'A', 'chat': '-1001', 'title': 'G',
+                'messages': ['msg1', 'msg2'], 'total_count': 2, 'batch_size': 2,
+                'interval_min_seconds': 5, 'interval_max_seconds': 5,
+                'rest_min_seconds': 60, 'rest_max_seconds': 60,
+            }
+            deck = messager.MessageDeck(task['messages'], order='sequential')
+            for flag in ('pause_requested', 'stop_requested'):
+                sent_texts.clear()
+                svc = messager.MessagerService(
+                    lambda: cfg, lambda: False, base_dir=root / flag,
+                    engine_factory=DummyEngine, sleep_fn=lambda _: asyncio.sleep(0),
+                    post_send_settle=0.0, pre_send_settle=(0.0, 0.0),
+                )
+                svc._state = {'status': 'running', 'runs': {'A': {'status': 'running', 'sent_count': 0, 'total_count': 2}}, 'pending_deletes': []}
+                svc._ctx_for('A')[flag] = True
+                if flag == 'stop_requested':
+                    with self.assertRaises(asyncio.CancelledError):
+                        asyncio.run(svc._send_batch(task, deck, 0, None))
+                else:
+                    res = asyncio.run(svc._send_batch(task, deck, 0, None))
+                    self.assertTrue(res.get('paused_early'))
+                self.assertEqual(sent_texts, [])
+
+    def test_messager_sleep_cancellable_uses_absolute_wall_ts(self):
+        from core import messager
+        with tempfile.TemporaryDirectory() as tmp:
+            slept = []
+            async def fake_sleep(dt):
+                slept.append(dt)
+                # 模拟挂起 5 秒后唤醒
+                fake_clock['t'] += 5.0
+
+            fake_clock = {'t': 1000.0}
+            svc = messager.MessagerService(lambda: {}, lambda: False, base_dir=Path(tmp), sleep_fn=fake_sleep)
+            svc._state = {'status': 'waiting', 'runs': {'A': {'status': 'waiting', 'sent_count': 0, 'total_count': 1}}, 'pending_deletes': []}
+            svc._primary_account = 'A'
+            svc._ctx_for('A')['pause_requested'] = True
+            async def trigger_resume():
+                await asyncio.sleep(0.01)
+                fake_clock['t'] = 1002.0
+                svc._ctx_for('A')['pause_requested'] = False
+            async def _run():
+                resumer = asyncio.create_task(trigger_resume())
+                await svc._sleep_cancellable(20, absolute_wall_ts=1004.0, use_hard_stop=False, account='A')
+                await resumer
+            with patch.object(svc, '_rate_clock_ts', side_effect=lambda *a, **k: fake_clock['t']):
+                asyncio.run(_run())
+            self.assertEqual(len(slept), 1)
+            self.assertAlmostEqual(slept[0], 2.0, delta=0.5)
+
+    def test_restore_draft_handles_emoji_img_alt_without_duplication(self):
+        from playwright.async_api import async_playwright
+        async def _run():
+            with tempfile.TemporaryDirectory() as tmp:
+                with patch.object(web_engine, 'PROFILES_DIR', Path(tmp)):
+                    eng = web_engine.WebEngine({'name': 'Fixture'}, {})
+                eng._expected_peer = '-101'
+                eng._expected_topic_id = ''
+                eng.assert_destination = AsyncMock()
+                eng.opened_chat_info = AsyncMock(return_value={'composer_peer': '-101', 'topic_id': ''})
+                async with async_playwright() as p:
+                    browser = await p.chromium.launch(
+                        **({} if Path(p.chromium.executable_path).is_file() else ({'channel': 'msedge'} if sys.platform == 'win32' else {})),
+                        headless=True,
+                    )
+                    page = await browser.new_page()
+                    await page.set_content('''
+                        <div contenteditable="true" class="input-message-input"></div>
+                        <script>
+                        const el = document.querySelector('[contenteditable]');
+                        el.addEventListener('paste', ev => {
+                            ev.preventDefault();
+                            el.innerHTML = ev.clipboardData.getData('text/html');
+                        });
+                        </script>
+                    ''')
+                    eng.page = page
+                    orig_html = '你好<img alt="🙂" src="data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///ywAAAAAAQABAAACAUwAOw==">世界'
+                    backup = Path(tmp) / 'draft.json'
+                    backup.write_text('{}', encoding='utf-8')
+                    rec = {'peer': '-101', 'topic_id': '', 'text': '你好🙂世界', 'html': orig_html, 'has_atoms': True}
+                    await eng._restore_draft(rec, backup)
+                    self.assertIsNone(eng.last_draft_warning)
+                    self.assertFalse(backup.exists())
+                    self.assertEqual(await page.locator('[contenteditable] img[alt]').count(), 1)
+                    await browser.close()
+        asyncio.run(_run())
+
+    def test_gui_remote_access_does_not_block_on_round_lock(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cfg_path = root / 'config.yaml'
+            cfg_path.write_text('accounts: []\n', encoding='utf-8')
+            locks_dir = root / 'data' / 'locks'
+            round_lock = locks.FileLock(locks_dir / 'round.lock').acquire()
+            try:
+                client = gui.app.test_client()
+                with patch.object(gui, 'BASE_DIR', root), \
+                     patch.object(gui, 'CONFIG_PATH', cfg_path), \
+                     patch.object(config, 'CONFIG_PATH', cfg_path), \
+                     patch.object(gui, 'read_cfg', return_value={'accounts': []}), \
+                     patch.object(gui, 'save_config'), \
+                     patch.object(gui, 'revision', return_value='rev1'):
+                    resp = client.post('/api/remote-access', json={'public_url': 'https://example.invalid/m', 'generate_token': False, 'restart': False})
+                self.assertEqual(resp.status_code, 200)
+                self.assertTrue(resp.get_json()['ok'])
+            finally:
+                round_lock.release()
+
+    def test_gui_config_save_rename_delete_conflicts_and_cleanup(self):
+        real_cfg = ROOT / 'config.yaml'
+        before_cfg = (real_cfg.stat().st_size, real_cfg.stat().st_mtime_ns) if real_cfg.exists() else None
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            prof_dir = root / 'data' / 'web_profiles'
+            prof_dir.mkdir(parents=True)
+            cfg_path = root / 'config.yaml'
+            cfg_path.write_text('accounts:\n  - name: OldA\n    groups: []\n  - name: OldB\n    groups: []\n', encoding='utf-8')
+            (prof_dir / 'OldA.uid.json').write_text('{"uid":"1000001"}', encoding='utf-8')
+            (prof_dir / 'OldB.uid.json').write_text('{"uid":"1000002"}', encoding='utf-8')
+            client = gui.app.test_client()
+            with patch.object(gui, 'BASE_DIR', root), \
+                 patch.object(gui, 'CONFIG_PATH', cfg_path), \
+                 patch.object(config, 'CONFIG_PATH', cfg_path), \
+                 patch.object(web_engine, 'PROFILES_DIR', prof_dir), \
+                 patch.object(gui, 'load_state', return_value={}), \
+                 patch.object(gui, 'save_state'):
+                # 同批删 OldA + 改名 OldB -> OldA 必须拦截
+                bad_rev = gui.revision(gui.read_cfg())
+                r_conflict = client.post('/api/config', json={
+                    'cfg': {'accounts': [{'name': 'OldA', 'groups': []}]},
+                    'revision': bad_rev,
+                    'renames': {'OldB': 'OldA'},
+                })
+                self.assertGreaterEqual(r_conflict.status_code, 400)
+                self.assertIn('冲突', r_conflict.get_json().get('error', ''))
+
+                # 正常删除 OldA + 改名 OldB -> NewB：删除暂存 uid 文件并刷新 UID 缓存
+                cur_rev = gui.revision(gui.read_cfg())
+                with patch.object(gui.MESSAGER, 'apply_account_changes'), \
+                     patch.object(gui.MESSAGER.auth_service, 'invalidate_uid_cache') as mock_clear_uid:
+                    r_ok = client.post('/api/config', json={
+                        'cfg': {'accounts': [{'name': 'NewB', 'groups': []}]},
+                        'revision': cur_rev,
+                        'renames': {'OldB': 'NewB'},
+                    })
+                self.assertEqual(r_ok.status_code, 200)
+                self.assertFalse((prof_dir / 'OldA.uid.json').exists())
+                self.assertEqual(list(prof_dir.glob('rm-*.uid.json')), [])
+                called_accs = {c.args[0] for c in mock_clear_uid.call_args_list if c.args}
+                self.assertTrue({'OldA', 'OldB', 'NewB'}.issubset(called_accs), called_accs)
+        after_cfg = (real_cfg.stat().st_size, real_cfg.stat().st_mtime_ns) if real_cfg.exists() else None
+        self.assertEqual(before_cfg, after_cfg)
+
+    def test_gui_status_cfg_error_clears_after_valid_config_save(self):
+        client = gui.app.test_client()
+        with tempfile.TemporaryDirectory() as tmp:
+            with patch.object(gui, 'BASE_DIR', Path(tmp)), \
+                 patch.dict(gui.BOT, {'cfg_error': '旧配置错误', 'busy': False, 'scanning': False}):
+                with patch.object(gui, 'read_cfg', side_effect=ValueError('bad yaml')):
+                    r_bad = client.get('/api/status')
+                self.assertEqual(r_bad.status_code, 200)
+                self.assertTrue(r_bad.get_json().get('cfg_error'))
+
+                with patch.object(gui, 'read_cfg', return_value={'accounts': []}), \
+                     patch.object(gui, 'validate_config', return_value=None), \
+                     patch.object(gui, '_fast_load_state', return_value={}):
+                    r_good = client.get('/api/status')
+                self.assertEqual(r_good.status_code, 200)
+                self.assertIsNone(r_good.get_json().get('cfg_error'))
+                self.assertIsNone(gui.BOT['cfg_error'])
+
+    def test_gui_schedule_graceful_restart_resets_updater_progress_when_busy(self):
+        from core import updater
+        updater._set_progress('restarting', '准备重启', in_progress=True, percent=100)
+        with patch.dict(gui._RESTART_STATE, {'pending': False, 'closing': False}), \
+             patch.dict(gui.BOT, {'busy': True, 'scanning': False}), \
+             patch.object(gui, '_refresh_login'):
+            started = gui._schedule_graceful_restart(lambda *a, **k: None, {}, 0.01, '9.9.9', from_update=True, progress_msg='准备重启')
+            self.assertTrue(started)
+            time.sleep(0.15)
+        prog = updater.get_update_progress()
+        self.assertFalse(prog.get('in_progress'))
+        self.assertEqual(prog.get('phase'), 'restart_deferred')
+
+    def test_notifications_round_message_filters_chats_by_account_incl_disabled(self):
+        cfg = {
+            'accounts': [{
+                'name': 'Acc1',
+                'enabled': True,
+                'groups': [
+                    {'chat': '-101', 'title': '选中停用群', 'enabled': False},
+                    {'chat': '-102', 'title': '未选群', 'enabled': True},
+                ],
+            }],
+            'schedule': {'timezone': 'UTC'},
+        }
+        st = {'_last': {'Acc1': {'-101': {'date': '2026-12-24', 'confirm': 'success', 'sent': True}}}}
+        _title, body, _issues = notifications.round_message(cfg, st, chats_by_account={'Acc1': ['-101']}, today='2026-12-24')
+        self.assertIn('选中停用群', body)
+        self.assertNotIn('未选群', body)
+
+    def test_runner_second_pass_flushes_csv_on_cancel(self):
+        import csv
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cfg = {'reply_second_pass': True, 'accounts': [{'name': 'AccC', 'groups': [{'chat': '-101', 'title': 'G1', 'message': '签到'}]}]}
+            account = cfg['accounts'][0]
+            state_obj = {'_last': {}}
+
+            class CancelSecondPassEngine:
+                def __init__(self, *a, **k):
+                    self.last_draft_warning = None
+                async def preflight_network(self):
+                    pass
+                async def launch(self):
+                    pass
+                async def ensure_login(self):
+                    pass
+                async def close(self):
+                    pass
+                async def open_chat(self, *a, **k):
+                    pass
+
+            send_actions = [{'ok': True, 'sent': True, 'confirm': 'unconfirmed', 'sent_mids': ['1'], 'boundary': {'peer': '-101', 'cutoff': 1}}]
+            with patch.object(runner, 'BASE_DIR', root), \
+                 patch.object(runner, 'record_last'), \
+                 patch.object(runner, 'record_title'), \
+                 patch.object(runner, 'recheck_eligible', return_value=True), \
+                 patch.object(web_engine, 'WebEngine', CancelSecondPassEngine), \
+                 patch.object(runner, '_send_group_actions', AsyncMock(return_value=(None, send_actions, False, None))), \
+                 patch.object(runner, 'append_history') as mock_hist, \
+                 patch.object(runner, '_recheck', AsyncMock(side_effect=asyncio.CancelledError())):
+                with self.assertRaises(asyncio.CancelledError):
+                    asyncio.run(runner._web_account_worker(account, cfg, state_obj, '2026-12-24', 0, 0, 0, None, recheck=False))
+                self.assertTrue(mock_hist.called)
+
+    def test_updater_start_async_cancel_sets_cancelled_and_scheduler_ignores_failed_snap(self):
+        from core import updater
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            app_dir = root / 'app'
+            app_dir.mkdir()
+            updater._CANCEL_EVENT.clear()
+            with patch.object(updater, 'apply_update', side_effect=updater.UpdateCancelledError('用户取消')):
+                res = updater.start_async_update({}, base_dir=root, app_dir=app_dir)
+                self.assertTrue(res.get('started'))
+                deadline = time.monotonic() + 3.0
+                while time.monotonic() < deadline and updater.get_update_progress().get('in_progress'):
+                    time.sleep(0.02)
+            prog = updater.get_update_progress()
+            self.assertEqual(prog.get('phase'), 'cancelled')
+            self.assertNotEqual(prog.get('phase'), 'failed')
+
+            # AutoUpdateScheduler.tick() 必须忽略 ok=False 快照
+            called = {'apply': 0}
+            sched = updater.AutoUpdateScheduler(
+                lambda: {'auto_update': {'enabled': True, 'apply_automatically': True, 'check_interval_hours': 1}},
+                lambda: False,
+                base_dir=root,
+                app_dir=app_dir,
+                check_fn=lambda *a, **k: {'ok': False, 'update_available': True, 'latest_version': '9.9.9', 'asset_url': 'https://x', 'sha256_url': 'https://x.sha'},
+                apply_fn=lambda *a, **k: called.__setitem__('apply', called['apply'] + 1),
+            )
+            asyncio.run(sched.tick(force_check=True, allow_apply=True))
+            self.assertEqual(called['apply'], 0)
+
+    def test_migration_empty_local_storage_does_not_overwrite_existing_profile(self):
+        from core import migration
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            pdir = root / 'data' / 'web_profiles' / 'AccM'
+            pdir.mkdir(parents=True)
+            (pdir / 'keep.txt').write_text('intact', encoding='utf-8')
+            bundle = root / 'bundle.zip'
+            import zipfile
+            import hashlib
+            cfg_bytes = b'accounts:\n  - name: AccM\n    groups: []\n'
+            sess_bytes = json.dumps({'account': 'AccM', 'safe_name': 'AccM', 'local_storage': {}}).encode('utf-8')
+            manifest = {
+                'format': migration.BUNDLE_FORMAT,
+                'version': 1,
+                'created_at': '2026-12-24T00:00:00Z',
+                'files': {
+                    'config.yaml': hashlib.sha256(cfg_bytes).hexdigest(),
+                    'sessions/AccM.session.json': hashlib.sha256(sess_bytes).hexdigest(),
+                },
+            }
+            with zipfile.ZipFile(bundle, 'w') as zf:
+                zf.writestr('BUNDLE-MANIFEST.json', json.dumps(manifest))
+                zf.writestr('config.yaml', cfg_bytes)
+                zf.writestr('sessions/AccM.session.json', sess_bytes)
+            migration.import_cloud_bundle(bundle, base_dir=root, cloud_adapt=False)
+            self.assertEqual((pdir / 'keep.txt').read_text(encoding='utf-8'), 'intact')
+            self.assertFalse((root / 'data' / 'web_profiles' / 'AccM.session.json').exists())
+
+    def test_app_collect_cli_locks_includes_real_account_locks(self):
+        import app
+        with tempfile.TemporaryDirectory() as tmp:
+            locks_dir = Path(tmp)
+            (locks_dir / 'MyAcc.lock').write_text('', encoding='utf-8')
+            (locks_dir / 'messager-run-myacc.lock').write_text('', encoding='utf-8')
+            (locks_dir / 'config.lock').write_text('', encoding='utf-8')
+            fixed, run_locks, acc_locks = app._collect_cli_locks(locks_dir, '--export-data', update_mode=False)
+            names = [n for n, _ in [*fixed, *run_locks, *acc_locks]]
+            self.assertIn('MyAcc.lock', names)
+            self.assertIn('messager-run-myacc.lock', names)
+            self.assertNotIn('config.lock', names)
+
+    def test_config_rejects_bracketed_non_ipv6_host(self):
+        for bad_host in ('[localhost]', '[example.com]', '[127.0.0.1]'):
+            with self.subTest(bad_host=bad_host):
+                err = config.validate_config({'accounts': [], 'gui_host': bad_host})
+                self.assertIsNotNone(err)
+        self.assertIsNone(config.validate_config({'accounts': [], 'gui_host': '[::1]'}))
+
+    def test_checkin_merge_unresolved_retry_map_skips_disabled_items(self):
+        cfg = {
+            'accounts': [
+                {'name': 'EnabledAcc', 'enabled': True, 'groups': [
+                    {'chat': '-101', 'enabled': True},
+                    {'chat': '-102', 'enabled': False},
+                ]},
+                {'name': 'DisabledAcc', 'enabled': False, 'groups': [
+                    {'chat': '-201', 'enabled': True},
+                ]},
+            ],
+        }
+        prev = {'EnabledAcc': ['-101', '-102'], 'DisabledAcc': ['-201']}
+        merged = checkin._merge_unresolved_retry_map(cfg, {'_last': {}}, '2026-12-24', prev, {})
+        self.assertEqual(merged, {'EnabledAcc': ['-101']})
 
 
 if __name__ == '__main__':

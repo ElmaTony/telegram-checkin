@@ -286,8 +286,16 @@ async def main():
   await page.locator('[data-action="refresh-logs"]').wait_for()
   async with page.expect_response('**/api/status'):pass
   assert await page.evaluate("document.querySelector('#log-search') === window.__emptyLogSearch || document.querySelector('#log-search').value === 'typing-in-empty'")
-  await page.locator('#log-search').fill('typing-in-empty')
-  await page.locator('#log-search').focus()
+  # v1.12.4: explicit filter & reset re-renders logs list cleanly
+  await page.locator('#log-search').fill('')
+  await page.locator('[data-action="log-reset"]').click()
+  await page.get_by_text('本地测试日志',exact=False).wait_for()
+  await page.locator('#log-search').fill('empty-check')
+  await page.locator('#log-filters button[type="submit"]').click()
+  await page.get_by_text('没有匹配的日志记录',exact=True).wait_for()
+  await page.locator('[data-action="log-reset"]').click()
+  await page.get_by_text('本地测试日志',exact=False).wait_for()
+  assert await page.locator('#log-search').input_value()==''
   await page.get_by_role('button',name='签到工作台',exact=True).click()
   # v1.12.3: overview filter click animates sliding lens smoothly across container rebuild
   await page.locator('.task-surface > .filters > .lg-lens').wait_for(state='attached')
@@ -358,6 +366,11 @@ async def main():
   await page.locator('[data-action-field="message"][data-index="0"]').fill('   ')
   await page.get_by_role('button',name='保存到草稿',exact=True).click()
   await page.locator('#editor-error').filter(has_text='文字签到必须配置发送文字').wait_for()
+  # v1.12.4: mutating actions clears stale editor error and keeps it cleared across redraw
+  await page.get_by_role('button',name='添加动作',exact=True).click()
+  await page.locator('#editor-error').wait_for(state='hidden')
+  await page.locator('[data-action="remove-action"][data-index="1"]').click()
+  await page.locator('#editor-error').wait_for(state='hidden')
   await page.get_by_role('button',name='取消',exact=True).click()
   await page.locator('#modal').wait_for(state='hidden')
   # Mark an enabled-false chat in status, wait for status sync, and ensure select-unfinished-chats skips it

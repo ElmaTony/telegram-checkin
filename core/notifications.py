@@ -322,36 +322,44 @@ def _card_summary(description):
     return next((line.removeprefix('概览：') for line in description.splitlines() if line.startswith('概览：')), '')
 
 
-def round_message(cfg, state, *, only=None, chats=None, accounts=None, error='', cancelled=False, source='手动签到', today=None, prefix=''):
+def round_message(cfg, state, *, only=None, chats=None, chats_by_account=None, accounts=None, error='', cancelled=False, source='手动签到', today=None, prefix=''):
     current = now(cfg)
     date = today or f'{current:%Y-%m-%d}'
     counts = {'success': 0, 'unconfirmed': 0, 'failed': 0, 'pending': 0}
     rows, per_account = [], {}
+    cba_map = {str(k): {str(x) for x in v} for k, v in chats_by_account.items()} if isinstance(chats_by_account, dict) else None
     for account in cfg.get('accounts', []):
-        if not only and account.get('enabled') is False:
-            continue
-        if only and account['name'] != only:
-            continue
-        if accounts and account['name'] not in accounts:
-            continue
+        acc_name = account['name']
+        if cba_map is not None:
+            if acc_name not in cba_map:
+                continue
+            acc_chats = cba_map[acc_name]
+        else:
+            if not only and account.get('enabled') is False:
+                continue
+            if only and acc_name != only:
+                continue
+            if accounts and acc_name not in accounts:
+                continue
+            acc_chats = set(map(str, chats)) if chats is not None else None
         for group in account.get('groups', []):
             chat = str(group['chat'])
-            if chats is None and group.get('enabled') is False:
+            if acc_chats is None and group.get('enabled') is False:
                 continue
-            if chats is not None and chat not in chats:
+            if acc_chats is not None and chat not in acc_chats:
                 continue
-            result = state.get('_last', {}).get(account['name'], {}).get(chat, {})
+            result = state.get('_last', {}).get(acc_name, {}).get(chat, {})
             if not isinstance(result, dict) or result.get('date') != date:
                 result = {}
-            confirm = result.get('confirm') or ('success' if state.get(account['name'], {}).get(chat) == date else 'pending')
+            confirm = result.get('confirm') or ('success' if state.get(acc_name, {}).get(chat) == date else 'pending')
             confirm = confirm if confirm in counts else 'failed'
             counts[confirm] += 1
-            acc_counts = per_account.setdefault(account['name'], dict.fromkeys(counts, 0))
+            acc_counts = per_account.setdefault(acc_name, dict.fromkeys(counts, 0))
             acc_counts[confirm] += 1
             name = str(group.get('title') or chat)
             if group.get('topic'):
                 name += ' / ' + group['topic']
-            rows.append({**result, 'account': account['name'], 'name': name, 'chat': chat, 'confirm': confirm})
+            rows.append({**result, 'account': acc_name, 'name': name, 'chat': chat, 'confirm': confirm})
     drafts = [row for row in rows if row.get('draft_warning')]
     shared = sum(row['confirm'] == 'success' and row.get('source') == 'shared' for row in rows)
     issues = bool(counts['unconfirmed'] or counts['failed'] or counts['pending'] or drafts or error or cancelled)

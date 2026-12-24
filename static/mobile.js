@@ -156,6 +156,8 @@ function renderMessagerAuthUi(){
    if(nextInp&&savedDraft)nextInp.value=savedDraft;
    sheet.scrollTop=prevScroll;
    if(focusId==='messager-auth-tokens-input'&&nextInp)nextInp.focus({preventScroll:true});
+   const authErr=sheet.querySelector('#messager-auth-err');
+   if(authErr&&!authErr.hidden&&authErr.textContent.trim())authErr.scrollIntoView({block:'nearest'});
   }
  }
 }
@@ -201,6 +203,11 @@ function setConnectionUi(online,label){
 
 function renderBanner(){
  if(!bannerEl)return;
+ if(state.authBlockedMsg){
+  bannerEl.innerHTML=`<div class="m-banner-text"><strong>需要访问令牌或权限校验失败</strong><span>${esc(state.authBlockedMsg)}</span></div>${button('reopen-token-dialog','输入令牌',{kind:'small primary'})}`;
+  bannerEl.hidden=false;
+  return;
+ }
  const s=state.status;
  if(!s){bannerEl.hidden=true;bannerEl.innerHTML='';return;}
  const job=s.job||{};
@@ -254,11 +261,6 @@ function renderBanner(){
    bannerEl.hidden=false;
    return;
   }
- }
- if(state.authBlockedMsg){
-  bannerEl.innerHTML=`<div class="m-banner-text"><strong>需要访问令牌或权限校验失败</strong><span>${esc(state.authBlockedMsg)}</span></div>${button('reopen-token-dialog','输入令牌',{kind:'small primary'})}`;
-  bannerEl.hidden=false;
-  return;
  }
  state.maxUpdatePct=0;
  bannerEl.hidden=true;
@@ -945,6 +947,7 @@ async function refreshAll(silent=false){
    }
   }
   state.status=st;
+  state.authBlockedMsg='';
   if(state.pendingProbeView&&!st?.busy&&st?.job?.mode==='probe'&&st?.probe?.result){
    state.pendingProbeView=false;
    const pr=st.probe.result;
@@ -1027,7 +1030,7 @@ function prevVersionMatched(prevVer,curVer){
  return Boolean(prevVer&&curVer&&prevVer===curVer);
 }
 
-async function ensureTabData(tab){
+async function ensureTabData(tab,{force=false}={}){
  if(tab==='system'){
   const tasks=[api('/api/automation').then(d=>{
    state.automation=d;
@@ -1040,7 +1043,7 @@ async function ensureTabData(tab){
     };
    }
   }).catch(()=>{})];
-  if(!state.logsText)tasks.push(loadLogs(true));
+  if(force||!state.logsText)tasks.push(loadLogs(true));
   await Promise.allSettled(tasks);
  }else if(tab==='messager'){
   const d=await api('/api/messager').catch(()=>null);
@@ -1209,6 +1212,7 @@ async function pollQrLogin(){
   }else{
    stopQrPoll();
    await refreshAll(true);
+   if(snap.status==='completed')notify('登录成功，会话已保存');
   }
  }catch{
   if(epoch===qrStateEpoch&&!qrPasswordSubmitting&&sheet?.open&&state.qrLogin&&['starting','waiting_qr','awaiting_password'].includes(state.qrLogin.status)){
@@ -1357,7 +1361,7 @@ async function handleAction(el){
  }
  if(act==='refresh'||act==='refresh-messager'){
   const ok=await refreshAll(false);
-  if(ok&&state.tab==='system'){await ensureTabData('system');render({force:true});}
+  if(ok&&state.tab==='system'){await ensureTabData('system',{force:true});render({force:true});}
   if(ok)notify('状态已同步');
   return;
  }
@@ -1860,6 +1864,7 @@ async function handleAction(el){
 }
 
 const MOBILE_UI_ONLY_ACTIONS=new Set(['set-theme','close-sheet','go-tab','filter-checkin','set-status-filter','reset-automation-draft','inspect-chat','run-chat-confirm-prompt','probe-account','reopen-token-dialog','m-start-preset','m-edit-preset','messager-preset-reserve','messager-adjust-step','reset-messager-adjust','messager-open-auth-modal','messager-copy-uid']);
+const MOBILE_BUSY_ALLOWED_ACTIONS=new Set(['refresh','refresh-messager','logout-token','cancel-job','pause-messager','resume-messager','stop-messager','dismiss-messager-run','messager-detect-uid','messager-sync-auth','messager-remove-auth','refresh-logs','cancel-qr-login']);
 let sheetBackdropDown=false;
 document.addEventListener('pointerdown',ev=>{
  isPointerDown=true;
@@ -1898,12 +1903,9 @@ document.addEventListener('click',ev=>{
    if(needLock){
     activeActionLocks.delete(actKey);
     if(btn.isConnected){
-     if(actKey==='restart-service'||actKey==='apply-update'||actKey==='check-update'){
-      const uBusy=Boolean(state.checkingUpdate||state.applyingUpdate||state.reconnectingUntil>Date.now()||state.updateStatus?.progress?.in_progress);
-      btn.disabled=uBusy||Boolean(state.status?.busy);
-     }else{
-      btn.disabled=wasDisabled;
-     }
+     const uBusy=Boolean(state.checkingUpdate||state.applyingUpdate||state.reconnectingUntil>Date.now()||state.updateStatus?.progress?.in_progress);
+     if(MOBILE_BUSY_ALLOWED_ACTIONS.has(actKey))btn.disabled=wasDisabled;
+     else btn.disabled=uBusy||Boolean(state.status?.busy)||wasDisabled;
     }
    }
   });
@@ -1937,6 +1939,14 @@ document.addEventListener('input',ev=>{
   syncMobileAutomationDirty();
   return;
  }
+ if(el.closest('#m-preset-edit-form')){
+  const eb=sheet?.querySelector('#m-preset-edit-err');
+  if(eb){eb.hidden=true;eb.textContent='';}
+ }
+ if(el.closest('#m-reserve-form')){
+  const eb=sheet?.querySelector('#m-reserve-err');
+  if(eb){eb.hidden=true;eb.textContent='';}
+ }
  if(el.dataset.adjustField){
   const ctx=findAdjustContext(el.dataset.adjustSlot||'');
   if(!ctx)return;
@@ -1951,6 +1961,14 @@ document.addEventListener('input',ev=>{
 
 document.addEventListener('change',ev=>{
  const el=ev.target;
+ if(el.closest('#m-preset-edit-form')){
+  const eb=sheet?.querySelector('#m-preset-edit-err');
+  if(eb){eb.hidden=true;eb.textContent='';}
+ }
+ if(el.closest('#m-reserve-form')){
+  const eb=sheet?.querySelector('#m-reserve-err');
+  if(eb){eb.hidden=true;eb.textContent='';}
+ }
  if(el.id==='m-account-filter'){state.accountFilter=el.value;render({force:true});return;}
  if(el.id==='m-log-level'){state.logLevel=el.value;loadLogs(false).catch(()=>{});return;}
  if(el.id==='m-edit-stop-enabled'){const b=sheet?.querySelector('#m-edit-stop-body');if(b)b.hidden=!el.checked;const inp=sheet?.querySelector('#m-edit-stop-time');if(inp)inp.disabled=!el.checked;return;}
@@ -2005,6 +2023,7 @@ document.addEventListener('submit',ev=>{
    }
    const rem=Boolean(document.querySelector('#token-remember')?.checked);
    saveToken(tok,rem);
+   state.authBlockedMsg='';
    const tokInp=document.querySelector('#token-input');if(tokInp)tokInp.value='';
    if(errEl){errEl.hidden=true;errEl.textContent='';}
    document.querySelector('#token-dialog').close();
@@ -2016,7 +2035,7 @@ document.addEventListener('submit',ev=>{
    const fd=new FormData(form);
    const pid=form.dataset.presetId;
    const errBox=form.querySelector('#m-preset-edit-err');
-   const showErr=msg=>{if(errBox){errBox.hidden=false;errBox.textContent=msg;}else throw new Error(msg);};
+   const showErr=msg=>{if(errBox){errBox.hidden=false;errBox.textContent=msg;errBox.scrollIntoView({block:'nearest'});}else throw new Error(msg);};
    const stopOn=Boolean(form.querySelector('#m-edit-stop-enabled')?.checked);
    const stopVal=stopOn?normalizeHmTime(fd.get('stop_time')):'';
    if(stopOn&&!/^(?:[01]\d|2[0-3]):[0-5]\d$/.test(stopVal))return showErr('最晚停止时间须为 HH:MM（00:00–23:59）');
@@ -2028,6 +2047,19 @@ document.addEventListener('submit',ev=>{
    const list=copy(state.messager?.tasks||[]);
    const idx=list.findIndex(t=>t.id===pid);
    if(idx<0)return showErr('找不到目标方案');
+   if(stopOn&&Boolean(list[idx].reservation?.enabled)){
+    const rStart=normalizeHmTime(list[idx].reservation?.start_time||'');
+    const rEnd=normalizeHmTime(list[idx].reservation?.end_time||'');
+    if(/^(?:[01]\d|2[0-3]):[0-5]\d$/.test(rStart)&&/^(?:[01]\d|2[0-3]):[0-5]\d$/.test(rEnd)){
+     const toMin=hm=>Number(hm.slice(0,2))*60+Number(hm.slice(3,5));
+     const sm=toMin(rStart),em=toMin(rEnd),stm=toMin(stopVal);
+     const span=(em>sm)?(em-sm):(em+1440-sm);
+     const stopOff=(stm>=sm)?(stm-sm):(stm+1440-sm);
+     if(stopOff>0&&stopOff<span){
+      return showErr(`最晚停止时间（${stopVal}）早于预约启动窗口结束时间（${rEnd}），请调晚停止时间`);
+     }
+    }
+   }
    const maxTotal=Number(state.messager?.guardrails?.max_total_count)||MESSAGER_MAX_TOTAL;
    const totVal=Number(fd.get('total_count'));
    const batchVal=Number(fd.get('batch_size'));
@@ -2086,7 +2118,7 @@ document.addEventListener('submit',ev=>{
    const fd=new FormData(form);
    const pid=form.dataset.presetId;
    const errBox=form.querySelector('#m-reserve-err');
-   const showErr=msg=>{if(errBox){errBox.hidden=false;errBox.textContent=msg;}else throw new Error(msg);};
+   const showErr=msg=>{if(errBox){errBox.hidden=false;errBox.textContent=msg;errBox.scrollIntoView({block:'nearest'});}else throw new Error(msg);};
    const startTime=normalizeHmTime(fd.get('start_time'));
    const endTime=normalizeHmTime(fd.get('end_time'));
    if(!/^(?:[01]\d|2[0-3]):[0-5]\d$/.test(startTime)||!/^(?:[01]\d|2[0-3]):[0-5]\d$/.test(endTime)){
@@ -2221,6 +2253,24 @@ document.addEventListener('submit',ev=>{
   delete form.dataset.submitting;
   if(submitBtn&&submitBtn.isConnected)submitBtn.disabled=(fid==='m-qr-pwd-form'&&Boolean(state.qrLogin?.password_submitting))?true:wasDisabled;
  });
+});
+
+document.addEventListener('focusout',ev=>{
+ const el=ev?.target;
+ if(!el)return;
+ const isAdjustStop=el.dataset?.adjustField==='stop_time';
+ const isReserveTime=Boolean(el.closest?.('#m-reserve-form')&&(el.name==='start_time'||el.name==='end_time'));
+ if(el.id==='m-edit-stop-time'||isReserveTime||isAdjustStop){
+  const pad=normalizeHmTime(el.value);
+  if(/^(?:[01]\d|2[0-3]):[0-5]\d$/.test(pad)&&pad!==el.value){
+   el.value=pad;
+   if(isAdjustStop){
+    const box=el.closest('.messager-adjust-box');
+    const ctx=box?findAdjustContext(box.dataset.adjustSlot||''):null;
+    if(ctx){ctx.draft.stop_time=pad;ctx.draft.dirty=true;syncAdjustBoxDom(box,ctx.draft,ctx.runtime);}
+   }
+  }
+ }
 });
 
 if(main)main.addEventListener('focusout',ev=>{

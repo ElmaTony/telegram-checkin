@@ -91,6 +91,11 @@ async def main():
   await page.get_by_text('密钥已配置',exact=True).wait_for()
   assert await page.locator('#serverchan-key').input_value()==''
   assert data['settings']['time']=='00:10' and data['settings']['accounts']==['B']
+  # v1.12.4: schedule-time 8:5 focusout zero-pads and syncs 6-step pipeline preview
+  await page.locator('#schedule-time').fill('8:5')
+  await page.locator('#schedule-time').dispatch_event('focusout')
+  assert await page.locator('#schedule-time').input_value()=='08:05'
+  await page.locator('.pipeline-steps .pipeline-step').first.get_by_text('08:05',exact=False).wait_for()
   await page.get_by_label('运行时区',exact=True).fill('Asia/Tokyo')
   await page.wait_for_timeout(4500)
   assert await page.get_by_label('运行时区',exact=True).input_value()=='Asia/Tokyo'

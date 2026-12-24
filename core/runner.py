@@ -732,47 +732,47 @@ async def _web_account_worker(account, cfg, state, today, lo, hi, wait_seconds, 
                     solo.append(group)
             work = [(None, [group]) for group in solo] + [(key, order_chain_members(groups)) for key, groups in chains.items()]
             frozen_error = None
-            for system, groups in work:
-                for group in groups:
-                    try:
-                        _, actions, _, _ = await _send_group_actions(engine, state, name, group, cfg, lo, hi, today=today)
-                        result = _result(group, actions, engine, cfg=cfg)
-                    except asyncio.CancelledError:
-                        raise
-                    except AccountFrozenError as error:
-                        result = _result(group, [], engine, error, cfg=cfg)
-                        frozen_error = error
-                    except Exception as error:
-                        result = _result(group, [], engine, error, cfg=cfg)
-                    results[result['chat']] = (group, result)
-                    needs_check = result['confirm'] == 'unconfirmed' and cfg.get('reply_second_pass') and recheck_eligible(result)
-                    _store(state, name, group, result, today, history=not needs_check)
-                    if frozen_error is not None:
-                        log.error('[%s] 检测到账号已被冻结，立即终止该账号后续会话：%s', name, frozen_error)
-                        break
-                    if needs_check:
-                        pending.append((group, result))
-                    if result['confirm'] == 'success' and system:
-                        all_members = [g for g in members if g.get('share_group') == system]
-                        shared = share_result_to_members(state, name, today, system, all_members, result['chat'])
-                        for item in all_members:
-                            chat = str(item['chat'])
-                            if chat in results and chat in shared:
-                                results[chat] = (item, shared[chat])
-                        break
-                    # A sent or uncertain command must not fan out into more sends.
-                    if system and (result['confirm'] == 'unconfirmed' or result.get('sent') is not False):
-                        break
-                if frozen_error is not None:
-                    break
-            if frozen_error is not None:
-                for group in selected:
-                    if str(group['chat']) not in results:
-                        skipped = _result(group, [], None, frozen_error, cfg=cfg)
-                        results[skipped['chat']] = (group, skipped)
-                        _store(state, name, group, skipped, today)
             flushed_pending = set()
             try:
+                for system, groups in work:
+                    for group in groups:
+                        try:
+                            _, actions, _, _ = await _send_group_actions(engine, state, name, group, cfg, lo, hi, today=today)
+                            result = _result(group, actions, engine, cfg=cfg)
+                        except asyncio.CancelledError:
+                            raise
+                        except AccountFrozenError as error:
+                            result = _result(group, [], engine, error, cfg=cfg)
+                            frozen_error = error
+                        except Exception as error:
+                            result = _result(group, [], engine, error, cfg=cfg)
+                        results[result['chat']] = (group, result)
+                        needs_check = result['confirm'] == 'unconfirmed' and cfg.get('reply_second_pass') and recheck_eligible(result)
+                        _store(state, name, group, result, today, history=not needs_check)
+                        if frozen_error is not None:
+                            log.error('[%s] 检测到账号已被冻结，立即终止该账号后续会话：%s', name, frozen_error)
+                            break
+                        if needs_check:
+                            pending.append((group, result))
+                        if result['confirm'] == 'success' and system:
+                            all_members = [g for g in members if g.get('share_group') == system]
+                            shared = share_result_to_members(state, name, today, system, all_members, result['chat'])
+                            for item in all_members:
+                                chat = str(item['chat'])
+                                if chat in results and chat in shared:
+                                    results[chat] = (item, shared[chat])
+                            break
+                        # A sent or uncertain command must not fan out into more sends.
+                        if system and (result['confirm'] == 'unconfirmed' or result.get('sent') is not False):
+                            break
+                    if frozen_error is not None:
+                        break
+                if frozen_error is not None:
+                    for group in selected:
+                        if str(group['chat']) not in results:
+                            skipped = _result(group, [], None, frozen_error, cfg=cfg)
+                            results[skipped['chat']] = (group, skipped)
+                            _store(state, name, group, skipped, today)
                 for p_idx, (group, result) in enumerate(pending):
                     chat_id = str(group['chat'])
                     latest_prev = state.get('_last', {}).get(name, {}).get(chat_id, {})

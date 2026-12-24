@@ -1,5 +1,19 @@
 # 更新记录
 
+## 1.12.4 — 2026-12-24
+
+- **后端核心、引擎、API 与运维脚本深度审计修复**（`core/messager.py`、`web_engine.py`、`gui.py`、`app.py`、`core/`、`checkin.py`、`deploy/install-cloud.sh`、`tools/privacy_check.py`）：
+  - **发言核心与草稿引擎**：修复 `MessagerService()` 未传 `base_dir` 时 `_save_state()` 必抛 `TypeError`；为 `start()` / `continue_unfinished()` / `cleanup_pending_deletes()` 增加启动失败回滚与锁释放保护；引入跨进程墓碑（`_deleted_pd_sigs` / `_dismissed_run_ids`）防止合并保存复活已删记录并补齐 `daily_runs`、`daily_counts`、`last_sent_*` 账本合并；`_send_batch()` 在首条前复查停止、暂停与签到忙态；`_sleep_cancellable()` 支持 `absolute_wall_ts` 防止暂停恢复平移等待；`WebEngine._restore_draft()` 无 `img[alt]` 时沿用真实 `inner_text()` 换行，含 `img[alt]` 时还原 Emoji 文本防止纯/图文 Emoji 草稿重复粘贴与误报；修复论坛文件夹进入 `ready(3)` 校验、`HeadlessQrLoginSession` 锁超时与 2FA 残留错误过滤及 Enter 兜底判定。
+  - **控制台并发安全与数据一致性**：`api_remote_access()` 改用独立 `config.lock` 不再抢占 `round.lock`；`api_config_save()` 拦截同批「删旧号 + 改名撞名」冲突，删除账号后清理暂存 UID 文件并刷新旧/新账号 UID 缓存；损坏 YAML 下 `/api/status` 返回 `200` 与 `cfg_error` 降级并在保存合法配置后清零 `BOT['cfg_error']`；`_schedule_graceful_restart()` 因忙跳过时复位 `updater._PROGRESS['in_progress']` 防锁死；`bot_loop()` 透传 `chats_by_account` 精准过滤通知（含显式选中停用项）；`runner._web_account_worker` 扩大 `try...finally` 确保 `reply_second_pass` 中途取消仍刷盘已发项到 CSV；`updater.start_async_update` 预取消置 `cancelled` 且 `AutoUpdateScheduler.tick()` 忽略 `ok=False`；`migration.import_cloud_bundle()` 空 `local_storage` 不破坏既有 Profile；`app._collect_cli_locks()` 覆盖真实 `<safe_name>.lock` 且迁移探活即放不自死锁；`config.py` 拒绝 `[localhost]` / `[example.com]`；`checkin._merge_unresolved_retry_map` 跳过停用项；`deploy/install-cloud.sh` 强化凭据临时文件清理并保持纯 LF；`tools/privacy_check.py` 增采本地 `.uid.json` 与授权台账敏感标识。
+- **桌面端 `/` 与移动端 `/m` 全链路交互缺陷修复**（`static/app.js`、`static/views.js`、`static/messager.js`、`static/mobile.js`）：
+  - **桌面端 `/`**：`loadLogs({fromPoll})` 区分轮询与用户显式筛选/重置（保留空日志轮询不冲刷 `#log-search`）；`drawEditor()` 改为仅以 `state.editor.lastError` 为单一真源，彻底根治规则编辑动作变动、图片上传或话题刷新后旧错误复活；`#schedule-time` 失焦补零同步 6 步闭环预览；`saveConfig()` 在 `automationDirty` 下同步改名/过滤已删账号及未单独改动的 `low_resource_mode`；`clear-session` 按钮常驻 DOM 随登录态实时切换 `hidden`/`disabled`；预约与授权弹窗报错自动滚入视口；1s 定时器改用 `extractMessagerRuns`；`inFlightActions` 扩充并拆出 `busyAllowedActions` 防止按钮解锁错误；`save-remote-public-url` 同步更新 `#remote-url-select`；`normalizeHhmmInput()` 升级支持单位分钟（如 `8:5` → `08:05`）。
+  - **移动端 `/m`**：`renderBanner()` 将 `state.authBlockedMsg` 提至最顶部防止 403 被 `!s` 早退或旧运行槽位掩盖，并在同步成功及令牌验证后自动清空；系统页顶栏刷新传 `{force:true}` 强制重载日志；扫码完成补发成功提示；快捷编辑/预约弹窗编辑清错、报错滚入视口、时间失焦补零并补齐 `stop_time` 早于预约启动窗结束时间校验；点击锁区分 `MOBILE_BUSY_ALLOWED_ACTIONS`。
+- **Liquid Glass 光学与动效深化**（`static/liquid-glass.js`、`static/design-tokens.css`、`static/app.css`、`static/mobile.css`、`docs/assets/`）：
+  - `buildDisplacementDataUrl` 升级为物理凸透镜球面折射剖面（中心锐利零畸变 + 边缘 `sin(acos(1 - u))` 菲涅尔弧度羽化），微调 `#lg-refract-pill` 微色散为 `4.2 / 5.2 / 6.3`、`#lg-refract-rim` 为 `3.2`，扩展高光追踪覆盖 `.pipeline-strip`、`.history-filters-panel`、`.log-output`。
+  - 同步升级日间、夜间及跟随系统三段 Token（景深光场、棱线、高光冠、凹面输入框内影与流动光泽进度条）；移除 `dialog[open]:hover` 硬切闪烁；移除可滚动 `.inspector` 绝对定位 `::before`/`::after` 改多层高光边框消除滚动断层（保留与 `.row-run button` 同为 `var(--panel)`）；`.metric-card` 新增 `::before` 平滑镜面高光与语义微光；扩展 `url(#lg-refract-rim)` 至 `.toast` 与 `.save-bar.is-dirty`；升级移动端顶栏、悬浮药丸 `.m-tabbar`、`dialog.m-sheet` 与抓手光泽、`.m-kpi` 语义底缘微光及 `.m-seg` 凹槽。
+- **防回归测试与公开截图更新**（`tests/test_audit_fixes.py`、`tests/browser_*.py`、`docs/assets/`）：
+  - 新增 `AuditV1124FixesUnitTests`（16 项后端防回归测试）及桌面端、定时页、移动端交互回归断言；全部 **497 项单元测试 + 52 项自检 + 7 套 GUI 浏览器验证** 100% 通过且零 JS 错误；更新视觉审阅后的 3 张匿名公开截图与 SHA-256 清单。
+
 ## 1.12.3 — 2026-12-24
 
 - **桌面端 `/` 全链路交互缺陷修复**（`static/app.js`、`static/views.js`）：

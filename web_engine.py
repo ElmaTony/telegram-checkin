@@ -1635,8 +1635,7 @@ class WebEngine:
         await self._close_topic_panel()
         if await self._open_visible_chat(self._expected_peer) and await ready(4 if topic else 2):
             return
-        if topic and folder and await self._open_via_folder(target_ref, folder, topic):
-            await self.assert_destination()
+        if topic and folder and await self._open_via_folder(target_ref, folder, topic) and await ready(3):
             return
         await self.page.evaluate("h => { location.hash = h; }", target_ref)
         if await ready(2.0 if topic else 1.2):
@@ -1847,12 +1846,14 @@ class WebEngine:
         plain = text
         if hasattr(composer, 'evaluate'):
             try:
-                plain = await composer.evaluate(r"""el => {
+                rich_plain = await composer.evaluate(r"""el => {
+                    if (!el.querySelector('img[alt]')) return null;
                     const clone = el.cloneNode(true);
-                    clone.querySelectorAll('br').forEach(br => br.replaceWith('\n'));
-                    clone.querySelectorAll('img[alt]').forEach(img => img.replaceWith(img.getAttribute('alt') || ''));
+                    clone.querySelectorAll('img[alt]').forEach(img => img.replaceWith(document.createTextNode(img.getAttribute('alt') || '')));
                     return clone.innerText || clone.textContent || '';
                 }""")
+                if isinstance(rich_plain, str):
+                    plain = rich_plain
             except Exception:
                 plain = text
         non_emoji_atoms = await composer.locator('custom-emoji-element,[data-type="mention"],img:not([alt]),img[alt=""]').count()
@@ -2019,13 +2020,15 @@ class WebEngine:
                 el.dispatchEvent(new ClipboardEvent('paste',{bubbles:true,cancelable:true,clipboardData:data}));
             }""",record)
             await asyncio.sleep(.3)
-            fallback=False
-            if not (await composer.inner_text()).strip() and record['text'].strip():
+            fallback = False
+            _, after_paste_plain, _, after_paste_atoms = await self._composer_residue_info(composer)
+            if not after_paste_plain.strip() and record['text'].strip():
                 await self.page.keyboard.insert_text(record['text'])
-                fallback=True
-            restored_text = await composer.inner_text()
-            restored_atoms = await composer.locator('img,custom-emoji-element,[data-type="mention"]').count()
-            if _normalize_draft_cmp(restored_text) != orig_cmp:
+                fallback = True
+                _, restored_plain, _, restored_atoms = await self._composer_residue_info(composer)
+            else:
+                restored_plain, restored_atoms = after_paste_plain, after_paste_atoms
+            if _normalize_draft_cmp(restored_plain) != orig_cmp:
                 raise RuntimeError('编辑器恢复后的内容与原草稿不一致')
             if record.get('has_atoms') and not restored_atoms:
                 raise RuntimeError('原草稿包含表情或富文本元素，未能确认完整恢复')
@@ -2429,7 +2432,7 @@ class WebEngine:
                 return
         if not await self._has_new_outgoing_since(pre_mid, capture_since):
             cur_after_enter = (await self._composer_text()).strip()
-            if cur_after_enter == str(text).strip():
+            if cur_after_enter == norm_text.strip():
                 retry_btn = await self._click_send_button(on_dispatch=_mark_dispatched)
                 if retry_btn in ('clicked', 'uncertain'):
                     self._start_send_clock(capture_since)
@@ -4813,7 +4816,7 @@ class HeadlessQrLoginSession:
         finally:
             async def _qr_cleanup():
                 try:
-                    await asyncio.wait_for(self._action_lock.acquire(), timeout=3.0)
+                    await asyncio.wait_for(self._action_lock.acquire(), timeout=12.5)
                     try:
                         await self._close_engine_once()
                     finally:
@@ -4869,6 +4872,20 @@ class HeadlessQrLoginSession:
                         self.password_submitting = False
                         return self.snapshot()
                     raise RuntimeError('页面上未找到两步验证密码输入框')
+                prev_err_txt = ''
+                try:
+                    prev_err_txt = await self.engine.page.evaluate(r"""() => {
+                        const els = document.querySelectorAll('.page-password .input-field.error .input-field-label, .page-password .input-field-input.error, .page-password .error, #auth-pages .input-field.error .input-field-label, #auth-pages .input-field-input.error');
+                        for (const el of els) {
+                            const vis = typeof el.checkVisibility === 'function' ? el.checkVisibility() : Boolean(el.offsetParent);
+                            if (!vis) continue;
+                            const txt = String(el.textContent || '').trim();
+                            if (txt) return txt;
+                        }
+                        return '';
+                    }""")
+                except Exception:
+                    prev_err_txt = ''
                 await pwd_el.click(timeout=1500)
                 await pwd_el.fill('')
                 await pwd_el.fill(pwd)
@@ -4887,7 +4904,8 @@ class HeadlessQrLoginSession:
                         except Exception:
                             pass
 
-                wait_until = time.monotonic() + 10.0
+                submit_ts = time.monotonic()
+                wait_until = submit_ts + 10.0
                 while time.monotonic() < wait_until and not self._cancel_requested:
                     await asyncio.sleep(0.45)
                     if await self.engine._looks_logged_in_now():
@@ -4897,7 +4915,7 @@ class HeadlessQrLoginSession:
                     err_txt = ''
                     try:
                         err_txt = await self.engine.page.evaluate(r"""() => {
-                            const els = document.querySelectorAll('.page-password .input-field.error .input-field-label, .page-password .input-field-input.error, .page-password .error, #auth-pages .input-field.error .input-field-label, #auth-pages .input-field-input.error, #auth-pages [class*="error"]');
+                            const els = document.querySelectorAll('.page-password .input-field.error .input-field-label, .page-password .input-field-input.error, .page-password .error, #auth-pages .input-field.error .input-field-label, #auth-pages .input-field-input.error');
                             for (const el of els) {
                                 const vis = typeof el.checkVisibility === 'function' ? el.checkVisibility() : Boolean(el.offsetParent);
                                 if (!vis) continue;
@@ -4908,6 +4926,8 @@ class HeadlessQrLoginSession:
                         }""")
                     except Exception:
                         err_txt = ''
+                    if err_txt and prev_err_txt and err_txt == prev_err_txt and (time.monotonic() - submit_ts) < 0.9:
+                        continue
                     if err_txt:
                         lower_err = err_txt.lower()
                         if any(k in lower_err for k in ('flood', 'too many requests', '频繁', '稍后再试', 'network', 'disconnected', 'timeout')):

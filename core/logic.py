@@ -185,10 +185,12 @@ def judge_replies(g, cfg, replies, replied=None):
     pool = list(replied) if replied else list(replies or [])
     text = " ".join(str(x) for x in pool)
     terminal_text = " ".join(str(x) for x in pool if not _pending_confirmation(str(x)))
-    g_succ = list(g.get("success_keywords") or [])
-    g_fail = list(g.get("fail_keywords") or [])
-    succ = g_succ or list(cfg.get("success_keywords") or DEFAULT_SUCCESS_KW)
-    fail = g_fail or list(cfg.get("fail_keywords") or DEFAULT_FAIL_KW)
+    g_succ = list(g.get("success_keywords")) if isinstance(g.get("success_keywords"), list) else []
+    g_fail = list(g.get("fail_keywords")) if isinstance(g.get("fail_keywords"), list) else []
+    cfg_succ = cfg.get("success_keywords") if isinstance(cfg.get("success_keywords"), list) else None
+    cfg_fail = cfg.get("fail_keywords") if isinstance(cfg.get("fail_keywords"), list) else None
+    succ = g_succ or list(cfg_succ or DEFAULT_SUCCESS_KW)
+    fail = g_fail or list(cfg_fail or DEFAULT_FAIL_KW)
     if g_succ and any(_kw_hit(text, k) for k in g_succ):
         return "success"
     if g_fail and any(_kw_hit(text, k) for k in g_fail):
@@ -215,6 +217,8 @@ def judge_replies(g, cfg, replies, replied=None):
 
 def recheck_eligible(result, today=None):
     """Only persisted sends with an attribution boundary may be inspected read-only."""
+    if not isinstance(result, dict):
+        return False
     if today is not None and result.get('date') != today:
         return False
     for action in result.get('actions') or []:

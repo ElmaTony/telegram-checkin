@@ -171,9 +171,12 @@ async def main():
     qr_state = {'account': '示例账号乙', 'status': 'awaiting_password', 'phase': '请输入两步验证密码', 'password_hint': '4位数字', 'remaining_seconds': 240}
     messager_data['corpus_files'] = [{'id': 'cf_a', 'name': '默认语料包.txt', 'line_count': 20}, {'id': 'cf_b', 'name': '备用语料包.txt', 'line_count': 50}]
     checkin_fail_once = False
+    status_403_once = False
+    expect_403_console = False
+    log_calls = 0
 
     async def intercept(route):
-        nonlocal checkin_fail_once
+        nonlocal checkin_fail_once, status_403_once, expect_403_console, log_calls
         req = route.request
         url = urlparse(req.url)
         tok = req.headers.get('x-token', '')
@@ -288,6 +291,10 @@ async def main():
             return await route.fulfill(json={'ok': True})
 
         if url.path == '/api/status':
+            if status_403_once:
+                status_403_once = False
+                expect_403_console = True
+                return await route.fulfill(status=403, json={'ok': False, 'error': '403 拒绝跨站请求'})
             return await route.fulfill(json=status)
         if url.path == '/api/messager':
             return await route.fulfill(json=messager_data)
@@ -298,7 +305,8 @@ async def main():
         if url.path == '/api/web_login/state':
             return await route.fulfill(json=qr_state)
         if url.path == '/api/logs':
-            return await route.fulfill(json={'ok': True, 'text': '2026-12-15 09:00:01 INFO 示例运行日志正常\n'})
+            log_calls += 1
+            return await route.fulfill(json={'ok': True, 'text': f'2026-12-15 09:00:0{log_calls} INFO 示例运行日志正常 #{log_calls}\n'})
         raise AssertionError('Unexpected GET: ' + url.path)
 
     async with async_playwright() as p:
@@ -308,7 +316,16 @@ async def main():
         )
         page = await browser.new_page(viewport={'width': 390, 'height': 844})
         page.on('pageerror', lambda e: errors.append('pageerror: ' + str(e)))
-        page.on('console', lambda m: errors.append('console: ' + m.text) if m.type == 'error' else None)
+        def on_console(m):
+            nonlocal expect_403_console
+            if m.type != 'error':
+                return
+            if expect_403_console and '403 (Forbidden)' in m.text:
+                expect_403_console = False
+                return
+            errors.append('console: ' + m.text)
+
+        page.on('console', on_console)
         await page.route('**/api/**', intercept)
 
         # 1) Open /m#token=demo-secret-123 and assert URL token stripped + sessionStorage set + sent via X-Token
@@ -764,6 +781,49 @@ async def main():
         messager_data['runs'] = []
         status['messager']['runs'] = []
         status['messager']['active'] = False
+        async with page.expect_response('**/api/status'):
+            await page.locator('#m-refresh-btn').click()
+
+        # v1.12.4 mobile fixes: 403 banner auto-clears after recovery, system refresh reloads logs, sheet errors clear on input & times zero-pad
+        status_403_once = True
+        async with page.expect_response('**/api/status'):
+            await page.locator('#m-refresh-btn').click()
+        await page.locator('#m-banner').get_by_text('403', exact=False).wait_for(state='visible')
+        async with page.expect_response('**/api/status'):
+            await page.locator('#m-refresh-btn').click()
+        await page.locator('#m-banner').wait_for(state='hidden')
+
+        await page.locator('#tab-system').click()
+        before_logs = log_calls
+        async with page.expect_response('**/api/logs**'):
+            await page.locator('#m-refresh-btn').click()
+        assert log_calls > before_logs, (before_logs, log_calls)
+
+        await page.locator('#tab-messager').click()
+        await page.locator('[data-preset-id="preset-m1"] [data-action="m-edit-preset"]').click()
+        await page.evaluate("() => { const f = document.querySelector('#m-preset-edit-form'); if (f) f.noValidate = true; }")
+        await page.locator('#m-preset-edit-form input[name="interval_min_seconds"]').fill('5.5')
+        await page.locator('#m-preset-edit-form button[type="submit"]').click()
+        await page.locator('#m-preset-edit-err').wait_for(state='visible')
+        await page.locator('#m-preset-edit-form input[name="interval_min_seconds"]').fill('5')
+        await page.locator('#m-preset-edit-err').wait_for(state='hidden')
+        await page.locator('#m-edit-stop-enabled').check()
+        await page.locator('#m-edit-stop-time').fill('9:5')
+        await page.locator('#m-edit-stop-time').dispatch_event('focusout')
+        assert await page.locator('#m-edit-stop-time').input_value() == '09:05'
+        await page.locator('#sheet [data-action="close-sheet"]').first.click()
+
+        await page.locator('[data-preset-id="preset-m1"] [data-action="messager-preset-reserve"]').click()
+        await page.evaluate("() => { const f = document.querySelector('#m-reserve-form'); if (f) f.noValidate = true; }")
+        await page.locator('#m-reserve-form input[name="start_time"]').fill('8:5')
+        await page.locator('#m-reserve-form input[name="start_time"]').dispatch_event('focusout')
+        assert await page.locator('#m-reserve-form input[name="start_time"]').input_value() == '08:05'
+        await page.locator('#m-reserve-form input[name="end_time"]').fill('08:05')
+        await page.locator('#m-reserve-form button[type="submit"]').click()
+        await page.locator('#m-reserve-err').wait_for(state='visible')
+        await page.locator('#m-reserve-form input[name="end_time"]').fill('08:30')
+        await page.locator('#m-reserve-err').wait_for(state='hidden')
+        await page.locator('#sheet [data-action="close-sheet"]').first.click()
 
         assert not errors, errors
         await browser.close()

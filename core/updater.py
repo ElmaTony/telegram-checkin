@@ -498,6 +498,32 @@ _TRANSIENT_STATUS_KEYS = frozenset({
 })
 
 
+def _record_update_failure(base_dir, target_version, error_msg, *, clear_deferred=False):
+    """持久化升级或替换器拉起失败的退避计数，并按需清除失效的 deferred_swap 标记。"""
+    snap_path = update_status_path(base_dir)
+    data = {}
+    if snap_path.is_file():
+        try:
+            loaded = json.loads(snap_path.read_text(encoding="utf-8-sig"))
+            if isinstance(loaded, dict):
+                data = loaded
+        except (OSError, ValueError):
+            data = {}
+    prev_ver = str(data.get("failed_version") or "")
+    fails = int(data.get("consecutive_failures") or 0)
+    next_fails = fails + 1 if prev_ver == str(target_version or "") else 1
+    backoff_min = min(360, 15 * (2 ** min(5, max(0, next_fails - 1))))
+    data["failed_version"] = str(target_version or "")
+    data["consecutive_failures"] = next_fails
+    data["next_retry_at"] = (datetime.now(timezone.utc) + timedelta(minutes=backoff_min)).isoformat(timespec="seconds")
+    data["last_error"] = str(error_msg or "")
+    data["last_swap_result"] = "failed"
+    if clear_deferred:
+        data["deferred_swap"] = False
+        data["restart_required"] = False
+    _save_update_status(data, base_dir=base_dir)
+
+
 def _save_update_status(payload, base_dir=None):
     path = update_status_path(base_dir)
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -1950,14 +1976,7 @@ def apply_update(
     with FileLock(updater_lock_path(bdir), busy_message=UPDATER_BUSY_MESSAGE):
         if _from_async:
             if _CANCEL_EVENT.is_set():
-                _set_progress(
-                    "cancelled",
-                    "已取消版本更新下载",
-                    in_progress=False,
-                    cancellable=False,
-                    cancelling=False,
-                )
-                raise UpdateCancelledError("用户已取消版本更新")
+                raise UpdateCancelledError("用户已取消更新下载")
         else:
             _CANCEL_EVENT.clear()
         _set_progress(
@@ -2421,6 +2440,9 @@ def start_async_update(cfg=None, *, base_dir=None, app_dir=None, on_complete=Non
                                 target_version=ver,
                                 error="",
                             )
+        except UpdateCancelledError as c_err:
+            _set_progress("cancelled", str(c_err), in_progress=False, cancellable=False, cancelling=False, speed_bps=0, eta_seconds=None, error="")
+            return
         except Exception as exc:
             if UPDATER_BUSY_MESSAGE in str(exc):
                 log.info("[自动更新] 已有另一更新流程正在执行，本次异步请求自动合并等待")
@@ -2573,6 +2595,7 @@ class AutoUpdateScheduler:
 
         if (
             allow_apply
+            and snap.get("ok") is not False
             and snap.get("update_available")
             and not snap.get("restart_required")
             and bool(au.get("apply_automatically"))

@@ -2456,6 +2456,8 @@ class MessagerService:
         self._state = load_runtime_state(base_dir=base_dir, recover=recover_on_init)
         self._primary_account = str(self._state.get('primary_account') or '')
         self._state_mtime_ns = self._read_state_mtime_ns()
+        self._deleted_pd_sigs = set()
+        self._dismissed_run_ids = set()
         self._cfg_cache = None
         self.scheduler_active = False
         self.scheduler_error = ''
@@ -2766,10 +2768,34 @@ class MessagerService:
             self._sim_clock_offset += val
         await self._sleep(val)
 
+    def _mark_deleted_pd_sig_locked(self, item):
+        if not isinstance(item, dict):
+            return
+        sig = (str(item.get('id') or ''), str(item.get('mid') or ''))
+        if not (sig[0] or sig[1]):
+            return
+        if len(self._deleted_pd_sigs) >= 2000:
+            self._deleted_pd_sigs.clear()
+        self._deleted_pd_sigs.add(sig)
+
+    def _unmark_deleted_pd_sig_locked(self, item):
+        if not isinstance(item, dict):
+            return
+        sig = (str(item.get('id') or ''), str(item.get('mid') or ''))
+        self._deleted_pd_sigs.discard(sig)
+
+    def _mark_dismissed_run_id_locked(self, slot_or_id):
+        rid = str((slot_or_id.get('run_id') if isinstance(slot_or_id, dict) else slot_or_id) or '').strip()
+        if not rid:
+            return
+        if len(self._dismissed_run_ids) >= 500:
+            self._dismissed_run_ids.clear()
+        self._dismissed_run_ids.add(rid)
+
     def _save_state(self):
-        # 跨进程读写合并，防止多进程并发发言相互覆写待删队列或限速滑窗
+        # 跨进程读写合并，防止多进程并发发言相互覆写待删队列、账本或限速滑窗
         path = _state_file(self._base_dir)
-        lock_path = self._base_dir / 'data' / 'locks' / 'messager-state.lock'
+        lock_path = _root_dir(self._base_dir) / 'data' / 'locks' / 'messager-state.lock'
         lock = None
         try:
             lock_path.parent.mkdir(parents=True, exist_ok=True)
@@ -2787,10 +2813,15 @@ class MessagerService:
                         disk_st = load_runtime_state(base_dir=self._base_dir, recover=False)
                         if isinstance(disk_st, dict):
                             own_runs = set(self._ctxs.keys())
+                            dismissed_ids = getattr(self, '_dismissed_run_ids', set())
+                            deleted_pd = getattr(self, '_deleted_pd_sigs', set())
                             disk_runs = disk_st.get('runs')
                             if isinstance(disk_runs, dict):
                                 cur_runs = self._state.setdefault('runs', {})
                                 for rk, rv in disk_runs.items():
+                                    rid = str(rv.get('run_id') or '').strip() if isinstance(rv, dict) else ''
+                                    if rid and rid in dismissed_ids:
+                                        continue
                                     if rk not in own_runs and rk not in cur_runs:
                                         cur_runs[rk] = rv
                             disk_pd = disk_st.get('pending_deletes')
@@ -2800,7 +2831,7 @@ class MessagerService:
                                 for item in disk_pd:
                                     if isinstance(item, dict):
                                         sig = (str(item.get('id') or ''), str(item.get('mid') or ''))
-                                        if sig not in seen_pd:
+                                        if sig not in seen_pd and sig not in deleted_pd:
                                             cur_pd.append(item)
                                             seen_pd.add(sig)
                             disk_ts = disk_st.get('recent_send_timestamps')
@@ -2810,6 +2841,38 @@ class MessagerService:
                                     if isinstance(tv, list):
                                         merged_ts = sorted({float(x) for x in [*(cur_ts.get(tk) or []), *tv] if isinstance(x, (int, float)) and not isinstance(x, bool)})
                                         cur_ts[tk] = merged_ts[-200:]
+                            disk_dr = disk_st.get('daily_runs')
+                            if isinstance(disk_dr, dict):
+                                cur_dr = self._state.setdefault('daily_runs', {})
+                                for dk, dv in disk_dr.items():
+                                    if not isinstance(dv, dict):
+                                        continue
+                                    cv = cur_dr.get(dk)
+                                    if not isinstance(cv, dict) or str(dv.get('last_date') or '') > str(cv.get('last_date') or ''):
+                                        cur_dr[dk] = dv
+                            for count_bucket in ('task_daily_counts', 'daily_counts'):
+                                disk_cb = disk_st.get(count_bucket)
+                                if isinstance(disk_cb, dict):
+                                    cur_cb = self._state.setdefault(count_bucket, {})
+                                    for day_k, day_v in disk_cb.items():
+                                        if not isinstance(day_v, dict):
+                                            continue
+                                        target_day = cur_cb.setdefault(day_k, {})
+                                        if not isinstance(target_day, dict):
+                                            target_day = {}
+                                            cur_cb[day_k] = target_day
+                                        for item_k, item_v in day_v.items():
+                                            if isinstance(item_v, (int, float)) and not isinstance(item_v, bool):
+                                                cur_v = target_day.get(item_k, 0)
+                                                target_day[item_k] = max(int(cur_v if isinstance(cur_v, (int, float)) and not isinstance(cur_v, bool) else 0), int(item_v))
+                            for last_bucket in ('last_sent_by_account', 'last_sent_by_target'):
+                                disk_lb = disk_st.get(last_bucket)
+                                if isinstance(disk_lb, dict):
+                                    cur_lb = self._state.setdefault(last_bucket, {})
+                                    for lk, lv in disk_lb.items():
+                                        if isinstance(lv, (int, float)) and not isinstance(lv, bool):
+                                            cur_v = cur_lb.get(lk, 0.0)
+                                            cur_lb[lk] = max(float(cur_v if isinstance(cur_v, (int, float)) and not isinstance(cur_v, bool) else 0.0), float(lv))
                     except Exception:
                         pass
             atomic_write(path, json.dumps(self._state, ensure_ascii=False, indent=2))
@@ -2939,6 +3002,22 @@ class MessagerService:
                     est_finish_at = (now_dt + timedelta(seconds=wait_del)).isoformat(timespec='seconds')
         return est_finish_at, est_rem_seconds
 
+    def _remaining_for_adjust_locked(self, slot, ctx, sent_val, total_val):
+        """计算用于微调展示与提交基准的真实剩余条数（多段任务排除已作废前段配额）。"""
+        if isinstance(ctx, dict):
+            segs = ctx.get('segments')
+            cur_idx = int(ctx.get('cur_seg_idx') or 0)
+            cur_seg_sent = int(ctx.get('cur_seg_sent') or 0)
+            if isinstance(segs, list) and segs and 0 <= cur_idx < len(segs):
+                return max(0, int(segs[cur_idx].get('count') or 0) - cur_seg_sent) + sum(
+                    max(0, int(s.get('count') or 0)) for s in segs[cur_idx + 1:]
+                )
+        sp_list = slot.get('segment_progress') if isinstance(slot, dict) else None
+        if isinstance(sp_list, list) and sp_list:
+            # 仅统计尚未结束或仍需继续发送的段
+            return sum(max(0, int(s.get('count') or 0) - int(s.get('sent') or 0)) for s in sp_list if isinstance(s, dict))
+        return max(0, int(total_val or 0) - int(sent_val or 0))
+
     def _summarize_slot_locked(self, slot, ctx, now_dt, eff_cfg, pending_deletes):
         task = slot.get('task') or {}
         st_val = slot.get('status', 'idle')
@@ -2966,7 +3045,7 @@ class MessagerService:
         sending_now = bool((ctx.get('sending_now') if ctx else slot.get('sending_now')) and is_active)
         sending_finished = bool((ctx.get('sending_finished') if ctx else slot.get('sending_finished')) and is_active)
         can_adjust = bool(is_paused and not cleanup_mode and not sending_now and not sending_finished)
-        adj_rem = max(0, total_val - sent_val) if (is_active and not cleanup_mode and not sending_finished) else 0
+        adj_rem = self._remaining_for_adjust_locked(slot, ctx, sent_val, total_val) if (is_active and not cleanup_mode and not sending_finished) else 0
         slot_pending_cnt = sum(
             1 for it in (pending_deletes or ())
             if isinstance(it, dict) and (not acc_name or it.get('account') == acc_name)
@@ -3089,6 +3168,8 @@ class MessagerService:
                 continue
             slot = runs.get(acc_k)
             if not isinstance(slot, dict) or slot.get('status') == 'idle':
+                if isinstance(slot, dict):
+                    self._mark_dismissed_run_id_locked(slot)
                 runs.pop(acc_k, None)
                 changed = True
                 continue
@@ -3096,6 +3177,7 @@ class MessagerService:
             if st in ACTIVE_STATUSES:
                 continue
             if acc_k == CLEANUP_SLOT:
+                self._mark_dismissed_run_id_locked(slot)
                 runs.pop(acc_k, None)
                 changed = True
                 continue
@@ -3104,12 +3186,14 @@ class MessagerService:
             stamp = str(slot.get('ended_at') or slot.get('started_at') or '').strip()
             day_part = stamp[:10] if len(stamp) >= 10 else ''
             if today_str and day_part and day_part < today_str:
+                self._mark_dismissed_run_id_locked(slot)
                 runs.pop(acc_k, None)
                 changed = True
                 continue
             if keep_recent_after is not None:
                 # Prune prior finished slots that ended before the current active batch/run started
                 if not stamp or stamp < keep_recent_after:
+                    self._mark_dismissed_run_id_locked(slot)
                     runs.pop(acc_k, None)
                     changed = True
         if changed and save:
@@ -3284,7 +3368,12 @@ class MessagerService:
                 'can_continue': can_continue,
                 'remaining_count': max(0, total_val - sent_val) if can_continue else 0,
                 'can_adjust': bool(st_val == 'paused' and not (primary_ctx.get('cleanup_mode') or self._cleanup_active_locked()) and not primary_ctx.get('sending_now') and not primary_ctx.get('sending_finished') and not s.get('sending_finished')),
-                'adjustable_remaining': max(0, total_val - sent_val) if (any_active and not (primary_ctx.get('cleanup_mode') or self._cleanup_active_locked()) and not primary_ctx.get('sending_finished') and not s.get('sending_finished')) else 0,
+                'adjustable_remaining': self._remaining_for_adjust_locked(
+                    (self._state.get('runs') or {}).get(primary_acc) or s,
+                    primary_ctx,
+                    sent_val,
+                    total_val,
+                ) if (any_active and not (primary_ctx.get('cleanup_mode') or self._cleanup_active_locked()) and not primary_ctx.get('sending_finished') and not s.get('sending_finished')) else 0,
                 'batch_size': int(task.get('batch_size') or DEFAULT_BATCH_SIZE) if isinstance(task, dict) else DEFAULT_BATCH_SIZE,
                 'interval_min_seconds': int(task.get('interval_min_seconds') or DEFAULT_INTERVAL_MIN) if isinstance(task, dict) else DEFAULT_INTERVAL_MIN,
                 'interval_max_seconds': int(task.get('interval_max_seconds') or DEFAULT_INTERVAL_MAX) if isinstance(task, dict) else DEFAULT_INTERVAL_MAX,
@@ -3589,13 +3678,16 @@ class MessagerService:
                 for acc_k, slot in matched:
                     if slot.get('status') in ACTIVE_STATUSES:
                         raise RuntimeError('正在运行的任务槽不能关闭，请先停止任务')
-                for acc_k, _slot in matched:
+                for acc_k, slot in matched:
+                    self._mark_dismissed_run_id_locked(slot)
                     runs.pop(acc_k, None)
                     dismissed += 1
             else:
                 for acc_k in list(runs.keys()):
                     slot = runs.get(acc_k)
                     if not isinstance(slot, dict) or slot.get('status') not in ACTIVE_STATUSES:
+                        if isinstance(slot, dict):
+                            self._mark_dismissed_run_id_locked(slot)
                         runs.pop(acc_k, None)
                         dismissed += 1
             if not runs and self._state.get('status') not in ACTIVE_STATUSES:
@@ -3875,6 +3967,7 @@ class MessagerService:
                 new_runs = {}
                 for acc, slot in runs_dict.items():
                     if acc in removed_set:
+                        self._mark_dismissed_run_id_locked(slot)
                         state_changed = True
                         continue
                     mapped = renames_map.get(acc, acc)
@@ -3955,6 +4048,7 @@ class MessagerService:
                     if isinstance(item, dict):
                         acc = item.get('account')
                         if acc in removed_set:
+                            self._mark_deleted_pd_sig_locked(item)
                             p_changed = True
                             continue
                         if acc in renames_map:
@@ -4073,7 +4167,7 @@ class MessagerService:
             state_changed = False
             runs_dict = self._state.get('runs')
             if isinstance(runs_dict, dict) and name in runs_dict:
-                runs_dict.pop(name, None)
+                self._mark_dismissed_run_id_locked(runs_dict.pop(name, None))
                 state_changed = True
             top_task = self._state.get('task')
             if isinstance(top_task, dict) and top_task.get('account') == name:
@@ -4135,7 +4229,12 @@ class MessagerService:
                     state_changed = True
             pending = self._state.get('pending_deletes')
             if isinstance(pending, list):
-                kept_pending = [item for item in pending if isinstance(item, dict) and item.get('account') != name]
+                kept_pending = []
+                for item in pending:
+                    if isinstance(item, dict) and item.get('account') != name:
+                        kept_pending.append(item)
+                    elif isinstance(item, dict):
+                        self._mark_deleted_pd_sig_locked(item)
                 if len(kept_pending) != len(pending):
                     self._state['pending_deletes'] = kept_pending
                     state_changed = True
@@ -4487,82 +4586,109 @@ class MessagerService:
             start_idx = int((ledger.get('task_cursors') or {}).get(str(task.get('id') or ''), 0)) if (use_saved_cursor and task['order'] == 'sequential') else 0
             self._prune_finished_for_launch_locked(today_str, now_dt, acc_name)
             self._acquire_account_lock(acc_name)
-            if not keep_queue:
-                self._pending_queues.pop(acc_name, None)
-            seg_progress = _build_segment_progress(bounds.get('segments'))
-            ctx = self._ctx_for(acc_name)
-            ctx.update(
-                task=None,
-                task_ref=task,
-                deck_ref=None,
-                segments=bounds.get('segments'),
-                cur_seg_idx=0,
-                cur_seg_sent=0,
-                sent_total=0,
-                planned_total=planned_total,
-                adjusted_rev=0,
-                stop_requested=False,
-                pause_requested=False,
-                sending_now=False,
-                sending_finished=False,
-                cleanup_mode=False,
-                triggered_by_checkin=bool(triggered_by_checkin),
-                scheduled_run=is_sched,
-                window_end_ts=seg0['window_end'].timestamp() if seg0.get('window_end') is not None else None,
-                segment_start_sent=0,
-                segment_end_sent=int(seg0['count']),
-                segment_min_count=int(seg0.get('min_count') or 0),
-                has_more_segments=len(bounds['segments']) > 1,
-                segment_progress=seg_progress,
-                quota_date=str(scheduled_anchor) if scheduled_anchor else None,
-                hard_stop_ts=hard_stop_dt.timestamp() if hard_stop_dt is not None else None,
-                hard_stop_time=hard_stop_time,
-                official_flood_hits=0,
-                send_error_hits=0,
-            )
-            self._loop = loop
-            start_phase = '准备启动预约发言方案' if triggered_by_reservation else (
-                '准备启动定时发言任务' if scheduled_anchor else (
-                    '签到完成 · 准备启动关联发言任务' if triggered_by_checkin else '准备启动发言任务'
+            prev_runs_entry = copy.deepcopy((self._state.get('runs') or {}).get(acc_name))
+            had_prev_run = acc_name in (self._state.get('runs') or {})
+            prev_ctx = dict(self._ctxs.get(acc_name) or {})
+            had_prev_ctx = acc_name in self._ctxs
+            prev_queue = self._pending_queues.get(acc_name)
+            prev_primary_acc = self._primary_account
+            prev_state_snap = copy.deepcopy(self._state) if not had_prev_run else None
+            try:
+                if not keep_queue:
+                    self._pending_queues.pop(acc_name, None)
+                seg_progress = _build_segment_progress(bounds.get('segments'))
+                ctx = self._ctx_for(acc_name)
+                ctx.update(
+                    task=None,
+                    task_ref=task,
+                    deck_ref=None,
+                    segments=bounds.get('segments'),
+                    cur_seg_idx=0,
+                    cur_seg_sent=0,
+                    sent_total=0,
+                    planned_total=planned_total,
+                    adjusted_rev=0,
+                    stop_requested=False,
+                    pause_requested=False,
+                    sending_now=False,
+                    sending_finished=False,
+                    cleanup_mode=False,
+                    triggered_by_checkin=bool(triggered_by_checkin),
+                    scheduled_run=is_sched,
+                    window_end_ts=seg0['window_end'].timestamp() if seg0.get('window_end') is not None else None,
+                    segment_start_sent=0,
+                    segment_end_sent=int(seg0['count']),
+                    segment_min_count=int(seg0.get('min_count') or 0),
+                    has_more_segments=len(bounds['segments']) > 1,
+                    segment_progress=seg_progress,
+                    quota_date=str(scheduled_anchor) if scheduled_anchor else None,
+                    hard_stop_ts=hard_stop_dt.timestamp() if hard_stop_dt is not None else None,
+                    hard_stop_time=hard_stop_time,
+                    official_flood_hits=0,
+                    send_error_hits=0,
                 )
-            )
-            slot = {
-                'run_id': run_id,
-                'account': acc_name,
-                'status': 'running',
-                'phase': start_phase,
-                'task': copy.deepcopy(task),
-                'sent_count': 0,
-                'total_count': planned_total,
-                'deleted_count': 0,
-                'started_at': now_dt.isoformat(timespec='seconds'),
-                'ended_at': None,
-                'next_send_at': None,
-                'stop_reason': '',
-                'risk_error': '',
-                'unmet_conditions': [],
-                'logs': [],
-                'triggered_by_checkin': bool(triggered_by_checkin),
-                'scheduled_run': is_sched,
-                'quota_date': str(scheduled_anchor or today_str),
-                'hard_stop_ts': hard_stop_dt.timestamp() if hard_stop_dt is not None else None,
-                'hard_stop_time': hard_stop_time,
-                'hard_stop_at': hard_stop_dt.isoformat(timespec='seconds') if hard_stop_dt is not None else '',
-                'stopped_by_cutoff': False,
-                'recoverable_failure': False,
-                'auto_retry_count': 0,
-                'next_auto_retry_at': None,
-                'window_constrained': bool(seg0['kind'] == 'window'),
-                'cleanup_mode': False,
-                'pause_requested': False,
-                'sending_now': False,
-                'sending_finished': False,
-                'segment_progress': copy.deepcopy(seg_progress),
-            }
-            self._state.setdefault('runs', {})[acc_name] = slot
-            self._state.update(ledger)
-            self._sync_primary_state_locked(preferred_account=acc_name)
-            self._save_state()
+                self._loop = loop
+                start_phase = '准备启动预约发言方案' if triggered_by_reservation else (
+                    '准备启动定时发言任务' if scheduled_anchor else (
+                        '签到完成 · 准备启动关联发言任务' if triggered_by_checkin else '准备启动发言任务'
+                    )
+                )
+                slot = {
+                    'run_id': run_id,
+                    'account': acc_name,
+                    'status': 'running',
+                    'phase': start_phase,
+                    'task': copy.deepcopy(task),
+                    'sent_count': 0,
+                    'total_count': planned_total,
+                    'deleted_count': 0,
+                    'started_at': now_dt.isoformat(timespec='seconds'),
+                    'ended_at': None,
+                    'next_send_at': None,
+                    'stop_reason': '',
+                    'risk_error': '',
+                    'unmet_conditions': [],
+                    'logs': [],
+                    'triggered_by_checkin': bool(triggered_by_checkin),
+                    'scheduled_run': is_sched,
+                    'quota_date': str(scheduled_anchor or today_str),
+                    'hard_stop_ts': hard_stop_dt.timestamp() if hard_stop_dt is not None else None,
+                    'hard_stop_time': hard_stop_time,
+                    'hard_stop_at': hard_stop_dt.isoformat(timespec='seconds') if hard_stop_dt is not None else '',
+                    'stopped_by_cutoff': False,
+                    'recoverable_failure': False,
+                    'auto_retry_count': 0,
+                    'next_auto_retry_at': None,
+                    'window_constrained': bool(seg0['kind'] == 'window'),
+                    'cleanup_mode': False,
+                    'pause_requested': False,
+                    'sending_now': False,
+                    'sending_finished': False,
+                    'segment_progress': copy.deepcopy(seg_progress),
+                }
+                self._state.setdefault('runs', {})[acc_name] = slot
+                self._state.update(ledger)
+                self._sync_primary_state_locked(preferred_account=acc_name)
+                self._save_state()
+            except BaseException:
+                if prev_state_snap is not None:
+                    self._state = prev_state_snap
+                else:
+                    runs_rb = self._state.setdefault('runs', {})
+                    if had_prev_run:
+                        runs_rb[acc_name] = prev_runs_entry
+                    else:
+                        runs_rb.pop(acc_name, None)
+                    self._sync_primary_state_locked(preferred_account=prev_primary_acc or None)
+                self._primary_account = prev_primary_acc
+                if had_prev_ctx:
+                    self._ctxs[acc_name] = prev_ctx
+                else:
+                    self._ctxs.pop(acc_name, None)
+                if prev_queue is not None:
+                    self._pending_queues[acc_name] = prev_queue
+                self._release_account_lock(acc_name)
+                raise
         self._attach_loop(acc_name, run_id, task, bounds, cfg, deck_start_index=start_idx, avoid_recent=avoid_recent)
         return run_id
 
@@ -4847,93 +4973,114 @@ class MessagerService:
             seg_progress = _build_segment_progress(segs_list)
             self._prune_finished_for_launch_locked(today_str, now_dt, acc_name, own_started_at=slot.get('started_at'))
             self._acquire_account_lock(acc_name)
-            self._pending_queues.pop(acc_name, None)
-            ctx = self._ctx_for(acc_name)
-            ctx.update(
-                task=None,
-                task_ref=validated_task,
-                deck_ref=None,
-                segments=segs_list,
-                cur_seg_idx=0,
-                cur_seg_sent=0,
-                sent_total=sent_now,
-                planned_total=planned_total,
-                adjusted_rev=0,
-                stop_requested=False,
-                pause_requested=False,
-                sending_now=False,
-                sending_finished=False,
-                cleanup_mode=False,
-                triggered_by_checkin=inherited_trig,
-                scheduled_run=ctx_sched_run,
-                window_end_ts=ctx_win_end_ts,
-                segment_start_sent=sent_now,
-                segment_end_sent=sent_now + int(segs_list[0]['count']),
-                segment_min_count=ctx_seg_min,
-                has_more_segments=len(segs_list) > 1,
-                segment_progress=seg_progress,
-                quota_date=ctx_quota_date,
-                hard_stop_ts=cont_hard_ts,
-                hard_stop_time=cont_hard_time,
-                official_flood_hits=0,
-                send_error_hits=0,
-            )
-            if cont_hard_ts is not None:
-                bounds['hard_stop_ts'] = cont_hard_ts
-                bounds['hard_stop_time'] = cont_hard_time
-            self._loop = loop
-            retry_num = int(auto_retry_attempt) if (auto_resume and auto_retry_attempt is not None) else 0
-            cont_phase = (
-                f'自动重试续发（第 {retry_num}/{MAX_AUTO_RESUME_RETRIES} 次，从第 {sent_now + 1} / {planned_total} 条继续，剩余 {rem_count} 条）'
-                if retry_num > 0
-                else (
-                    f'断点续发（重新开始 {planned_total} 条）'
-                    if sent_now == 0
-                    else f'断点续发（从第 {sent_now + 1} / {planned_total} 条继续，剩余 {rem_count} 条）'
+            prev_runs_entry = copy.deepcopy((self._state.get('runs') or {}).get(acc_name))
+            had_prev_run = acc_name in (self._state.get('runs') or {})
+            prev_ctx = dict(self._ctxs.get(acc_name) or {})
+            had_prev_ctx = acc_name in self._ctxs
+            prev_queue = self._pending_queues.get(acc_name)
+            prev_primary_acc = self._primary_account
+            prev_state_snap = copy.deepcopy(self._state)
+            try:
+                self._pending_queues.pop(acc_name, None)
+                ctx = self._ctx_for(acc_name)
+                ctx.update(
+                    task=None,
+                    task_ref=validated_task,
+                    deck_ref=None,
+                    segments=segs_list,
+                    cur_seg_idx=0,
+                    cur_seg_sent=0,
+                    sent_total=sent_now,
+                    planned_total=planned_total,
+                    adjusted_rev=0,
+                    stop_requested=False,
+                    pause_requested=False,
+                    sending_now=False,
+                    sending_finished=False,
+                    cleanup_mode=False,
+                    triggered_by_checkin=inherited_trig,
+                    scheduled_run=ctx_sched_run,
+                    window_end_ts=ctx_win_end_ts,
+                    segment_start_sent=sent_now,
+                    segment_end_sent=sent_now + int(segs_list[0]['count']),
+                    segment_min_count=ctx_seg_min,
+                    has_more_segments=len(segs_list) > 1,
+                    segment_progress=seg_progress,
+                    quota_date=ctx_quota_date,
+                    hard_stop_ts=cont_hard_ts,
+                    hard_stop_time=cont_hard_time,
+                    official_flood_hits=0,
+                    send_error_hits=0,
                 )
-            )
-            new_slot = {
-                'run_id': new_run_id,
-                'account': acc_name,
-                'status': 'running',
-                'phase': cont_phase,
-                'task': copy.deepcopy(validated_task),
-                'sent_count': sent_now,
-                'total_count': planned_total,
-                'deleted_count': existing_deleted,
-                'started_at': slot.get('started_at') or now_dt.isoformat(timespec='seconds'),
-                'ended_at': None,
-                'next_send_at': None,
-                'stop_reason': '',
-                'risk_error': '',
-                'unmet_conditions': [],
-                'logs': existing_logs[-MAX_LOG_ENTRIES:],
-                'triggered_by_checkin': inherited_trig,
-                'scheduled_run': ctx_sched_run,
-                'quota_date': ctx_quota_date,
-                'hard_stop_ts': cont_hard_ts,
-                'hard_stop_time': cont_hard_time,
-                'hard_stop_at': cont_hard_at,
-                'stopped_by_cutoff': False,
-                'recoverable_failure': False,
-                'auto_retry_count': retry_num,
-                'next_auto_retry_at': None,
-                'window_constrained': bool(segs_list[0].get('kind') == 'window'),
-                'cleanup_mode': False,
-                'pause_requested': False,
-                'sending_now': False,
-                'sending_finished': False,
-                'segment_progress': copy.deepcopy(seg_progress),
-            }
-            self._state.setdefault('runs', {})[acc_name] = new_slot
-            self._state.update(ledger)
-            self._sync_primary_state_locked(preferred_account=acc_name)
-            cursor_start = (
-                int((ledger.get('task_cursors') or {}).get(str(validated_task.get('id') or ''), sent_now))
-                if validated_task.get('order') == 'sequential'
-                else sent_now
-            )
-            self._save_state()
+                if cont_hard_ts is not None:
+                    bounds['hard_stop_ts'] = cont_hard_ts
+                    bounds['hard_stop_time'] = cont_hard_time
+                self._loop = loop
+                retry_num = int(auto_retry_attempt) if (auto_resume and auto_retry_attempt is not None) else 0
+                cont_phase = (
+                    f'自动重试续发（第 {retry_num}/{MAX_AUTO_RESUME_RETRIES} 次，从第 {sent_now + 1} / {planned_total} 条继续，剩余 {rem_count} 条）'
+                    if retry_num > 0
+                    else (
+                        f'断点续发（重新开始 {planned_total} 条）'
+                        if sent_now == 0
+                        else f'断点续发（从第 {sent_now + 1} / {planned_total} 条继续，剩余 {rem_count} 条）'
+                    )
+                )
+                new_slot = {
+                    'run_id': new_run_id,
+                    'account': acc_name,
+                    'status': 'running',
+                    'phase': cont_phase,
+                    'task': copy.deepcopy(validated_task),
+                    'sent_count': sent_now,
+                    'total_count': planned_total,
+                    'deleted_count': existing_deleted,
+                    'started_at': slot.get('started_at') or now_dt.isoformat(timespec='seconds'),
+                    'ended_at': None,
+                    'next_send_at': None,
+                    'stop_reason': '',
+                    'risk_error': '',
+                    'unmet_conditions': [],
+                    'logs': existing_logs[-MAX_LOG_ENTRIES:],
+                    'triggered_by_checkin': inherited_trig,
+                    'scheduled_run': ctx_sched_run,
+                    'quota_date': ctx_quota_date,
+                    'hard_stop_ts': cont_hard_ts,
+                    'hard_stop_time': cont_hard_time,
+                    'hard_stop_at': cont_hard_at,
+                    'stopped_by_cutoff': False,
+                    'recoverable_failure': False,
+                    'auto_retry_count': retry_num,
+                    'next_auto_retry_at': None,
+                    'window_constrained': bool(segs_list[0].get('kind') == 'window'),
+                    'cleanup_mode': False,
+                    'pause_requested': False,
+                    'sending_now': False,
+                    'sending_finished': False,
+                    'segment_progress': copy.deepcopy(seg_progress),
+                }
+                self._state.setdefault('runs', {})[acc_name] = new_slot
+                self._state.update(ledger)
+                self._sync_primary_state_locked(preferred_account=acc_name)
+                cursor_start = (
+                    int((ledger.get('task_cursors') or {}).get(str(validated_task.get('id') or ''), sent_now))
+                    if validated_task.get('order') == 'sequential'
+                    else sent_now
+                )
+                self._save_state()
+            except BaseException:
+                self._state = prev_state_snap
+                self._primary_account = prev_primary_acc
+                if had_prev_run and acc_name in (self._state.get('runs') or {}):
+                    self._state['runs'][acc_name] = prev_runs_entry
+                if had_prev_ctx:
+                    self._ctxs[acc_name] = prev_ctx
+                else:
+                    self._ctxs.pop(acc_name, None)
+                if prev_queue is not None:
+                    self._pending_queues[acc_name] = prev_queue
+                self._release_account_lock(acc_name)
+                raise
         self._attach_loop(acc_name, new_run_id, validated_task, bounds, cfg, initial_sent=sent_now, deck_start_index=cursor_start, avoid_recent=avoid_recent)
         return new_run_id
 
@@ -5292,36 +5439,44 @@ class MessagerService:
                     continue
                 q = self._pending_queues.setdefault(acc, [])
                 prev_len = len(q)
-                first_item = acc_items[0]
-                first_task, first_trig, first_sched = first_item[0], first_item[1], first_item[2]
-                first_kw = dict(first_item[3]) if (len(first_item) > 3 and isinstance(first_item[3], dict)) else {}
-                consume_scheme = first_kw.pop('_consume_once_scheme', None)
-                consume_win = first_kw.pop('_consume_once_window', None)
-                q.extend(acc_items[1:])
-                try:
-                    rid = self.start(
-                        first_task,
-                        cfg,
-                        loop,
-                        visible_ok=visible_ok,
-                        triggered_by_checkin=first_trig,
-                        scheduled_run=first_sched,
-                        keep_queue=True,
-                        use_saved_cursor=True,
-                        **_filter_start_kwargs(first_kw),
-                    )
-                    started_ids.append(rid)
-                    succeeded_accounts.add(acc)
-                    if consume_scheme:
-                        once_schemes_to_consume.append((acc, consume_scheme))
-                    if consume_win and isinstance(consume_win, (tuple, list)) and len(consume_win) == 2:
-                        once_windows_to_consume.append((acc, consume_win[0], consume_win[1]))
-                except BaseException as err:
-                    del q[prev_len:]
-                    if isinstance(err, (KeyboardInterrupt, SystemExit)):
-                        raise
-                    failed_task_ids.update(acc_task_ids.get(acc, ()))
-                    log.warning('[签到联动发言] 账号「%s」启动失败，已继续尝试其余账号：%s', acc, err)
+                started_this_acc = False
+                acc_ids_list = acc_task_ids.get(acc, [])
+                for item_idx, item in enumerate(acc_items):
+                    it_task, it_trig, it_sched = item[0], item[1], item[2]
+                    it_kw = dict(item[3]) if (len(item) > 3 and isinstance(item[3], dict)) else {}
+                    consume_scheme = it_kw.pop('_consume_once_scheme', None)
+                    consume_win = it_kw.pop('_consume_once_window', None)
+                    rem_items = acc_items[item_idx + 1:]
+                    q.extend(rem_items)
+                    try:
+                        rid = self.start(
+                            it_task,
+                            cfg,
+                            loop,
+                            visible_ok=visible_ok,
+                            triggered_by_checkin=it_trig,
+                            scheduled_run=it_sched,
+                            keep_queue=True,
+                            use_saved_cursor=True,
+                            **_filter_start_kwargs(it_kw),
+                        )
+                        started_ids.append(rid)
+                        succeeded_accounts.add(acc)
+                        started_this_acc = True
+                        if consume_scheme:
+                            once_schemes_to_consume.append((acc, consume_scheme))
+                        if consume_win and isinstance(consume_win, (tuple, list)) and len(consume_win) == 2:
+                            once_windows_to_consume.append((acc, consume_win[0], consume_win[1]))
+                        break
+                    except BaseException as err:
+                        del q[prev_len:]
+                        if isinstance(err, (KeyboardInterrupt, SystemExit)):
+                            raise
+                        if item_idx < len(acc_ids_list):
+                            failed_task_ids.add(acc_ids_list[item_idx])
+                        log.warning('[签到联动发言] 账号「%s」预设启动失败，继续尝试后续预设：%s', acc, err)
+                if not started_this_acc:
+                    log.warning('[签到联动发言] 账号「%s」本轮无可启动预设，已跳过并继续其余账号', acc)
             if failed_task_ids:
                 all_ids = [tid for tid in all_ids if tid not in failed_task_ids]
         for acc, tid in once_schemes_to_consume:
@@ -6635,7 +6790,7 @@ class MessagerService:
                     announced = True
             await asyncio.sleep(0.05)
 
-    async def _sleep_cancellable(self, seconds, target_status='waiting', phase_prefix='等待下次安全发送', deadline_ts=None, *, use_hard_stop=True, account=None):
+    async def _sleep_cancellable(self, seconds, target_status='waiting', phase_prefix='等待下次安全发送', deadline_ts=None, *, use_hard_stop=True, absolute_wall_ts=None, account=None):
         acc = str(account or self._primary_account or '')
         ctx = self._ctx_for(acc)
         remaining = float(seconds)
@@ -6647,6 +6802,8 @@ class MessagerService:
             return min(cands) if cands else None
 
         eff_dl = _effective_deadline()
+        if absolute_wall_ts is not None and self._sleep is asyncio.sleep:
+            remaining = max(0.0, float(absolute_wall_ts) - local_now(self._safe_cfg()).timestamp())
         if eff_dl is not None:
             rem_cap = max(0.0, eff_dl - local_now(self._safe_cfg()).timestamp())
             remaining = min(remaining, rem_cap)
@@ -6668,6 +6825,8 @@ class MessagerService:
                         t_ref = ctx.get('task_ref') or {}
                         rest_cap = float(max(MIN_INTERVAL_SECONDS, _safe_int(t_ref.get('rest_max_seconds'), DEFAULT_REST_MAX)))
                         remaining = min(remaining, rest_cap)
+                if absolute_wall_ts is not None:
+                    remaining = min(remaining, max(0.0, float(absolute_wall_ts) - self._rate_clock_ts()))
                 eff_dl = _effective_deadline()
                 if eff_dl is not None:
                     remaining = min(remaining, max(0.0, eff_dl - local_now(self._safe_cfg()).timestamp()))
@@ -6703,13 +6862,16 @@ class MessagerService:
                         t_ref = ctx.get('task_ref') or {}
                         rest_cap = float(max(MIN_INTERVAL_SECONDS, _safe_int(t_ref.get('rest_max_seconds'), DEFAULT_REST_MAX)))
                         paused_left = min(paused_left, rest_cap)
+                if absolute_wall_ts is not None:
+                    # 绝对墙钟目标（如窗口开始、待删到期、滑窗释放）在暂停恢复后不叠加平移等待
+                    paused_left = max(0.0, float(absolute_wall_ts) - local_now(self._safe_cfg()).timestamp())
                 eff_dl = _effective_deadline()
                 if eff_dl is not None:
                     paused_left = min(paused_left, max(0.0, eff_dl - local_now(self._safe_cfg()).timestamp()))
                 deadline = time.monotonic() + paused_left
                 resumed_at = (local_now(self._safe_cfg()) + timedelta(seconds=paused_left)).isoformat(timespec='seconds')
                 self._set_phase(target_status, f'{phase_prefix}（约 {int(round(paused_left))} 秒）', next_send_at=resumed_at, account=acc)
-            left = deadline - time.monotonic()
+            left = (float(absolute_wall_ts) - local_now(self._safe_cfg()).timestamp()) if absolute_wall_ts is not None else (deadline - time.monotonic())
             eff_dl = _effective_deadline()
             if eff_dl is not None:
                 left = min(left, eff_dl - local_now(self._safe_cfg()).timestamp())
@@ -6890,9 +7052,12 @@ class MessagerService:
             if hs_ts_now is not None and acc != CLEANUP_SLOT and local_now(self._safe_cfg()).timestamp() >= float(hs_ts_now):
                 hard_stop_abort = True
                 break
-            if self._is_checkin_busy() or self._buffer_wait(self._safe_cfg(), account=acc) > 0:
+            if self._is_checkin_busy() or self._is_account_busy(acc) or self._buffer_wait(self._safe_cfg(), account=acc) > 0:
                 lock_wait_since = None
-                await self._yield_for_checkin(acc, ignore_hard_stop=ignore_hard_stop)
+                if self._is_account_busy(acc) and not self._is_checkin_busy() and self._buffer_wait(self._safe_cfg(), account=acc) <= 0:
+                    await self._sleep(0.25)
+                else:
+                    await self._yield_for_checkin(acc, ignore_hard_stop=ignore_hard_stop)
                 continue
             if not _try_lock_free(round_lock_path):
                 if lock_wait_since is None:
@@ -6915,7 +7080,7 @@ class MessagerService:
                     if hs_ts_wait is not None and acc != CLEANUP_SLOT and local_now(self._safe_cfg()).timestamp() >= float(hs_ts_wait):
                         hard_stop_abort = True
                         break
-                    if self._is_checkin_busy() or self._buffer_wait(self._safe_cfg(), account=acc) > 0:
+                    if self._is_checkin_busy() or self._is_account_busy(acc) or self._buffer_wait(self._safe_cfg(), account=acc) > 0:
                         break
                     if not announced_queue and acc and acc != CLEANUP_SLOT:
                         announced_queue = True
@@ -6934,6 +7099,7 @@ class MessagerService:
                     and not hard_stop_abort
                     and gate['active'] < max_conc
                     and not self._is_checkin_busy()
+                    and not self._is_account_busy(acc)
                     and self._buffer_wait(self._safe_cfg(), account=acc) <= 0
                     and _try_lock_free(round_lock_path)
                 ):
@@ -7027,6 +7193,7 @@ class MessagerService:
                 if not target_acc:
                     target_acc = item.get('account')
                 if status in ('deleted', 'already_gone', 'skipped_mismatch'):
+                    self._mark_deleted_pd_sig_locked(item)
                     continue
                 if status == 'not_in_view':
                     kept.append(item)
@@ -7045,6 +7212,8 @@ class MessagerService:
                     updated['last_attempt_ts'] = self._wall_ts()
                     updated['due_ts'] = max(float(item.get('due_ts') or 0.0), self._wall_ts()) + backoff
                     kept.append(updated)
+                else:
+                    self._mark_deleted_pd_sig_locked(item)
             self._state['pending_deletes'] = kept
             if status == 'deleted':
                 runs_map = self._state.get('runs') or {}
@@ -7290,85 +7459,106 @@ class MessagerService:
                     'delete_after_enabled': True,
                 }
             self._acquire_account_lock(CLEANUP_SLOT)
-            ctx = self._ctx_for(CLEANUP_SLOT)
-            ctx.update(
-                task=None,
-                stop_requested=False,
-                pause_requested=False,
-                sending_now=False,
-                cleanup_mode=True,
-                triggered_by_checkin=False,
-                scheduled_run=False,
-            )
-            self._loop = loop
-            base_deleted = int(self._state.get('deleted_count') or 0)
-            prev_primary = self._primary_account
-            prev_status = self._state.get('status')
-            prev_sent = int(self._state.get('sent_count') or 0)
-            prev_total = int(self._state.get('total_count') or 0)
-            prev_risk_error = str(self._state.get('risk_error') or '')
-            preserve_unfinished = bool(
-                prev_status in {'stopped', 'failed', 'interrupted', 'halted_risk'}
-                and (
-                    prev_status == 'halted_risk'
-                    or (
-                        isinstance(prev_task, dict)
-                        and bool(prev_task.get('messages') or prev_task.get('corpus_file'))
-                        and prev_total > 0
-                        and prev_sent < prev_total
-                        and (prev_sent > 0 or prev_status in {'failed', 'interrupted'})
+            prev_state_snap = copy.deepcopy(self._state)
+            prev_ctx = dict(self._ctxs.get(CLEANUP_SLOT) or {})
+            had_prev_ctx = CLEANUP_SLOT in self._ctxs
+            prev_primary_acc = self._primary_account
+            try:
+                ctx = self._ctx_for(CLEANUP_SLOT)
+                ctx.update(
+                    task=None,
+                    stop_requested=False,
+                    pause_requested=False,
+                    sending_now=False,
+                    cleanup_mode=True,
+                    triggered_by_checkin=False,
+                    scheduled_run=False,
+                )
+                self._loop = loop
+                base_deleted = int(self._state.get('deleted_count') or 0)
+                prev_primary = self._primary_account
+                prev_status = self._state.get('status')
+                prev_sent = int(self._state.get('sent_count') or 0)
+                prev_total = int(self._state.get('total_count') or 0)
+                prev_risk_error = str(self._state.get('risk_error') or '')
+                preserve_unfinished = bool(
+                    prev_status in {'stopped', 'failed', 'interrupted', 'halted_risk'}
+                    and (
+                        prev_status == 'halted_risk'
+                        or (
+                            isinstance(prev_task, dict)
+                            and bool(prev_task.get('messages') or prev_task.get('corpus_file'))
+                            and prev_total > 0
+                            and prev_sent < prev_total
+                            and (prev_sent > 0 or prev_status in {'failed', 'interrupted'})
+                        )
                     )
                 )
-            )
-            cleanup_slot = {
-                'run_id': run_id,
-                'account': CLEANUP_SLOT,
-                'status': 'running',
-                'phase': f'准备核对并安全删除{"到期" if due_only else "剩余"} {len(pending)} 条消息…',
-                'task': cleanup_task,
-                'sent_count': prev_sent,
-                'total_count': prev_total,
-                'deleted_count': base_deleted,
-                'started_at': now_dt.isoformat(timespec='seconds'),
-                'ended_at': None,
-                'next_send_at': None,
-                'stop_reason': '',
-                'risk_error': '',
-                'unmet_conditions': [],
-                'logs': list(self._state.get('logs') or []),
-                'triggered_by_checkin': False,
-                'cleanup_mode': True,
-                'pause_requested': False,
-                'sending_now': False,
-            }
-            has_other_active = any(
-                k != CLEANUP_SLOT and isinstance(r, dict) and r.get('status') in ACTIVE_STATUSES
-                for k, r in (self._state.get('runs') or {}).items()
-            )
-            self._state.setdefault('runs', {})[CLEANUP_SLOT] = cleanup_slot
-            if not has_other_active:
-                self._sync_primary_state_locked(preferred_account=CLEANUP_SLOT)
-                self._state['deleted_count'] = base_deleted
-            else:
-                self._sync_primary_state_locked()
-            self._save_state()
+                cleanup_slot = {
+                    'run_id': run_id,
+                    'account': CLEANUP_SLOT,
+                    'status': 'running',
+                    'phase': f'准备核对并安全删除{"到期" if due_only else "剩余"} {len(pending)} 条消息…',
+                    'task': cleanup_task,
+                    'sent_count': prev_sent,
+                    'total_count': prev_total,
+                    'deleted_count': base_deleted,
+                    'started_at': now_dt.isoformat(timespec='seconds'),
+                    'ended_at': None,
+                    'next_send_at': None,
+                    'stop_reason': '',
+                    'risk_error': '',
+                    'unmet_conditions': [],
+                    'logs': list(self._state.get('logs') or []),
+                    'triggered_by_checkin': False,
+                    'cleanup_mode': True,
+                    'pause_requested': False,
+                    'sending_now': False,
+                }
+                has_other_active = any(
+                    k != CLEANUP_SLOT and isinstance(r, dict) and r.get('status') in ACTIVE_STATUSES
+                    for k, r in (self._state.get('runs') or {}).items()
+                )
+                self._state.setdefault('runs', {})[CLEANUP_SLOT] = cleanup_slot
+                if not has_other_active:
+                    self._sync_primary_state_locked(preferred_account=CLEANUP_SLOT)
+                    self._state['deleted_count'] = base_deleted
+                else:
+                    self._sync_primary_state_locked()
+                self._save_state()
+            except BaseException:
+                self._state = prev_state_snap
+                self._primary_account = prev_primary_acc
+                if had_prev_ctx:
+                    self._ctxs[CLEANUP_SLOT] = prev_ctx
+                else:
+                    self._ctxs.pop(CLEANUP_SLOT, None)
+                self._release_account_lock(CLEANUP_SLOT)
+                raise
 
         def _finish_cleanup(status, phase_msg, err_msg=''):
             with self._lock:
                 self._finish_locked(status, phase_msg, err_msg, cfg=self._safe_cfg(), account=CLEANUP_SLOT)
-                self._state.get('runs', {}).pop(CLEANUP_SLOT, None)
-                other_active = any(
-                    k != CLEANUP_SLOT and isinstance(r, dict) and r.get('status') in ACTIVE_STATUSES
-                    for k, r in (self._state.get('runs') or {}).items()
-                )
+                popped_cleanup = self._state.get('runs', {}).pop(CLEANUP_SLOT, None)
+                if isinstance(popped_cleanup, dict):
+                    self._mark_dismissed_run_id_locked(popped_cleanup)
+                remaining_runs = {
+                    k: r for k, r in (self._state.get('runs') or {}).items()
+                    if k != CLEANUP_SLOT and isinstance(r, dict)
+                }
+                other_active = any(r.get('status') in ACTIVE_STATUSES for r in remaining_runs.values())
                 if other_active:
                     self._sync_primary_state_locked()
-                elif preserve_unfinished and prev_primary and isinstance((self._state.get('runs') or {}).get(prev_primary), dict):
-                    ps = self._state['runs'][prev_primary]
-                    ps['status'] = prev_status
-                    ps['phase'] = phase_msg
-                    ps['risk_error'] = prev_risk_error
-                    self._sync_primary_state_locked(preferred_account=prev_primary)
+                elif remaining_runs:
+                    # 仍有其他账号槽位（如刚触发的风控熔断或失败状态）时保留真实主槽状态，避免被清理任务覆写
+                    if preserve_unfinished and prev_primary and isinstance(remaining_runs.get(prev_primary), dict):
+                        ps = remaining_runs[prev_primary]
+                        ps['status'] = prev_status
+                        ps['phase'] = phase_msg
+                        ps['risk_error'] = prev_risk_error
+                        self._sync_primary_state_locked(preferred_account=prev_primary)
+                    else:
+                        self._sync_primary_state_locked(preferred_account=prev_primary if prev_primary in remaining_runs else None)
                 else:
                     self._state.update(
                         status=status,
@@ -7376,9 +7566,6 @@ class MessagerService:
                         risk_error=err_msg,
                         stop_reason=phase_msg,
                     )
-                    if prev_primary and isinstance((self._state.get('runs') or {}).get(prev_primary), dict):
-                        self._primary_account = prev_primary
-                        self._state['primary_account'] = prev_primary
                 self._save_state()
 
         async def _cleanup_job():
@@ -7451,6 +7638,8 @@ class MessagerService:
         with self._lock:
             if self._any_active_locked():
                 raise RuntimeError('任务正在运行中，请先停止后再清空待删记录')
+            for item in (self._state.get('pending_deletes') or []):
+                self._mark_deleted_pd_sig_locked(item)
             self._state['pending_deletes'] = []
             self._save_state()
         return self.get_payload(cfg)
@@ -7665,9 +7854,28 @@ class MessagerService:
                 if pre_hi > 0:
                     await self._sleep_tracked(self._rng.uniform(pre_lo, max(pre_lo, pre_hi)))
 
+                with self._lock:
+                    if ctx['stop_requested']:
+                        raise asyncio.CancelledError()
+                    if ctx['pause_requested']:
+                        return {'sent': 0, 'paused_early': True}
+                if self._is_checkin_busy() or self._buffer_wait(self._safe_cfg(), account=acc_name) > 0:
+                    return {'sent': 0, 'paused_early': True}
+
                 early_result = None
+                stop_inside_draft = False
                 async with engine.preserve_draft():
                     for idx_in_batch in range(max_here):
+                        with self._lock:
+                            if ctx['stop_requested']:
+                                stop_inside_draft = True
+                                break
+                            if ctx['pause_requested']:
+                                early_result = {'sent': sent_in_batch, 'paused_early': True}
+                                break
+                        if self._is_checkin_busy() or self._buffer_wait(self._safe_cfg(), account=acc_name) > 0:
+                            early_result = {'sent': sent_in_batch, 'paused_early': True}
+                            break
                         hs_now_val, hs_now_lbl = _cur_hs_state()
                         if idx_in_batch > 0:
                             delay, tag = compute_next_delay(
@@ -7799,6 +8007,17 @@ class MessagerService:
                                 'auth_expired_stop': True,
                                 'auth_stop_reason': stop_after_batch_reason,
                             }
+                            break
+
+                        with self._lock:
+                            if ctx['stop_requested']:
+                                stop_inside_draft = True
+                                break
+                            if ctx['pause_requested']:
+                                early_result = {'sent': sent_in_batch, 'paused_early': True}
+                                break
+                        if self._is_checkin_busy() or self._buffer_wait(self._safe_cfg(), account=acc_name) > 0:
+                            early_result = {'sent': sent_in_batch, 'paused_early': True}
                             break
 
                         await _snapshot_for_send(engine, scroll=False)
@@ -7997,6 +8216,7 @@ class MessagerService:
                                 self._state['sent_count'] = sent_so_far + sent_in_batch
                                 self._append_log(entry)
                             if pending_item is not None:
+                                self._unmark_deleted_pd_sig_locked(pending_item)
                                 self._state.setdefault('pending_deletes', []).append(pending_item)
                             self._record_sent_ledger(
                                 acc_name,
@@ -8029,6 +8249,8 @@ class MessagerService:
 
                 if getattr(engine, 'last_draft_warning', None):
                     raise RiskHaltError(f'原草稿恢复需要人工核对，已停止后续发言：{engine.last_draft_warning}')
+                if stop_inside_draft:
+                    raise asyncio.CancelledError()
                 if early_result is not None:
                     return early_result
 
@@ -8304,7 +8526,14 @@ class MessagerService:
                     slack = (window_end_ts - window_start.timestamp()) - max(0, seg_total - 1) * eff_min
                     if wait_start > 0:
                         start_jitter = self._rng.uniform(0.0, min(20.0, slack * 0.25)) if slack >= 20.0 else 0.0
-                        await self._sleep_cancellable(wait_start + start_jitter, phase_prefix='等待到达设定开始时间', deadline_ts=hard_stop_ts, account=account)
+                        target_start_wall = window_start.timestamp() + start_jitter
+                        await self._sleep_cancellable(
+                            wait_start + start_jitter,
+                            phase_prefix='等待到达设定开始时间',
+                            deadline_ts=hard_stop_ts,
+                            absolute_wall_ts=target_start_wall,
+                            account=account,
+                        )
                         if _past_hard_stop(0.0):
                             hit_hard_stop = True
                             break
@@ -8381,11 +8610,13 @@ class MessagerService:
                             hit_window_stop = True
                             break
                         pad = self._rng.uniform(0.5, 1.5) if self._sleep is asyncio.sleep else 0.05
+                        target_mpm_wall = local_now(cfg_r).timestamp() + mpm_wait + pad
                         await self._sleep_cancellable(
                             mpm_wait + pad,
                             target_status='waiting',
                             phase_prefix=f'已达每分钟 {eff_mpm} 条发言上限，等待 60 秒窗口释放',
                             deadline_ts=window_end_ts,
+                            absolute_wall_ts=target_mpm_wall,
                             account=account,
                         )
                         await self._wait_if_paused(account)
@@ -8593,6 +8824,24 @@ class MessagerService:
                         hit_hard_stop = True
                         break
 
+                if seg_sent < seg_total and seg_idx < len(segments) - 1:
+                    # 前一段因到点未发满自然结束时收敛该段与总计划数，防止后续暂停微调把作废配额加到下一段
+                    unspent = max(0, seg_total - seg_sent)
+                    with self._lock:
+                        segments[seg_idx]['count'] = seg_sent
+                        sp_end = ctx.get('segment_progress')
+                        if isinstance(sp_end, list) and 0 <= seg_idx < len(sp_end) and isinstance(sp_end[seg_idx], dict):
+                            sp_end[seg_idx]['count'] = seg_sent
+                        slot_end = (self._state.get('runs') or {}).get(account)
+                        if isinstance(slot_end, dict):
+                            s_sp = slot_end.get('segment_progress')
+                            if isinstance(s_sp, list) and 0 <= seg_idx < len(s_sp) and isinstance(s_sp[seg_idx], dict):
+                                s_sp[seg_idx]['count'] = seg_sent
+                            planned_total = max(sent, int(ctx.get('planned_total') or planned_total) - unspent)
+                            ctx['planned_total'] = planned_total
+                            slot_end['total_count'] = planned_total
+                            self._sync_primary_state_locked(preferred_account=account)
+                            self._save_state()
                 if seg_min > 0 and seg_sent < seg_min:
                     unmet_msg = f"时段 {seg_label or '当前时段'} 实发 {seg_sent} 条（未达不少于 {seg_min} 条条件）"
                     unmet_conditions.append(unmet_msg)
@@ -8648,10 +8897,12 @@ class MessagerService:
                         if len(rem_items) > 1:
                             last_soon = max(float(it['due_ts']) for it in rem_items if float(it['due_ts']) <= earliest_due + 3.0)
                             agg_wait = max(wait_sec, last_soon - self._wall_ts())
+                        target_del_wall = self._wall_ts() + agg_wait
                         await self._sleep_cancellable(
                             agg_wait,
                             phase_prefix=f'已发完 {sent}/{planned_total} 条 · 等待到期自动删除剩余 {len(rem_items)} 条消息',
                             use_hard_stop=False,
+                            absolute_wall_ts=target_del_wall,
                             account=account,
                         )
                     await self._yield_for_checkin(account, ignore_hard_stop=True)

@@ -22,6 +22,9 @@ const DEFAULT_HIGHLIGHT_SELECTOR = [
  '.messager-corpus-file-card',
  '.account-card',
  '.panel',
+ '.pipeline-strip',
+ '.history-filters-panel',
+ '.log-output',
  '.inspector',
  '.sidebar-footer',
  '.job-banner',
@@ -107,10 +110,11 @@ function buildDisplacementDataUrl(width,height,radius,bezelPx){
 
     let dx=0,dy=0;
     if(sdf<=-1.2&&sdf>-bezelPx){
-     // 内向法线叠加平滑羽化，消除边缘暗边并保留边缘光学折射曲率
+     // 凸透镜球面折射剖面：中心保持 (128,128) 零畸变，边缘按 sin(acos(1-u)) 弧度配合羽化弯折光线
      const u=Math.max(0,Math.min(1,(-sdf-1.2)/Math.max(1,bezelPx-1.2)));
      const edgeFeather=Math.min(1,(-sdf-1.2)/2.6);
-     const strength=Math.pow(1-u,2.75)*edgeFeather;
+     const sphereProfile=Math.sin(Math.acos(Math.max(-1,Math.min(1,1-u))));
+     const strength=Math.pow(1-u,1.6)*sphereProfile*edgeFeather;
      let nx=0,ny=0;
      if(outDist>0.001){
       nx=(px>=0?ox:-ox)/outDist;
@@ -153,9 +157,9 @@ function installOpticalSvgDefs(){
  svg.innerHTML=`<defs>
   <filter id="lg-refract-pill" x="-6%" y="-6%" width="112%" height="112%" color-interpolation-filters="sRGB">
    <feImage href="${pillUrl}" x="0" y="0" width="100%" height="100%" preserveAspectRatio="none" result="map"/>
-   <feDisplacementMap in="SourceGraphic" in2="map" scale="4.6" xChannelSelector="R" yChannelSelector="G" result="dispR"/>
-   <feDisplacementMap in="SourceGraphic" in2="map" scale="5.6" xChannelSelector="R" yChannelSelector="G" result="dispG"/>
-   <feDisplacementMap in="SourceGraphic" in2="map" scale="6.6" xChannelSelector="R" yChannelSelector="G" result="dispB"/>
+   <feDisplacementMap in="SourceGraphic" in2="map" scale="4.2" xChannelSelector="R" yChannelSelector="G" result="dispR"/>
+   <feDisplacementMap in="SourceGraphic" in2="map" scale="5.2" xChannelSelector="R" yChannelSelector="G" result="dispG"/>
+   <feDisplacementMap in="SourceGraphic" in2="map" scale="6.3" xChannelSelector="R" yChannelSelector="G" result="dispB"/>
    <feColorMatrix in="dispR" type="matrix" values="1 0 0 0 0  0 0 0 0 0  0 0 0 0 0  0 0 0 1 0" result="rOnly"/>
    <feColorMatrix in="dispG" type="matrix" values="0 0 0 0 0  0 1 0 0 0  0 0 0 0 0  0 0 0 1 0" result="gOnly"/>
    <feColorMatrix in="dispB" type="matrix" values="0 0 0 0 0  0 0 0 0 0  0 0 1 0 0  0 0 0 1 0" result="bOnly"/>
@@ -165,7 +169,7 @@ function installOpticalSvgDefs(){
   </filter>
   <filter id="lg-refract-rim" x="-4%" y="-4%" width="108%" height="108%" color-interpolation-filters="sRGB">
    <feImage href="${rimUrl}" x="0" y="0" width="100%" height="100%" preserveAspectRatio="none" result="rimMap"/>
-   <feDisplacementMap in="SourceGraphic" in2="rimMap" scale="3.6" xChannelSelector="R" yChannelSelector="G" result="rimDisp"/>
+   <feDisplacementMap in="SourceGraphic" in2="rimMap" scale="3.2" xChannelSelector="R" yChannelSelector="G" result="rimDisp"/>
    <feComposite in="rimDisp" in2="SourceAlpha" operator="in"/>
   </filter>
  </defs>`;

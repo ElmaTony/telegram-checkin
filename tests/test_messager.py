@@ -2132,6 +2132,7 @@ class MessagerApiAndRunnerTests(unittest.TestCase):
             gate_a = asyncio.Event()
             gate_b = asyncio.Event()
             both_entered = asyncio.Event()
+            sent_first_a = asyncio.Event()
             entered = []
 
             class ParallelEngine(FakeEngine):
@@ -2148,6 +2149,12 @@ class MessagerApiAndRunnerTests(unittest.TestCase):
                         await asyncio.wait_for(gate_a.wait(), timeout=2.0)
                     else:
                         await asyncio.wait_for(gate_b.wait(), timeout=2.0)
+
+                async def send_text(self, text):
+                    res = await super().send_text(text)
+                    if self.acc_name == 'TesterA':
+                        sent_first_a.set()
+                    return res
 
             auth_helpers.grant_test_messager_auth(self.root / 'multi', ['TesterA', 'TesterB'])
             svc = messager.MessagerService(
@@ -2170,9 +2177,11 @@ class MessagerApiAndRunnerTests(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, 'TesterA'):
                 svc.start(_valid_task(id='ta2', account='TesterA', chat='-100102'), CFG_BASE, asyncio.get_running_loop(), visible_ok=False)
 
+            # 放行 TesterA 发出首条后再单独暂停，确保其以 1/2 中途暂停（首条前复查已修复不会误发）
+            gate_a.set()
+            await asyncio.wait_for(sent_first_a.wait(), timeout=2.0)
             pause_a = svc.pause(account='TesterA')
             self.assertTrue(pause_a['ok'])
-            gate_a.set()
             gate_b.set()
             for _ in range(100):
                 runs = {r['account']: r for r in svc.summary(CFG_BASE)['runs']}
