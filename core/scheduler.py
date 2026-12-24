@@ -2,6 +2,7 @@
 import asyncio
 import json
 import logging
+import threading
 from datetime import datetime, time as dt_time, timedelta, timezone
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
@@ -14,12 +15,30 @@ from .timeutil import now
 STATE_PATH = BASE_DIR / 'data' / 'schedule-state.json'
 DEFAULTS = {'enabled': False, 'time': '09:00', 'timezone': 'Asia/Hong_Kong', 'headless': True, 'catch_up': True, 'accounts': []}
 log = logging.getLogger('checkin')
+_RUNTIME_CACHE_LOCK = threading.Lock()
+_RUNTIME_CACHE = {'sig': None, 'data': None}
+
+
+def _invalidate_runtime_cache():
+    with _RUNTIME_CACHE_LOCK:
+        _RUNTIME_CACHE['sig'] = None
+        _RUNTIME_CACHE['data'] = None
 
 
 def read_runtime():
     bak_path = STATE_PATH.with_suffix('.json.bak')
     if not STATE_PATH.exists() and not bak_path.exists():
         return {}
+    sig = None
+    try:
+        if STATE_PATH.exists():
+            st = STATE_PATH.stat()
+            sig = (str(STATE_PATH), st.st_mtime_ns, st.st_size)
+            with _RUNTIME_CACHE_LOCK:
+                if _RUNTIME_CACHE['sig'] == sig and isinstance(_RUNTIME_CACHE['data'], dict):
+                    return dict(_RUNTIME_CACHE['data'])
+    except OSError:
+        sig = None
     for path in (STATE_PATH, bak_path):
         if not path.exists():
             continue
@@ -31,6 +50,10 @@ def read_runtime():
                 datetime.strptime(result['last_date'], '%Y-%m-%d')
             if path != STATE_PATH:
                 log.warning('定时任务状态文件损坏，已使用最近有效备份')
+            elif sig is not None:
+                with _RUNTIME_CACHE_LOCK:
+                    _RUNTIME_CACHE['sig'] = sig
+                    _RUNTIME_CACHE['data'] = dict(result)
             return result
         except (OSError, ValueError):
             continue
@@ -41,6 +64,7 @@ def write_runtime(value):
     data = json.dumps(value, ensure_ascii=False, indent=2)
     atomic_write(STATE_PATH, data)
     atomic_write(STATE_PATH.with_suffix('.json.bak'), data)
+    _invalidate_runtime_cache()
 
 
 def _schedule_options(cfg):

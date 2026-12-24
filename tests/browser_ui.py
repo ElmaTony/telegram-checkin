@@ -391,6 +391,12 @@ async def main():
   await page.locator('#modal').wait_for(state='hidden')
   await page.locator('[data-control="search"]').fill('')
   await page.locator('#overview-bulk-bar').get_by_text('已选 3 个群聊',exact=False).wait_for()
+  # v1.13.0: inspecting a row and toggling selection preserve #navigation > .lg-lens and .task-table instances
+  await page.evaluate("() => { window.__navLensRef = document.querySelector('#navigation > .lg-lens'); window.__tableRef = document.querySelector('.task-table'); }")
+  await page.locator('.row-title').nth(1).click()
+  assert await page.evaluate("() => window.__navLensRef === document.querySelector('#navigation > .lg-lens') && window.__tableRef === document.querySelector('.task-table')"), 'inspect should patch locally without rebuilding lens/table'
+  await page.locator('.overview-row-check').first.click()
+  assert await page.evaluate("() => window.__navLensRef === document.querySelector('#navigation > .lg-lens') && window.__tableRef === document.querySelector('.task-table')"), 'checkbox toggle should patch locally without rebuilding lens/table'
   # Deleting filtered account clears stale accountFilter
   await page.get_by_role('combobox',name='筛选账号',exact=True).select_option('备用账号')
   await page.get_by_role('button',name='账号与规则',exact=True).click()

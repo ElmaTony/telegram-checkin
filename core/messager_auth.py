@@ -1,4 +1,5 @@
 """Hybrid Ed25519 offline authorization and async signed revocation verification for group messager."""
+from contextlib import contextmanager
 import copy
 from datetime import datetime, timezone
 from email.utils import parsedate_to_datetime
@@ -1472,6 +1473,25 @@ class MessagerAuthService:
             )
         return {**res, 'account': acc_name}
 
+    @contextmanager
+    def _auth_file_lock(self, timeout=5.0):
+        lock_path = self._base_dir / 'data' / 'locks' / 'messager-auth.lock'
+        lock = None
+        try:
+            lock_path.parent.mkdir(parents=True, exist_ok=True)
+            lock = FileLock(lock_path).acquire(timeout=timeout)
+        except Exception as err:
+            log.debug('[发言授权] 获取跨进程文件锁未完成，继续降级执行：%s', err)
+            lock = None
+        try:
+            yield lock
+        finally:
+            if lock is not None:
+                try:
+                    lock.release()
+                except Exception:
+                    pass
+
     def import_tokens(self, raw_tokens, *, now_ts=None):
         """Verify and merge one or multiple TCML1 tokens atomically without harming existing valid licenses."""
         if isinstance(raw_tokens, str):
@@ -1485,7 +1505,8 @@ class MessagerAuthService:
         if len(items) > MAX_LICENSE_TOKENS:
             raise ValueError(f'单次最多导入 {MAX_LICENSE_TOKENS} 条授权码')
 
-        with self._lock:
+        with self._lock, self._auth_file_lock():
+            self._lic_cache['sig'] = None
             eff_now, _ = self._effective_now_locked(now_ts)
             lic = self._load_licenses_locked()
             rev = self._load_revocation_locked()
@@ -1544,7 +1565,8 @@ class MessagerAuthService:
         target = str(jti or '').strip()
         if not target:
             raise ValueError('请指定要移除的授权编号 jti')
-        with self._lock:
+        with self._lock, self._auth_file_lock():
+            self._lic_cache['sig'] = None
             lic = self._load_licenses_locked()
             kept = [e for e in lic['entries'] if e['jti'] != target]
             if len(kept) == len(lic['entries']):

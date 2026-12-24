@@ -98,7 +98,7 @@ def _safe_now(cfg=None):
         return local_now()
 
 
-def read_cfg():
+def read_cfg(*, readonly=False):
     if not CONFIG_PATH.exists():
         return {'accounts': []}
     try:
@@ -106,14 +106,14 @@ def read_cfg():
         sig = (str(CONFIG_PATH), st.st_mtime_ns, st.st_size)
         with _CACHE_LOCK:
             if _CFG_CACHE['sig'] == sig and isinstance(_CFG_CACHE['data'], dict):
-                return copy.deepcopy(_CFG_CACHE['data'])
+                return _CFG_CACHE['data'] if readonly else copy.deepcopy(_CFG_CACHE['data'])
         value = yaml.safe_load(CONFIG_PATH.read_text(encoding='utf-8')) or {}
         if not isinstance(value, dict):
             raise ValueError('配置必须是对象')
         normalize_config(value)
         with _CACHE_LOCK:
             _CFG_CACHE['sig'] = sig
-            _CFG_CACHE['data'] = copy.deepcopy(value)
+            _CFG_CACHE['data'] = value if readonly else copy.deepcopy(value)
         return value
     except (OSError, ValueError, yaml.YAMLError) as error:
         raise ValueError(f'无法读取配置：{error}') from error
@@ -141,7 +141,7 @@ def _cached_gui_token():
     return str(read_cfg().get('gui_token') or '').strip()
 
 
-def _fast_load_state():
+def _fast_load_state(*, readonly=False):
     if load_state is not _ORIGINAL_LOAD_STATE:
         return load_state()
     spath = _state_mod.STATE_PATH
@@ -154,14 +154,14 @@ def _fast_load_state():
         sig = (str(spath), st.st_mtime_ns, st.st_size)
         with _CACHE_LOCK:
             if _STATE_CACHE['sig'] == sig and isinstance(_STATE_CACHE['data'], dict):
-                return copy.deepcopy(_STATE_CACHE['data'])
+                return _STATE_CACHE['data'] if readonly else copy.deepcopy(_STATE_CACHE['data'])
     except OSError:
         return load_state()
     loaded = load_state()
     if isinstance(loaded, dict):
         with _CACHE_LOCK:
             _STATE_CACHE['sig'] = sig
-            _STATE_CACHE['data'] = copy.deepcopy(loaded)
+            _STATE_CACHE['data'] = loaded if readonly else copy.deepcopy(loaded)
     return loaded
 
 
@@ -705,7 +705,7 @@ def api_status():
         _refresh_login()
     cfg_read_err = None
     try:
-        cfg = read_cfg()
+        cfg = read_cfg(readonly=True) if read_cfg is _ORIGINAL_READ_CFG else read_cfg()
         val_err = validate_config(cfg)
         if val_err:
             cfg_read_err = val_err
@@ -715,7 +715,7 @@ def api_status():
         cfg = {'accounts': []}
         cfg_read_err = str(err)
     try:
-        state = _fast_load_state()
+        state = _fast_load_state(readonly=True)
         if not isinstance(state, dict):
             state = {}
     except Exception:
@@ -2060,6 +2060,10 @@ def api_logs_download():
 def api_messager_get():
     cfg = read_cfg()
     normalize_config(cfg)
+    raw_inc = str(request.args.get('include_local_corpus', '1')).strip().lower()
+    include_local_corpus = raw_inc not in ('0', 'false', 'no')
+    if not include_local_corpus:
+        return jsonify(ok=True, **MESSAGER.get_payload(cfg, include_local_corpus=False))
     return jsonify(ok=True, **MESSAGER.get_payload(cfg))
 
 
@@ -2295,13 +2299,14 @@ def api_messager_resume():
         _refresh_login()
         if BOT['busy'] and not BOT['scanning']:
             raise RuntimeError(_busy_msg())
-        active_job = BOT.get('job') or {}
-        scan_acc = str(active_job.get('scan_account') or '') if BOT['scanning'] else ''
-        eff_acc = account or (_messager_slot_account_for_run_id(run_id) if run_id else '')
-        if scan_acc and (not eff_acc or eff_acc == '__all__' or eff_acc == scan_acc):
-            raise RuntimeError(_scan_conflict_message(scan_acc, active_job, suffix='后再恢复发言'))
         cfg = read_cfg()
         normalize_config(cfg)
+        active_job = BOT.get('job') or {}
+        scan_acc = str(active_job.get('scan_account') or '') if BOT['scanning'] else ''
+        if scan_acc:
+            eff_acc = account or (_messager_slot_account_for_run_id(cfg, run_id) if run_id else '')
+            if not eff_acc or eff_acc == '__all__' or eff_acc == scan_acc:
+                raise RuntimeError(_scan_conflict_message(scan_acc, active_job, suffix='后再恢复发言'))
         return jsonify(**MESSAGER.resume(cfg=cfg, account=account, run_id=run_id))
 
 
@@ -2316,16 +2321,17 @@ def api_messager_adjust():
         _assert_not_restarting()
         _assert_not_updating()
         _refresh_login()
+        cfg = read_cfg()
+        normalize_config(cfg)
         if resume_after:
             if BOT['busy'] and not BOT['scanning']:
                 raise RuntimeError(_busy_msg())
             active_job = BOT.get('job') or {}
             scan_acc = str(active_job.get('scan_account') or '') if BOT['scanning'] else ''
-            eff_acc = account or (_messager_slot_account_for_run_id(run_id) if run_id else '')
-            if scan_acc and (not eff_acc or eff_acc == '__all__' or eff_acc == scan_acc):
-                raise RuntimeError(_scan_conflict_message(scan_acc, active_job, suffix='后再应用调整并恢复发言'))
-        cfg = read_cfg()
-        normalize_config(cfg)
+            if scan_acc:
+                eff_acc = account or (_messager_slot_account_for_run_id(cfg, run_id) if run_id else '')
+                if not eff_acc or eff_acc == '__all__' or eff_acc == scan_acc:
+                    raise RuntimeError(_scan_conflict_message(scan_acc, active_job, suffix='后再应用调整并恢复发言'))
         return jsonify(**MESSAGER.adjust_paused(
             data,
             cfg=cfg,

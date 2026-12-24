@@ -393,6 +393,10 @@ class WebEngine:
     async def close(self):
         async def _teardown():
             try:
+                await self._disarm_in_capture()
+            except Exception:
+                pass
+            try:
                 if self.browser:
                     browser, self.browser = self.browser, None
                     try:
@@ -1329,6 +1333,7 @@ class WebEngine:
 
     async def open_chat(self, chat_ref, title=None, topic=None, folder=None, topic_id=None, require_composer=True):
         await self._disarm_popup_capture()
+        await self._disarm_in_capture()
         await self._assert_media_clear()
         ref = str(chat_ref).strip().lstrip("#")
         self._mids_chat = ref
@@ -1574,27 +1579,30 @@ class WebEngine:
             # Resolve a username from an actual matching search result, never its hash.
             await self._close_topic_panel()
             matched = False
+            rejected_pids = set()
             try:
                 box = await self._first(SEL_SEARCH, timeout=1500)
                 await box.fill("")
                 await box.type(ref, delay=30)
-                await asyncio.sleep(1.5)
-                candidates = self.page.locator('.search-super .row, .chatlist-chat')
-                for index in range(await candidates.count()):
-                    candidate = candidates.nth(index)
-                    if not await candidate.is_visible():
-                        continue
-                    if await candidate.get_attribute('data-mid') is not None:
-                        continue
-                    in_msg_results = await candidate.evaluate("el => !!el.closest('.search-super-content-messages, .topics-slider')")
-                    if in_msg_results:
-                        continue
-                    username = await candidate.get_attribute('data-username') or ''
-                    exact_user = username.lstrip('@').lower() == ref[1:].lower()
-                    text = await candidate.inner_text()
-                    if exact_user or ref.lower() in text.lower().split():
+                deadline = time.monotonic() + 4.5
+                while True:
+                    candidates = self.page.locator('.search-super .row, .chatlist-chat')
+                    for index in range(await candidates.count()):
+                        candidate = candidates.nth(index)
+                        if not await candidate.is_visible():
+                            continue
+                        if await candidate.get_attribute('data-mid') is not None:
+                            continue
+                        in_msg_results = await candidate.evaluate("el => !!el.closest('.search-super-content-messages, .topics-slider')")
+                        if in_msg_results:
+                            continue
                         pid = await candidate.get_attribute('data-peer-id')
-                        if pid and _is_int_peer(pid):
+                        if not (pid and _is_int_peer(pid)) or pid in rejected_pids:
+                            continue
+                        username = await candidate.get_attribute('data-username') or ''
+                        exact_user = username.lstrip('@').lower() == ref[1:].lower()
+                        text = await candidate.inner_text()
+                        if exact_user or ref.lower() in text.lower().split():
                             self._resolved_peers[ref.lower()] = pid
                             self._expected_peer = pid
                             await candidate.click()
@@ -1605,11 +1613,17 @@ class WebEngine:
                                     if opened_user != ref[1:].lower():
                                         self._resolved_peers.pop(ref.lower(), None)
                                         self._expected_peer = None
+                                        rejected_pids.add(pid)
                                         continue
                                 matched = True
                                 return
                             self._resolved_peers.pop(ref.lower(), None)
                             self._expected_peer = None
+                            rejected_pids.add(pid)
+                    rem = deadline - time.monotonic()
+                    if rem <= 0:
+                        break
+                    await asyncio.sleep(min(0.25, rem))
                 raise RuntimeError("无法可靠解析 @用户名，请从会话列表选用数字 ID；未发送")
             finally:
                 await self._close_search_panel(clear_input=not matched)
@@ -2484,6 +2498,8 @@ class WebEngine:
         preview = self._media_preview
         close = None
         try:
+            if self.page is None or (hasattr(self.page, 'is_closed') and self.page.is_closed()):
+                return
             if preview is None and self._media_upload_started:
                 popup = self.page.locator(self.MEDIA_PREVIEW_SELECTOR)
                 if await popup.count() == 1:
@@ -2496,8 +2512,9 @@ class WebEngine:
             await close.click(timeout=1500)
             await preview.wait_for_element_state('hidden',timeout=2000)
         except Exception:
-            warning = '本轮图片预览未能关闭，请在 Telegram 核对；已停止后续会话切换'
-            self.last_draft_warning = '；'.join(filter(None,(self.last_draft_warning,warning)))
+            if self.page is not None and not (hasattr(self.page, 'is_closed') and self.page.is_closed()):
+                warning = '本轮图片预览未能关闭，请在 Telegram 核对；已停止后续会话切换'
+                self.last_draft_warning = '；'.join(filter(None,(self.last_draft_warning,warning)))
         finally:
             if close is not None:
                 try:
@@ -3173,7 +3190,10 @@ class WebEngine:
                         if(!capture.aliasKeys.has(k)){
                             capture.aliasKeys.add(k);
                             capture.aliases.push([previous,mid]);
-                            if(capture.aliases.length > 200) capture.aliases.shift();
+                            if(capture.aliases.length > 200){
+                                const old = capture.aliases.shift();
+                                capture.aliasKeys.delete(old[0] + '->' + old[1]);
+                            }
                         }
                     }
                     capture.ids.set(b,mid);
@@ -3341,6 +3361,22 @@ class WebEngine:
         if self._self_peer is None:
             self._self_peer_checked_at = time.monotonic()
         return self._self_peer
+
+    async def _disarm_in_capture(self):
+        """Disconnect the document-wide MutationObserver installed by _IN_COLLECT_JS on chat switch or close."""
+        if self.page is None or not hasattr(self.page, 'evaluate'):
+            return
+        try:
+            if hasattr(self.page, 'is_closed') and self.page.is_closed():
+                return
+            await asyncio.wait_for(
+                self.page.evaluate(
+                    "() => { try { if (window.__checkinCapture?.observer) window.__checkinCapture.observer.disconnect(); delete window.__checkinCapture; } catch {} }"
+                ),
+                timeout=0.5,
+            )
+        except Exception:
+            pass
 
     async def collect_feedback_history(self, known, seconds=8):
         """Load the original send window by scrolling history; never edit or send."""
@@ -4768,6 +4804,7 @@ class HeadlessQrLoginSession:
                 return self.snapshot()
 
             deadline = self.started_monotonic + self.timeout_seconds
+            web_k_fix_attempts = 0
             while not self._cancel_requested and time.monotonic() < deadline:
                 if self.status == 'completed':
                     return self.snapshot()
@@ -4775,6 +4812,11 @@ class HeadlessQrLoginSession:
                     if self._cancel_requested or self.status == 'completed':
                         break
                     try:
+                        page = getattr(self.engine, 'page', None)
+                        cur_url = str(getattr(page, 'url', '') or '') if page is not None else ''
+                        if '/a/' in cur_url and '/k/' not in cur_url and web_k_fix_attempts < 3 and hasattr(self.engine, 'ensure_web_k'):
+                            web_k_fix_attempts += 1
+                            await self.engine.ensure_web_k()
                         if await self.engine._looks_logged_in_now():
                             await self._confirm_logged_in()
                             return self.snapshot()

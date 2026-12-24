@@ -411,18 +411,44 @@ def _resolve_repo(cfg=None, repo=None):
     return urllib.parse.urlsplit(DEFAULT_REPO_URL).path.strip("/")
 
 
+_STATUS_FILE_CACHE_LOCK = threading.Lock()
+_STATUS_FILE_CACHE = {}
+
+
+def _read_update_status_file_cached(path):
+    key = str(Path(path).resolve())
+    try:
+        st = path.stat()
+        sig = (st.st_mtime_ns, st.st_size)
+    except OSError:
+        return {}
+    with _STATUS_FILE_CACHE_LOCK:
+        cached = _STATUS_FILE_CACHE.get(key)
+        if cached is not None and cached[0] == sig:
+            return cached[1]
+    try:
+        loaded = json.loads(path.read_text(encoding="utf-8-sig"))
+        data = loaded if isinstance(loaded, dict) else {}
+    except (OSError, ValueError):
+        return {}
+    with _STATUS_FILE_CACHE_LOCK:
+        if len(_STATUS_FILE_CACHE) >= 8:
+            _STATUS_FILE_CACHE.clear()
+        _STATUS_FILE_CACHE[key] = (sig, data)
+    return data
+
+
+def _invalidate_update_status_cache(path):
+    key = str(Path(path).resolve())
+    with _STATUS_FILE_CACHE_LOCK:
+        _STATUS_FILE_CACHE.pop(key, None)
+
+
 def read_update_status(base_dir=None, app_dir=None, *, can_self_restart=None, refresh_writable=False):
     adir = Path(app_dir).resolve() if app_dir else app_root_dir()
     cur_ver = current_version(app_dir=adir)
     path = update_status_path(base_dir)
-    data = {}
-    if path.is_file():
-        try:
-            loaded = json.loads(path.read_text(encoding="utf-8-sig"))
-            if isinstance(loaded, dict):
-                data = loaded
-        except (OSError, ValueError):
-            data = {}
+    data = _read_update_status_file_cached(path) if path.is_file() else {}
     applied_ver = str(data.get("applied_version") or "")
     applied_pid = data.get("applied_pid")
     restart_req = bool(data.get("restart_required"))
@@ -529,6 +555,7 @@ def _save_update_status(payload, base_dir=None):
     path.parent.mkdir(parents=True, exist_ok=True)
     clean = {k: v for k, v in (payload or {}).items() if k not in _TRANSIENT_STATUS_KEYS}
     atomic_write(path, json.dumps(clean, ensure_ascii=False, indent=2))
+    _invalidate_update_status_cache(path)
 
 
 def _proxy_url_from_cfg(cfg):

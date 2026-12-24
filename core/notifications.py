@@ -25,6 +25,14 @@ _ORIG_BUILD_OPENER = urllib.request.build_opener
 SECRETS_PATH = BASE_DIR / 'data' / 'secrets.json'
 STATUS_PATH = BASE_DIR / 'data' / 'notification-status.json'
 log = logging.getLogger('checkin')
+_STATUS_CACHE_LOCK = threading.Lock()
+_STATUS_CACHE = {'sig': None, 'data': None}
+
+
+def _invalidate_status_cache():
+    with _STATUS_CACHE_LOCK:
+        _STATUS_CACHE['sig'] = None
+        _STATUS_CACHE['data'] = None
 
 
 def validate_key(key):
@@ -67,8 +75,20 @@ def key_status():
 
 def last_status():
     try:
+        if not STATUS_PATH.is_file():
+            return {}
+        st = STATUS_PATH.stat()
+        sig = (str(STATUS_PATH), st.st_mtime_ns, st.st_size)
+        with _STATUS_CACHE_LOCK:
+            if _STATUS_CACHE['sig'] == sig and isinstance(_STATUS_CACHE['data'], dict):
+                return dict(_STATUS_CACHE['data'])
         value = json.loads(STATUS_PATH.read_text(encoding='utf-8'))
-        return value if isinstance(value, dict) else {}
+        if isinstance(value, dict):
+            with _STATUS_CACHE_LOCK:
+                _STATUS_CACHE['sig'] = sig
+                _STATUS_CACHE['data'] = dict(value)
+            return value
+        return {}
     except (OSError, ValueError):
         return {}
 
@@ -224,6 +244,7 @@ def send(title, description, *, kind='round', cfg=None, short=''):
     result.update(time=now(cfg).isoformat(timespec='seconds'), kind=kind)
     try:
         atomic_write(STATUS_PATH, json.dumps(result, ensure_ascii=False, indent=2))
+        _invalidate_status_cache()
     except OSError:
         log.warning('无法保存最近推送状态')
     log.info('微信推送：%s', result.get('message') or result.get('error'))

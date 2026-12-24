@@ -2326,5 +2326,286 @@ class AuditV1124FixesUnitTests(unittest.TestCase):
         self.assertEqual(merged, {'EnabledAcc': ['-101']})
 
 
+class AuditV1130FixesAndPerfTests(unittest.TestCase):
+    def test_api_messager_resume_and_adjust_accept_run_id_without_account(self):
+        cfg = {'accounts': [{'name': 'AccA', 'groups': []}]}
+        fake_summary = {'runs': [{'run_id': 'run-123', 'account': 'AccA'}], 'run_id': 'run-123', 'account': 'AccA'}
+        with patch.object(gui, 'read_cfg', return_value=cfg), \
+             patch.object(gui, '_assert_not_restarting'), \
+             patch.object(gui, '_assert_not_updating'), \
+             patch.object(gui, '_refresh_login'), \
+             patch.dict(gui.BOT, {'busy': True, 'scanning': True, 'job': {'mode': 'scan', 'scan_account': 'AccA'}}), \
+             patch.object(gui.MESSAGER, 'summary', return_value=fake_summary):
+            c = gui.app.test_client()
+            # 命中扫描同账号应返回 409 冲突提示而非 500 TypeError
+            r_res = c.post('/api/messager/resume', json={'run_id': 'run-123'})
+            self.assertEqual(r_res.status_code, 409)
+            self.assertIn('AccA', r_res.get_json()['error'])
+            r_adj = c.post('/api/messager/adjust', json={'run_id': 'run-123', 'resume': True})
+            self.assertEqual(r_adj.status_code, 409)
+            self.assertIn('AccA', r_adj.get_json()['error'])
+
+        # 扫描的是无关账号时应放行调用 resume / adjust_paused
+        with patch.object(gui, 'read_cfg', return_value=cfg), \
+             patch.object(gui, '_assert_not_restarting'), \
+             patch.object(gui, '_assert_not_updating'), \
+             patch.object(gui, '_refresh_login'), \
+             patch.dict(gui.BOT, {'busy': True, 'scanning': True, 'job': {'mode': 'scan', 'scan_account': 'AccOther'}}), \
+             patch.object(gui.MESSAGER, 'summary', return_value=fake_summary), \
+             patch.object(gui.MESSAGER, 'resume', return_value={'ok': True, 'resumed': True}) as m_res, \
+             patch.object(gui.MESSAGER, 'adjust_paused', return_value={'ok': True, 'adjusted': True}) as m_adj:
+            c = gui.app.test_client()
+            r1 = c.post('/api/messager/resume', json={'run_id': 'run-123'})
+            self.assertEqual(r1.status_code, 200)
+            self.assertTrue(m_res.called)
+            r2 = c.post('/api/messager/adjust', json={'run_id': 'run-123', 'resume': True})
+            self.assertEqual(r2.status_code, 200)
+            self.assertTrue(m_adj.called)
+
+    def test_watch_and_history_disarm_mutation_observer(self):
+        calls = []
+
+        class FakePage:
+            def is_closed(self):
+                return False
+
+            async def evaluate(self, script, arg=None):
+                calls.append(str(script))
+                if 'delete window.__checkinCapture' in str(script):
+                    return None
+                return {'items': [], 'aliases': []}
+
+        eng = web_engine.WebEngine({'name': 'FixAcc', 'groups': []}, {})
+        eng.page = FakePage()
+        eng._expected_peer = '-1001'
+        eng._mids_chat = '-1001'
+        eng.assert_destination = AsyncMock()
+        eng._disarm_popup_capture = AsyncMock()
+        # 同群监听与补查返回时不误删 __checkinCapture，避免漏捕闪现消息
+        asyncio.run(eng.watch_new_incoming({'peer': '-1001', 'seen': [], 'cutoff': time.time()}, seconds=0.01))
+        self.assertFalse(any('delete window.__checkinCapture' in s for s in calls))
+        asyncio.run(eng.collect_feedback_history({'peer': '-1001', 'cutoff': time.time()}, seconds=0.01))
+        self.assertFalse(any('delete window.__checkinCapture' in s for s in calls))
+
+        # 切换群聊或关闭引擎时必须断开 observer 并清理 __checkinCapture
+        eng._assert_media_clear = AsyncMock()
+        eng._navigate = AsyncMock()
+        asyncio.run(eng.open_chat('-1002'))
+        self.assertTrue(any('delete window.__checkinCapture' in s for s in calls))
+
+        calls.clear()
+        asyncio.run(eng.close())
+        self.assertTrue(any('delete window.__checkinCapture' in s for s in calls))
+
+        # SlowPage 超时下 _disarm_in_capture 快速退出不阻塞
+        class SlowPage:
+            async def evaluate(self, *_a, **_kw):
+                await asyncio.sleep(5)
+
+        eng_slow = web_engine.WebEngine({'name': 'SlowAcc', 'groups': []}, {})
+        eng_slow.page = SlowPage()
+        t0 = time.monotonic()
+        asyncio.run(eng_slow._disarm_in_capture())
+        self.assertLess(time.monotonic() - t0, 1.5)
+
+    def test_navigate_username_polls_until_result_appears(self):
+        class FakeBox:
+            async def fill(self, _): pass
+            async def type(self, _t, delay=0): pass
+
+        class FakeRow:
+            def __init__(self, pid, uname):
+                self.pid = pid
+                self.uname = uname
+                self.clicked = False
+            async def is_visible(self): return True
+            async def get_attribute(self, name):
+                if name == 'data-mid': return None
+                if name == 'data-username': return self.uname
+                if name == 'data-peer-id': return self.pid
+                return None
+            async def evaluate(self, _js): return False
+            async def inner_text(self): return '@' + self.uname
+            async def click(self): self.clicked = True
+
+        row = FakeRow('777888', 'demo_bot')
+        polls = {'n': 0}
+
+        class FakeLocator:
+            async def count(self):
+                polls['n'] += 1
+                # 第 1 次为空，第 2 次出现结果
+                return 0 if polls['n'] == 1 else 1
+            def nth(self, _i):
+                return row
+
+        class FakePage:
+            def locator(self, _sel):
+                return FakeLocator()
+
+        eng = web_engine.WebEngine({'name': 'NavAcc', 'groups': []}, {})
+        eng.page = FakePage()
+        eng._close_topic_panel = AsyncMock()
+        eng._close_search_panel = AsyncMock()
+        eng._first = AsyncMock(return_value=FakeBox())
+        eng._wait_opened = AsyncMock(return_value=True)
+        eng.opened_chat_info = AsyncMock(return_value={'pid': '777888', 'username': 'demo_bot'})
+        eng.assert_destination = AsyncMock()
+        asyncio.run(eng._navigate('@demo_bot', '', None, ''))
+        self.assertTrue(row.clicked)
+        self.assertGreaterEqual(polls['n'], 2)
+
+    def test_dismiss_media_preview_skips_warning_when_page_closed(self):
+        class ClosedPage:
+            def is_closed(self):
+                return True
+
+        eng = web_engine.WebEngine({'name': 'PrevAcc', 'groups': []}, {})
+        eng.page = ClosedPage()
+        eng._media_upload_started = True
+        asyncio.run(eng._dismiss_media_preview())
+        self.assertFalse(eng.last_draft_warning)
+        self.assertFalse(eng._media_upload_started)
+
+    def test_qr_login_session_corrects_drift_to_web_a(self):
+        class FakePage:
+            url = 'https://web.telegram.org/a/'
+
+        class FakeEngine:
+            def __init__(self):
+                self.page = FakePage()
+                self.profile = Path(tempfile.gettempdir()) / 'tg-checkin-nonexistent-qr-audit'
+                self.fixed = 0
+                self.closed = False
+            def marker(self): return self.profile / '.loggedin'
+            async def launch(self): pass
+            async def close(self): self.closed = True
+            async def is_logged_in(self): return False
+            async def ensure_web_k(self):
+                self.fixed += 1
+                self.page.url = 'https://web.telegram.org/k/'
+            async def _looks_logged_in_now(self):
+                return self.fixed > 0
+            async def resolve_self_user_id(self, **_kw): return '123456789'
+
+        session = web_engine.HeadlessQrLoginSession(
+            {'name': 'QrAcc', 'groups': []}, {'accounts': [{'name': 'QrAcc', 'groups': []}]},
+            timeout_seconds=30,
+            engine_cls=lambda *_a, **_kw: FakeEngine(),
+        )
+        with patch.object(web_engine, '_call_is_logged_in', AsyncMock(return_value=False)):
+            snap = asyncio.run(session.run())
+        self.assertEqual(session.engine.fixed, 1)
+        self.assertEqual(snap['status'], 'completed')
+
+    def test_probe_account_retries_transient_lock_error(self):
+        attempts = {'n': 0}
+
+        class FakeProbeEngine:
+            def __init__(self, *_a, **_kw): pass
+            async def launch(self):
+                attempts['n'] += 1
+                if attempts['n'] == 1:
+                    raise RuntimeError('已有另一个进程正在使用该账号')
+            async def is_logged_in(self): return True
+            async def probe_chat(self, chat, *_a): return {'chat': chat, 'name': 'G', 'ok': True}
+            async def close(self): pass
+
+        with patch('web_engine.WebEngine', FakeProbeEngine), \
+             patch.object(runner.asyncio, 'sleep', AsyncMock()) as m_sleep:
+            res = asyncio.run(runner._probe_account({'name': 'RetryProbe', 'groups': [{'chat': '-101'}]}, {}))
+        self.assertIsNone(res['error'])
+        self.assertEqual(attempts['n'], 2)
+        self.assertTrue(m_sleep.called)
+
+    def test_messager_auth_import_and_remove_use_file_lock(self):
+        from core import messager_auth
+        with tempfile.TemporaryDirectory() as tmp:
+            svc = messager_auth.MessagerAuthService(base_dir=Path(tmp))
+            with patch.object(svc, '_auth_file_lock', wraps=svc._auth_file_lock) as m_lock:
+                res = svc.import_tokens('not-a-valid-token')
+                self.assertEqual(res['imported_count'], 0)
+                self.assertEqual(m_lock.call_count, 1)
+                with self.assertRaises(ValueError):
+                    svc.remove_token('missing-jti')
+                self.assertEqual(m_lock.call_count, 2)
+
+    def test_messager_module_split_caches_and_no_redundant_save_on_queue(self):
+        from core import messager, messager_corpus, messager_schedule
+        # 验证门面导出与子模块兼容
+        self.assertIs(messager.MessageDeck, messager_schedule.MessageDeck)
+        self.assertIs(messager.windows_overlap, messager_schedule.windows_overlap)
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            # 1) load_tasks 缓存命中与写后失效
+            tpath = root / 'data' / 'messager.json'
+            messager.save_tasks_file([{'id': 't1', 'name': 'A'}], base_dir=root)
+            first = messager.load_tasks(base_dir=root, copy_result=False)
+            second = messager.load_tasks(base_dir=root, copy_result=False)
+            self.assertIs(first, second)
+            messager.save_tasks_file([{'id': 't2', 'name': 'B'}], base_dir=root)
+            third = messager.load_tasks(base_dir=root, copy_result=False)
+            self.assertEqual(third[0]['id'], 't2')
+            # 2) save_corpus_txt_file 遵循 messager.MAX_CORPUS_FILE_BYTES monkeypatch
+            with patch.object(messager, 'MAX_CORPUS_FILE_BYTES', 16), patch.object(messager, 'BASE_DIR', root):
+                with self.assertRaises(ValueError):
+                    messager.save_corpus_txt_file('big.txt', b'a' * 32)
+            # 3) local_now monkeypatch 透过门面生效
+            fixed = datetime(2026, 12, 25, 10, 0, tzinfo=ZoneInfo('Asia/Hong_Kong'))
+            with patch.object(messager, 'local_now', return_value=fixed):
+                est = messager.estimate_scheme_completion({'total_count': 2, 'interval_min_seconds': 5, 'interval_max_seconds': 5})
+            self.assertTrue(est['start_at'].startswith('2026-12-25T10:00:00'))
+            # 4) corpus 索引缓存可用
+            saved = messager_corpus.save_corpus_txt_file('ok.txt', 'hello\nworld\n'.encode('utf-8'), base_dir=root)
+            self.assertEqual(len(messager.list_corpus_files(base_dir=root)), 1)
+            messager_corpus.delete_corpus_txt_file(saved['entry']['id'], base_dir=root)
+            self.assertEqual(messager.list_corpus_files(base_dir=root), [])
+
+    def test_scheduler_notifications_updater_caches_and_gui_headers(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            # scheduler cache
+            sp = root / 'data' / 'schedule-state.json'
+            with patch.object(scheduler, 'STATE_PATH', sp):
+                scheduler.write_runtime({'last_date': '2026-12-24', 'job_id': 'j1', 'status': 'completed'})
+                r1 = scheduler.read_runtime()
+                r1['status'] = 'mutated'
+                r2 = scheduler.read_runtime()
+                self.assertEqual(r2['status'], 'completed')
+                scheduler.write_runtime({'last_date': '2026-12-25', 'job_id': 'j2', 'status': 'completed'})
+                self.assertEqual(scheduler.read_runtime()['job_id'], 'j2')
+            # notifications cache
+            np = root / 'data' / 'notification-status.json'
+            np.parent.mkdir(parents=True, exist_ok=True)
+            with patch.object(notifications, 'STATUS_PATH', np):
+                np.write_text(json.dumps({'ok': True, 'message': 'm1'}), encoding='utf-8')
+                n1 = notifications.last_status()
+                n1['message'] = 'mutated'
+                self.assertEqual(notifications.last_status()['message'], 'm1')
+                notifications._invalidate_status_cache()
+                np.write_text(json.dumps({'ok': False, 'message': 'm2'}), encoding='utf-8')
+                self.assertEqual(notifications.last_status()['message'], 'm2')
+            # updater cache
+            from core import updater
+            updater._save_update_status({'latest_version': '9.9.9'}, base_dir=root)
+            self.assertEqual(updater.read_update_status(base_dir=root)['latest_version'], '9.9.9')
+            updater._save_update_status({'latest_version': '9.9.10'}, base_dir=root)
+            self.assertEqual(updater.read_update_status(base_dir=root)['latest_version'], '9.9.10')
+
+        # /static/*.js 和 /api/messager?include_local_corpus=0 行为
+        c = gui.app.test_client()
+        r_js = c.get('/static/app.js')
+        try:
+            self.assertEqual(r_js.status_code, 200)
+            self.assertEqual(r_js.headers.get('Cache-Control'), 'no-store')
+        finally:
+            r_js.close()
+        with patch.object(gui, 'read_cfg', return_value={'accounts': []}), \
+             patch.object(gui.MESSAGER, 'get_payload', return_value={'tasks': [], 'local_corpus': {'available': False, 'count': 0, 'categories': {}}}) as m_gp:
+            r_msg = c.get('/api/messager?include_local_corpus=0')
+            self.assertEqual(r_msg.status_code, 200)
+            m_gp.assert_called_once_with({'accounts': []}, include_local_corpus=False)
+
+
 if __name__ == '__main__':
     unittest.main()

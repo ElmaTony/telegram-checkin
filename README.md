@@ -11,7 +11,7 @@
   <p>无需申请 <code>api_id</code> / <code>api_hash</code>，一次扫码持久登录，支持桌面端与低配 Windows / Linux 云服务器 7×24 无人值守运行。</p>
 
   <p>
-    <a href="#下载"><strong>下载 v1.12.4</strong></a> ·
+    <a href="#下载"><strong>下载 v1.13.0</strong></a> ·
     <a href="#核心功能">核心功能</a> ·
     <a href="#界面预览">界面预览</a> ·
     <a href="#快速开始">快速开始</a> ·
@@ -79,32 +79,32 @@ flowchart LR
 
 ## 下载
 
-当前稳定版本：**v1.12.4**（独立发行包已内置运行环境，无需单独安装 Python；浏览器内核在首次使用时按命令下载）。
+当前稳定版本：**v1.13.0**（独立发行包已内置运行环境，无需单独安装 Python；浏览器内核在首次使用时按命令下载）。
 
 | 平台与架构 | 独立发行包 | SHA-256 校验 |
 | --- | --- | --- |
-| **Windows x64** | [`telegram-checkin-v1.12.4-windows-x64.zip`](https://github.com/ElmaTony/telegram-checkin/releases/download/v1.12.4/telegram-checkin-v1.12.4-windows-x64.zip) | [`.sha256`](https://github.com/ElmaTony/telegram-checkin/releases/download/v1.12.4/telegram-checkin-v1.12.4-windows-x64.zip.sha256) |
-| **Linux x64** | [`telegram-checkin-v1.12.4-linux-x64.tar.gz`](https://github.com/ElmaTony/telegram-checkin/releases/download/v1.12.4/telegram-checkin-v1.12.4-linux-x64.tar.gz) | [`.sha256`](https://github.com/ElmaTony/telegram-checkin/releases/download/v1.12.4/telegram-checkin-v1.12.4-linux-x64.tar.gz.sha256) |
-| **Linux ARM64** | [`telegram-checkin-v1.12.4-linux-arm64.tar.gz`](https://github.com/ElmaTony/telegram-checkin/releases/download/v1.12.4/telegram-checkin-v1.12.4-linux-arm64.tar.gz) | [`.sha256`](https://github.com/ElmaTony/telegram-checkin/releases/download/v1.12.4/telegram-checkin-v1.12.4-linux-arm64.tar.gz.sha256) |
-| **macOS Apple Silicon** | [`telegram-checkin-v1.12.4-macos-arm64.tar.gz`](https://github.com/ElmaTony/telegram-checkin/releases/download/v1.12.4/telegram-checkin-v1.12.4-macos-arm64.tar.gz) | [`.sha256`](https://github.com/ElmaTony/telegram-checkin/releases/download/v1.12.4/telegram-checkin-v1.12.4-macos-arm64.tar.gz.sha256) |
-| **macOS Intel** | [`telegram-checkin-v1.12.4-macos-x64.tar.gz`](https://github.com/ElmaTony/telegram-checkin/releases/download/v1.12.4/telegram-checkin-v1.12.4-macos-x64.tar.gz) | [`.sha256`](https://github.com/ElmaTony/telegram-checkin/releases/download/v1.12.4/telegram-checkin-v1.12.4-macos-x64.tar.gz.sha256) |
+| **Windows x64** | [`telegram-checkin-v1.13.0-windows-x64.zip`](https://github.com/ElmaTony/telegram-checkin/releases/download/v1.13.0/telegram-checkin-v1.13.0-windows-x64.zip) | [`.sha256`](https://github.com/ElmaTony/telegram-checkin/releases/download/v1.13.0/telegram-checkin-v1.13.0-windows-x64.zip.sha256) |
+| **Linux x64** | [`telegram-checkin-v1.13.0-linux-x64.tar.gz`](https://github.com/ElmaTony/telegram-checkin/releases/download/v1.13.0/telegram-checkin-v1.13.0-linux-x64.tar.gz) | [`.sha256`](https://github.com/ElmaTony/telegram-checkin/releases/download/v1.13.0/telegram-checkin-v1.13.0-linux-x64.tar.gz.sha256) |
+| **Linux ARM64** | [`telegram-checkin-v1.13.0-linux-arm64.tar.gz`](https://github.com/ElmaTony/telegram-checkin/releases/download/v1.13.0/telegram-checkin-v1.13.0-linux-arm64.tar.gz) | [`.sha256`](https://github.com/ElmaTony/telegram-checkin/releases/download/v1.13.0/telegram-checkin-v1.13.0-linux-arm64.tar.gz.sha256) |
+| **macOS Apple Silicon** | [`telegram-checkin-v1.13.0-macos-arm64.tar.gz`](https://github.com/ElmaTony/telegram-checkin/releases/download/v1.13.0/telegram-checkin-v1.13.0-macos-arm64.tar.gz) | [`.sha256`](https://github.com/ElmaTony/telegram-checkin/releases/download/v1.13.0/telegram-checkin-v1.13.0-macos-arm64.tar.gz.sha256) |
+| **macOS Intel** | [`telegram-checkin-v1.13.0-macos-x64.tar.gz`](https://github.com/ElmaTony/telegram-checkin/releases/download/v1.13.0/telegram-checkin-v1.13.0-macos-x64.tar.gz) | [`.sha256`](https://github.com/ElmaTony/telegram-checkin/releases/download/v1.13.0/telegram-checkin-v1.13.0-macos-x64.tar.gz.sha256) |
 
-[完整发行源码包](https://github.com/ElmaTony/telegram-checkin/releases/download/v1.12.4/telegram-checkin-v1.12.3.zip)（[`.sha256`](https://github.com/ElmaTony/telegram-checkin/releases/download/v1.12.4/telegram-checkin-v1.12.3.zip.sha256)） · [最新发行页](https://github.com/ElmaTony/telegram-checkin/releases/latest) · [全部历史版本](https://github.com/ElmaTony/telegram-checkin/releases)
+[完整发行源码包](https://github.com/ElmaTony/telegram-checkin/releases/download/v1.13.0/telegram-checkin-v1.13.0.zip)（[`.sha256`](https://github.com/ElmaTony/telegram-checkin/releases/download/v1.13.0/telegram-checkin-v1.13.0.zip.sha256)） · [最新发行页](https://github.com/ElmaTony/telegram-checkin/releases/latest) · [全部历史版本](https://github.com/ElmaTony/telegram-checkin/releases)
 
 <details>
 <summary>如何校验下载包的 SHA-256 摘要</summary>
 
 ```powershell
 # Windows (PowerShell)
-Get-FileHash .\telegram-checkin-v1.12.4-windows-x64.zip -Algorithm SHA256
+Get-FileHash .\telegram-checkin-v1.13.0-windows-x64.zip -Algorithm SHA256
 ```
 
 ```bash
 # Linux
-sha256sum -c telegram-checkin-v1.12.4-linux-x64.tar.gz.sha256
+sha256sum -c telegram-checkin-v1.13.0-linux-x64.tar.gz.sha256
 
 # macOS
-shasum -a 256 -c telegram-checkin-v1.12.4-macos-arm64.tar.gz.sha256
+shasum -a 256 -c telegram-checkin-v1.13.0-macos-arm64.tar.gz.sha256
 ```
 
 </details>

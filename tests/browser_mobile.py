@@ -174,6 +174,7 @@ async def main():
     status_403_once = False
     expect_403_console = False
     log_calls = 0
+    messager_get_queries = []
 
     async def intercept(route):
         nonlocal checkin_fail_once, status_403_once, expect_403_console, log_calls
@@ -297,6 +298,7 @@ async def main():
                 return await route.fulfill(status=403, json={'ok': False, 'error': '403 拒绝跨站请求'})
             return await route.fulfill(json=status)
         if url.path == '/api/messager':
+            messager_get_queries.append(url.query)
             return await route.fulfill(json=messager_data)
         if url.path == '/api/messager/auth':
             return await route.fulfill(json={'ok': True, 'auth': copy.deepcopy(messager_data['auth'])})
@@ -561,7 +563,7 @@ async def main():
         await page.evaluate("() => { window.__mAuthDraftNode = document.querySelector('#messager-auth-tokens-input'); }")
         await page.locator('#messager-auth-tokens-input').focus()
         await page.locator('#messager-auth-tokens-input').fill('MOBILE-DRAFT-KEEP')
-        async with page.expect_response('**/api/messager'):
+        async with page.expect_response('**/api/messager**'):
             await page.evaluate("() => window.dispatchEvent(new Event('hashchange'))")
         await page.wait_for_timeout(150)
         assert await page.evaluate("() => document.querySelector('#messager-auth-tokens-input') === window.__mAuthDraftNode && document.querySelector('#messager-auth-tokens-input').value === 'MOBILE-DRAFT-KEEP' && document.activeElement?.id === 'messager-auth-tokens-input'")
@@ -668,6 +670,7 @@ async def main():
         status['accounts'][0]['groups'][1]['can_recheck'] = True
         async with page.expect_response('**/api/status'):
             await page.locator('#m-refresh-btn').click()
+        await tech_card.locator('[data-action="recheck-chat"]:not([disabled])').wait_for(state='visible')
         assert not await tech_card.locator('[data-action="recheck-chat"]').is_disabled()
         status['accounts'][0]['groups'][1]['can_recheck'] = False
 
@@ -824,6 +827,9 @@ async def main():
         await page.locator('#m-reserve-form input[name="end_time"]').fill('08:30')
         await page.locator('#m-reserve-err').wait_for(state='hidden')
         await page.locator('#sheet [data-action="close-sheet"]').first.click()
+
+        # v1.13.0: mobile /api/messager requests omit local_corpus payload
+        assert messager_get_queries and all('include_local_corpus=0' in q for q in messager_get_queries), messager_get_queries
 
         assert not errors, errors
         await browser.close()

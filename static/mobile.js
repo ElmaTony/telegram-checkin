@@ -901,11 +901,35 @@ function computeStatusSig(s,m){
  ]);
 }
 
+function mobileMessagerSummarySig(live){
+ if(!live||typeof live!=='object')return '';
+ return JSON.stringify([
+  live.run_id||'',
+  live.status||'idle',
+  Boolean(live.active),
+  Number(live.sent_count||0),
+  Number(live.total_count||0),
+  Number(live.deleted_count||0),
+  Number(live.pending_delete_count||0),
+  Boolean(live.pause_requested),
+  Array.isArray(live.active_accounts)?live.active_accounts:[],
+  Array.isArray(live.queued_ids)?live.queued_ids:[],
+  (Array.isArray(live.runs)?live.runs:[]).map(r=>[r.account||'',r.run_id||'',r.status||'',Number(r.sent_count||0),Number(r.total_count||0),Number(r.deleted_count||0),Number(r.pending_delete_count||0),Boolean(r.pause_requested),Boolean(r.recoverable_failure),Number(r.auto_retry_count||0)]),
+  (Array.isArray(live.tasks_summary)?live.tasks_summary:[]).map(t=>[t.id||'',t.name||'',t.today_sent||0,t.total_count||0,Boolean(t.join_checkin),t.stop_time||'',t.max_per_minute||0,t.reservation?.enabled?1:0,t.reservation?.start_time||'',t.reservation?.end_time||'']),
+  (Array.isArray(live.upcoming_reservations)?live.upcoming_reservations:[]).map(r=>[r.task_id||'',r.window_id||'',r.active_now?1:0,r.start_time||'']),
+ ]);
+}
+
 async function refreshAll(silent=false){
  const seq=++statusReqSeq;
  try{
-  const [st,msg]=await Promise.all([api('/api/status'),api('/api/messager').catch(()=>state.messager)]);
+  const st=await api('/api/status');
   if(seq!==statusReqSeq)return false;
+  const nextMsgSig=mobileMessagerSummarySig(st?.messager);
+  const needMsg=!state.messager||!silent||(state.tab==='messager'&&nextMsgSig!==state.messagerSig)||(state.tab==='overview'&&nextMsgSig!==state.messagerSig);
+  const msg=needMsg?await api('/api/messager?include_local_corpus=0').catch(()=>state.messager):null;
+  if(seq!==statusReqSeq)return false;
+  if(msg)state.messagerSig=nextMsgSig;
   pollFailCount=0;
   const prevVer=state.bootAppVersion,prevBoot=state.bootId;
   if(st?.version&&!state.bootAppVersion)state.bootAppVersion=st.version;
@@ -1046,8 +1070,8 @@ async function ensureTabData(tab,{force=false}={}){
   if(force||!state.logsText)tasks.push(loadLogs(true));
   await Promise.allSettled(tasks);
  }else if(tab==='messager'){
-  const d=await api('/api/messager').catch(()=>null);
-  if(d)state.messager=d;
+  const d=await api('/api/messager?include_local_corpus=0').catch(()=>null);
+  if(d){state.messager=d;state.messagerSig=mobileMessagerSummarySig(state.status?.messager);}
  }
 }
 
@@ -1555,7 +1579,7 @@ async function handleAction(el){
  }
  if(act==='messager-open-auth-modal'){
   const hadAuth=Boolean(state.messager?.auth);
-  if(!hadAuth){state.messager=await api('/api/messager');}
+  if(!hadAuth){state.messager=await api('/api/messager?include_local_corpus=0');state.messagerSig=mobileMessagerSummarySig(state.status?.messager);}
   state.messagerAuthOpen=true;
   state.messagerAuthErr='';
   const busy=Boolean(state.status?.busy&&!state.status?.scanning);
@@ -1564,7 +1588,7 @@ async function handleAction(el){
   showSheet(sheetHtml,'自动发言账号授权管理');
   if(hadAuth){
    const aSeq=++authRefreshSeq;
-   api('/api/messager').then(res=>{if(aSeq!==authRefreshSeq)return;state.messager=res;if(sheet?.open&&state.messagerAuthOpen)renderMessagerAuthUi();}).catch(()=>{});
+   api('/api/messager?include_local_corpus=0').then(res=>{if(aSeq!==authRefreshSeq)return;state.messager=res;state.messagerSig=mobileMessagerSummarySig(state.status?.messager);if(sheet?.open&&state.messagerAuthOpen)renderMessagerAuthUi();}).catch(()=>{});
   }
   return;
  }

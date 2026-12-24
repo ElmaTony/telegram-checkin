@@ -625,6 +625,22 @@ def _group_selected_for_web_round(group, name, state, today, blocked, selected, 
     return group.get('enabled') is not False and group.get('share_group') not in blocked
 
 
+async def _launch_with_lock_retry(engine, name, *, attempts=3, on_wait=None):
+    """Launch engine with short backoff retries when another task just released the account lock."""
+    for lock_try in range(attempts + 1):
+        try:
+            await engine.launch()
+            return
+        except RuntimeError as err:
+            msg = str(err)
+            if ('已有另一个进程' in msg or '其他进程正在使用' in msg or '被占用' in msg or '占用' in msg or 'lock' in msg.lower()) and lock_try < attempts:
+                if on_wait is not None:
+                    on_wait(lock_try + 1, attempts)
+                await asyncio.sleep(1.5 * (lock_try + 1))
+                continue
+            raise
+
+
 async def _web_account_worker(account, cfg, state, today, lo, hi, wait_seconds, chats, recheck=False):
     from web_engine import AccountFrozenError, WebEngine
     name = account['name']
@@ -659,30 +675,20 @@ async def _web_account_worker(account, cfg, state, today, lo, hi, wait_seconds, 
         if launch_sem is not None:
             async with launch_sem:
                 _progress(name, '启动浏览器')
-                for _lock_try in range(4):
-                    try:
-                        await engine.launch()
-                        break
-                    except RuntimeError as _lerr:
-                        if '已有另一个进程' in str(_lerr) or '被占用' in str(_lerr) or 'lock' in str(_lerr).lower():
-                            if _lock_try < 3:
-                                _progress(name, f'等待账号会话锁释放（{_lock_try + 1}/3）')
-                                await asyncio.sleep(1.5 * (_lock_try + 1))
-                                continue
-                        raise
+                await _launch_with_lock_retry(
+                    engine,
+                    name,
+                    attempts=3,
+                    on_wait=lambda i, total: _progress(name, f'等待账号会话锁释放（{i}/{total}）'),
+                )
         else:
             _progress(name, '启动浏览器')
-            for _lock_try in range(4):
-                try:
-                    await engine.launch()
-                    break
-                except RuntimeError as _lerr:
-                    if '已有另一个进程' in str(_lerr) or '被占用' in str(_lerr) or 'lock' in str(_lerr).lower():
-                        if _lock_try < 3:
-                            _progress(name, f'等待账号会话锁释放（{_lock_try + 1}/3）')
-                            await asyncio.sleep(1.5 * (_lock_try + 1))
-                            continue
-                    raise
+            await _launch_with_lock_retry(
+                engine,
+                name,
+                attempts=3,
+                on_wait=lambda i, total: _progress(name, f'等待账号会话锁释放（{i}/{total}）'),
+            )
         _progress(name, '校验登录状态')
         await engine.ensure_login()
         if recheck:
@@ -959,18 +965,23 @@ async def _probe_account(account, cfg, chats=None):
             with _UI_LOCK:
                 PROBE['progress'] = ACTIVITY['act']
             await engine.preflight_network()
+        def _on_probe_wait(i, total):
+            _progress(name, f'等待账号会话锁释放（{i}/{total}）')
+            with _UI_LOCK:
+                PROBE['progress'] = ACTIVITY['act']
+
         if launch_sem is not None:
             async with launch_sem:
                 _progress(name, '启动浏览器')
                 with _UI_LOCK:
                     PROBE['progress'] = ACTIVITY['act']
-                await engine.launch()
+                await _launch_with_lock_retry(engine, name, attempts=3, on_wait=_on_probe_wait)
                 result['login'] = await engine.is_logged_in()
         else:
             _progress(name, '启动浏览器')
             with _UI_LOCK:
                 PROBE['progress'] = ACTIVITY['act']
-            await engine.launch()
+            await _launch_with_lock_retry(engine, name, attempts=3, on_wait=_on_probe_wait)
             result['login'] = await engine.is_logged_in()
         if not result['login']:
             raise RuntimeError('未登录，需要扫码')

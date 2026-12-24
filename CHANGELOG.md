@@ -1,5 +1,19 @@
 # 更新记录
 
+## 1.13.0 — 2026-12-25
+
+- **关键 BUG 与稳定性缺陷修复**（`gui.py`、`web_engine.py`、`core/runner.py`、`core/messager_auth.py`、`core/messager.py`）：
+  - **接口 500 修复**：修复 `gui.py` 中 `api_messager_resume` 与 `api_messager_adjust` 调用 `_messager_slot_account_for_run_id` 漏传 `cfg` 参数导致按 `run_id` 恢复或微调任务时抛出 `TypeError` 返回 500 的问题。
+  - **浏览器引擎健壮性与泄漏防护**：为 `WebEngine._disarm_in_capture()` 增加 `0.5s` 超时并在 `open_chat()` 切群前与 `close()` 关闭前断开文档级 `MutationObserver`（同群监听/补查返回时保留捕获器避免漏捕闪现消息），并在 `_IN_COLLECT_JS` 的 `aliases` 淘汰时同步清理 `aliasKeys`；将 `_navigate('@username')` 由固定 `1.5s` 睡眠升级为 `4.5s` 动态轮询（含 `rejected_pids` 防误点重试）；`_dismiss_media_preview()` 增加 `page.is_closed()` 防卫避免已关页产生误导性草稿告警；`HeadlessQrLoginSession.run()` 增加 `/a/` 漂移检测与最多 3 次 `ensure_web_k()` 自动纠偏。
+  - **跨进程锁与冗余落盘修复**：在 `core/runner.py` 提取 `_launch_with_lock_retry()` 为 `_probe_account` 补齐与签到一致的账号锁短暂退避重试；为 `core/messager_auth.py` 的 `import_tokens()` / `remove_token()` 补齐跨进程 `messager-auth.lock` 文件锁并在进锁后刷新缓存签名；移除 `core/messager.py` `scheduler_tick` 仅排入内存 `_pending_queues` 时的 2 处冗余 `_save_state()`。
+- **渐进式模块化拆分（不推倒重写）**（`core/messager_corpus.py`、`core/messager_schedule.py`、`core/messager.py`）：
+  - 从 `core/messager.py`（9,093 行 → 7,999 行）拆出独立子模块 `core/messager_corpus.py`（本地私有语料库与多 `.txt` 语料文件管理，含 LRU 读缓存与写后失效）与 `core/messager_schedule.py`（时间窗、预约、最晚停止、30 分钟签到保护窗、ETA 估算、`MessageDeck` 与 `compute_next_delay` 纯算法），主模块保持完整门面导出与 monkeypatch 兼容。
+- **后端读缓存与双端渲染/轮询性能优化**（`core/messager.py`、`core/scheduler.py`、`core/notifications.py`、`core/updater.py`、`gui.py`、`static/app.js`、`static/mobile.js`、`static/liquid-glass.js`）：
+  - 为 `load_tasks()`（含 `copy_result=False` 快速只读路径）、`scheduler.read_runtime()`、`notifications.last_status()`、`updater.read_update_status()` 新增基于 `(path, mtime_ns, size)` 的读缓存并在写入后失效；`gui.py` 的 `read_cfg(readonly=True)` / `_fast_load_state(readonly=True)` 用于只读状态接口，`/api/messager` 新增 `?include_local_corpus=0` 轻量开关。
+  - 桌面端 `static/app.js` 新增 `syncNavigationDom()`、`selectOverviewRow()` / `syncOverviewSelectionDom()`，导航切换与行详情/勾选操作改为原地局部更新不再重建 `.lg-lens` 与整张任务表，并保留同页 `.table-scroll` 滚动位置；移动端 `static/mobile.js` 通过 `mobileMessagerSummarySig()` 按摘要变化按需拉取 `/api/messager?include_local_corpus=0`；`static/liquid-glass.js` 的 `syncLiquidGlassLenses()` 改为三阶段读写分离，并缓存 `activeGlowRect`（250ms TTL + `scroll`/`resize` 失效）与 O(1) 按压元素引用追踪。
+- **防回归测试与验证**（`tests/test_audit_fixes.py`、`tests/browser_ui.py`、`tests/browser_mobile.py`）：
+  - 新增 `AuditV1130FixesAndPerfTests`（9 项单测），补充桌面端导航透镜/表格局部更新与移动端 `include_local_corpus=0` 断言；全部 **506 项单元测试 + 52 项自检 + 7 套 GUI 浏览器验证** 100% 通过且零 JS 错误。
+
 ## 1.12.4 — 2026-12-24
 
 - **后端核心、引擎、API 与运维脚本深度审计修复**（`core/messager.py`、`web_engine.py`、`gui.py`、`app.py`、`core/`、`checkin.py`、`deploy/install-cloud.sh`、`tools/privacy_check.py`）：

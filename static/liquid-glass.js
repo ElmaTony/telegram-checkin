@@ -54,6 +54,9 @@ let initialized = false;
 let lensRafId = 0;
 let lastFrameMs = 0;
 let activeGlowTarget = null;
+let activeGlowRect = null;
+let activeGlowRectTs = 0;
+let activePressTarget = null;
 let pendingPointer = null;
 let pointerRafId = 0;
 let touchGlowTimer = 0;
@@ -259,6 +262,9 @@ export function syncLiquidGlassLenses(immediate=false){
  const snap=Boolean(immediate||reduced);
  let needStart=false;
 
+ // 阶段 1：查询容器与缺失的透镜元素，并集中插入缺失 DOM
+ const ro=ensureResizeObserver();
+ const items=[];
  for(const spec of activeLensSpecs){
   const container=document.querySelector(spec.selector);
   const btn=container?.querySelector(spec.activeSelector);
@@ -269,19 +275,16 @@ export function syncLiquidGlassLenses(immediate=false){
   }
   const wasVisible=st.visible;
   const sameContainer=!st.lastContainer||st.lastContainer===container;
-  if(!container||!btn||btn.offsetWidth<=0||btn.offsetHeight<=0){
+  if(!container||!btn){
    st.visible=false;
    st.animating=false;
    if(st.el?.isConnected)applyLensTransform(st);
    continue;
   }
-
-  const ro=ensureResizeObserver();
   if(ro&&observedContainers&&!observedContainers.has(container)){
    observedContainers.add(container);
    ro.observe(container);
   }
-
   let lensEl=container.querySelector(':scope > .lg-lens');
   const hadEl=Boolean(lensEl);
   if(!lensEl){
@@ -290,9 +293,32 @@ export function syncLiquidGlassLenses(immediate=false){
    lensEl.setAttribute('aria-hidden','true');
    container.prepend(lensEl);
   }
-  const rect=container.getBoundingClientRect();
+  items.push({spec,container,btn,st,wasVisible,sameContainer,hadEl,lensEl});
+ }
+
+ // 阶段 2：集中读取所有几何尺寸，避免读写交错导致布局抖动
+ const measured=items.map(it=>({
+  ...it,
+  rect:it.container.getBoundingClientRect(),
+  tx:it.btn.offsetLeft,
+  ty:it.btn.offsetTop,
+  tw:it.btn.offsetWidth,
+  th:it.btn.offsetHeight,
+  scrollW:it.container.scrollWidth,
+  clientW:it.container.clientWidth,
+  scrollLeft:it.container.scrollLeft,
+ }));
+
+ // 阶段 3：集中写入透镜样式与弹簧目标
+ for(const m of measured){
+  const {container,st,wasVisible,sameContainer,hadEl,lensEl,rect,tx,ty,tw,th,scrollW,clientW,scrollLeft}=m;
+  if(tw<=0||th<=0){
+   st.visible=false;
+   st.animating=false;
+   if(st.el?.isConnected)applyLensTransform(st);
+   continue;
+  }
   const prevRect=st.lastContainerRect;
-  // 容器被整块重建但位置相近时，沿用旧几何坐标启动弹簧飞抵动画，防止筛选条闪切
   const nearPrevContainer=Boolean(
    prevRect&&
    Math.abs(rect.top-prevRect.top)<80&&
@@ -301,15 +327,9 @@ export function syncLiquidGlassLenses(immediate=false){
   st.el=lensEl;
   st.lastContainer=container;
   st.lastContainerRect={left:rect.left,top:rect.top,width:rect.width,height:rect.height};
-
-  const tx=btn.offsetLeft;
-  const ty=btn.offsetTop;
-  const tw=btn.offsetWidth;
-  const th=btn.offsetHeight;
-  // 横向滚动分段器（如移动端 .m-seg）激活按钮离开可视区时轻柔滚入居中
-  if(container.scrollWidth>container.clientWidth+2){
-   const targetLeft=Math.max(0,tx-(container.clientWidth-tw)/2);
-   if(Math.abs(container.scrollLeft-targetLeft)>container.clientWidth*0.28){
+  if(scrollW>clientW+2){
+   const targetLeft=Math.max(0,tx-(clientW-tw)/2);
+   if(Math.abs(scrollLeft-targetLeft)>clientW*0.28){
     try{container.scrollTo({left:targetLeft,behavior:snap?'auto':'smooth'});}catch{}
    }
   }
@@ -340,6 +360,11 @@ export function syncLiquidGlassLenses(immediate=false){
  }
 }
 
+function invalidateGlowRect(){
+ activeGlowRect=null;
+ activeGlowRectTs=0;
+}
+
 function clearGlowTarget(){
  clearTimeout(touchGlowTimer);
  touchGlowTimer=0;
@@ -347,11 +372,17 @@ function clearGlowTarget(){
   activeGlowTarget.style.setProperty('--lg-active','0');
   activeGlowTarget=null;
  }
+ invalidateGlowRect();
 }
 
 function applyPointerLight(target,x,y){
  if(!target)return false;
- const rect=target.getBoundingClientRect();
+ const nowMs=performance.now();
+ if(target!==activeGlowTarget||!activeGlowRect||nowMs-activeGlowRectTs>250){
+  activeGlowRect=target.getBoundingClientRect();
+  activeGlowRectTs=nowMs;
+ }
+ const rect=activeGlowRect;
  if(rect.width<=0||rect.height<=0)return false;
  const px=Math.max(0,Math.min(100,((x-rect.left)/rect.width)*100));
  const py=Math.max(0,Math.min(100,((y-rect.top)/rect.height)*100));
@@ -396,14 +427,25 @@ function bindGlobalPointerPhysics(){
   }
  });
 
- const clearPress=()=>document.querySelectorAll('[data-lg-pressed="1"]').forEach(el=>el.removeAttribute('data-lg-pressed'));
+ const clearPress=()=>{
+  if(activePressTarget){
+   activePressTarget.removeAttribute('data-lg-pressed');
+   activePressTarget=null;
+  }
+ };
+ window.addEventListener('scroll',invalidateGlowRect,{capture:true,passive:true});
+ window.addEventListener('resize',invalidateGlowRect,{passive:true});
  document.addEventListener('pointerdown',ev=>{
   const rawEl=ev.target instanceof Element?ev.target:null;
   if(!rawEl)return;
   const pressTarget=rawEl.matches('[data-action="manage-account"]')
    ?rawEl.closest('.account-card')
    :rawEl.closest(activePressSelector);
-  if(pressTarget&&!pressTarget.disabled)pressTarget.setAttribute('data-lg-pressed','1');
+  if(pressTarget&&!pressTarget.disabled){
+   if(activePressTarget&&activePressTarget!==pressTarget)activePressTarget.removeAttribute('data-lg-pressed');
+   pressTarget.setAttribute('data-lg-pressed','1');
+   activePressTarget=pressTarget;
+  }
   if(ev.pointerType==='touch'&&!prefersReducedMotion()){
    const glowTarget=rawEl.closest(activeHighlightSelector);
    if(glowTarget){

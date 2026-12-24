@@ -281,23 +281,110 @@ function messagerRunsSig(live,payload){
  return JSON.stringify({n:0,idle:[live?.run_id||'',live?.status||'idle',Number(live?.sent_count||0),Number(live?.deleted_count||0),Number(live?.pending_delete_count||0),Number(live?.queued_count||0),String(live?.corpus_file||''),Number(live?.max_per_minute||0),String(live?.stop_time||live?.hard_stop_time||''),Boolean(live?.recoverable_failure),Number(live?.auto_retry_count||0),String(live?.next_auto_retry_at||'')]});
 }
 
-function render(){
- const focused=document.activeElement?.id,selStart=document.activeElement?.selectionStart,selEnd=document.activeElement?.selectionEnd;
- const inspector=main.querySelector('.inspector'),inspected=inspector?.dataset.inspectedKey,evidenceOpen=inspector?.querySelector('details')?.open;
+function syncNavigationDom(){
+ const nav=document.querySelector('#navigation');
+ if(!nav)return;
  const msgDirty=isMessagerDirty();
  const updNav=state.updateStatus||state.status?.update_status||{};
- document.querySelector('#navigation').innerHTML=Object.entries(pages).map(([key,[label,iconName]])=>{
-  const updBadge=(key==='automation')
+ const entries=Object.entries(pages);
+ const existingBtns=[...nav.querySelectorAll('button[data-page]')];
+ if(existingBtns.length!==entries.length||entries.some(([key],i)=>existingBtns[i]?.dataset.page!==key)){
+  nav.innerHTML=entries.map(([key,[label,iconName]])=>`<button type="button" id="nav-${key}" data-page="${key}">${icon(iconName)}<span>${label}</span></button>`).join('');
+ }
+ for(const [key] of entries){
+  const btn=nav.querySelector(`button[data-page="${key}"]`);
+  if(!btn)continue;
+  if(state.page===key)btn.setAttribute('aria-current','page');
+  else btn.removeAttribute('aria-current');
+  const updBadgeInfo=(key==='automation')
    ?(updNav.restart_required
-     ?'<span class="nav-badge is-warn" title="新版本已就绪，点击查看重启启用">待重启</span>'
-     :((updNav.update_available&&updNav.latest_version)?'<span class="nav-badge is-info" title="发现新版本">新</span>':''))
-   :'';
-  const dirtyDot=(key==='accounts'&&state.dirty)||(key==='automation'&&state.automationDirty)||(key==='messager'&&msgDirty)?'<span class="nav-dirty-dot" aria-hidden="true"></span>':'';
-  return `<button type="button" id="nav-${key}" data-page="${key}" ${state.page===key?'aria-current="page"':''}>${icon(iconName)}<span>${label}</span>${updBadge}${dirtyDot}</button>`;
- }).join('');
+     ?{cls:'nav-badge is-warn',title:'新版本已就绪，点击查看重启启用',text:'待重启'}
+     :((updNav.update_available&&updNav.latest_version)?{cls:'nav-badge is-info',title:'发现新版本',text:'新'}:null))
+   :null;
+  let badgeEl=btn.querySelector('.nav-badge');
+  if(updBadgeInfo){
+   if(!badgeEl){badgeEl=document.createElement('span');btn.appendChild(badgeEl);}
+   if(badgeEl.className!==updBadgeInfo.cls)badgeEl.className=updBadgeInfo.cls;
+   if(badgeEl.title!==updBadgeInfo.title)badgeEl.title=updBadgeInfo.title;
+   if(badgeEl.textContent!==updBadgeInfo.text)badgeEl.textContent=updBadgeInfo.text;
+  }else if(badgeEl){
+   badgeEl.remove();
+  }
+  const hasDirty=(key==='accounts'&&state.dirty)||(key==='automation'&&state.automationDirty)||(key==='messager'&&msgDirty);
+  let dotEl=btn.querySelector('.nav-dirty-dot');
+  if(hasDirty){
+   if(!dotEl){dotEl=document.createElement('span');dotEl.className='nav-dirty-dot';dotEl.setAttribute('aria-hidden','true');btn.appendChild(dotEl);}
+  }else if(dotEl){
+   dotEl.remove();
+  }
+ }
+}
+
+let lastRenderedPage=null;
+
+function selectOverviewRow(key){
+ state.selected=key;
+ const row=selectedRow(key);
+ main.querySelectorAll('.task-table tbody tr[data-row-key]').forEach(tr=>{
+  tr.classList.toggle('selected',tr.dataset.rowKey===key);
+ });
+ const ws=main.querySelector('.workspace');
+ if(ws&&row){
+  const tpl=document.createElement('template');
+  tpl.innerHTML=inspector(row,Boolean(state.status?.busy)).trim();
+  const nextIns=tpl.content.firstElementChild;
+  const curIns=ws.querySelector('.inspector');
+  if(curIns&&nextIns)curIns.replaceWith(nextIns);
+  else if(nextIns)ws.appendChild(nextIns);
+  if(nextIns)hydrateAuthImages(nextIns);
+ }else{
+  render();
+  return;
+ }
+ syncExecutionButtons();
+ syncActivityRows();
+}
+
+function syncOverviewSelectionDom(){
+ const checks=[...main.querySelectorAll('[data-overview-check]')];
+ const visibleKeys=checks.map(x=>x.dataset.overviewCheck);
+ const validRowKeys=new Set(flatten(state.status).map(r=>keyOf(r)));
+ for(const k of [...state.checkedOverview]){if(!validRowKeys.has(k))state.checkedOverview.delete(k);}
+ checks.forEach(cb=>{
+  const on=state.checkedOverview.has(cb.dataset.overviewCheck);
+  cb.checked=on;
+  cb.closest('tr')?.classList.toggle('is-checked',on);
+ });
+ const allChecked=visibleKeys.length>0&&visibleKeys.every(k=>state.checkedOverview.has(k));
+ main.querySelectorAll('[data-control="select-all-overview"],[data-control="select-all-overview-mobile"]').forEach(cb=>{cb.checked=allChecked;});
+ const bulkBar=main.querySelector('#overview-bulk-bar');
+ if(!bulkBar){render();return;}
+ const allRows=flatten(state.status);
+ const visibleSet=new Set(visibleKeys);
+ const checkedRows=allRows.filter(r=>{const k=keyOf(r);return state.checkedOverview.has(k)&&visibleSet.has(k);});
+ const checkedAccCount=new Set(checkedRows.map(r=>r.account)).size;
+ const checkedRecheckRows=checkedRows.filter(r=>r.confirm!=='success'&&r.can_recheck);
+ const busy=Boolean(state.status?.busy);
+ bulkBar.hidden=!checkedRows.length;
+ if(checkedRows.length){
+  bulkBar.innerHTML=`<span class="overview-bulk-summary">已选 <strong>${checkedRows.length}</strong> 个群聊${checkedAccCount>1?`（跨 ${checkedAccCount} 个账号）`:checkedAccCount===1?`（${esc(checkedRows[0].account)}）`:''}</span><div class="actions">${button('run-selected-chats',`批量补签选中（${checkedRows.length}）`,{kind:'small',primary:true,iconName:'play',disabled:busy})}${checkedRecheckRows.length?button('recheck-selected-chats',`批量补查反馈（${checkedRecheckRows.length}）`,{kind:'small',iconName:'search',disabled:busy}):''}${button('clear-selected-chats','清空选择',{kind:'small ghost'})}</div>`;
+ }else{
+  bulkBar.innerHTML='';
+ }
+ syncExecutionButtons();
+}
+
+function render(){
+ const focused=document.activeElement?.id,selStart=document.activeElement?.selectionStart,selEnd=document.activeElement?.selectionEnd;
+ const inspectorEl=main.querySelector('.inspector'),inspected=inspectorEl?.dataset.inspectedKey,evidenceOpen=inspectorEl?.querySelector('details')?.open;
+ const prevScrollEl=state.page===lastRenderedPage?main.querySelector('.table-scroll'):null;
+ const prevTableScrollTop=prevScrollEl?prevScrollEl.scrollTop:0;
+ const prevTableScrollLeft=prevScrollEl?prevScrollEl.scrollLeft:0;
+ syncNavigationDom();
  document.querySelector('#breadcrumb').textContent=pages[state.page][0];
  syncDraftIndicator();
  main.innerHTML=({overview:workbench,accounts:accountsView,messager:messagerView,automation:automationView,history:historyView,stats:statsView,logs:logsView}[state.page])(state);
+ lastRenderedPage=state.page;
  if(state.page==='messager'){
   state.messagerPrevActive=isDraftAccountActive();
   state.messagerPrevSig=messagerRunsSig(state.status?.messager,state.messager);
@@ -305,6 +392,11 @@ function render(){
  hydrateAuthImages(main);
  syncExecutionButtons();
  syncActivityRows();
+ const nextScrollEl=main.querySelector('.table-scroll');
+ if(nextScrollEl&&(prevTableScrollTop||prevTableScrollLeft)){
+  nextScrollEl.scrollTop=prevTableScrollTop;
+  nextScrollEl.scrollLeft=prevTableScrollLeft;
+ }
  const nextInspector=main.querySelector('.inspector');
  const details=nextInspector?.querySelector('details');
  if(evidenceOpen&&inspected===nextInspector?.dataset.inspectedKey&&details)details.open=true;
@@ -3162,7 +3254,7 @@ async function onAction(el){
   const target=matchMedia('(max-width:1100px)').matches?main.querySelector('.inspector'):[...main.querySelectorAll('[data-row-key]')].find(el=>el.dataset.rowKey===keyOf(row));
   target?.scrollIntoView({behavior:'smooth',block:'center'});
  }
- if(action==='inspect'){if(hasSelectionIn(el))return;state.selected=el.dataset.key;render();if(matchMedia('(max-width:1100px)').matches)main.querySelector('.inspector')?.scrollIntoView({behavior:'smooth',block:'start'});}
+ if(action==='inspect'){if(hasSelectionIn(el))return;selectOverviewRow(el.dataset.key);if(matchMedia('(max-width:1100px)').matches)main.querySelector('.inspector')?.scrollIntoView({behavior:'smooth',block:'start'});}
  if(action==='back-to-task'){const row=[...main.querySelectorAll('[data-row-key]')].find(el=>el.dataset.rowKey===state.selected);row?.scrollIntoView({behavior:'smooth',block:'center'});}
  if(action==='run')plan();
  if(action==='run-account-filter')plan({account:state.accountFilter});
@@ -3173,10 +3265,10 @@ async function onAction(el){
   const visibleKeys=new Set([...main.querySelectorAll('[data-overview-check]')].map(x=>x.dataset.overviewCheck));
   let added=0;
   allRows.forEach(r=>{const k=keyOf(r);if(visibleKeys.has(k)&&r.enabled!==false&&r.account_enabled!==false&&r.confirm!=='success'&&!state.checkedOverview.has(k)){state.checkedOverview.add(k);added++;}});
-  render();
+  syncOverviewSelectionDom();
   if(!added)notify('当前列表中的未完成会话已全部勾选');
  }
- if(action==='clear-selected-chats'){state.checkedOverview.clear();render();}
+ if(action==='clear-selected-chats'){state.checkedOverview.clear();syncOverviewSelectionDom();}
  if(action==='run-selected-chats'){
   const allRows=flatten(state.status);
   const visibleKeys=new Set([...main.querySelectorAll('[data-overview-check]')].map(x=>x.dataset.overviewCheck));
@@ -4124,8 +4216,8 @@ document.addEventListener('change',event=>{
  if(el.closest('#history-filters')&&(el.tagName==='SELECT'||el.type==='date')){readHistoryForm();state.historyPage=1;loadHistory().catch(e=>notify(e.message,true));}
  if(el.dataset.control==='chooser-folder'){state.chooser.folder=el.value;openChooser().catch(e=>notify(e.message,true));}
  if(el.dataset.chooseCheck!==undefined){el.checked?state.chooser.checked.add(el.dataset.chooseCheck):state.chooser.checked.delete(el.dataset.chooseCheck);drawChooser();}
- if(el.dataset.overviewCheck!==undefined){el.checked?state.checkedOverview.add(el.dataset.overviewCheck):state.checkedOverview.delete(el.dataset.overviewCheck);render();}
- if(el.dataset.control==='select-all-overview'||el.dataset.control==='select-all-overview-mobile'){const visible=[...main.querySelectorAll('[data-overview-check]')].map(x=>x.dataset.overviewCheck);visible.forEach(k=>el.checked?state.checkedOverview.add(k):state.checkedOverview.delete(k));render();}
+ if(el.dataset.overviewCheck!==undefined){el.checked?state.checkedOverview.add(el.dataset.overviewCheck):state.checkedOverview.delete(el.dataset.overviewCheck);syncOverviewSelectionDom();}
+ if(el.dataset.control==='select-all-overview'||el.dataset.control==='select-all-overview-mobile'){const visible=[...main.querySelectorAll('[data-overview-check]')].map(x=>x.dataset.overviewCheck);visible.forEach(k=>el.checked?state.checkedOverview.add(k):state.checkedOverview.delete(k));syncOverviewSelectionDom();}
  if(el.dataset.groupCheck!==undefined){el.checked?state.checkedGroups.add(Number(el.dataset.groupCheck)):state.checkedGroups.delete(Number(el.dataset.groupCheck));render();}
  if(el.dataset.control==='select-all-groups'){const visible=[...main.querySelectorAll('[data-group-check]')].map(x=>Number(x.dataset.groupCheck));visible.forEach(i=>el.checked?state.checkedGroups.add(i):state.checkedGroups.delete(i));render();}
  if(el.dataset.systemPrimary!==undefined){state.draft.accounts[state.accountIndex].groups.filter(g=>g.share_group===el.dataset.systemPrimary).forEach(g=>{if(el.value&&String(g.chat)===el.value)g.primary=true;else delete g.primary;});markDirty();render();return;}
