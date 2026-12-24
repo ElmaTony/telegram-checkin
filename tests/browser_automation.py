@@ -52,6 +52,11 @@ async def main():
   await page.get_by_role('button',name='一键套用低配云端推荐配置',exact=True).click()
   await page.locator('#automation-save-bar').wait_for(state='visible')
   assert await page.locator('#messager-max-concurrency').input_value()=='1'
+  # v1.12.3: out-of-range concurrency clamps DOM value on change
+  await page.locator('.automation-advanced summary').click()
+  await page.locator('#messager-max-concurrency').fill('15')
+  await page.locator('#messager-max-concurrency').dispatch_event('change')
+  assert await page.locator('#messager-max-concurrency').input_value()=='10'
   await page.locator('.page-heading [data-action="reload-automation"]').click()
   await page.locator('#automation-save-bar').wait_for(state='hidden')
   assert await page.locator('#serverchan-key').input_value()==''

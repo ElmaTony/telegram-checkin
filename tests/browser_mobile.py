@@ -724,6 +724,47 @@ async def main():
         assert await page.evaluate("Boolean(document.querySelector('#sheet')?.open)")
         await page.locator('#sheet [data-action="close-sheet"]').first.click()
 
+        # v1.12.3 mobile fixes: .m-seg keeps #m-checkin-query focused, automation dirty reverts + reset button, and paused adjust unblocks when resumed externally
+        await page.locator('#tab-checkin').click()
+        await page.locator('#m-checkin-query').focus()
+        await page.evaluate("window.__segQNode = document.querySelector('#m-checkin-query')")
+        await page.locator('[data-action="set-status-filter"][data-filter="todo"]').click()
+        assert await page.evaluate("document.querySelector('#m-checkin-query') === window.__segQNode")
+        assert await page.locator('[data-action="set-status-filter"][data-filter="todo"]').get_attribute('aria-pressed') == 'true'
+        await page.locator('[data-action="set-status-filter"][data-filter="all"]').click()
+
+        await page.locator('#tab-system').click()
+        await page.locator('#m-sch-time').fill('11:25')
+        await page.locator('[data-action="reset-automation-draft"]').wait_for(state='visible')
+        assert await page.locator('[data-action="test-notification"]').is_disabled()
+        await page.locator('#m-sch-time').fill('09:00')
+        await page.locator('[data-action="reset-automation-draft"]').wait_for(state='hidden')
+        assert not await page.locator('[data-action="test-notification"]').is_disabled()
+        await page.locator('#m-sch-time').fill('10:15')
+        await page.locator('[data-action="reset-automation-draft"]').click()
+        assert await page.locator('#m-sch-time').input_value() == '09:00'
+
+        messager_data['runs'] = [{
+            'run_id': 'm-paused-ext', 'account': '示例账号甲', 'chat': '-100101',
+            'target_name': '日常交流群', 'status': 'paused', 'sent_count': 2, 'total_count': 10,
+            'batch_size': 5, 'interval_min_seconds': 5, 'interval_max_seconds': 10,
+            'rest_min_seconds': 120, 'rest_max_seconds': 240, 'can_adjust': True,
+            'adjustable_remaining': 8, 'task': messager_data['tasks'][0], 'logs': [],
+        }]
+        status['messager']['runs'] = copy.deepcopy(messager_data['runs'])
+        status['messager']['active'] = True
+        await page.locator('#tab-messager').click()
+        await page.locator('.messager-adjust-box input[data-adjust-field="remaining_count"]').fill('12')
+        messager_data['runs'][0]['status'] = 'waiting'
+        messager_data['runs'][0]['can_adjust'] = False
+        status['messager']['runs'] = copy.deepcopy(messager_data['runs'])
+        async with page.expect_response('**/api/status'):
+            await page.locator('#m-refresh-btn').click()
+        await page.locator('.messager-adjust-box').wait_for(state='detached')
+        messager_data['runs'] = []
+        status['messager']['runs'] = []
+        status['messager']['active'] = False
+
         assert not errors, errors
         await browser.close()
         print('Mobile UI verification passed across 390px and 320px viewports')

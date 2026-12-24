@@ -147,20 +147,21 @@ export function statsView(state){
  return head+`<div class="toolbar stats-toolbar"><label class="stats-range-label"><span>时间范围</span><select data-control="stats-days">${[7,30,90].map(n=>option(n,`近 ${n} 天`,state.statsDays)).join('')}</select></label><span class="muted">共 ${sum} 次记录 · 成功 ${sum?Math.round(100*(t['成功']||0)/sum):0}%</span></div><section class="panel"><div class="stats-legend"><span class="legend-item"><i class="legend-dot ok" aria-hidden="true"></i>成功 <strong>${t['成功']||0}</strong></span><span class="legend-item"><i class="legend-dot warn" aria-hidden="true"></i>未确认 <strong>${t['未确认']||0}</strong></span><span class="legend-item"><i class="legend-dot bad" aria-hidden="true"></i>失败 <strong>${t['失败']||0}</strong></span><span class="muted stats-tip">按最大单日/账号总次数比例展示 · 点击行钻取明细</span></div>${perDay.length?`<div class="stats-head"><span>日期</span><span>执行量与结果分布</span><span class="stats-numbers">成功 / 未确认 / 失败</span></div>${rows(perDay,'date')}`:empty('所选时间范围内没有记录')}${perAcc.length?`<h3 class="section-gap">按账号</h3><div class="stats-head"><span>账号</span><span>执行量与结果分布</span><span class="stats-numbers">成功 / 未确认 / 失败</span></div>${rows(perAcc,'account')}`:''}</section>`;
 }
 
-export function logsView(state){
+export function logsBodyHtml(state){
  const hasFilter=Boolean(state.logLevel||state.logQuery);
  const raw=state.logs;
- let body='';
- if(raw===null)body=empty('正在读取日志…');
- else if(!raw.trim())body=`<div class="panel">${empty(hasFilter?'没有匹配的日志记录':'暂无运行日志',hasFilter?'请尝试放宽日志级别或清空搜索关键词。':'执行签到或启动后台任务后日志会显示在这里。')}</div>`;
- else{
-  let lastCls='';
-  const rawLines=raw.replace(/\r?\n$/,'').split(/\r?\n/);
-  const linesHtml=rawLines.map(line=>{
-   if(/^\d{4}-\d{2}-\d{2}\s/.test(line))lastCls=/\[(ERROR|CRITICAL)\]/.test(line)?' is-error':/\[WARNING\]/.test(line)?' is-warn':'';
-   return `<span class="log-line${lastCls}">${esc(line)}</span>`;
-  }).join('');
-  body=`<pre class="log-output">${linesHtml}</pre>`;
- }
- return heading('运行日志','保留最近 500 条匹配日志，完整文件可下载。',button('download-logs','下载完整日志',{iconName:'download'})+button('refresh-logs','刷新',{iconName:'refresh'}))+`<form id="log-filters" class="filter-form">${field('级别',`<select id="log-level-select" name="level" data-control="log-level">${option('','全部级别',state.logLevel)}${['INFO','WARNING','ERROR','CRITICAL'].map(s=>option(s,s,state.logLevel)).join('')}</select>`)}${field('关键词',input(state.logQuery,'id="log-search" name="q" placeholder="按账号、会话或错误搜索"'))}<div class="actions"><button type="submit">筛选</button>${hasFilter?button('log-reset','清空筛选'):''}<label class="check-label log-follow-toggle"><input type="checkbox" data-control="log-follow" ${state.logAutoFollow?'checked':''}>自动跟随最新</label></div></form>${body}`;
+ if(raw===null)return empty('正在读取日志…');
+ if(!raw.trim())return `<div class="panel">${empty(hasFilter?'没有匹配的日志记录':'暂无运行日志',hasFilter?'请尝试放宽日志级别或清空搜索关键词。':'执行签到或启动后台任务后日志会显示在这里。')}</div>`;
+ let lastCls='';
+ const rawLines=raw.replace(/\r?\n$/,'').split(/\r?\n/);
+ const linesHtml=rawLines.map(line=>{
+  if(/^\d{4}-\d{2}-\d{2}\s/.test(line))lastCls=/\[(ERROR|CRITICAL)\]/.test(line)?' is-error':/\[WARNING\]/.test(line)?' is-warn':'';
+  return `<span class="log-line${lastCls}">${esc(line)}</span>`;
+ }).join('');
+ return `<pre class="log-output">${linesHtml}</pre>`;
+}
+
+export function logsView(state){
+ const hasFilter=Boolean(state.logLevel||state.logQuery);
+ return heading('运行日志','保留最近 500 条匹配日志，完整文件可下载。',button('download-logs','下载完整日志',{iconName:'download'})+button('refresh-logs','刷新',{iconName:'refresh'}))+`<form id="log-filters" class="filter-form">${field('级别',`<select id="log-level-select" name="level" data-control="log-level">${option('','全部级别',state.logLevel)}${['INFO','WARNING','ERROR','CRITICAL'].map(s=>option(s,s,state.logLevel)).join('')}</select>`)}${field('关键词',input(state.logQuery,'id="log-search" name="q" placeholder="按账号、会话或错误搜索"'))}<div class="actions"><button type="submit">筛选</button>${hasFilter?button('log-reset','清空筛选'):''}<label class="check-label log-follow-toggle"><input type="checkbox" data-control="log-follow" ${state.logAutoFollow?'checked':''}>自动跟随最新</label></div></form><div id="logs-body">${logsBodyHtml(state)}</div>`;
 }

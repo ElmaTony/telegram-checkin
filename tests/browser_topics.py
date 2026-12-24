@@ -15,11 +15,14 @@ OUT=ROOT/'audit/ui-topics';OUT.mkdir(parents=True,exist_ok=True)
 async def main():
  cfg={'accounts':[{'name':'示例账号','groups':[{'chat':'-101','title':'原有会话','method':'text','message':'签到'}]}]}
  status={'today':'2026-11-06','busy':False,'job':None,'progress':{},'probe':{},'accounts':[{'name':'示例账号','status':'上次已登录','done':0,'total':1,'groups':[{'chat':'-101','name':'原有会话','method':'text','confirm':None}]}]}
- posts=[];reads=[];errors=[];topic_error=False;dialog_error=True;topic_gate=None
+ posts=[];reads=[];cancels=[];errors=[];topic_error=False;dialog_error=True;topic_gate=None
  async def intercept(route):
   nonlocal cfg
   request=route.request;url=urlparse(request.url);query=parse_qs(url.query)
   if request.method!='GET':
+   if url.path=='/api/cancel':
+    cancels.append(True)
+    return await route.fulfill(json={'ok':True})
    assert url.path=='/api/config',url.path
    cfg=copy.deepcopy(request.post_data_json['cfg']);posts.append(cfg)
    return await route.fulfill(json={'ok':True,'revision':'saved'})
@@ -118,6 +121,7 @@ async def main():
   await page.locator('#chooser').wait_for(state='hidden')
   await page.locator('#modal [data-action="close-modal"]').first.click()
   await page.locator('#modal').wait_for(state='hidden')
+  assert not cancels,cancels
   topic_gate=asyncio.Event()
   await page.get_by_role('button',name='添加群',exact=True).click()
   await editor.locator('[data-editor="chat"]').fill('-201')
@@ -128,6 +132,17 @@ async def main():
   assert await editor.locator('.topic-loading').count()==0
   topic_gate.set()
   await editor.get_by_role('button',name='取消',exact=True).click()
+  assert not cancels,cancels
+  # v1.12.3: closing editor while remote /api/topics scan is active emits /api/cancel
+  topic_gate=asyncio.Event()
+  await page.get_by_role('button',name='添加群',exact=True).click()
+  await editor.locator('[data-editor="chat"]').fill('-201')
+  await editor.locator('[data-editor="chat"]').dispatch_event('change')
+  await editor.locator('.topic-loading').wait_for(state='visible')
+  await editor.get_by_role('button',name='取消',exact=True).click()
+  await page.wait_for_timeout(120)
+  assert len(cancels)==1,cancels
+  topic_gate.set()
   await browser.close()
  assert not errors,errors
  result={'passed':True,'api_writes_intercepted':len(posts),'topic_reads_intercepted':len(reads),'js_errors':errors,'checks':['forum_auto_detection','required_topic','exact_duplicate_title_id','topic_round_trip','ordinary_chat_clears_stale_topic','failed_scan_blocks_save','private_chat_has_no_topics','button_only_rule','mobile_dialog']}

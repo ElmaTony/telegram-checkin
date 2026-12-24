@@ -159,7 +159,7 @@
   font-weight: 530;
   box-shadow: var(--glass-rim), var(--shadow-xs);
 }
-.sidebar-footer:hover { background-image: var(--glass-specular), var(--glass-sheen); }
+.sidebar-footer:hover { box-shadow: var(--glass-rim), var(--shadow-sm); }
 .sidebar-footer small {
   display: block;
   margin-top: 3px;
@@ -1079,7 +1079,7 @@ button.filter-chip:hover:not(:disabled) { background: var(--accent-fill); border
   border-color: var(--accent);
   box-shadow: 0 0 0 3px color-mix(in srgb, var(--accent) 16%, transparent), var(--glass-rim), var(--shadow-sm);
 }
-.account-card:not(.active):hover { border-color: var(--line-strong); background-image: var(--glass-specular), var(--glass-sheen); box-shadow: var(--glass-rim), var(--shadow-md); }
+.account-card:not(.active):hover { border-color: var(--line-strong); box-shadow: var(--glass-rim), var(--shadow-md); }
 .account-card[data-lg-pressed="1"] {
   box-shadow: inset 0 1px 3px rgba(0, 0, 0, 0.08), var(--glass-rim);
 }

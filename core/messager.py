@@ -6203,9 +6203,11 @@ class MessagerService:
                 else:
                     # 提前校验目标段与当前段窗口容量
                     if delta > 0 and target_idx != cur_idx and new_segments[target_idx].get('kind') == 'window':
+                        t_win_start = new_segments[target_idx].get('window_start')
                         t_win_end = new_segments[target_idx].get('window_end')
                         if t_win_end is not None:
-                            t_sec = _elapsed_sec(t_win_end, now_dt)
+                            t_eff_start = t_win_start if (t_win_start is not None and t_win_start > now_dt) else now_dt
+                            t_sec = _elapsed_sec(t_win_end, t_eff_start)
                             t_cap = _max_messages_for_duration(t_sec, float(max(MIN_INTERVAL_SECONDS, new_int_min)), new_mpm)
                             if int(new_segments[target_idx].get('count') or 0) > t_cap:
                                 raise ValueError(f'目标时间段剩余时间按当前间隔最多可发 {t_cap} 条，请调小剩余条数')

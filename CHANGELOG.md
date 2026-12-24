@@ -1,5 +1,18 @@
 # 更新记录
 
+## 1.12.3 — 2026-12-24
+
+- **桌面端 `/` 全链路交互缺陷修复**（`static/app.js`、`static/views.js`）：
+  - 修复 `restart-service` 锁释放分支误拼为 `restart-update`，避免重启重连窗口期间按钮被错误解锁重复提交；修复 `recheck-selected-chats` 在 `startJob()` 成功前提前清空勾选导致失败丢选。
+  - 修复规则编辑器 `drawEditor()` 重建弹窗时丢失滚动位置及异步补绘吞掉 `#editor-error` 校验错误的问题；新增 `topicsRemotePending` 标记，关闭正在执行远端 `/api/topics` 扫描的规则编辑器时自动发送 `/api/cancel` 释放账号锁（关闭普通弹窗或判定词沙盒绝不误发取消），并在编辑字段、切话题或点击刷新/选群时及时清理旧错误。
+  - 修复 `logsView` 空状态下后台轮询冲刷 `#log-search` 输入内容（拆出 `logsBodyHtml()` 与 `#logs-body` 局部更新）；修复 `saveAutomation()` 合并共享字段后未调用 `syncConfigDirty()` 导致未保存指示器误常亮；修复 `new-messager-draft` 未调用 `resetMessagerTransientContext()` 造成旧探针报错污染新草稿；修复 `save-remote-public-url` 未剥离 URL 中的 `#token=` / `?query`；修复删除账号与导入云端迁移包后遗留筛选与勾选态；修复 `#messager-max-concurrency` 输入越界值静默夹紧后 DOM 未回写。
+- **移动端 `/m` 与后端边界修复**（`static/mobile.js`、`core/messager.py`）：
+  - 修复 `renderMessagerRuntimeOnly()` 在保护态未先修剪过期草稿、未校验 `status === 'paused' && !cleanup_mode` 与单槽位 DOM 结构导致的调参表单卡死，以及多槽位增减时未同步增删节点问题；总览账号卡与单账号确认弹窗对齐 `isRunnableTodo`，避免对已全成或同系统阻断账号开放空跑；系统页新增 `syncMobileAutomationDirty()` 与「放弃修改」按钮（改回原值自动复位干净态并解锁测试推送）；扫码弹窗关闭/取消后主动调用 `refreshAll(true)` 消除横幅滞留；`.m-seg` 状态筛选切换改为局部刷新 `#m-checkin-list` 保留搜索框焦点并触发透镜滑行动画。
+  - 修复 `core/messager.py` `adjust_paused()` 对未来窗口段计算容量时将窗口开始前等待时长计入可发时长的问题（改以 `max(window_start, now_dt)` 起算）；补充 `AuditV1123FixesUnitTests` 与桌面/自动化/话题/移动端浏览器端到端回归断言。
+- **Liquid Glass 光学引擎与双端材质深化**（`static/liquid-glass.js`、`static/design-tokens.css`、`static/app.css`、`static/mobile.css`、`docs/assets/`）：
+  - 根治容器整块重建（如桌面筛选条与移动端分段器）时滑动透镜因 `!hadEl && !sameContainer` 强制闪切的动效缺陷，新增近邻容器几何坐标记忆以延续欠阻尼弹簧滑行（Travel），并接入轻量 `ResizeObserver` 防容器尺寸变化导致透镜错位；同步微调胶囊与浮层 SVG 微色散置换曲线。
+  - 同步升级日间、夜间与跟随系统三段 Token，深化 `L0 → L1 → L2 → L3` 四级景深与极光氛围光场对比；将悬停镜面光斑重构为独立 `--glass-specular-overlay` + `opacity` 合成层淡入淡出（避免 `background-image` 硬切与文字泛白），增强主按钮弧形高光冠、凹面输入框内阴影与滑行透镜光晕，更新视觉审阅后的 3 张匿名公开截图与 SHA-256 清单。
+
 ## 1.12.2 — 2026-12-20
 
 - **桌面端 `/` 与移动端 `/m` 全链路交互 BUG 修复**（`static/app.js`、`static/mobile.js`、`static/core.js`、`static/views.js`、`static/workbench.js`、`static/messager.js`、`static/automation.js`）：

@@ -141,7 +141,7 @@ button.icon-only,
   -webkit-backdrop-filter: blur(var(--glass-blur-sm)) saturate(var(--glass-sat));
   box-shadow: var(--glass-rim), var(--shadow-sm), inset 3px 0 0 var(--accent);
 }
-.m-banner:hover { background-image: var(--glass-specular), var(--glass-sheen); }
+.m-banner:hover { box-shadow: var(--glass-rim), var(--shadow-md), inset 3px 0 0 var(--accent); }
 .m-banner[hidden] { display: none; }
 .m-banner-text {
   min-width: 0;
@@ -179,7 +179,7 @@ button.icon-only,
   box-shadow: var(--glass-rim), var(--shadow-sm);
   transition: border-color 0.22s ease, box-shadow 0.22s ease;
 }
-.m-card:hover { background-image: var(--glass-specular), var(--glass-sheen); box-shadow: var(--glass-rim), var(--shadow-md); }
+.m-card:hover { box-shadow: var(--glass-rim), var(--shadow-md); }
 .m-card::before,
 .m-kpi::before,
 .m-row-card::before,
@@ -240,7 +240,7 @@ button.icon-only,
   font-weight: 500;
   transition: transform 0.16s cubic-bezier(0.22, 1, 0.36, 1), box-shadow 0.16s ease, border-color 0.16s ease;
 }
-.m-kpi:hover:not(:disabled) { background-image: var(--glass-specular), var(--glass-sheen); }
+.m-kpi:hover:not(:disabled) { box-shadow: var(--glass-rim), var(--shadow-sm); }
 .m-kpi[data-lg-pressed="1"],
 .m-row-card[data-lg-pressed="1"] {
   transform: scale(0.985);
@@ -302,7 +302,7 @@ button.icon-only,
   overflow-wrap: anywhere;
   transition: transform 0.16s cubic-bezier(0.22, 1, 0.36, 1), border-color 0.16s ease, box-shadow 0.16s ease;
 }
-.m-row-card:hover { background-image: var(--glass-specular), var(--glass-sheen); }
+.m-row-card:hover { box-shadow: var(--glass-rim), var(--shadow-sm); }
 
 .m-row-top {
   display: flex;

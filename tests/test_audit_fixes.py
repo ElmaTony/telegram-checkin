@@ -1794,5 +1794,87 @@ class AuditV1100FixesUnitTests(unittest.TestCase):
         self.assertEqual(selected, ['-102'])
 
 
+class AuditV1123FixesUnitTests(unittest.TestCase):
+    def test_adjust_paused_future_window_uses_window_start_capacity(self):
+        import tempfile
+        from datetime import datetime, timezone
+        from core import messager
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            svc = messager.MessagerService(lambda: {}, lambda: False, base_dir=root)
+            now_dt = datetime(2026, 12, 24, 10, 0, 0, tzinfo=timezone.utc)
+            win_start = datetime(2026, 12, 24, 14, 0, 0, tzinfo=timezone.utc)
+            win_end = datetime(2026, 12, 24, 14, 1, 0, tzinfo=timezone.utc)  # 仅 60s 窗口，但距今 4h
+            task_obj = {
+                'id': 't-future',
+                'account': 'Acc1',
+                'chat': '-1001',
+                'title': '测试群',
+                'messages': ['你好'],
+                'total_count': 2,
+                'batch_size': 2,
+                'interval_min_seconds': 30,
+                'interval_max_seconds': 30,
+                'rest_min_seconds': 60,
+                'rest_max_seconds': 60,
+                'max_per_minute': 0,
+            }
+            segs = [
+                {'kind': 'window', 'count': 1, 'min_count': 0, 'window_start': now_dt, 'window_end': datetime(2026, 12, 24, 10, 0, 15, tzinfo=timezone.utc)},
+                {'kind': 'window', 'count': 1, 'min_count': 0, 'window_start': win_start, 'window_end': win_end},
+            ]
+            svc._state = {
+                'status': 'paused',
+                'runs': {
+                    'Acc1': {
+                        'run_id': 'r1',
+                        'account': 'Acc1',
+                        'status': 'paused',
+                        'sent_count': 0,
+                        'total_count': 2,
+                        'task': task_obj,
+                        'cleanup_mode': False,
+                        'sending_now': False,
+                        'sending_finished': False,
+                        'logs': [],
+                    }
+                },
+                'pending_deletes': [],
+            }
+            ctx = svc._ctx_for('Acc1')
+            ctx.update(
+                task_ref=task_obj,
+                segments=segs,
+                cur_seg_idx=0,
+                cur_seg_sent=0,
+                window_end_ts=segs[0]['window_end'].timestamp(),
+                segment_start_sent=0,
+                segment_end_sent=1,
+                has_more_segments=True,
+                sending_now=False,
+                sending_finished=False,
+                cleanup_mode=False,
+            )
+            cfg = {'accounts': [{'name': 'Acc1', 'groups': []}], 'schedule': {'timezone': 'UTC'}}
+            with patch.object(messager, 'local_now', return_value=now_dt), \
+                 patch.object(svc, '_assert_account_authorized_prelaunch'), \
+                 patch.object(svc, '_save_state'):
+                # 目标未来窗口仅 60s（间隔 30s），最多发 3 条，调到 10 条必须被拒绝而不是把 4h 等待算进容量
+                with self.assertRaises(ValueError) as cm:
+                    svc.adjust_paused({'remaining_count': 10}, cfg=cfg, account='Acc1')
+                self.assertIn('目标时间段剩余时间按当前间隔最多可发', str(cm.exception))
+
+    def test_frontend_v1123_contracts(self):
+        app_js = (ROOT / 'static' / 'app.js').read_text(encoding='utf-8')
+        self.assertIn("actKey==='restart-service'", app_js)
+        self.assertNotIn("actKey==='restart-update'", app_js)
+        self.assertIn('logsBodyHtml', app_js)
+        self.assertIn('cancelEditorTopicScan', app_js)
+        lg_js = (ROOT / 'static' / 'liquid-glass.js').read_text(encoding='utf-8')
+        self.assertIn('ResizeObserver', lg_js)
+        self.assertIn('nearPrevContainer', lg_js)
+
+
 if __name__ == '__main__':
     unittest.main()

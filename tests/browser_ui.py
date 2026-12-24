@@ -56,6 +56,7 @@ async def main():
     revision='del-'+str(len(posts))
     return await route.fulfill(json={'ok':True,'revision':revision,'warnings':[]})
    if path=='/api/judge':return await route.fulfill(json={'ok':True,'confirm':'success','hits':{'success_keywords':['签到成功'],'fail_keywords':[]}})
+   if path=='/api/remote-access':return await route.fulfill(json={'ok':True,'gui_public_url':'https://example.invalid/m','revision':'ra-1'})
    return await route.fulfill(json={'ok':True})
   if path=='/api/config':return await route.fulfill(json={**cfg,'_revision':revision})
   if path=='/api/status':return await route.fulfill(json=status)
@@ -71,7 +72,13 @@ async def main():
           (29,'开源讨论','成功','已签到，连续签到 7 天。')])]
    return await route.fulfill(json={'ok':True,'rows':rows,'total':4,'counts':{'失败':1,'成功':2,'未确认':1},'page':1,'limit':100})
   if path=='/api/stats':return await route.fulfill(json={'ok':True,'total':{'成功':2,'未确认':1,'失败':1},'per_day':[{'date':'2026-10-30','成功':2,'未确认':1,'失败':1}],'per_acc':[{'account':'主账号','成功':2,'未确认':1,'失败':1}]})
-  if path=='/api/logs':return await route.fulfill(json={'ok':True,'text':'2026-10-30 [INFO] 本地测试日志\n2026-10-30 [ERROR] 测试报错\nTraceback (most recent call last):\n  RuntimeError: demo\n'})
+  if path=='/api/logs':
+   if 'q=empty-check' in req.url:return await route.fulfill(json={'ok':True,'text':''})
+   return await route.fulfill(json={'ok':True,'text':'2026-10-30 [INFO] 本地测试日志\n2026-10-30 [ERROR] 测试报错\nTraceback (most recent call last):\n  RuntimeError: demo\n'})
+  if path=='/api/remote-info':
+   return await route.fulfill(json={'ok':True,'mobile_url':'http://127.0.0.1:8577/m','candidates':['http://127.0.0.1:8577/m'],'gui_host':'127.0.0.1','gui_port':8577,'is_loopback':True,'token_enabled':False,'token':''})
+  if path=='/api/remote-access':
+   return await route.fulfill(json={'ok':True,'gui_public_url':'https://example.invalid/m','revision':'ra-1'})
   return await route.fulfill(body='fixture data',content_type='text/plain')
 
  async def click_api(page,button,path):
@@ -270,6 +277,33 @@ async def main():
   await page.get_by_text('本地测试日志',exact=False).wait_for()
   assert await page.locator('.log-output .log-line.is-error').count()==3
   assert await page.locator('.log-output').evaluate('el=>[...el.childNodes].every(n=>n.nodeType===1)')
+  # v1.12.3: empty logs polling must not wipe #log-search input
+  await page.locator('#log-search').fill('empty-check')
+  await page.locator('#log-filters button[type="submit"]').click()
+  await page.get_by_text('没有匹配的日志记录',exact=True).wait_for()
+  await page.locator('#log-search').fill('typing-in-empty')
+  await page.evaluate("window.__emptyLogSearch = document.querySelector('#log-search')")
+  await page.locator('[data-action="refresh-logs"]').wait_for()
+  async with page.expect_response('**/api/status'):pass
+  assert await page.evaluate("document.querySelector('#log-search') === window.__emptyLogSearch || document.querySelector('#log-search').value === 'typing-in-empty'")
+  await page.locator('#log-search').fill('typing-in-empty')
+  await page.locator('#log-search').focus()
+  await page.get_by_role('button',name='签到工作台',exact=True).click()
+  # v1.12.3: overview filter click animates sliding lens smoothly across container rebuild
+  await page.locator('.task-surface > .filters > .lg-lens').wait_for(state='attached')
+  await page.locator('.task-surface > .filters button[data-filter="failed"]').click()
+  await page.wait_for_timeout(40)
+  assert await page.locator('.task-surface > .filters > .lg-lens').count()==1
+  await page.locator('.task-surface > .filters button[data-filter="all"]').click()
+  # v1.12.3: remote public URL save strips #token= fragment before POST
+  await page.locator('#remote-mobile-btn').click()
+  await page.locator('#remote-url-input').wait_for(state='visible')
+  await page.locator('#remote-url-input').fill('https://example.invalid/m?foo=1#token=secret123')
+  await click_api(page,page.locator('[data-action="save-remote-public-url"]'),'/api/remote-access')
+  ra_post=[p for p in posts if p['path']=='/api/remote-access'][-1]['body']
+  assert ra_post.get('public_url')=='https://example.invalid/m',ra_post
+  await page.locator('#modal [data-action="close-modal"]').first.click()
+  await page.locator('#modal').wait_for(state='hidden')
   await page.get_by_role('button',name='签到工作台',exact=True).click()
   await page.locator('.metric-failed').click()
   assert await page.locator('.task-table tbody tr').count()==1

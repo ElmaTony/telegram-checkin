@@ -54,6 +54,18 @@ let activeGlowTarget = null;
 let pendingPointer = null;
 let pointerRafId = 0;
 let touchGlowTimer = 0;
+let lensResizeObserver = null;
+let lensResizeTimer = 0;
+const observedContainers = typeof WeakSet !== 'undefined' ? new WeakSet() : null;
+
+function ensureResizeObserver(){
+ if(lensResizeObserver||typeof ResizeObserver==='undefined')return lensResizeObserver;
+ lensResizeObserver=new ResizeObserver(()=>{
+  clearTimeout(lensResizeTimer);
+  lensResizeTimer=setTimeout(()=>syncLiquidGlassLenses(true),60);
+ });
+ return lensResizeObserver;
+}
 
 function prefersReducedMotion(){
  try{return window.matchMedia('(prefers-reduced-motion: reduce)').matches;}
@@ -129,8 +141,8 @@ function installOpticalSvgDefs(){
  if(prefersReducedMotion())return;
  const supported=typeof CSS!=='undefined'&&CSS.supports&&CSS.supports('backdrop-filter','url(#lg-refract-pill)');
  if(!supported)return;
-   const pillUrl=buildDisplacementDataUrl(220,64,30,18);
-   const rimUrl=buildDisplacementDataUrl(256,96,26,16);
+ const pillUrl=buildDisplacementDataUrl(220,64,30,19);
+ const rimUrl=buildDisplacementDataUrl(256,96,26,18);
  if(!pillUrl||!rimUrl)return;
 
  const ns='http://www.w3.org/2000/svg';
@@ -141,9 +153,9 @@ function installOpticalSvgDefs(){
  svg.innerHTML=`<defs>
   <filter id="lg-refract-pill" x="-6%" y="-6%" width="112%" height="112%" color-interpolation-filters="sRGB">
    <feImage href="${pillUrl}" x="0" y="0" width="100%" height="100%" preserveAspectRatio="none" result="map"/>
-   <feDisplacementMap in="SourceGraphic" in2="map" scale="4.2" xChannelSelector="R" yChannelSelector="G" result="dispR"/>
-   <feDisplacementMap in="SourceGraphic" in2="map" scale="5.0" xChannelSelector="R" yChannelSelector="G" result="dispG"/>
-   <feDisplacementMap in="SourceGraphic" in2="map" scale="5.8" xChannelSelector="R" yChannelSelector="G" result="dispB"/>
+   <feDisplacementMap in="SourceGraphic" in2="map" scale="4.6" xChannelSelector="R" yChannelSelector="G" result="dispR"/>
+   <feDisplacementMap in="SourceGraphic" in2="map" scale="5.6" xChannelSelector="R" yChannelSelector="G" result="dispG"/>
+   <feDisplacementMap in="SourceGraphic" in2="map" scale="6.6" xChannelSelector="R" yChannelSelector="G" result="dispB"/>
    <feColorMatrix in="dispR" type="matrix" values="1 0 0 0 0  0 0 0 0 0  0 0 0 0 0  0 0 0 1 0" result="rOnly"/>
    <feColorMatrix in="dispG" type="matrix" values="0 0 0 0 0  0 1 0 0 0  0 0 0 0 0  0 0 0 1 0" result="gOnly"/>
    <feColorMatrix in="dispB" type="matrix" values="0 0 0 0 0  0 0 0 0 0  0 0 1 0 0  0 0 0 1 0" result="bOnly"/>
@@ -153,7 +165,7 @@ function installOpticalSvgDefs(){
   </filter>
   <filter id="lg-refract-rim" x="-4%" y="-4%" width="108%" height="108%" color-interpolation-filters="sRGB">
    <feImage href="${rimUrl}" x="0" y="0" width="100%" height="100%" preserveAspectRatio="none" result="rimMap"/>
-   <feDisplacementMap in="SourceGraphic" in2="rimMap" scale="3.2" xChannelSelector="R" yChannelSelector="G" result="rimDisp"/>
+   <feDisplacementMap in="SourceGraphic" in2="rimMap" scale="3.6" xChannelSelector="R" yChannelSelector="G" result="rimDisp"/>
    <feComposite in="rimDisp" in2="SourceAlpha" operator="in"/>
   </filter>
  </defs>`;
@@ -248,7 +260,7 @@ export function syncLiquidGlassLenses(immediate=false){
   const btn=container?.querySelector(spec.activeSelector);
   let st=lensStates.get(spec.key);
   if(!st){
-   st={hasInit:false,x:0,y:0,w:0,h:0,vx:0,vy:0,vw:0,vh:0,tx:0,ty:0,tw:0,th:0,visible:false,animating:false,el:null,lastContainer:null};
+   st={hasInit:false,x:0,y:0,w:0,h:0,vx:0,vy:0,vw:0,vh:0,tx:0,ty:0,tw:0,th:0,visible:false,animating:false,el:null,lastContainer:null,lastContainerRect:null};
    lensStates.set(spec.key,st);
   }
   const wasVisible=st.visible;
@@ -260,6 +272,12 @@ export function syncLiquidGlassLenses(immediate=false){
    continue;
   }
 
+  const ro=ensureResizeObserver();
+  if(ro&&observedContainers&&!observedContainers.has(container)){
+   observedContainers.add(container);
+   ro.observe(container);
+  }
+
   let lensEl=container.querySelector(':scope > .lg-lens');
   const hadEl=Boolean(lensEl);
   if(!lensEl){
@@ -268,8 +286,17 @@ export function syncLiquidGlassLenses(immediate=false){
    lensEl.setAttribute('aria-hidden','true');
    container.prepend(lensEl);
   }
+  const rect=container.getBoundingClientRect();
+  const prevRect=st.lastContainerRect;
+  // 容器被整块重建但位置相近时，沿用旧几何坐标启动弹簧飞抵动画，防止筛选条闪切
+  const nearPrevContainer=Boolean(
+   prevRect&&
+   Math.abs(rect.top-prevRect.top)<80&&
+   Math.abs(rect.left-prevRect.left)<80
+  );
   st.el=lensEl;
   st.lastContainer=container;
+  st.lastContainerRect={left:rect.left,top:rect.top,width:rect.width,height:rect.height};
 
   const tx=btn.offsetLeft;
   const ty=btn.offsetTop;
@@ -283,7 +310,7 @@ export function syncLiquidGlassLenses(immediate=false){
    }
   }
   const largeJump=st.hasInit&&(Math.abs(tw-st.tw)>tw*1.4||Math.abs(ty-st.ty)>400);
-  const shouldSnap=!st.hasInit||!wasVisible||snap||largeJump||(!hadEl&&!sameContainer);
+  const shouldSnap=!st.hasInit||!wasVisible||snap||largeJump||(!hadEl&&!sameContainer&&!nearPrevContainer);
 
   st.tx=tx;st.ty=ty;st.tw=tw;st.th=th;
   st.visible=true;
@@ -295,6 +322,7 @@ export function syncLiquidGlassLenses(immediate=false){
    st.animating=false;
    applyLensTransform(st);
   }else if(Math.abs(st.x-tx)>0.3||Math.abs(st.y-ty)>0.3||Math.abs(st.w-tw)>0.3||Math.abs(st.h-th)>0.3){
+   if(!hadEl&&!sameContainer)applyLensTransform(st);
    st.animating=true;
    needStart=true;
   }else{
