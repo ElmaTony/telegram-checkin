@@ -173,11 +173,13 @@ async def main():
     checkin_fail_once = False
     status_403_once = False
     expect_403_console = False
+    auto_409_once = False
+    expect_409_console = False
     log_calls = 0
     messager_get_queries = []
 
     async def intercept(route):
-        nonlocal checkin_fail_once, status_403_once, expect_403_console, log_calls
+        nonlocal checkin_fail_once, status_403_once, expect_403_console, auto_409_once, expect_409_console, log_calls
         req = route.request
         url = urlparse(req.url)
         tok = req.headers.get('x-token', '')
@@ -236,6 +238,11 @@ async def main():
                         }
                 return await route.fulfill(json=messager_data)
             if url.path == '/api/automation':
+                if auto_409_once:
+                    auto_409_once = False
+                    expect_409_console = True
+                    automation_data['revision'] = 'rev-409-reloaded'
+                    return await route.fulfill(status=409, json={'ok': False, 'error': '配置已被其他窗口修改，请重新载入并合并你的草稿'})
                 automation_data['settings'] = copy.deepcopy(body.get('schedule', automation_data['settings']))
                 automation_data['notifications'] = copy.deepcopy(body.get('notifications', automation_data['notifications']))
                 return await route.fulfill(json={'ok': True, 'revision': 'auto-rev-2'})
@@ -319,11 +326,14 @@ async def main():
         page = await browser.new_page(viewport={'width': 390, 'height': 844})
         page.on('pageerror', lambda e: errors.append('pageerror: ' + str(e)))
         def on_console(m):
-            nonlocal expect_403_console
+            nonlocal expect_403_console, expect_409_console
             if m.type != 'error':
                 return
             if expect_403_console and '403 (Forbidden)' in m.text:
                 expect_403_console = False
+                return
+            if expect_409_console and '409 (Conflict)' in m.text:
+                expect_409_console = False
                 return
             errors.append('console: ' + m.text)
 
@@ -830,6 +840,22 @@ async def main():
 
         # v1.13.0: mobile /api/messager requests omit local_corpus payload
         assert messager_get_queries and all('include_local_corpus=0' in q for q in messager_get_queries), messager_get_queries
+
+        # v1.14.0: 409 conflict triggers auto-reload toast; native Liquid Glass toggle styling active on #m-sch-enabled
+        await page.locator('#tab-system').click()
+        await page.locator('#m-sch-enabled').wait_for(state='visible')
+        toggle_style = await page.evaluate('''() => {
+            const el = document.querySelector('#m-sch-enabled');
+            const cs = el ? getComputedStyle(el) : null;
+            return {
+                appearance: cs?.appearance || cs?.webkitAppearance || '',
+                width: el ? el.getBoundingClientRect().width : 0,
+            };
+        }''')
+        assert toggle_style['appearance'] == 'none' and toggle_style['width'] >= 36, toggle_style
+        auto_409_once = True
+        await page.locator('#m-automation-form button[type="submit"]').click()
+        await page.locator('.toast').filter(has_text='自动重载最新配置').wait_for(state='visible')
 
         assert not errors, errors
         await browser.close()

@@ -116,7 +116,7 @@ def iter_scheduled_windows(task, *, include_once=True, include_checkin_linked=Fa
             if not isinstance(item, dict):
                 continue
             smode = _win_schedule_mode(item)
-            if smode == 'manual' and auto_linked_daily:
+            if smode == 'manual' and auto_linked_daily and not item.get('auto_disabled'):
                 smode = 'daily'
             if smode not in allowed:
                 continue

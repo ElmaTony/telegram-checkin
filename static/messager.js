@@ -107,7 +107,7 @@ export function messagerAuthBarHtml(messagerPayload,selectedAccount='',{compact=
  if(curAcc&&info&&meta){
   const uidPart=info.uid_known
    ?`<span class="mono messager-auth-uid">UID ${esc(info.uid)}</span>${button('messager-copy-uid','复制 UID',{kind:'small ghost',extra:`data-uid="${esc(info.uid)}"`})}`
-   :(info.status==='not_logged_in'
+   :((info.status==='not_logged_in'||info.logged_in===false)
     ?'<span class="small-note">尚未扫码登录（请先在「账号与规则」登录）</span>'
     :`<span class="small-note">尚未缓存真实 UID</span>${button('messager-detect-uid',isDetecting?'识别中…':'识别 UID',{kind:'small',disabled:busy||isDetecting,extra:`data-account="${esc(curAcc)}"`})}`);
   accountDetail=`<div class="messager-auth-account-row">
@@ -148,7 +148,7 @@ export function messagerAuthModalHtml(messagerPayload,{closeAction='close-modal'
    const isDet=detectingAcc===info.account;
    const uidBlock=info.uid_known
     ?`<span class="mono messager-auth-uid">UID ${esc(info.uid)}</span>${button('messager-copy-uid','复制 UID',{kind:'small ghost',extra:`data-uid="${esc(info.uid)}"`})}`
-    :(info.status==='not_logged_in'
+    :((info.status==='not_logged_in'||info.logged_in===false)
      ?'<span class="small-note">尚未登录 Telegram（无需识别 UID）</span>'
      :`<span class="small-note">未缓存 UID</span>${button('messager-detect-uid',isDet?'识别中…':'识别 UID',{kind:'small',disabled:busy||isDet,extra:`data-account="${esc(info.account)}"`})}`);
    return `<div class="messager-auth-item">
@@ -716,9 +716,17 @@ export function estimateSegmentSeconds(count,src){
  const rHi=Math.max(rLo,Number(src?.rest_max_seconds)||MESSAGER_DEFAULT_REST_MAX);
  const avgMsg=hi===lo?lo+Math.min(Math.max(1.5,lo*0.2),5)/2:(lo+hi)/2;
  const avgRest=(rLo+rHi)/2;
- const batches=Math.ceil(cnt/batch);
- const intraGaps=Math.max(0,cnt-batches);
- const interBreaks=Math.max(0,batches-1);
+ let batches,intraGaps,interBreaks;
+ if(batch===1){
+  const restEvery=Math.max(0,Math.floor(Number(src?.rest_every)||0));
+  batches=cnt;
+  intraGaps=Math.max(0,cnt-1);
+  interBreaks=restEvery>0?Math.max(0,Math.floor((cnt-1)/restEvery)):0;
+ }else{
+  batches=Math.ceil(cnt/batch);
+  intraGaps=Math.max(0,cnt-batches);
+  interBreaks=Math.max(0,batches-1);
+ }
  const overhead=batches*6+cnt*2.5;
  let totalSec=intraGaps*avgMsg+interBreaks*avgRest+overhead;
  const rawMpm=src?.max_per_minute_enabled===false?0:Math.floor(Number(src?.max_per_minute)||0);
@@ -917,7 +925,7 @@ export function evaluateMessagerRisk(draft,messagerPayload=null,cfg=null,status=
   warnings.push(`单批连发 ${batch} 条较多，建议适当分批并保留批间休息以降低 Telegram 官方限流概率`);
  }
 
- const needRest=Number.isInteger(total)&&Number.isInteger(batch)&&batch<total;
+ const needRest=Number.isInteger(total)&&Number.isInteger(batch)&&batch>1&&batch<total;
  const rLo=numVal(draft?.rest_min_seconds??MESSAGER_DEFAULT_REST_MIN);
  const rHi=numVal(draft?.rest_max_seconds??MESSAGER_DEFAULT_REST_MAX);
  if(needRest){
@@ -953,7 +961,7 @@ export function evaluateMessagerRisk(draft,messagerPayload=null,cfg=null,status=
   const validPairs=[];
   windows.forEach((w,idx)=>{
    const tag=windows.length>1?`第 ${idx+1} 个时间段`:'时间段';
-   const s=String(w?.start_time||'').trim(),e=String(w?.end_time||'').trim();
+   const s=normalizeHhmmInput(w?.start_time||''),e=normalizeHhmmInput(w?.end_time||'');
    const cnt=numVal(w?.count);
    const rawMin=w?.min_count;
    const hasMin=rawMin!==''&&rawMin!==null&&rawMin!==undefined&&Number(rawMin)!==0;
@@ -1029,8 +1037,8 @@ export function evaluateMessagerRisk(draft,messagerPayload=null,cfg=null,status=
    const sm=toMin(rStart),em=toMin(rEnd),stm=toMin(stopTime);
    const span=(em>sm)?(em-sm):(em+1440-sm);
    const stopOff=(stm>=sm)?(stm-sm):(stm+1440-sm);
-   if(stopOff>0&&stopOff<span){
-    violations.push(`最晚停止时间（${stopTime}）早于预约启动窗口结束时间（${rEnd}），请调晚停止时间`);
+   if(stopOff===0||stopOff<span){
+    violations.push(stopOff===0?`最晚停止时间（${stopTime}）不能与预约开始时间相同`:`最晚停止时间（${stopTime}）早于预约启动窗口结束时间（${rEnd}），请调晚停止时间`);
    }
   }
  }
@@ -1049,7 +1057,7 @@ export function evaluateMessagerRisk(draft,messagerPayload=null,cfg=null,status=
   if(!windowsEnabled){
    estimateText=total===1
     ?`共发送 1 条（单次发送约需 5–10 秒）${delPart}${etaFinishTag}`
-    :`预计分 ${batches} 批发完（总耗时约 ${formatDuration(estSec)}）· 句间 ${lo===hi?`${lo} 秒起 + 随机抖动`:`${lo}–${hi} 秒随机`}${ratePart}${interBreaks>0?` · 每批最多 ${batch} 条，批间休息 ${formatDuration(rLo)}–${formatDuration(rHi)}`:''}${delPart}${etaFinishTag}`;
+    :`预计分 ${batches} 批发完（总耗时约 ${formatDuration(estSec)}）· 句间 ${lo===hi?`${lo} 秒起 + 随机抖动`:`${lo}–${hi} 秒随机`}${ratePart}${needRest&&interBreaks>0?` · 每批最多 ${batch} 条，批间休息 ${formatDuration(rLo)}–${formatDuration(rHi)}`:''}${delPart}${etaFinishTag}`;
   }else{
    const dailyCount=windows.filter(w=>normalizeWindowScheduleMode(w)==='daily').length;
    const minCountNum=windows.filter(w=>Number(w?.min_count)>0).length;

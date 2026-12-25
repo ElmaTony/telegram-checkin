@@ -2289,6 +2289,7 @@ def apply_update(
 
         now_iso = _utc_now_iso()
         cur_pid = os.getpid()
+        prev_for_backoff = read_update_status(base_dir=bdir, app_dir=adir) if deferred_swap else {}
         new_status = {
             **info,
             "ok": True,
@@ -2307,9 +2308,9 @@ def apply_update(
             "last_swap_to": "" if deferred_swap else latest_ver,
             "last_swap_at": "" if deferred_swap else now_iso,
             "last_swap_error": "" if deferred_swap else warning,
-            "failed_version": "",
-            "consecutive_failures": 0,
-            "next_retry_at": "",
+            "failed_version": str(prev_for_backoff.get("failed_version") or "") if deferred_swap else "",
+            "consecutive_failures": int(prev_for_backoff.get("consecutive_failures") or 0) if deferred_swap else 0,
+            "next_retry_at": str(prev_for_backoff.get("next_retry_at") or "") if deferred_swap else "",
         }
         _save_update_status(new_status, base_dir=bdir)
         if deferred_swap and _from_async:
@@ -2447,26 +2448,26 @@ def start_async_update(cfg=None, *, base_dir=None, app_dir=None, on_complete=Non
     def _worker():
         try:
             res = apply_update(cfg, base_dir=base_dir, app_dir=app_dir, _from_async=True)
-            if callable(on_complete):
-                try:
+            try:
+                if callable(on_complete):
                     on_complete(res)
-                except Exception:
-                    log.exception("[自动更新] 执行升级后回调异常")
-                finally:
-                    with _PROGRESS_LOCK:
-                        if _PROGRESS.get("in_progress") and _PROGRESS.get("phase") == "swapping":
-                            ver = str(res.get("applied_version") or _PROGRESS.get("target_version") or "")
-                            _set_progress(
-                                "completed",
-                                f"已校验 v{ver}，请重启启用新版本",
-                                in_progress=False,
-                                percent=100,
-                                cancellable=False,
-                                speed_bps=0,
-                                eta_seconds=0,
-                                target_version=ver,
-                                error="",
-                            )
+            except Exception:
+                log.exception("[自动更新] 执行升级后回调异常")
+            finally:
+                with _PROGRESS_LOCK:
+                    if _PROGRESS.get("in_progress") and _PROGRESS.get("phase") == "swapping":
+                        ver = str(res.get("applied_version") or _PROGRESS.get("target_version") or "")
+                        _set_progress(
+                            "completed",
+                            f"已校验 v{ver}，请重启启用新版本",
+                            in_progress=False,
+                            percent=100,
+                            cancellable=False,
+                            speed_bps=0,
+                            eta_seconds=0,
+                            target_version=ver,
+                            error="",
+                        )
         except UpdateCancelledError as c_err:
             _set_progress("cancelled", str(c_err), in_progress=False, cancellable=False, cancelling=False, speed_bps=0, eta_seconds=None, error="")
             return

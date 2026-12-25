@@ -446,6 +446,7 @@ async def main():
                     'corpus_file': str(task_obj.get('corpus_file') or ''),
                     'corpus_file_name': str(task_obj.get('corpus_file_name') or ''),
                 }
+                messager_data.pop('runs', None)
                 messager_data['state'] = rt
                 status['messager'] = {
                     'run_id': 'run-1', 'active': True, 'paused': False, 'status': 'waiting',
@@ -502,6 +503,9 @@ async def main():
                         active_count=len(active_accs),
                         active_accounts=active_accs,
                     )
+                    if not active_accs:
+                        messager_data['state']['status'] = 'stopped'
+                        status['messager'].update(status='stopped', paused=False)
                     return await route.fulfill(json={'ok': True, 'active': bool(active_accs), 'status': 'stopped'})
                 cur_sent = int(messager_data['state'].get('sent_count') or 0)
                 cur_total = int(messager_data['state'].get('total_count') or 0)
@@ -1279,6 +1283,40 @@ async def main():
         last_dirty_start = [p['body'] for p in posts if p['path'] == '/api/messager/start'][-1]
         assert last_dirty_start.get('total_count') == dirty_tot and 'preset_id' not in last_dirty_start, last_dirty_start
         await page.locator('[data-action="stop-messager"]').first.click()
+        await page.locator('#messager-total:not([disabled])').wait_for()
+
+        # v1.14.0: 已保存预设通过顶栏「立即启动发送」且保持勾选保存时仍携带 preset_id；新建空白草稿不显示「启动前同步保存」
+        await page.locator('#messager-presets .messager-preset-card').first.locator('[data-action="load-messager-preset"]').click()
+        cur_tot_114 = int(await page.locator('#messager-total').input_value() or '10')
+        await page.locator('#messager-total').fill(str(cur_tot_114 + 2))
+        await page.locator('main .page-heading [data-action="start-messager"]').click()
+        await page.locator('#messager-save-before-start').wait_for(state='visible')
+        assert await page.locator('#messager-save-before-start').is_checked()
+        async with page.expect_response('**/api/messager/start'):
+            await page.locator('#modal [data-action="confirm-start-messager"]').click()
+        await page.locator('#modal').wait_for(state='hidden')
+        last_saved_start = [p['body'] for p in posts if p['path'] == '/api/messager/start'][-1]
+        assert last_saved_start.get('preset_id'), last_saved_start
+        await page.locator('[data-action="stop-messager"]').first.click()
+        await page.locator('#messager-total:not([disabled])').wait_for()
+
+        # 新建空白草稿不出现「启动前同步保存」勾选框
+        await page.locator('main .page-heading [data-action="new-messager-draft"]').click()
+        await page.locator('#messager-chat').fill('-101')
+        await page.locator('#messager-messages').fill('匿名回归测试消息内容一\n匿名回归测试消息内容二')
+        await page.locator('main .page-heading [data-action="start-messager"]').click()
+        await page.locator('#modal [data-action="confirm-start-messager"]').wait_for(state='visible')
+        assert await page.locator('#messager-save-before-start').count() == 0
+        await page.locator('#modal [data-action="close-modal"]').first.click()
+        await page.locator('#modal').wait_for(state='hidden')
+
+        # 手机遥控弹窗清空地址后点击「保存为默认地址」会自动回填非空地址且二维码可见
+        await page.locator('#remote-mobile-btn').click()
+        await page.locator('#remote-url-input').fill('')
+        await page.locator('#modal [data-action="save-remote-public-url"]').click()
+        await page.wait_for_function("() => Boolean((document.querySelector('#remote-url-input')?.value || '').trim())")
+        assert await page.locator('#remote-qr-frame svg path').count() > 0
+        await page.locator('#modal [data-action="close-modal"]').first.click()
 
         await browser.close()
 

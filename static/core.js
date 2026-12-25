@@ -164,7 +164,11 @@ export async function api(path,body,options={}){
  }catch{
   result={error:response.ok?'服务响应格式异常，请稍后重试':`服务响应异常 (${response.status})`};
  }
- if(!response.ok||(!options.allowSoftFail&&result?.ok===false))throw new Error(result?.error||`请求失败 (${response.status})`);
+ if(!response.ok||(!options.allowSoftFail&&result?.ok===false)){
+  const err=new Error(result?.error||`请求失败 (${response.status})`);
+  err.status=response.status;
+  throw err;
+ }
  return result||{};
 }
 export async function download(path,filename){

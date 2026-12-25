@@ -393,7 +393,9 @@ async def main():
   await page.locator('#overview-bulk-bar').get_by_text('已选 3 个群聊',exact=False).wait_for()
   # v1.13.0: inspecting a row and toggling selection preserve #navigation > .lg-lens and .task-table instances
   await page.evaluate("() => { window.__navLensRef = document.querySelector('#navigation > .lg-lens'); window.__tableRef = document.querySelector('.task-table'); }")
+  second_title = (await page.locator('.row-title').nth(1).inner_text()).strip()
   await page.locator('.row-title').nth(1).click()
+  assert (await page.locator('.inspector h2').inner_text()).strip() == second_title, 'inspect should update .inspector heading'
   assert await page.evaluate("() => window.__navLensRef === document.querySelector('#navigation > .lg-lens') && window.__tableRef === document.querySelector('.task-table')"), 'inspect should patch locally without rebuilding lens/table'
   await page.locator('.overview-row-check').first.click()
   assert await page.evaluate("() => window.__navLensRef === document.querySelector('#navigation > .lg-lens') && window.__tableRef === document.querySelector('.task-table')"), 'checkbox toggle should patch locally without rebuilding lens/table'

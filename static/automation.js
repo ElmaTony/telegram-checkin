@@ -438,7 +438,7 @@ export function automationView(state){
      ${button('import-cloud-bundle',state.importingCloud?'正在导入…':'导入云端迁移数据包',{kind:'small',iconName:'plus',disabled:Boolean(busy||state.importingCloud)})}
      ${button('export-cloud-bundle',state.exportingCloud?'正在导出…':'导出云端迁移数据包',{kind:'small',iconName:'download',disabled:Boolean(busy||state.exportingCloud)})}
      ${button('cloud-diagnose',state.cloudDiagnosing?'正在自检…':'环境与网络自检',{kind:'small ghost',iconName:'shield',disabled:Boolean(busy||state.cloudDiagnosing)})}
-     ${button('test-proxy-cloud',state.testingProxy?'正在测通…':'测通 Telegram / GitHub 代理',{kind:'small ghost',iconName:'globe',disabled:Boolean(busy||state.testingProxy)})}
+     ${button('test-proxy-cloud',state.testingProxyCloud?'正在测通…':'测通 Telegram / GitHub 代理',{kind:'small ghost',iconName:'globe',disabled:Boolean(busy||state.testingProxyCloud)})}
     </div>
     <div class="cloud-export-checks">
      <label class="check-label"><input id="cloud-export-include-history" type="checkbox" data-cloud-include-history="1" ${state.cloudExportIncludeHistory!==false?'checked':''}>附带历史记录 CSV</label>

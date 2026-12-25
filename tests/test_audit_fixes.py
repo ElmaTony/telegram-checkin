@@ -2606,6 +2606,161 @@ class AuditV1130FixesAndPerfTests(unittest.TestCase):
             self.assertEqual(r_msg.status_code, 200)
             m_gp.assert_called_once_with({'accounts': []}, include_local_corpus=False)
 
+    def test_v1140_backend_audit_regressions(self):
+        from core import messager, messager_auth, messager_corpus, messager_schedule, proxy as proxy_mod
+
+        # 1) WebEngine 具备 ensure_web_k 实例方法
+        self.assertTrue(callable(getattr(web_engine.WebEngine, 'ensure_web_k', None)))
+
+        # 2) Windows file://C:/.../local.pac 本地 PAC 解析
+        with tempfile.TemporaryDirectory() as tmp:
+            pac_file = Path(tmp) / 'local.pac'
+            pac_file.write_text('function FindProxyForURL(u,h){ return "PROXY 127.0.0.1:7890; DIRECT"; }', encoding='utf-8')
+            posix_p = pac_file.resolve().as_posix()
+            pac_url = f'file://{posix_p}' if posix_p[1:2] == ':' else pac_file.resolve().as_uri()
+            cands = proxy_mod._read_local_pac_proxies(pac_url)
+            self.assertIn(('http://127.0.0.1:7890', False), cands)
+
+        # 3) _persist_revocation_state_locked 忽略未验签伪造高 seq 旧记录并落盘新表与 etag
+        with tempfile.TemporaryDirectory() as tmp:
+            auth_svc = messager_auth.MessagerAuthService(base_dir=Path(tmp))
+            rev_path = auth_svc._revocation_cache_file()
+            rev_path.parent.mkdir(parents=True, exist_ok=True)
+            rev_path.write_text(json.dumps({
+                'signed_list': {'payload': {'seq': 9999}, 'sig': 'forged'},
+                'etag': 'old-etag',
+                'synced_at': 100,
+            }), encoding='utf-8')
+            new_list = {'payload': {'seq': 5}, 'sig': 'valid-fixture'}
+            with auth_svc._lock:
+                auth_svc._persist_revocation_state_locked(signed_list=new_list, etag='etag-5', synced_at=200)
+            saved_rev = json.loads(rev_path.read_text(encoding='utf-8'))
+            self.assertEqual(saved_rev['signed_list']['payload']['seq'], 5)
+            self.assertEqual(saved_rev['etag'], 'etag-5')
+            self.assertEqual(saved_rev['synced_at'], 200)
+
+        # 4) load_runtime_state(recover=True) 对 paused/stopping 置 auto_resume_blocked=True 且重启不自动续发
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            st_path = messager._state_file(root)
+            st_path.parent.mkdir(parents=True, exist_ok=True)
+            st_path.write_text(json.dumps({
+                'status': 'paused',
+                'runs': {
+                    'AccP': {'run_id': 'rp', 'account': 'AccP', 'status': 'paused', 'sent_count': 1, 'total_count': 5, 'task': {'id': 'tp', 'account': 'AccP', 'chat': '-101', 'messages': ['hi'], 'total_count': 5}},
+                    'AccS': {'run_id': 'rs', 'account': 'AccS', 'status': 'stopping', 'sent_count': 2, 'total_count': 5, 'task': {'id': 'ts', 'account': 'AccS', 'chat': '-102', 'messages': ['hi'], 'total_count': 5}},
+                },
+                'pending_deletes': [],
+            }, ensure_ascii=False), encoding='utf-8')
+            loaded = messager.load_runtime_state(base_dir=root, recover=True)
+            self.assertTrue(loaded['runs']['AccP'].get('auto_resume_blocked'))
+            self.assertTrue(loaded['runs']['AccS'].get('auto_resume_blocked'))
+            svc = messager.MessagerService(lambda: {}, lambda: False, base_dir=root)
+            svc._state = loaded
+            fake_loop = unittest.mock.MagicMock()
+            fake_loop.is_running.return_value = True
+            with patch.object(svc, 'continue_unfinished') as m_cont:
+                resumed = svc.resume_boot_interrupted({'accounts': [{'name': 'AccP'}, {'name': 'AccS'}]}, fake_loop)
+            self.assertEqual(resumed, [])
+            m_cont.assert_not_called()
+
+        # 5) _rebuild_resumable_segments 扣减已发 min_count 并跳过 w_start >= hard_stop_ts 的滚动次日窗
+        now_dt = datetime(2026, 12, 26, 18, 0, tzinfo=ZoneInfo('Asia/Hong_Kong'))
+        hard_stop_ts = datetime(2026, 12, 26, 23, 0, tzinfo=ZoneInfo('Asia/Hong_Kong')).timestamp()
+        slot_seg = {
+            'window_constrained': True,
+            'segment_progress': [
+                {'kind': 'window', 'window': {'start_time': '17:00', 'end_time': '20:00', 'min_count': 10}, 'count': 15, 'sent': 6, 'min_count': 10},
+                {'kind': 'window', 'window': {'start_time': '09:00', 'end_time': '10:00', 'min_count': 5}, 'count': 10, 'sent': 0, 'min_count': 5},
+            ],
+        }
+        segs = messager._rebuild_resumable_segments(slot_seg, {'windows_enabled': True}, 19, now_dt, None, has_unexpired_hard_stop=True, hard_stop_ts=hard_stop_ts)
+        self.assertEqual(len(segs), 1)
+        self.assertEqual(segs[0]['count'], 9)
+        self.assertEqual(segs[0]['min_count'], 4)
+
+        # 6) save_tasks 放行冲突手动子时段；reserve_preset 取消 join_checkin 衍生子时段写 auto_disabled=True
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cfg = {'accounts': [{'name': 'AccJ', 'groups': [{'chat': '-101', 'title': 'Demo'}]}], 'schedule': {'enabled': True, 'time': '09:00', 'timezone': 'Asia/Hong_Kong'}}
+            svc = messager.MessagerService(lambda: cfg, lambda: False, base_dir=root)
+            saved_tasks = svc.save_tasks([{
+                'id': 'tj1', 'name': '联签方案', 'account': 'AccJ', 'chat': '-101', 'messages': ['你好呀朋友'],
+                'total_count': 10, 'batch_size': 5, 'interval_min_seconds': 5, 'interval_max_seconds': 10,
+                'rest_min_seconds': 60, 'rest_max_seconds': 120, 'join_checkin': True,
+                'windows_enabled': True,
+                'windows': [{'id': 'w1', 'start_time': '09:00', 'end_time': '10:00', 'count': 10, 'schedule_mode': 'manual'}],
+            }], cfg)
+            self.assertEqual(len(saved_tasks['tasks']), 1)
+            svc.reserve_preset('tj1', cfg, schedule_mode='manual', window_id='w1')
+            after_tasks = messager.load_tasks(base_dir=root)
+            w_after = after_tasks[0]['windows'][0]
+            self.assertTrue(w_after.get('auto_disabled'))
+            self.assertEqual(list(messager_schedule.iter_scheduled_windows(after_tasks[0], include_checkin_linked=True)), [])
+
+        # 7) dismiss_runs 拒绝关闭含 pending_deletes 的槽位
+        with tempfile.TemporaryDirectory() as tmp:
+            svc = messager.MessagerService(lambda: {}, lambda: False, base_dir=Path(tmp))
+            svc._state = {
+                'status': 'stopped',
+                'runs': {'AccD': {'run_id': 'rd1', 'account': 'AccD', 'status': 'stopped', 'sent_count': 1, 'total_count': 2, 'pending_deletes': [{'id': 'pd1', 'mid': '1'}]}},
+                'pending_deletes': [{'id': 'pd1', 'mid': '1', 'account': 'AccD'}],
+            }
+            with patch.object(svc, '_sync_external_state'), patch.object(svc, '_save_state'):
+                with self.assertRaises(RuntimeError):
+                    svc.dismiss_runs(account='AccD')
+
+        # 8) adjust_paused 传入未变更旧 stop_time 且已过停止点时不将 hard_stop_ts 顺延 24 小时
+        with tempfile.TemporaryDirectory() as tmp:
+            svc = messager.MessagerService(lambda: {}, lambda: False, base_dir=Path(tmp))
+            now_dt = datetime(2026, 12, 26, 23, 30, tzinfo=ZoneInfo('Asia/Hong_Kong'))
+            old_stop_ts = datetime(2026, 12, 26, 23, 0, tzinfo=ZoneInfo('Asia/Hong_Kong')).timestamp()
+            task_adj = {
+                'id': 'ta1', 'account': 'AccA', 'chat': '-101', 'messages': ['你好呀'],
+                'total_count': 10, 'batch_size': 5, 'interval_min_seconds': 5, 'interval_max_seconds': 5,
+                'rest_min_seconds': 60, 'rest_max_seconds': 60, 'stop_time': '23:00',
+            }
+            svc._state = {
+                'status': 'paused',
+                'runs': {'AccA': {'run_id': 'ra1', 'account': 'AccA', 'status': 'paused', 'sent_count': 2, 'total_count': 10, 'task': task_adj, 'hard_stop_ts': old_stop_ts, 'stop_time': '23:00', 'logs': []}},
+                'pending_deletes': [],
+            }
+            ctx = svc._ctx_for('AccA')
+            ctx.update(task_ref=task_adj, hard_stop_ts=old_stop_ts, stop_time='23:00', sending_now=False, sending_finished=False, cleanup_mode=False)
+            cfg_adj = {'accounts': [{'name': 'AccA', 'groups': []}], 'schedule': {'timezone': 'Asia/Hong_Kong'}}
+            with patch.object(messager, 'local_now', return_value=now_dt), \
+                 patch.object(svc, '_assert_account_authorized_prelaunch'), \
+                 patch.object(svc, '_save_state'):
+                svc.adjust_paused({'remaining_count': 8, 'stop_time': '23:00'}, cfg=cfg_adj, account='AccA')
+            self.assertEqual(ctx['hard_stop_ts'], old_stop_ts)
+
+        # 9) /api/messager/start 非 preset_id 分支透传 ignore_windows=True 至 MESSAGER.start
+        c = gui.app.test_client()
+        with patch.object(gui, 'read_cfg', return_value={'accounts': [{'name': 'AccG', 'groups': []}]}), \
+             patch.object(gui, '_refresh_login'), \
+             patch.object(gui, 'visible_browser_available', return_value=False), \
+             patch.dict(gui.BOT, {'busy': False, 'scanning': False, 'job': {}, 'loop': unittest.mock.MagicMock()}), \
+             patch.object(gui.MESSAGER, 'start', return_value={'ok': True, 'run_id': 'r-ign'}) as m_start:
+            r_ign = c.post('/api/messager/start', json={
+                'account': 'AccG', 'chat': '-101', 'messages': ['测试消息'],
+                'total_count': 2, 'batch_size': 1, 'interval_min_seconds': 5, 'interval_max_seconds': 5,
+                'rest_min_seconds': 60, 'rest_max_seconds': 60, 'ignore_windows': True,
+            })
+            self.assertEqual(r_ign.status_code, 202)
+            self.assertTrue(m_start.called)
+            self.assertIs(m_start.call_args.kwargs.get('ignore_windows'), True)
+
+        # 10) messager_corpus.stat_corpus_txt_file 缓存计数准确
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            saved = messager_corpus.save_corpus_txt_file('stat.txt', '第一行\n\n第二行\n第三行\n'.encode('utf-8'), base_dir=root)
+            fid = saved['entry']['id']
+            st1 = messager_corpus.stat_corpus_txt_file(fid, base_dir=root)
+            st2 = messager_corpus.stat_corpus_txt_file(fid, base_dir=root)
+            self.assertEqual(st1, 3)
+            self.assertEqual(st2, 3)
+            messager_corpus.delete_corpus_txt_file(fid, base_dir=root)
+
 
 if __name__ == '__main__':
     unittest.main()

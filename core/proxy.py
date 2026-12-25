@@ -327,9 +327,13 @@ def _read_local_pac_proxies(pac_url, *, timeout=1.5, max_bytes=262144):
     try:
         if scheme == "file":
             pac_path = urllib.request.url2pathname(parsed.path or "")
-            netloc_low = (parsed.netloc or "").strip().lower()
-            if parsed.netloc and netloc_low != "localhost" and not pac_path.startswith("\\\\"):
-                pac_path = f"//{parsed.netloc}{pac_path}"
+            netloc_raw = (parsed.netloc or "").strip()
+            netloc_low = netloc_raw.lower()
+            if netloc_raw and netloc_low != "localhost" and not pac_path.startswith("\\\\"):
+                if re.fullmatch(r"[a-zA-Z]:", netloc_raw):
+                    pac_path = f"{netloc_raw}{pac_path}"
+                else:
+                    pac_path = f"//{netloc_raw}{pac_path}"
             if pac_path and os.path.isfile(pac_path):
                 with open(pac_path, "rb") as fh:
                     content = fh.read(max_bytes).decode("utf-8", errors="ignore")

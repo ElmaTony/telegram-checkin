@@ -1,5 +1,20 @@
 # 更新记录
 
+## 1.14.0 — 2026-12-26
+
+- **后端核心、调度与运维缺陷修复**（`web_engine.py`、`core/proxy.py`、`core/updater.py`、`core/messager_auth.py`、`core/messager_corpus.py`、`core/messager_schedule.py`、`core/messager.py`、`gui.py`）：
+  - **引擎、代理与更新器修复**：将 `WebEngine` 的 `_redirect_to_k_if_drifted()` 提升为实例方法 `ensure_web_k()` 以修复扫码会话 drift 纠偏死代码；`_send_image()` 置 `_media_dispatch_attempted = True` 时同步置 `_dispatch_attempted = True`；修复 Windows 下 `file://C:/...` 本地 PAC 路径误拼为 `//C:...`；`core/updater.py` 在 `deferred_swap` 分支保留既有退避计数，并移出 `finally` 复位 `swapping` 避免未传回调时卡死 `in_progress=True`。
+  - **发言授权与语料性能**：`_persist_revocation_state_locked()` 先验签磁盘旧吊销表后再采信 `prev_seq`，防止损坏或伪造高 `seq` 永久锁死同步；新增轻量缓存函数 `stat_corpus_txt_file()`，避免 `scheduler_tick` 每 5 秒阻塞全量读取大语料 TXT。
+  - **发言调度、并发与生命周期修复**：修复重启前 `paused`/`stopping` 槽位在重启后自动复活续发（新增 `auto_resume_blocked`）；`iter_scheduled_windows()` 支持 `auto_disabled=True`，修复 `join_checkin` 子时段无法取消预约；修复 `scheduler_tick` Pass 1/2 竞态重复认领与 `start()` 配额余量校验；`_rebuild_resumable_segments()` 跳过 `w_start >= hard_stop_ts` 的次日滚动窗并按已发数扣减 `min_count`；`save_tasks()` 放行冲突手动子时段避免锁死方案保存；`rename_corpus_file()` 同步更新待启动队列并刷主槽位；`dismiss_runs()` 拒绝关闭含 `pending_deletes` 的槽位；修复 `enqueue_checkin_tasks()` 同 `id` 多记录误消成功计数；统一 `pause()`、`resume()`、`adjust_paused()` 对 `CLEANUP_SLOT`、`sending_finished` 与过点 `stop_time` 的边界处理（不静默顺延 24 小时）；`_run_delete_pass()` 单独处理 `LoginRequiredError` 与锁竞争延迟重试；`/api/messager/start` 非 `preset_id` 分支补齐并透传 `ignore_windows`。
+- **桌面端 `/` 与移动端 `/m` 全页面交互链路修复**（`static/core.js`、`static/messager.js`、`static/workbench.js`、`static/views.js`、`static/automation.js`、`static/app.js`、`static/mobile.js`）：
+  - **关键漏导入修复**：修复 `static/app.js` 顶部漏导入 `views.js` 导出的 `inspector`，根治签到工作台点击表格行切换右侧详情面板时抛出 `ReferenceError: inspector is not defined` 的问题；全量扫描 `static/*.js` 确认无其他漏导入。
+  - **桌面端交互修复**：`api()` 报错透传 `err.status`；拆分 `testingProxyDraft` 与 `testingProxyCloud` 独立测通状态；`messager.js` 对齐 `batch_size==1`/`rest_every` 预估、`not_logged_in` / `logged_in === false` UID 提示与 `normalizeHhmmInput` 校验；顶栏横幅遍历全部运行槽位防副账号风控熔断被掩盖；`renderMessagerRuntimeCard()` 与 `loadLogs()` 保护输入框焦点光标、日志展开态与滚动位置；`saveAutomation()` 精确合并 `low_resource_mode`；`syncMessagerDraftScheduleOnly()` 支持按 `windowId` 局刷；修正手机遥控弹窗 `public_url` 优先级与清空自动回填；语料重命名 `maxlength` 对齐后端 `60`；修复顶栏「立即启动发送」对新建空白草稿与已保存预设的 `preset_id` 判定；`recheck-from-plan` 优先读 `chats_by_account`；`edit-selected` 归一化 `#` 与 `@username` 大小写；`activeActionLocks` 细粒度按 `account`/`id`/`jti`/`adjustSlot` 加锁；保留 v1.12.1 跨筛选保留隐藏勾选、仅统计和作用于可见行的契约。
+  - **移动端交互修复**：补齐 `cancelling` 更新态、`draft_warning` 异常汇总、失效 `accountFilter` 自动复位、`system` 页日志自动滚底、槽位焦点与日志滚动保留、完整摘要签名、`switchTab`/`hashchange` 立即同步透镜、快捷补查按钮、`apply-update` 同步重启分支、细粒度操作锁、`sheetFormDirty` 防误关草稿保护以及 `m-automation-form` 409 自动重载配置提示。
+- **Liquid Glass 视觉升级**（`static/design-tokens.css`、`static/app.css`、`static/mobile.css`、`static/liquid-glass.js`）：
+  - 深化日间、夜间及跟随系统三段玻璃材质 Token（更通透的层叠渐变、极光氛围色温与双层镜面高光）；新增纯 CSS Apple Liquid Glass 原生胶囊滑动开关（保留原生 checkbox 语义与 `prefers-reduced-motion` 降级）；升级 `.theme-switch`、`.task-surface > .filters`、`.lg-lens`、`.brand-mark`/`.m-brand-mark` 穹顶玻璃反光及微凹磨砂搜索框；微调凸透镜折射边缘厚度（`pill: 21`、`rim: 20`）与 RGB 微色散；移除重复的 `dialog[open]` 动画覆盖规则。
+- **防回归测试与公开截图更新**（`tests/test_audit_fixes.py`、`tests/browser_ui.py`、`tests/browser_messager.py`、`tests/browser_mobile.py`、`docs/assets/`）：
+  - 新增 `test_v1140_backend_audit_regressions`（10 项后端回归）及桌面端、群聊发言、移动端端到端回归断言（含 `browser_ui.py` 行点击更新 `.inspector h2` 校验与 `browser_messager.py` 单/多账号测试桩一致性修复）；全部 **507 项单元测试 + 52 项自检 + 7 套 GUI 浏览器验证** 100% 通过且零 JS 错误；更新 3 张视觉审阅后的匿名公开截图与 SHA-256 清单。
+
 ## 1.13.0 — 2026-12-25
 
 - **关键 BUG 与稳定性缺陷修复**（`gui.py`、`web_engine.py`、`core/runner.py`、`core/messager_auth.py`、`core/messager.py`）：

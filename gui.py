@@ -2178,7 +2178,16 @@ def api_messager_start():
         else:
             if scan_acc and str(data.get('account') or '').strip() == scan_acc:
                 raise RuntimeError(_scan_conflict_message(scan_acc, active_job, suffix='后再启动发言'))
-            run_id = MESSAGER.start(data, cfg, BOT['loop'], visible_ok=visible_browser_available())
+            ignore_windows = data.get('ignore_windows', False)
+            if not isinstance(ignore_windows, bool):
+                raise ValueError('ignore_windows 必须是布尔值')
+            run_id = MESSAGER.start(
+                data,
+                cfg,
+                BOT['loop'],
+                visible_ok=visible_browser_available(),
+                ignore_windows=ignore_windows,
+            )
     return jsonify(ok=True, run_id=run_id), 202
 
 

@@ -117,6 +117,8 @@ function linkedMessagerSection(linked,mSummary,mActive,queuedIds,busy,zone='Asia
 
 export function workbench(state){
  const rows=configuredRows(state.status,state.cfg);
+ const validAccNames=new Set((state.status?.accounts||[]).map(a=>a.name).filter(Boolean));
+ if(state.accountFilter&&validAccNames.size&&!validAccNames.has(state.accountFilter))state.accountFilter='';
  const accountRows=rows.filter(row=>!state.accountFilter||row.account===state.accountFilter);
  const activeRows=accountRows.filter(row=>row.enabled!==false&&row.account_enabled!==false);
  const activeTotal=activeRows.length;

@@ -553,6 +553,28 @@ class WebEngine:
                 continue
         return False
 
+    async def ensure_web_k(self):
+        """若网页漂移到非 K 版路径（/a/、/z/），自动写回 kz_version=K 并切回 Web K。"""
+        page = getattr(self, 'page', None)
+        if page is None:
+            return False
+        cur_url = str(getattr(page, 'url', '') or '')
+        low_url = cur_url.lower()
+        if 'web.telegram.org/' in low_url and not low_url.startswith(BASE_URL):
+            if '/a/' in low_url or low_url.rstrip('/').endswith('/a') or '/z/' in low_url or low_url.rstrip('/').endswith('/z'):
+                log.info('[%s] 检测到网页版跳转至非 K 版路径（%s），自动切回 Web K', self.name, cur_url)
+                if hasattr(page, 'evaluate'):
+                    try:
+                        await page.evaluate("() => { try { localStorage.setItem('kz_version', 'K'); } catch {} }")
+                    except Exception:
+                        pass
+                try:
+                    await page.goto(BASE_URL, wait_until="domcontentloaded", timeout=15000)
+                except Exception:
+                    pass
+                return True
+        return False
+
     async def is_logged_in(self, allow_relogin=False):
         for attempt in range(3):
             try:
@@ -578,25 +600,7 @@ class WebEngine:
                 log.warning('[%s] Telegram 连接暂时中断，重试打开网页（%d/2）', self.name, attempt + 1)
                 await asyncio.sleep(.5 * (attempt + 1))
 
-        async def _redirect_to_k_if_drifted():
-            cur_url = str(getattr(self.page, 'url', '') or '')
-            low_url = cur_url.lower()
-            if 'web.telegram.org/' in low_url and not low_url.startswith(BASE_URL):
-                if '/a/' in low_url or low_url.rstrip('/').endswith('/a') or '/z/' in low_url or low_url.rstrip('/').endswith('/z'):
-                    log.info('[%s] 检测到网页版跳转至非 K 版路径（%s），自动切回 Web K', self.name, cur_url)
-                    if hasattr(self.page, 'evaluate'):
-                        try:
-                            await self.page.evaluate("() => { try { localStorage.setItem('kz_version', 'K'); } catch {} }")
-                        except Exception:
-                            pass
-                    try:
-                        await self.page.goto(BASE_URL, wait_until="domcontentloaded", timeout=15000)
-                    except Exception:
-                        pass
-                    return True
-            return False
-
-        corrected_web_version = await _redirect_to_k_if_drifted()
+        corrected_web_version = await self.ensure_web_k()
         deadline = time.monotonic() + 35
         auth_hits = 0
         auth_seen_since = None
@@ -605,7 +609,7 @@ class WebEngine:
         last_has_user_auth = False
         while time.monotonic() < deadline:
             if not corrected_web_version:
-                if await _redirect_to_k_if_drifted():
+                if await self.ensure_web_k():
                     corrected_web_version = True
                     auth_hits = 0
                     auth_seen_since = None
@@ -2626,6 +2630,7 @@ class WebEngine:
                 await self.before_send()
             capture_since = time.time()
             self._media_dispatch_attempted = True
+            self._dispatch_attempted = True
             await btn.click(timeout=2000)
         finally:
             await btn.dispose()

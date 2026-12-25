@@ -148,8 +148,8 @@ function installOpticalSvgDefs(){
  if(prefersReducedMotion())return;
  const supported=typeof CSS!=='undefined'&&CSS.supports&&CSS.supports('backdrop-filter','url(#lg-refract-pill)');
  if(!supported)return;
- const pillUrl=buildDisplacementDataUrl(220,64,30,19);
- const rimUrl=buildDisplacementDataUrl(256,96,26,18);
+ const pillUrl=buildDisplacementDataUrl(220,64,30,21);
+ const rimUrl=buildDisplacementDataUrl(256,96,26,20);
  if(!pillUrl||!rimUrl)return;
 
  const ns='http://www.w3.org/2000/svg';
@@ -160,9 +160,9 @@ function installOpticalSvgDefs(){
  svg.innerHTML=`<defs>
   <filter id="lg-refract-pill" x="-6%" y="-6%" width="112%" height="112%" color-interpolation-filters="sRGB">
    <feImage href="${pillUrl}" x="0" y="0" width="100%" height="100%" preserveAspectRatio="none" result="map"/>
-   <feDisplacementMap in="SourceGraphic" in2="map" scale="4.2" xChannelSelector="R" yChannelSelector="G" result="dispR"/>
+   <feDisplacementMap in="SourceGraphic" in2="map" scale="3.8" xChannelSelector="R" yChannelSelector="G" result="dispR"/>
    <feDisplacementMap in="SourceGraphic" in2="map" scale="5.2" xChannelSelector="R" yChannelSelector="G" result="dispG"/>
-   <feDisplacementMap in="SourceGraphic" in2="map" scale="6.3" xChannelSelector="R" yChannelSelector="G" result="dispB"/>
+   <feDisplacementMap in="SourceGraphic" in2="map" scale="6.8" xChannelSelector="R" yChannelSelector="G" result="dispB"/>
    <feColorMatrix in="dispR" type="matrix" values="1 0 0 0 0  0 0 0 0 0  0 0 0 0 0  0 0 0 1 0" result="rOnly"/>
    <feColorMatrix in="dispG" type="matrix" values="0 0 0 0 0  0 1 0 0 0  0 0 0 0 0  0 0 0 1 0" result="gOnly"/>
    <feColorMatrix in="dispB" type="matrix" values="0 0 0 0 0  0 0 0 0 0  0 0 1 0 0  0 0 0 1 0" result="bOnly"/>
@@ -172,7 +172,7 @@ function installOpticalSvgDefs(){
   </filter>
   <filter id="lg-refract-rim" x="-4%" y="-4%" width="108%" height="108%" color-interpolation-filters="sRGB">
    <feImage href="${rimUrl}" x="0" y="0" width="100%" height="100%" preserveAspectRatio="none" result="rimMap"/>
-   <feDisplacementMap in="SourceGraphic" in2="rimMap" scale="3.2" xChannelSelector="R" yChannelSelector="G" result="rimDisp"/>
+   <feDisplacementMap in="SourceGraphic" in2="rimMap" scale="3.8" xChannelSelector="R" yChannelSelector="G" result="rimDisp"/>
    <feComposite in="rimDisp" in2="SourceAlpha" operator="in"/>
   </filter>
  </defs>`;

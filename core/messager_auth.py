@@ -960,6 +960,7 @@ class MessagerAuthService:
         try:
             existing, _ = self._read_json_with_backup(path)
             doc = dict(existing) if isinstance(existing, dict) else {}
+            signed_updated = False
             if signed_list is not ...:
                 cand_seq = 0
                 if isinstance(signed_list, dict):
@@ -971,14 +972,16 @@ class MessagerAuthService:
                 prev_seq = 0
                 if isinstance(prev_signed, dict):
                     try:
-                        prev_seq = int((prev_signed.get('payload') or prev_signed).get('seq') or 0)
-                    except (TypeError, ValueError):
+                        prev_ver = verify_revocation_payload(prev_signed, public_keys=self._public_keys)
+                        prev_seq = int(prev_ver.get('seq') or 0)
+                    except Exception:
                         prev_seq = 0
                 if prev_seq <= 0 or cand_seq >= prev_seq:
                     doc['signed_list'] = signed_list
-            if etag is not None:
+                    signed_updated = True
+            if etag is not None and (signed_list is ... or signed_updated):
                 doc['etag'] = str(etag)
-            if synced_at is not None:
+            if synced_at is not None and (signed_list is ... or signed_updated):
                 doc['synced_at'] = int(synced_at)
             if max_seen_utc is not None:
                 raw_prev = doc.get('max_seen_utc')

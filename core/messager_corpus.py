@@ -26,6 +26,7 @@ _CACHE_LOCK = threading.RLock()
 _MAX_CACHE_ENTRIES = 8
 _LOCAL_CORPUS_CACHE = OrderedDict()
 _CORPUS_INDEX_CACHE = OrderedDict()
+_CORPUS_STAT_CACHE = OrderedDict()
 
 
 def _safe_int(value, fallback):
@@ -301,6 +302,32 @@ def save_corpus_txt_file(
         items.insert(0, entry)
         _save_corpus_index_locked(items, base_dir=base_dir)
     return {'entry': copy.deepcopy(entry), 'skipped_too_long': skipped_too_long}
+
+
+def stat_corpus_txt_file(file_id, base_dir=None, *, max_msg_len=None):
+    """Lightweight mtime/size-cached line count check for a stored corpus TXT file without loading all lines."""
+    eff_max_len = MAX_MESSAGE_LENGTH if max_msg_len is None else int(max_msg_len)
+    fp = _corpus_file_path(file_id, base_dir=base_dir)
+    if not fp.is_file() or fp.is_symlink():
+        raise ValueError('找不到指定的本地语料 TXT 文件，可能已被删除')
+    try:
+        st = fp.stat()
+        sig = (st.st_mtime_ns, st.st_size)
+    except OSError as err:
+        raise ValueError('找不到指定的本地语料 TXT 文件，可能已被删除') from err
+    cache_key = (str(fp.resolve()), eff_max_len)
+    cached = _cache_get(_CORPUS_STAT_CACHE, cache_key, sig)
+    if cached is not None:
+        return cached
+    count = 0
+    with fp.open('r', encoding='utf-8', errors='replace') as fh:
+        for raw_line in fh:
+            s = raw_line.strip()
+            if not s or len(s) > eff_max_len:
+                continue
+            count += 1
+    _cache_set(_CORPUS_STAT_CACHE, cache_key, sig, count)
+    return count
 
 
 def read_corpus_txt_lines(file_id, base_dir=None, *, limit=None, max_msg_len=None):
