@@ -729,7 +729,7 @@ async def main():
         # System automation draft persists across background refresh & Liquid Glass optical defs installed
         await page.locator('#tab-system').click()
         await page.locator('#m-sch-time').fill('11:25')
-        async with page.expect_response('**/api/status'):
+        async with page.expect_response('**/api/automation'):
             await page.locator('#m-refresh-btn').click()
         assert await page.locator('#m-sch-time').input_value() == '11:25'
         assert await page.evaluate("Boolean(document.querySelector('#lg-optical-defs #lg-refract-pill') && document.querySelector('#lg-optical-defs #lg-refract-rim'))")

@@ -1078,7 +1078,7 @@ async function refreshAll(silent=false){
       return true;
      }
      notify(`服务已更新并平滑重连至 v${st.version}，请保存草稿后手动刷新页面`);
-     ensureTabData(state.tab).then(()=>render({force:true})).catch(()=>{});
+     ensureTabData(state.tab).then(()=>{if(!isUserEditingInMain()&&!isPointerDown)render({force:true});else pendingDeferredRender=true;}).catch(()=>{});
     }else{
      notify(`服务已重启并连接至 v${st.version}`);
     }
@@ -1293,7 +1293,8 @@ async function switchTab(tab){
  render({force:true});
  await ensureTabData(tab);
  if(seq!==tabReqSeq)return;
- render({force:true});
+ if(!isUserEditingInMain()&&!isPointerDown)render({force:true});
+ else pendingDeferredRender=true;
 }
 
 function openChatSheet(row){
@@ -1572,7 +1573,11 @@ async function handleAction(el){
  }
  if(act==='refresh'||act==='refresh-messager'){
   const ok=await refreshAll(false);
-  if(ok&&state.tab==='system'){await ensureTabData('system',{force:true});render({force:true});}
+  if(ok&&state.tab==='system'){
+   await ensureTabData('system',{force:true});
+   if(!isUserEditingInMain()&&!isPointerDown)render({force:true});
+   else pendingDeferredRender=true;
+  }
   if(ok)notify('状态已同步');
   return;
  }
@@ -2731,9 +2736,9 @@ window.addEventListener('hashchange',()=>{
   state.authBlockedMsg='';
   const dlg=document.querySelector('#token-dialog');
   if(dlg?.open)dlg.close();
-  Promise.allSettled([refreshAll(true),ensureTabData(state.tab)]).then(()=>{if(seq===tabReqSeq)render({force:true});});
+  Promise.allSettled([refreshAll(true),ensureTabData(state.tab)]).then(()=>{if(seq===tabReqSeq){if(!isUserEditingInMain()&&!isPointerDown)render({force:true});else pendingDeferredRender=true;}});
  }else{
-  ensureTabData(state.tab).then(()=>{if(seq===tabReqSeq)render({force:true});});
+  ensureTabData(state.tab).then(()=>{if(seq===tabReqSeq){if(!isUserEditingInMain()&&!isPointerDown)render({force:true});else pendingDeferredRender=true;}});
  }
 });
 
