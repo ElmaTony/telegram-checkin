@@ -4,17 +4,16 @@
 
 - **后端控制面、通知归属与跨进程状态合并修复**（`gui.py`、`core/notifications.py`、`core/messager.py`）：
   - 移除 `gui.py` 中重复定义的 `_invalidate_state_cache()`，消除维护隐患。
-  - 修复 `core/notifications.py` 的 `round_message()` 与 `_reason()` 判定候选回复时未透传群专属成功/失败判定词（`_group`）导致微信通知漏报「捕获到候选反馈，归属尚未确认」的缺陷。
-  - 修复 `core/messager.py` 的 `_save_state()` 在本进程尚未落盘（`_state_mtime_ns` 为 `None`）但磁盘已存在其他进程写入的 `messager-state.json` 时跳过跨进程合并覆盖外部状态与待删队列的问题。
-- **桌面端 `/` 与移动端 `/m` 全页面交互链路缺陷修复**（`static/views.js`、`static/messager.js`、`static/app.js`、`static/mobile.js`、`static/mobile.css`）：
-  - **签到工作台与规则配置**：`views.js:inspector()` 补查按钮放宽对齐为 `row.confirm !== 'success' && (row.confirm === 'unconfirmed' || Boolean(row.can_recheck))`，与表格行保持一致；修改会话 ID 失焦直接点击表单提交或发言保存/启动/预约/新建/载入预设等操作按钮时跳过自动 `/api/topics` 扫描防竞态抢跑；`choose-batch` 批量加群在远端扫描话题前先本地预检候选动作；`canonicalCfgSnapshot()` 归一化顶层缺省等价的 `reply_wait_seconds === 6` 消除改回默认值误判脏态；`saveConfig()` 在 `automationDirty` 路径同步改名/删号后的定时范围基准并刷新脏态；图片上传异步返回时校验目标动作仍在当前编辑器中防游离改写。
-  - **群聊发言与手机遥控弹窗**：授权弹窗刷新保留 `#messager-auth-tokens-input` 光标选区并为打开授权弹窗加防连点并发锁；批量上传语料 `.txt` 期间即时禁用上传按钮与语料选择框并显示「正在上传…」；桌面端预约弹窗补齐 `stop_time` 早于预约窗结束时间的本地预检；一键套用低配预设同步收起打开的时间选择器；手机遥控弹窗延迟重启保存后原地更新状态提示文案并保留重试表单；预设卡异步操作结束刷新按钮态并明晰取消勾选「启动前同步保存」的临时运行说明。
-  - **移动端 `/m` 全链路修复**：启动已过子时段发言方案弹出警示并默认勾选忽略已过子时段（与桌面端对齐）；`mobileMessagerSummarySig()` 补全 `can_continue`/`can_adjust`/`adjustable_remaining`/`sending_now`/`stopped_by_cutoff` 保证暂停微调盒与续发按钮实时同步；系统页未修改草稿时自动检测远端 `/api/status` 的 `automation` 变更并重载 `/api/automation` 消除陈旧与误触 409；`showSheet()` 支持 `{preserveDirty}`，授权抽屉静默刷新保留 `sheetFormDirty` 与光标选区；预约抽屉补全 `stop_time` 本地预检；首屏初始化改为先完成状态鉴权检查再拉取子页防未登录带 hash 并发 401；停用会话卡片补充 `.is-disabled-row` 与「已停用」标签。
-- **双端 Liquid Glass 视觉质感深化**（`static/design-tokens.css`、`static/app.css`、`static/mobile.css`、`static/liquid-glass.js`）：
-  - 深化日间、夜间及跟随系统三段四级玻璃材质通透度、极光环境光场、立体四边高光棱线（`--glass-rim`）与次按钮玻璃薄膜光泽（`--btn-sheen`），增强主按钮穹顶反光、弹窗内嵌控件与双端顶栏/悬浮底栏的液态玻璃质感。
-  - 为 `.lg-lens` 增加顶部镜面穹顶与按压微膨胀弹性反馈（`.lg-lens.is-pressed`，静止零 rAF 消耗），并扩展桌面高光追光覆盖顶栏、分类栏、预约条与授权条。
-- **回归测试与公开截图同步**（`tests/test_audit_fixes.py`、`tests/browser_ui.py`、`tests/browser_messager.py`、`tests/browser_mobile.py`、`docs/assets/`）：
-  - 新增 `test_v1142_backend_audit_regressions` 及双端浏览器防回归断言；全部 **509 项单元测试 + 52 项自检 + 7 套 GUI 浏览器验证** 100% 通过且零 JS 错误；更新 3 张视觉审阅后的匿名公开截图与 SHA-256 清单。
+  - 修复 `core/notifications.py` 在判定微信汇总候选反馈时漏传群专属成功/失败判定词（`_group`），避免群定制词场景漏报归属待确认提示。
+  - 修复 `core/messager.py` 的 `_save_state()` 在本进程尚未落盘但磁盘已有外部状态文件时跳过跨进程合并覆盖待删队列与账本的隐患。
+- **桌面端 `/` 与移动端 `/m` 全链路交互修复**（`static/views.js`、`static/messager.js`、`static/app.js`、`static/mobile.js`、`static/mobile.css`）：
+  - **工作台与规则配置**：对齐右侧详情栏与表格行的补查按钮条件；修复修改会话 ID 失焦直点提交或发言操作按钮时抢跑 `/api/topics` 扫描；批量加群提前本地预检动作、归一化默认 `reply_wait_seconds === 6` 消除误判脏态、保存配置同步定时范围基准，并在异步传图返回时校验动作仍有效。
+  - **群聊发言与手机遥控**：批量上传语料 `.txt` 期间即时禁用上传与选择控件；授权弹窗刷新保留输入光标选区并加防连点锁；桌面端与移动端预约表单补齐 `stop_time` 本地预检；优化低配预设收起选择器、遥控延迟重启原地反馈与未保存临时启动说明。
+  - **移动端 `/m` 体验补齐**：启动已过子时段方案增加警示并默认勾选忽略已过子时段；补全暂停/续发摘要签名与远端定时配置自动同步防 409；静默刷新抽屉保留脏表单保护与选区；首屏先鉴权再拉子页防并发 401，并为停用会话卡片补齐视觉标识。
+- **双端 Liquid Glass 光学与交互深化**（`static/design-tokens.css`、`static/app.css`、`static/mobile.css`、`static/liquid-glass.js`）：
+  - 升级日夜三段四级玻璃材质透光阶梯、立体四边高光棱线、主次按钮穹顶光泽与弹窗内嵌控件质感；为活跃折射透镜新增按压微膨胀弹性反馈（静止零消耗），扩展桌面高光追光覆盖范围。
+- **回归测试与公开截图同步**（`tests/test_audit_fixes.py`、`tests/browser_*.py`、`docs/assets/`）：
+  - 新增 `test_v1142_backend_audit_regressions` 及双端浏览器防回归断言，全部 **509 项单元测试 + 52 项自检 + 7 套 GUI 浏览器验证** 100% 通过且零 JS 错误；更新 3 张视觉审阅后的匿名公开截图与 SHA-256 清单。
 
 ## 1.14.1 — 2026-12-26
 
