@@ -1300,21 +1300,40 @@ async def main():
         await page.locator('[data-action="stop-messager"]').first.click()
         await page.locator('#messager-total:not([disabled])').wait_for()
 
-        # 新建空白草稿不出现「启动前同步保存」勾选框
+        # 新建空白草稿不出现「启动前同步保存」勾选框；且 batch_size === 1 时不误显示「批间休息」
         await page.locator('main .page-heading [data-action="new-messager-draft"]').click()
         await page.locator('#messager-chat').fill('-101')
+        await page.locator('#messager-total').fill('5')
+        await page.locator('#messager-batch').fill('1')
         await page.locator('#messager-messages').fill('匿名回归测试消息内容一\n匿名回归测试消息内容二')
         await page.locator('main .page-heading [data-action="start-messager"]').click()
         await page.locator('#modal [data-action="confirm-start-messager"]').wait_for(state='visible')
         assert await page.locator('#messager-save-before-start').count() == 0
+        start_modal_txt = await page.locator('#modal').inner_text()
+        assert '批间休息' not in start_modal_txt, start_modal_txt
         await page.locator('#modal [data-action="close-modal"]').first.click()
         await page.locator('#modal').wait_for(state='hidden')
 
-        # 手机遥控弹窗清空地址后点击「保存为默认地址」会自动回填非空地址且二维码可见
+        # v1.14.1: 预约弹窗取消勾选「同步保存表单修改」时，预览条数回退为已保存方案而非未保存草稿
+        await page.locator('#messager-presets .messager-preset-card').first.locator('[data-action="load-messager-preset"]').click()
+        saved_tot_v1141 = int(await page.locator('#messager-total').input_value() or '10')
+        dirty_tot_v1141 = saved_tot_v1141 + 11
+        await page.locator('#messager-total').fill(str(dirty_tot_v1141))
+        await page.locator('#messager-presets .messager-preset-card').first.locator('[data-action="messager-preset-reserve"]').click()
+        await page.locator('#reserve-save-before-submit').wait_for(state='visible')
+        assert f'共 {dirty_tot_v1141} 条' in (await page.locator('#reserve-preset-meta').inner_text())
+        await page.locator('#reserve-save-before-submit').uncheck()
+        assert f'共 {saved_tot_v1141} 条' in (await page.locator('#reserve-preset-meta').inner_text())
+        await page.locator('#modal [data-action="close-modal"]').first.click()
+        await page.locator('#modal').wait_for(state='hidden')
+
+        # v1.14.1: 手机遥控弹窗已有自定义 public_url 时，清空并保存不会把旧自定义公网地址弹回输入框
+        remote_state['public_url'] = 'https://custom.example.invalid/m'
         await page.locator('#remote-mobile-btn').click()
+        assert await page.locator('#remote-url-input').input_value() == 'https://custom.example.invalid/m'
         await page.locator('#remote-url-input').fill('')
         await page.locator('#modal [data-action="save-remote-public-url"]').click()
-        await page.wait_for_function("() => Boolean((document.querySelector('#remote-url-input')?.value || '').trim())")
+        await page.wait_for_function("() => { const v = (document.querySelector('#remote-url-input')?.value || '').trim(); return Boolean(v) && v !== 'https://custom.example.invalid/m'; }")
         assert await page.locator('#remote-qr-frame svg path').count() > 0
         await page.locator('#modal [data-action="close-modal"]').first.click()
 

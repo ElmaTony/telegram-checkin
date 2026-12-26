@@ -857,6 +857,63 @@ async def main():
         await page.locator('#m-automation-form button[type="submit"]').click()
         await page.locator('.toast').filter(has_text='自动重载最新配置').wait_for(state='visible')
 
+        # v1.14.1: .m-banner position/overflow 约束、无 SendKey 取消勾选不锁死、phase/logs 变化触发同步、预约表单脏保护
+        banner_box = await page.evaluate('''() => {
+            const el = document.querySelector('#m-banner');
+            const cs = el ? getComputedStyle(el) : null;
+            return {pos: cs?.position || '', ov: cs?.overflow || ''};
+        }''')
+        assert banner_box['pos'] == 'relative' and 'hidden' in banner_box['ov'], banner_box
+
+        automation_data['key'] = {'configured': False, 'masked': ''}
+        automation_data['notifications'] = {'enabled': True, 'only_on_issues': True}
+        await page.locator('#tab-overview').click()
+        await page.locator('#tab-system').click()
+        await page.locator('#m-noti-enabled').wait_for(state='visible')
+        assert not await page.locator('#m-noti-enabled').is_disabled()
+        await page.locator('#m-noti-enabled').uncheck()
+        await page.locator('#m-refresh-btn').click()
+        await page.wait_for_timeout(120)
+        assert not await page.locator('#m-noti-enabled').is_disabled()
+        automation_data['key'] = {'configured': True, 'masked': 'SCT***'}
+
+        # 仅 phase / logs 变化时 mobileMessagerSummarySig 立即触发 /api/messager 同步刷新
+        await page.locator('#tab-messager').click()
+        live_slot = [{
+            'run_id': 'm-phase-sig', 'account': '示例账号甲', 'chat': '-100101',
+            'target_name': '日常交流群', 'status': 'running', 'phase': '阶段一初始化',
+            'sent_count': 1, 'total_count': 5, 'batch_size': 5,
+            'task': messager_data['tasks'][0],
+            'logs': [{'time': '2026-12-15T20:00:00Z', 'ok': True, 'index': 1, 'text': '首条消息'}],
+        }]
+        messager_data['runs'] = copy.deepcopy(live_slot)
+        status['messager']['runs'] = copy.deepcopy(live_slot)
+        status['messager']['active'] = True
+        async with page.expect_response('**/api/status'):
+            await page.locator('#m-refresh-btn').click()
+        await page.locator('#m-messager-runtime').get_by_text('阶段一初始化', exact=False).wait_for(state='visible')
+        before_msg_reqs = len(messager_get_queries)
+        live_slot[0]['phase'] = '阶段二等待下句'
+        live_slot[0]['logs'].append({'time': '2026-12-15T20:00:10Z', 'ok': True, 'index': 1, 'text': '已记录第二条事件'})
+        messager_data['runs'] = copy.deepcopy(live_slot)
+        status['messager']['runs'] = copy.deepcopy(live_slot)
+        async with page.expect_response('**/api/messager**'):
+            pass
+        assert len(messager_get_queries) > before_msg_reqs
+        await page.locator('#m-messager-runtime').get_by_text('阶段二等待下句', exact=False).wait_for(state='visible')
+        messager_data['runs'] = []
+        status['messager']['runs'] = []
+        status['messager']['active'] = False
+        async with page.expect_response('**/api/status'):
+            await page.locator('#m-refresh-btn').click()
+
+        # #m-reserve-form 有输入修改时触发 cancel 保护，不被 Esc 静默丢弃
+        await page.locator('[data-preset-id="preset-m1"] [data-action="messager-preset-reserve"]').click()
+        await page.locator('#m-reserve-form input[name="start_time"]').fill('21:15')
+        await page.evaluate("() => document.querySelector('#sheet')?.dispatchEvent(new Event('cancel', {cancelable: true}))")
+        await page.locator('.toast').filter(has_text='未保存输入').wait_for(state='visible')
+        await page.locator('#sheet [data-action="close-sheet"]').first.click()
+
         assert not errors, errors
         await browser.close()
         print('Mobile UI verification passed across 390px and 320px viewports')

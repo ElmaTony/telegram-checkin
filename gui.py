@@ -141,6 +141,12 @@ def _cached_gui_token():
     return str(read_cfg().get('gui_token') or '').strip()
 
 
+def _invalidate_state_cache():
+    with _CACHE_LOCK:
+        _STATE_CACHE['sig'] = None
+        _STATE_CACHE['data'] = None
+
+
 def _fast_load_state(*, readonly=False):
     if load_state is not _ORIGINAL_LOAD_STATE:
         return load_state()
@@ -368,6 +374,7 @@ def _release(job_id, status='completed', error=''):
         job = BOT.get('job')
         if job and job['id'] == job_id and (BOT['busy'] or job.get('status') in ('queued', 'running', 'cancelling')):
             _release_trigger_round_lock()
+            _invalidate_state_cache()
             BOT.update(busy=False, scanning=False, task=None)
             job.update(status=status, error=error, ended=f'{_safe_now():%H:%M:%S}')
             _sync_account_busy_snapshot()
@@ -760,10 +767,14 @@ def api_status():
             latest = raw_latest if isinstance(raw_latest, dict) and raw_latest.get('date') == today else {}
             done = acc_done_map.get(chat) == today
             actions = group_actions(group)
+            safe_group = group if (
+                (not isinstance(group.get('success_keywords'), (int, float, bool, str)))
+                and (not isinstance(group.get('fail_keywords'), (int, float, bool, str)))
+            ) else {**group, 'success_keywords': [], 'fail_keywords': []}
             raw_ev = latest.get('evidence') if isinstance(latest.get('evidence'), list) else []
             candidates=[item for item in raw_ev if isinstance(item, dict) and item.get('source')=='unrelated'
                         and any(word in str(item.get('t','')) for word in ('签到','打卡','积分'))
-                        and judge_replies({},safe_judge_cfg,[str(item.get('t',''))])!='unconfirmed']
+                        and judge_replies(safe_group,safe_judge_cfg,[str(item.get('t',''))])!='unconfirmed']
             g_confirm = latest.get('confirm') or ('success' if done else None)
             if g_confirm in ('failed', 'unconfirmed'):
                 g_err = str(latest.get('error') or latest.get('recheck_error') or latest.get('detail') or '').strip()
@@ -771,10 +782,6 @@ def api_status():
                 if g_err and g_ts >= acc_last_error_ts:
                     acc_last_error = g_err[:180]
                     acc_last_error_ts = g_ts
-            safe_group = group if (
-                (not isinstance(group.get('success_keywords'), (int, float, bool, str)))
-                and (not isinstance(group.get('fail_keywords'), (int, float, bool, str)))
-            ) else {**group, 'success_keywords': [], 'fail_keywords': []}
             groups.append({**latest, 'actions': _slim_actions(latest.get('actions')),
                            'evidence': _slim_evidence(raw_ev), 'chat': chat,
                            'candidate_replies': candidates, 'feedback_hint': feedback_hint(safe_group, safe_judge_cfg, latest),
@@ -2164,6 +2171,8 @@ def api_messager_start():
                 if t_match and t_match.get('account') == scan_acc:
                     raise RuntimeError(_scan_conflict_message(scan_acc, active_job, suffix='后再启动发言'))
             show_browser = data.get('show_browser')
+            if show_browser is not None and not isinstance(show_browser, bool):
+                raise ValueError('show_browser 必须是布尔值')
             ignore_windows = data.get('ignore_windows', False)
             if not isinstance(ignore_windows, bool):
                 raise ValueError('ignore_windows 必须是布尔值')

@@ -1,5 +1,23 @@
 # 更新记录
 
+## 1.14.1 — 2026-12-26
+
+- **后端控制面与发言生命周期缺陷修复**（`gui.py`、`core/messager.py`）：
+  - `gui.py` 新增 `_invalidate_state_cache()` 并在 `_release()` 任务结束时主动失效 `_STATE_CACHE`，避免 Windows 同文件系统时间戳同体积覆写 `state.json` 后 `/api/status` 返回陈旧缓存。
+  - 修复 `api_status()` 构造 `candidate_replies` 候选回复时误传 `{}` 给 `judge_replies()` 导致群专属成功/失败判定词漏检的问题（提前构造并传入 `safe_group`）。
+  - 修复 `/api/messager/start` 的 `preset_id` 分支缺失 `show_browser` 布尔类型校验的问题，非法非布尔值统一返回 400。
+  - 修复 `core/messager.py` 的 `_is_finished_slot_sticky()` 未排除 `stopped_by_cutoff=True` 槽位的问题，与 `_slot_can_continue()` 判定保持完全一致。
+- **桌面端 `/` 与移动端 `/m` 全页面交互链路缺陷修复**（`static/workbench.js`、`static/app.js`、`static/mobile.js`、`static/mobile.css`、`static/liquid-glass.js`）：
+  - **签到工作台与规则编辑**：`taskRow()` 行内「补查反馈」按钮放宽至 `row.confirm !== 'success' && row.can_recheck`，补齐 `failed && !error && can_recheck` 场景；在 `pointerdown` 捕获点击目标 `lastPointerDownEl`，规则编辑器与群聊发言页修改目标会话 ID 失焦直接点取消、选群、只读检查或刷新话题时不再抢跑后台 `/api/topics` 扫描；`choose-batch` 判重统一剥 `#` 并防空项、`busyAllowedActions` 补全 `refresh-chooser`、点击锁 `scopedPart` 补全 `data-key`。
+  - **群聊发言与手机遥控弹窗**：`messagerStartModalHtml()` 修正 `batch_size === 1` 不再误显示「批间休息」；预约弹窗支持显式 `useDraft` 参数，取消勾选「预约前同步保存表单修改」时预览条数与 ETA 立即回退为已保存方案，且草稿保存成功而预约接口失败时自动移除已失效勾选框并刷新主页面；手机遥控弹窗基于 `lan_ips`/回环/当前来源构造 `nativeUrlSet` 精准标记自定义公网地址（`data-custom="1"`），清空并保存时彻底移除旧自定义公网项不再回弹。
+  - **弹窗边界、日志与未登录门禁**：窄屏日期/时区选择器 `openPickerDom()` 右对齐后二次复查左边界防越出视口；`loadLogs()` 主动筛选/重置且关闭自动跟随时归顶，轮询刷新保留滚动位；勾选 `windows_enabled` 兜底初始化补全 `min_count`/`schedule_mode`/`daily_enabled`/`once_enabled`；首屏子页拉取增加令牌弹窗门禁防未登录带 hash 误弹 401 Toast。
+  - **移动端 `/m` 与触屏反馈**：系统页无 SendKey 但服务端已开启通知时，取消勾选 `#m-noti-enabled`/`#m-noti-issues` 后不再被 `disabled` 锁死；`mobileMessagerSummarySig()` 补全 `phase`、`next_send_at`、`next_auto_retry_at`、`stop_reason`、`risk_error`、`logs.length` 与末条日志摘要，确保运行阶段与日志变化即时同步刷新；`MOBILE_UI_ONLY_ACTIONS` 补全 `run-todo`/`run-account` 及非抽屉 `run-chat`、点击锁补全 `data-key`；Bottom Sheet 脏表单保护扩展至 `#m-reserve-form` 与 `#messager-auth-import-form`，清空输入同步复位 `sheetFormDirty`；修复 `.m-banner` 缺失 `position: relative; overflow: hidden;` 导致高光伪元素溢出；修复触屏连点高光前未 `clearTimeout(touchGlowTimer)` 的闪灭问题。
+- **Liquid Glass 光学引擎与空间分层深化**（`static/liquid-glass.js`、`static/design-tokens.css`、`static/app.css`、`static/mobile.css`、`gui.html`、`mobile.html`、`static/theme.js`）：
+  - 升级基于 Snell 折射曲线的凸面 Squircle 边缘置换图（中心绝对零畸变、边缘平滑羽化），为 `#lg-refract-rim` 引入微色散 RGB 边缘折射，并在弹簧透镜滑行期间注入速度驱动 `--lg-travel` 动态光晕（静止零消耗）。
+  - 增强明暗双主题四级玻璃透光阶梯与 `.ambient-backdrop::after` 棱镜光带；为 `.pipeline-strip`、`.history-filters-panel`、`.messager-corpus-file-card`、`.save-bar.is-dirty`、`.job-banner`、`.m-topbar`、`.m-seg` 补齐动态 1px 菲涅尔棱线与镜面追光及 `prefers-reduced-motion` 降级；修复 `dialog[open]:not(.m-sheet):hover` 避免干扰移动端抽屉；升级双端玻璃卡片、图标环与按钮弹簧微馈，并将 `<meta name="theme-color">` 融色至日间 `#d6e6fa` / 夜间 `#080d1a`。
+- **回归测试与公开截图同步**（`tests/test_audit_fixes.py`、`tests/browser_ui.py`、`tests/browser_messager.py`、`tests/browser_mobile.py`、`docs/assets/`）：
+  - 新增 `test_v1141_backend_audit_regressions`（4 项后端回归）及桌面端、群聊发言、移动端 9 项端到端回归断言；全部 **508 项单元测试 + 52 项自检 + 7 套 GUI 浏览器验证** 100% 通过且零 JS 错误；更新 3 张视觉审阅后的匿名公开截图与 SHA-256 清单。
+
 ## 1.14.0 — 2026-12-26
 
 - **后端核心、调度与运维缺陷修复**（`web_engine.py`、`core/proxy.py`、`core/updater.py`、`core/messager_auth.py`、`core/messager_corpus.py`、`core/messager_schedule.py`、`core/messager.py`、`gui.py`）：

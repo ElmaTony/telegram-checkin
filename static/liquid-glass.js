@@ -112,12 +112,14 @@ function buildDisplacementDataUrl(width,height,radius,bezelPx){
     const sdf=outDist+inDist-r; // < 0 在圆角矩形内部
 
     let dx=0,dy=0;
-    if(sdf<=-1.2&&sdf>-bezelPx){
-     // 凸透镜球面折射剖面：中心保持 (128,128) 零畸变，边缘按 sin(acos(1-u)) 弧度配合羽化弯折光线
-     const u=Math.max(0,Math.min(1,(-sdf-1.2)/Math.max(1,bezelPx-1.2)));
-     const edgeFeather=Math.min(1,(-sdf-1.2)/2.6);
+    if(sdf<=-1.0&&sdf>-bezelPx){
+     // 依据 Snell 折射定律的凸面 Squircle 边缘折射剖面：中心绝对 (128,128) 零畸变，
+     // 仅在圆角倒角带呈现真实球面法线偏折，并在内外边缘平滑羽化避免硬折痕
+     const u=Math.max(0,Math.min(1,(-sdf-1.0)/Math.max(1,bezelPx-1.0)));
+     const outerFeather=Math.min(1,(-sdf-1.0)/2.4);
+     const innerFeather=Math.pow(1-u,1.45);
      const sphereProfile=Math.sin(Math.acos(Math.max(-1,Math.min(1,1-u))));
-     const strength=Math.pow(1-u,1.6)*sphereProfile*edgeFeather;
+     const strength=innerFeather*sphereProfile*outerFeather;
      let nx=0,ny=0;
      if(outDist>0.001){
       nx=(px>=0?ox:-ox)/outDist;
@@ -160,9 +162,9 @@ function installOpticalSvgDefs(){
  svg.innerHTML=`<defs>
   <filter id="lg-refract-pill" x="-6%" y="-6%" width="112%" height="112%" color-interpolation-filters="sRGB">
    <feImage href="${pillUrl}" x="0" y="0" width="100%" height="100%" preserveAspectRatio="none" result="map"/>
-   <feDisplacementMap in="SourceGraphic" in2="map" scale="3.8" xChannelSelector="R" yChannelSelector="G" result="dispR"/>
-   <feDisplacementMap in="SourceGraphic" in2="map" scale="5.2" xChannelSelector="R" yChannelSelector="G" result="dispG"/>
-   <feDisplacementMap in="SourceGraphic" in2="map" scale="6.8" xChannelSelector="R" yChannelSelector="G" result="dispB"/>
+   <feDisplacementMap in="SourceGraphic" in2="map" scale="4.2" xChannelSelector="R" yChannelSelector="G" result="dispR"/>
+   <feDisplacementMap in="SourceGraphic" in2="map" scale="5.8" xChannelSelector="R" yChannelSelector="G" result="dispG"/>
+   <feDisplacementMap in="SourceGraphic" in2="map" scale="7.6" xChannelSelector="R" yChannelSelector="G" result="dispB"/>
    <feColorMatrix in="dispR" type="matrix" values="1 0 0 0 0  0 0 0 0 0  0 0 0 0 0  0 0 0 1 0" result="rOnly"/>
    <feColorMatrix in="dispG" type="matrix" values="0 0 0 0 0  0 1 0 0 0  0 0 0 0 0  0 0 0 1 0" result="gOnly"/>
    <feColorMatrix in="dispB" type="matrix" values="0 0 0 0 0  0 0 0 0 0  0 0 1 0 0  0 0 0 1 0" result="bOnly"/>
@@ -172,8 +174,15 @@ function installOpticalSvgDefs(){
   </filter>
   <filter id="lg-refract-rim" x="-4%" y="-4%" width="108%" height="108%" color-interpolation-filters="sRGB">
    <feImage href="${rimUrl}" x="0" y="0" width="100%" height="100%" preserveAspectRatio="none" result="rimMap"/>
-   <feDisplacementMap in="SourceGraphic" in2="rimMap" scale="3.8" xChannelSelector="R" yChannelSelector="G" result="rimDisp"/>
-   <feComposite in="rimDisp" in2="SourceAlpha" operator="in"/>
+   <feDisplacementMap in="SourceGraphic" in2="rimMap" scale="3.4" xChannelSelector="R" yChannelSelector="G" result="rimR"/>
+   <feDisplacementMap in="SourceGraphic" in2="rimMap" scale="4.4" xChannelSelector="R" yChannelSelector="G" result="rimG"/>
+   <feDisplacementMap in="SourceGraphic" in2="rimMap" scale="5.4" xChannelSelector="R" yChannelSelector="G" result="rimB"/>
+   <feColorMatrix in="rimR" type="matrix" values="1 0 0 0 0  0 0 0 0 0  0 0 0 0 0  0 0 0 1 0" result="rr"/>
+   <feColorMatrix in="rimG" type="matrix" values="0 0 0 0 0  0 1 0 0 0  0 0 0 0 0  0 0 0 1 0" result="rg"/>
+   <feColorMatrix in="rimB" type="matrix" values="0 0 0 0 0  0 0 0 0 0  0 0 1 0 0  0 0 0 1 0" result="rb"/>
+   <feBlend in="rr" in2="rg" mode="screen" result="rrg"/>
+   <feBlend in="rrg" in2="rb" mode="screen" result="rrgb"/>
+   <feComposite in="rrgb" in2="SourceAlpha" operator="in"/>
   </filter>
  </defs>`;
  document.body.appendChild(svg);
@@ -197,14 +206,18 @@ function applyLensTransform(st){
  st.el.style.width=`${st.w.toFixed(2)}px`;
  st.el.style.height=`${st.h.toFixed(2)}px`;
  if(st.animating){
-  const ax=Math.min(0.048,Math.abs(st.vx)/1700);
-  const ay=Math.min(0.048,Math.abs(st.vy)/1700);
-  const sx=1+ax-ay*0.58;
-  const sy=1+ay-ax*0.58;
+  const speed=Math.hypot(st.vx,st.vy);
+  const travelGlow=Math.min(1,speed/900);
+  const ax=Math.min(0.056,Math.abs(st.vx)/1550);
+  const ay=Math.min(0.056,Math.abs(st.vy)/1550);
+  const sx=1+ax-ay*0.56;
+  const sy=1+ay-ax*0.56;
   st.el.classList.add('is-traveling');
+  st.el.style.setProperty('--lg-travel',travelGlow.toFixed(3));
   st.el.style.transform=`translate3d(${st.x.toFixed(2)}px, ${st.y.toFixed(2)}px, 0) scale(${sx.toFixed(4)}, ${sy.toFixed(4)})`;
  }else{
   st.el.classList.remove('is-traveling');
+  st.el.style.removeProperty('--lg-travel');
   st.el.style.transform=`translate3d(${st.x.toFixed(2)}px, ${st.y.toFixed(2)}px, 0)`;
  }
  st.el.style.opacity='1';
@@ -449,6 +462,7 @@ function bindGlobalPointerPhysics(){
   if(ev.pointerType==='touch'&&!prefersReducedMotion()){
    const glowTarget=rawEl.closest(activeHighlightSelector);
    if(glowTarget){
+    clearTimeout(touchGlowTimer);
     if(activeGlowTarget&&activeGlowTarget!==glowTarget)clearGlowTarget();
     if(applyPointerLight(glowTarget,ev.clientX,ev.clientY)){
      activeGlowTarget=glowTarget;

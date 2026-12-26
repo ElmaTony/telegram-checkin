@@ -23,7 +23,7 @@ CFG={'group_delay_seconds':1,'account_delay_seconds':2,'reply_wait_seconds':6,'a
 
 
 async def main():
- cfg=copy.deepcopy(CFG);posts=[];errors=[];revision='initial';busy=False
+ cfg=copy.deepcopy(CFG);posts=[];errors=[];topic_calls=[];revision='initial';busy=False
  status={'today':'2026-10-30','busy':False,'accounts':[], 'progress':{}, 'probe':{'running':False,'result':None},'job':None}
  for a in cfg['accounts']:
   groups=[]
@@ -61,7 +61,7 @@ async def main():
   if path=='/api/config':return await route.fulfill(json={**cfg,'_revision':revision})
   if path=='/api/status':return await route.fulfill(json=status)
   if path=='/api/dialogs':return await route.fulfill(json={'ok':True,'dialogs':[{'id':'-401','title':"O'Reilly <group>",'type':'群组','is_forum':False},{'id':'-402','title':'新社区','type':'群组','is_forum':False}],'folders':['签到'],'cached':True,'updated':'2026-10-30 20:00'})
-  if path=='/api/topics':return await route.fulfill(json={'ok':True,'is_forum':False,'topics':[]})
+  if path=='/api/topics':topic_calls.append(req.url);return await route.fulfill(json={'ok':True,'is_forum':False,'topics':[]})
   if path=='/api/history':
    if 'q=Target' in req.url:return await route.fulfill(json={'ok':True,'rows':[],'total':0,'counts':{},'page':1,'limit':100})
    rows=[{'time':f'2026-10-{day} 09:32:{i:02}','account':'主账号','group':group,'status':status,'detail':detail}
@@ -399,6 +399,22 @@ async def main():
   assert await page.evaluate("() => window.__navLensRef === document.querySelector('#navigation > .lg-lens') && window.__tableRef === document.querySelector('.task-table')"), 'inspect should patch locally without rebuilding lens/table'
   await page.locator('.overview-row-check').first.click()
   assert await page.evaluate("() => window.__navLensRef === document.querySelector('#navigation > .lg-lens') && window.__tableRef === document.querySelector('.task-table')"), 'checkbox toggle should patch locally without rebuilding lens/table'
+  # v1.14.1: failed+can_recheck 行显示行内补查按钮，且编辑群 ID 直接点取消不触发抢跑 /api/topics
+  status['accounts'][0]['groups'][0]['can_recheck']=True
+  status['accounts'][0]['groups'][0]['error']=''
+  async with page.expect_response('**/api/status'):pass
+  await page.locator('tr[data-row-key=\'["主账号","-101"]\'] [data-action="recheck"]').wait_for(state='visible')
+  status['accounts'][0]['groups'][0]['can_recheck']=False
+  status['accounts'][0]['groups'][0]['error']='目标会话核对失败，未发送'
+  await page.get_by_role('button',name='账号与规则',exact=True).click()
+  await page.get_by_role('button',name='添加群',exact=True).click()
+  before_topic_calls=len(topic_calls)
+  await page.locator('[data-editor="chat"]').fill('-999888')
+  await page.locator('#modal [data-action="close-modal"]').first.click()
+  await page.locator('#modal').wait_for(state='hidden')
+  await page.wait_for_timeout(120)
+  assert len(topic_calls)==before_topic_calls,(before_topic_calls,topic_calls)
+  await page.get_by_role('button',name='签到工作台',exact=True).click()
   # Deleting filtered account clears stale accountFilter
   await page.get_by_role('combobox',name='筛选账号',exact=True).select_option('备用账号')
   await page.get_by_role('button',name='账号与规则',exact=True).click()

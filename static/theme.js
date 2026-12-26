@@ -26,9 +26,9 @@ export function applyTheme(theme){
  if(themeMetas.length){
   themeMetas.forEach(m=>{
    if(!theme||theme==='system'){
-    m.setAttribute('content',m.getAttribute('media')?.includes('dark')?'#0c0d12':'#eef2f7');
+    m.setAttribute('content',m.getAttribute('media')?.includes('dark')?'#080d1a':'#d6e6fa');
    }else{
-    m.setAttribute('content',eff==='dark'?'#0c0d12':'#eef2f7');
+    m.setAttribute('content',eff==='dark'?'#080d1a':'#d6e6fa');
    }
   });
  }

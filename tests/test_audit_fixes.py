@@ -2761,6 +2761,79 @@ class AuditV1130FixesAndPerfTests(unittest.TestCase):
             self.assertEqual(st2, 3)
             messager_corpus.delete_corpus_txt_file(fid, base_dir=root)
 
+    def test_v1141_backend_audit_regressions(self):
+        from core import messager
+
+        # 1) _release 结束任务时主动失效 _STATE_CACHE，避免同大小同 tick 覆写读到陈旧状态
+        with gui._CACHE_LOCK:
+            gui._STATE_CACHE['sig'] = (123456, 42)
+            gui._STATE_CACHE['data'] = {'_stale': True}
+        with patch.dict(gui.BOT, {'busy': True, 'scanning': False, 'task': None, 'job': {'id': 'j-cache', 'status': 'running'}}):
+            gui._release('j-cache', status='completed')
+        with gui._CACHE_LOCK:
+            self.assertIsNone(gui._STATE_CACHE['sig'])
+            self.assertIsNone(gui._STATE_CACHE['data'])
+
+        # 2) api_status 候选回复判定使用群专属 success_keywords（safe_group）
+        today = f'{gui.local_now():%Y-%m-%d}'
+        cfg_cand = {
+            'accounts': [{
+                'name': 'FixtureCand',
+                'groups': [{
+                    'chat': '-100201',
+                    'title': '专属词群',
+                    'message': '签到',
+                    'success_keywords': ['专属徽章已入账'],
+                }],
+            }]
+        }
+        st_cand = {
+            '_last': {
+                'FixtureCand': {
+                    '-100201': {
+                        'date': today,
+                        'confirm': 'unconfirmed',
+                        'sent': True,
+                        'evidence': [
+                            {'source': 'unrelated', 'mid': '88', 't': '签到回执：专属徽章已入账'},
+                        ],
+                    }
+                }
+            }
+        }
+        c = gui.app.test_client()
+        with patch.object(gui, '_refresh_login'), \
+             patch.object(gui, 'read_cfg', return_value=cfg_cand), \
+             patch.object(gui, 'load_state', return_value=st_cand), \
+             patch.object(gui, '_fast_load_state', return_value=st_cand):
+            r_st = c.get('/api/status')
+            self.assertEqual(r_st.status_code, 200)
+            grp_row = r_st.get_json()['accounts'][0]['groups'][0]
+            self.assertEqual(len(grp_row['candidate_replies']), 1)
+            self.assertIn('专属徽章已入账', grp_row['candidate_replies'][0]['t'])
+
+        # 3) /api/messager/start 的 preset_id 分支校验 show_browser 必须为布尔值
+        with patch.object(gui, 'read_cfg', return_value={'accounts': [{'name': 'FixtureP', 'groups': []}]}), \
+             patch.object(gui, '_refresh_login'), \
+             patch.dict(gui.BOT, {'busy': False, 'scanning': False, 'job': {}, 'loop': unittest.mock.MagicMock()}), \
+             patch.object(gui.MESSAGER, 'start_preset') as m_start_preset:
+            r_bad_bool = c.post('/api/messager/start', json={'preset_id': 'preset-1', 'show_browser': 'false'})
+            self.assertEqual(r_bad_bool.status_code, 400)
+            self.assertIn('布尔值', r_bad_bool.get_json().get('error', ''))
+            m_start_preset.assert_not_called()
+
+        # 4) _is_finished_slot_sticky 对 stopped_by_cutoff=True 的槽位返回 False，与 _slot_can_continue 一致
+        base_slot = {
+            'status': 'stopped',
+            'sent_count': 3,
+            'total_count': 10,
+            'task': {'id': 't-cut', 'account': 'AccC', 'chat': '-101', 'messages': ['你好']},
+        }
+        self.assertTrue(messager.MessagerService._is_finished_slot_sticky(base_slot))
+        cutoff_slot = {**base_slot, 'stopped_by_cutoff': True}
+        self.assertFalse(messager.MessagerService._is_finished_slot_sticky(cutoff_slot))
+        self.assertFalse(messager.MessagerService._slot_can_continue('stopped', cutoff_slot, 3, 10, True))
+
 
 if __name__ == '__main__':
     unittest.main()

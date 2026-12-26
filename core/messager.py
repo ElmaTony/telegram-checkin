@@ -2077,6 +2077,7 @@ class MessagerService:
             total_v = int(slot_like.get('total_count') or 0)
             if (
                 st == 'stopped'
+                and not slot_like.get('stopped_by_cutoff')
                 and isinstance(task, dict)
                 and bool(task.get('messages') or task.get('corpus_file'))
                 and 0 < sent_v < total_v
