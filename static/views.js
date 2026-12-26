@@ -30,7 +30,7 @@ export function accountsView(state){
    <h3>${esc(a.name)}${accDisabled?' <span class="tag tag-muted">已停用</span>':''}</h3><p>${esc(statusDesc)} · ${a.groups?.length||0} 个会话${esc(extraMeta)}</p>
    <div class="actions">
     ${orderBtns}
-    ${button('run-account','账号签到',{kind:'small',iconName:'play',disabled:state.status?.busy||state.dirty||!live,extra:`data-account="${esc(state.origins.get(a)||'')}" aria-label="账号签到：${esc(a.name)}"`})}
+    ${button('run-account','账号签到',{kind:'small',iconName:'play',disabled:state.status?.busy||state.dirty||!live||accDisabled,extra:`data-account="${esc(state.origins.get(a)||'')}" aria-label="账号签到：${esc(a.name)}"`})}
     ${button('manage-account',selected?'当前管理':'管理会话',{kind:'small',extra:`id="manage-account-${index}" data-index="${index}" aria-label="管理会话：${esc(a.name)}" aria-pressed="${selected}"`})}
     ${button('login',loggedIn?'重新扫码':'扫码登录',{kind:loggedIn?'small ghost':'small',disabled:state.status?.busy,extra:`data-index="${index}"`})}
    </div>

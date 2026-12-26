@@ -204,6 +204,18 @@ function canonicalCfgSnapshot(raw){
  if(!snap.web_proxy)delete snap.web_proxy;
  if(typeof snap.web_proxy_host==='string')snap.web_proxy_host=snap.web_proxy_host.trim();
  if(!snap.web_proxy_host)delete snap.web_proxy_host;
+ if(typeof snap.web_browser_channel==='string')snap.web_browser_channel=snap.web_browser_channel.trim();
+ if(!snap.web_browser_channel)delete snap.web_browser_channel;
+ if(!snap.reply_mode||snap.reply_mode==='reply_only')delete snap.reply_mode;
+ if(!snap.web_headless)delete snap.web_headless;
+ if(!snap.reply_second_pass)delete snap.reply_second_pass;
+ if(!snap.skip_proxy_preflight)delete snap.skip_proxy_preflight;
+ const effLowRes=snap.low_resource_mode!==undefined?Boolean(snap.low_resource_mode):Boolean(state.effectiveLowResourceMode);
+ snap.low_resource_mode=effLowRes;
+ if(Array.isArray(snap.success_keywords)&&!snap.success_keywords.length)delete snap.success_keywords;
+ if(Array.isArray(snap.fail_keywords)&&!snap.fail_keywords.length)delete snap.fail_keywords;
+ snap.group_delay_seconds=range(snap.group_delay_seconds,[1,3]);
+ snap.account_delay_seconds=range(snap.account_delay_seconds,[0,0]);
  if(snap.reply_wait_seconds===6||snap.reply_wait_seconds===''||snap.reply_wait_seconds===null)delete snap.reply_wait_seconds;
  if(Array.isArray(snap.accounts)){
   snap.accounts=snap.accounts.map(a=>{
@@ -349,16 +361,17 @@ function selectOverviewRow(key){
 
 function syncOverviewSelectionDom(){
  const checks=[...main.querySelectorAll('[data-overview-check]')];
- const visibleKeys=checks.map(x=>x.dataset.overviewCheck);
- const validRowKeys=new Set(flatten(state.status).map(r=>keyOf(r)));
+ const enabledChecks=checks.filter(x=>!x.disabled);
+ const visibleKeys=enabledChecks.map(x=>x.dataset.overviewCheck);
+ const validRowKeys=new Set(flatten(state.status).filter(r=>r.enabled!==false&&r.account_enabled!==false).map(r=>keyOf(r)));
  for(const k of [...state.checkedOverview]){if(!validRowKeys.has(k))state.checkedOverview.delete(k);}
  checks.forEach(cb=>{
-  const on=state.checkedOverview.has(cb.dataset.overviewCheck);
+  const on=!cb.disabled&&state.checkedOverview.has(cb.dataset.overviewCheck);
   cb.checked=on;
   cb.closest('tr')?.classList.toggle('is-checked',on);
  });
  const allChecked=visibleKeys.length>0&&visibleKeys.every(k=>state.checkedOverview.has(k));
- main.querySelectorAll('[data-control="select-all-overview"],[data-control="select-all-overview-mobile"]').forEach(cb=>{cb.checked=allChecked;});
+ main.querySelectorAll('[data-control="select-all-overview"],[data-control="select-all-overview-mobile"]').forEach(cb=>{cb.checked=allChecked;cb.disabled=!visibleKeys.length;});
  const bulkBar=main.querySelector('#overview-bulk-bar');
  if(!bulkBar){render();return;}
  const allRows=flatten(state.status);
@@ -1557,6 +1570,11 @@ function syncTimePickerDom(value,pickerKind=state.openPicker||'time'){
 }
 async function navigate(page){
  if(!pages[page])page='overview';
+ if(chooser.open)chooser.close();
+ if(modal.open){
+  if(state.qrLogin&&['starting','waiting_qr','awaiting_password'].includes(state.qrLogin.status))await closeQrLoginModal().catch(()=>{});
+  else closeModal();
+ }
  const prevPage=state.page,prevHash=location.hash;
  const seq=++reqSeq.nav;
  state.openPicker=null;
@@ -1995,8 +2013,15 @@ function showProbe(result){
 }
 
 async function removeAccount(index){
+ const account=state.draft?.accounts?.[index];
+ if(!account)return;
+ if(!state.origins.get(account)){
+  state.pendingDelete={type:'draft-account',index,name:account.name||'未命名账号'};
+  showModal(`<h2>从草稿移除新账号？</h2><p class="muted">「${esc(account.name||'未命名账号')}」尚未保存到配置文件，移除后仅从当前草稿清除，不会影响磁盘上的其他账号与会话。</p><div class="dialog-actions">${button('close-modal','保留账号')}${button('confirm-delete-draft-account','移除草稿账号',{kind:'danger'})}</div>`,'移除草稿账号');
+  return;
+ }
  if(state.dirty)throw new Error('请先保存其他修改，再删除账号');
- const account=state.draft.accounts[index];state.pendingDelete={type:'account',index,name:account.name};
+ state.pendingDelete={type:'account',index,name:account.name};
  showModal(`<h2>删除账号与本地登录会话？</h2><p class="muted">将删除「${esc(account.name)}」的配置、今日状态及本地登录会话。以后使用需要重新扫码。</p><div class="dialog-actions">${button('close-modal','保留账号')}${button('confirm-delete','删除账号与会话',{kind:'danger'})}</div>`,'删除账号');
 }
 
@@ -3519,6 +3544,23 @@ async function onAction(el){
  }
  if(action==='confirm-clear-session'){await api('/api/delete_session',{account:state.pendingDelete.name});closeModal();await refreshStatus();render();notify('已清除本地登录会话，群规则已保留');}
  if(action==='delete-account')await removeAccount(index);
+ if(action==='confirm-delete-draft-account'){
+  const idx=state.pendingDelete?.type==='draft-account'?state.pendingDelete.index:-1;
+  const target=state.draft?.accounts?.[idx];
+  if(target&&!state.origins.get(target)){
+   state.draft.accounts.splice(idx,1);
+   state.accountIndex=Math.max(0,Math.min(state.accountIndex,state.draft.accounts.length-1));
+   state.checkedGroups.clear();
+   state.groupQuery='';
+   closeModal();
+   syncConfigDirty();
+   render();
+   notify('已从草稿移除新账号');
+  }else{
+   closeModal();
+  }
+  return;
+ }
  if(action==='confirm-delete'){
   const deletedAcc=state.pendingDelete.name;
   const result=await api('/api/delete_account',{account:deletedAcc,revision:state.revision});
@@ -3732,7 +3774,14 @@ async function onAction(el){
   // Keep the rule editor alive beneath its own independent chooser dialog.
   chooser.innerHTML=`<form id="judge-form"><div class="dialog-heading"><h2>判定词沙盒</h2>${button('close-chooser','返回规则编辑',{kind:'ghost'})}</div><p class="muted">粘贴机器人反馈，检查话术匹配。不会发送消息，也不代表消息已归属本账号。</p><label class="field">反馈原文<textarea name="text" rows="5" required></textarea></label><div id="judge-result" class="evidence-block" hidden></div><div class="dialog-actions"><button class="primary" type="submit">测试匹配</button></div></form>`;chooser.showModal();
  }
- if(action==='history-prev'||action==='history-next'){const prev=state.historyPage;state.historyPage=Math.max(1,prev+(action==='history-prev'?-1:1));try{await loadHistory();}catch(error){state.historyPage=prev;throw error;}}
+ if(action==='history-prev'||action==='history-next'){
+  const prevPage=state.historyPage,prevFilter=copy(state.historyFilter);
+  const beforeFilterJson=JSON.stringify(prevFilter);
+  readHistoryForm();
+  const filterChanged=JSON.stringify(state.historyFilter)!==beforeFilterJson;
+  state.historyPage=filterChanged?1:Math.max(1,prevPage+(action==='history-prev'?-1:1));
+  try{await loadHistory();}catch(error){state.historyPage=prevPage;state.historyFilter=prevFilter;throw error;}
+ }
  if(action==='history-reset'){state.historyFilter={q:'',account:'',status:'',from:'',to:''};state.historyPage=1;await loadHistory();}
  if(action==='history-range'){
   readHistoryForm();
@@ -3771,6 +3820,7 @@ async function onAction(el){
  if(action==='import-config')document.querySelector('#config-file').click();
 }
 
+const updateOnlyActions=new Set(['check-update','apply-update','restart-service','cancel-update']);
 const inFlightActions=new Set(['open-remote-mobile','detect-remote-public-ip','save-remote-public-url','recheck','probe-chat','save-config','save-automation','reload-automation','confirm-run','confirm-probe','recheck-all','recheck-selected-chats','recheck-from-plan','confirm-delete','confirm-clear-session','confirm-delete-messager-preset','confirm-delete-corpus-file','cancel','login','retry-qr-login','switch-window-login','history-prev','history-next','history-reset','history-range','export-history','download-logs','refresh-logs','log-reset','choose-batch','refresh-chooser','save-messager-preset','messager-save-new-preset','messager-open-reserve','messager-preset-reserve','messager-preset-cancel-reserve','duplicate-messager-preset','toggle-messager-daily','toggle-messager-checkin','run-messager-preset','run-checkin-messager','confirm-start-messager','continue-messager','pause-messager','resume-messager','stop-messager','apply-messager-adjust','apply-resume-messager-adjust','dismiss-messager-run','cleanup-messager-deletes','clear-messager-deletes','messager-probe-target','messager-open-auth-modal','messager-sync-auth','messager-detect-uid','messager-remove-auth','check-update','cancel-update','apply-update','restart-service','export-cloud-bundle','cloud-diagnose','test-proxy','test-proxy-cloud','import-cloud-bundle']);
 const busyAllowedActions=new Set(['open-remote-mobile','detect-remote-public-ip','save-remote-public-url','cancel','cancel-update','refresh-chooser','history-prev','history-next','history-reset','history-range','export-history','download-logs','refresh-logs','log-reset','pause-messager','resume-messager','stop-messager','apply-messager-adjust','apply-resume-messager-adjust','dismiss-messager-run','messager-open-auth-modal','messager-sync-auth','messager-detect-uid','messager-remove-auth','messager-probe-target']);
 document.addEventListener('pointerdown',ev=>{isPointerDown=true;lastPointerDownEl=ev.target instanceof Element?ev.target:null;},true);
@@ -3830,7 +3880,8 @@ document.addEventListener('click',event=>{
     const serverBusy=Boolean(state.status?.busy);
     if(el.isConnected){
      if(busyAllowedActions.has(actKey))el.disabled=wasDisabled;
-     else el.disabled=isUpdateBusy||serverBusy||wasDisabled;
+     else if(updateOnlyActions.has(actKey))el.disabled=isUpdateBusy||serverBusy||wasDisabled;
+     else el.disabled=serverBusy||wasDisabled;
     }
     syncExecutionButtons();syncAccountsRuntime();
     if(state.page==='messager'){
@@ -4438,7 +4489,7 @@ document.addEventListener('change',event=>{
  if(el.dataset.control==='chooser-folder'){state.chooser.folder=el.value;openChooser().catch(e=>notify(e.message,true));}
  if(el.dataset.chooseCheck!==undefined){el.checked?state.chooser.checked.add(el.dataset.chooseCheck):state.chooser.checked.delete(el.dataset.chooseCheck);drawChooser();}
  if(el.dataset.overviewCheck!==undefined){el.checked?state.checkedOverview.add(el.dataset.overviewCheck):state.checkedOverview.delete(el.dataset.overviewCheck);syncOverviewSelectionDom();}
- if(el.dataset.control==='select-all-overview'||el.dataset.control==='select-all-overview-mobile'){const visible=[...main.querySelectorAll('[data-overview-check]')].map(x=>x.dataset.overviewCheck);visible.forEach(k=>el.checked?state.checkedOverview.add(k):state.checkedOverview.delete(k));syncOverviewSelectionDom();}
+ if(el.dataset.control==='select-all-overview'||el.dataset.control==='select-all-overview-mobile'){const visible=[...main.querySelectorAll('[data-overview-check]:not(:disabled)')].map(x=>x.dataset.overviewCheck);visible.forEach(k=>el.checked?state.checkedOverview.add(k):state.checkedOverview.delete(k));syncOverviewSelectionDom();}
  if(el.dataset.groupCheck!==undefined){el.checked?state.checkedGroups.add(Number(el.dataset.groupCheck)):state.checkedGroups.delete(Number(el.dataset.groupCheck));render();}
  if(el.dataset.control==='select-all-groups'){const visible=[...main.querySelectorAll('[data-group-check]')].map(x=>Number(x.dataset.groupCheck));visible.forEach(i=>el.checked?state.checkedGroups.add(i):state.checkedGroups.delete(i));render();}
  if(el.dataset.systemPrimary!==undefined){state.draft.accounts[state.accountIndex].groups.filter(g=>g.share_group===el.dataset.systemPrimary).forEach(g=>{if(el.value&&String(g.chat)===el.value)g.primary=true;else delete g.primary;});markDirty();render();return;}

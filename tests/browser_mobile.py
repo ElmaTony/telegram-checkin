@@ -505,7 +505,8 @@ async def main():
         await page.get_by_role('button', name='快捷编辑', exact=True).click()
         await page.locator('#m-edit-mpm-enabled').check()
         await page.locator('#m-edit-mpm-value').fill('4')
-        await page.locator('#m-preset-edit-form').get_by_role('button', name='保存方案', exact=True).click()
+        async with page.expect_response(lambda r: urlparse(r.url).path == '/api/messager/tasks' and r.request.method == 'POST'):
+            await page.locator('#m-preset-edit-form').get_by_role('button', name='保存方案', exact=True).click()
         mpm_task_post = next(reversed([p['body'] for p in posts if p['path'] == '/api/messager/tasks']))
         assert mpm_task_post['tasks'][0].get('max_per_minute') == 4, mpm_task_post
         await page.locator('.messager-preset-card').get_by_text('≤4 条/分', exact=False).wait_for()
@@ -688,7 +689,8 @@ async def main():
         await page.locator('[data-preset-id="preset-m1"]').get_by_role('button', name='快捷编辑', exact=True).click()
         await page.locator('#m-edit-del-enabled').uncheck()
         assert await page.locator('#m-edit-del-seconds').is_disabled()
-        await page.locator('#m-preset-edit-form').get_by_role('button', name='保存方案', exact=True).click()
+        async with page.expect_response(lambda r: urlparse(r.url).path == '/api/messager/tasks' and r.request.method == 'POST'):
+            await page.locator('#m-preset-edit-form').get_by_role('button', name='保存方案', exact=True).click()
         del_post = next(reversed([p['body'] for p in posts if p['path'] == '/api/messager/tasks']))
         assert del_post['tasks'][0].get('delete_after_enabled') is False, del_post
 
@@ -978,6 +980,12 @@ async def main():
         messager_data['runs'] = []
         status['messager']['runs'] = []
         status['messager']['active'] = False
+
+        # v1.14.4: 移动端打开底部抽屉后触发 hashchange 切页时自动关闭抽屉，不悬空遮挡
+        await page.locator('[data-preset-id="preset-m1"] [data-action="m-start-preset"]').click()
+        await page.locator('#sheet[open]').wait_for(state='visible')
+        await page.evaluate("window.location.hash='#overview'")
+        await page.locator('#sheet').wait_for(state='hidden')
 
         assert not errors, errors
         await browser.close()

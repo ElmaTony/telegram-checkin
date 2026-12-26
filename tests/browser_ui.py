@@ -23,7 +23,7 @@ CFG={'group_delay_seconds':1,'account_delay_seconds':2,'reply_wait_seconds':6,'a
 
 
 async def main():
- cfg=copy.deepcopy(CFG);posts=[];errors=[];topic_calls=[];revision='initial';busy=False
+ cfg=copy.deepcopy(CFG);posts=[];errors=[];topic_calls=[];history_calls=[];history_multi_page=False;revision='initial';busy=False
  status={'today':'2026-10-30','busy':False,'accounts':[], 'progress':{}, 'probe':{'running':False,'result':None},'job':None}
  for a in cfg['accounts']:
   groups=[]
@@ -63,6 +63,7 @@ async def main():
   if path=='/api/dialogs':return await route.fulfill(json={'ok':True,'dialogs':[{'id':'-401','title':"O'Reilly <group>",'type':'群组','is_forum':False},{'id':'-402','title':'新社区','type':'群组','is_forum':False}],'folders':['签到'],'cached':True,'updated':'2026-10-30 20:00'})
   if path=='/api/topics':topic_calls.append(req.url);return await route.fulfill(json={'ok':True,'is_forum':False,'topics':[]})
   if path=='/api/history':
+   history_calls.append(req.url)
    if 'q=Target' in req.url:return await route.fulfill(json={'ok':True,'rows':[],'total':0,'counts':{},'page':1,'limit':100})
    rows=[{'time':f'2026-10-{day} 09:32:{i:02}','account':'主账号','group':group,'status':status,'detail':detail}
          for i,(day,group,status,detail) in enumerate([
@@ -70,7 +71,7 @@ async def main():
           (30,'摄影交流','未确认','已发送，等待本次发送关联的签到反馈。'),
           (30,'读书小组','成功','签到成功，获得 10 积分。\n今日累计 45 积分。'),
           (29,'开源讨论','成功','已签到，连续签到 7 天。')])]
-   return await route.fulfill(json={'ok':True,'rows':rows,'total':4,'counts':{'失败':1,'成功':2,'未确认':1},'page':1,'limit':100})
+   return await route.fulfill(json={'ok':True,'rows':rows,'total':150 if history_multi_page else 4,'counts':{'失败':1,'成功':2,'未确认':1},'page':1,'limit':100})
   if path=='/api/stats':return await route.fulfill(json={'ok':True,'total':{'成功':2,'未确认':1,'失败':1},'per_day':[{'date':'2026-10-30','成功':2,'未确认':1,'失败':1}],'per_acc':[{'account':'主账号','成功':2,'未确认':1,'失败':1}]})
   if path=='/api/logs':
    if 'q=empty-check' in req.url:return await route.fulfill(json={'ok':True,'text':''})
@@ -456,6 +457,65 @@ async def main():
   after_succ_txt=' '.join((await page.locator('#metric-success').inner_text()).split())
   assert after_succ_txt==before_succ_txt,(before_succ_txt,after_succ_txt)
   assert '1 个已停用' in await page.locator('.overview-page .subtitle').inner_text() or '已停用' in await page.locator('.overview-page .subtitle').inner_text()
+  # v1.14.4: 停用会话复选框禁用且全选跳过；全局默认布尔改完改回无假脏态；草稿新账号可直接删除；hashchange 关闭弹窗；历史翻页同步新筛选；后台更新不锁死保存按钮
+  disabled_cb=page.locator('tr[data-row-key=\'["主账号","-909"]\'] .overview-row-check')
+  assert await disabled_cb.is_disabled()
+  if await page.locator('#overview-bulk-bar').is_visible():
+   await page.get_by_role('button',name='清空选择',exact=True).click()
+  await page.locator('[data-control="select-all-overview"]').check()
+  assert not await disabled_cb.is_checked()
+  await page.get_by_role('button',name='清空选择',exact=True).click()
+
+  await page.get_by_role('button',name='账号与规则',exact=True).click()
+  if not await page.locator('.global-settings').evaluate('el=>el.open'):
+   await page.locator('.global-settings summary').click()
+  wh_cb=page.locator('[data-global="web_headless"]')
+  orig_wh=await wh_cb.is_checked()
+  await wh_cb.click()
+  assert await page.locator('.save-bar.is-dirty').count()==1
+  await wh_cb.click()
+  assert await wh_cb.is_checked()==orig_wh
+  assert await page.locator('.save-bar.is-dirty').count()==0
+
+  # 新建未保存草稿账号后无需保存可直接删除
+  await page.get_by_role('button',name='添加账号',exact=True).click()
+  await page.locator('#account-form input[name="name"]').fill('临时草稿账号')
+  await page.get_by_role('button',name='添加到草稿',exact=True).click()
+  await page.locator('#modal').wait_for(state='hidden')
+  assert await page.locator('.save-bar.is-dirty').count()==1
+  await page.get_by_role('button',name='删除账号与会话',exact=True).click()
+  await page.locator('#modal [data-action="confirm-delete-draft-account"]').wait_for(state='visible')
+  await page.locator('#modal [data-action="confirm-delete-draft-account"]').click()
+  await page.locator('#modal').wait_for(state='hidden')
+  assert await page.locator('.save-bar.is-dirty').count()==0
+
+  # 打开弹窗后触发 hashchange 自动关闭弹窗
+  await page.get_by_role('button',name='添加群',exact=True).click()
+  await page.locator('#modal[open]').wait_for(state='visible')
+  await page.evaluate("window.location.hash='#overview'")
+  await page.locator('#modal').wait_for(state='hidden')
+
+  # 执行记录页修改筛选后直接点下一页，自动同步并携带新筛选词从第 1 页查询
+  history_multi_page=True
+  await page.get_by_role('button',name='执行记录',exact=True).click()
+  await page.locator('[data-action="history-next"]').wait_for(state='visible')
+  await page.get_by_role('textbox',name='关键词',exact=True).fill('SyncPageQ')
+  before_h_calls=len(history_calls)
+  await page.locator('[data-action="history-next"]').click()
+  await page.wait_for_timeout(150)
+  assert len(history_calls)>before_h_calls and 'q=SyncPageQ' in history_calls[-1] and 'page=1' in history_calls[-1],history_calls[-1:]
+  history_multi_page=False
+
+  # 后台处于更新下载中时，保存配置后普通业务按钮不被误锁死
+  status['update_status']={'progress':{'in_progress':True,'phase':'downloading'}}
+  await page.get_by_role('button',name='账号与规则',exact=True).click()
+  async with page.expect_response('**/api/status'):pass
+  await page.locator('[data-global="reply_wait_seconds"]').fill('7')
+  save_btn=page.get_by_role('button',name='保存所有配置',exact=True)
+  await click_api(page,save_btn,'/api/config')
+  await page.wait_for_timeout(120)
+  assert not await save_btn.is_disabled()
+  status.pop('update_status',None)
   await browser.close()
  assert not errors,errors
  result={'passed':True,'js_errors':errors,'tested':['filters','search','filtered_inspector','progress_without_repaint','live_row_stage','single_chat_probe','row_feedback_recheck','evidence_expansion_preserved','completion_summary','scalar_delay','draft_preservation','group_field_roundtrip','multilevel_buttons','random_messages','quoted_chat_title','account_card_checkin','filtered_account_checkin','config_single_chat','successful_chat_recheck_send','processed_account_no_send','busy_execution_buttons','run_preview','cancel','history_filter','stats','logs','responsive_1024_736_390_320','theme_persistence','mobile_inspector_return'],'writes_intercepted':len(posts)}

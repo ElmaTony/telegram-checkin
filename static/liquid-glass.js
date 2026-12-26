@@ -158,7 +158,8 @@ function installOpticalSvgDefs(){
  if(!supported)return;
  const pillUrl=buildDisplacementDataUrl(220,64,30,21);
  const rimUrl=buildDisplacementDataUrl(256,96,26,20);
- if(!pillUrl||!rimUrl)return;
+ const btnUrl=buildDisplacementDataUrl(200,56,10,7);
+ if(!pillUrl||!rimUrl||!btnUrl)return;
 
  const ns='http://www.w3.org/2000/svg';
  const svg=document.createElementNS(ns,'svg');
@@ -189,6 +190,18 @@ function installOpticalSvgDefs(){
    <feBlend in="rr" in2="rg" mode="screen" result="rrg"/>
    <feBlend in="rrg" in2="rb" mode="screen" result="rrgb"/>
    <feComposite in="rrgb" in2="SourceAlpha" operator="in"/>
+  </filter>
+  <filter id="lg-refract-btn" x="0%" y="0%" width="100%" height="100%" color-interpolation-filters="sRGB">
+   <feImage href="${btnUrl}" x="0" y="0" width="100%" height="100%" preserveAspectRatio="none" result="btnMap"/>
+   <feDisplacementMap in="SourceGraphic" in2="btnMap" scale="1.2" xChannelSelector="R" yChannelSelector="G" result="btnR"/>
+   <feDisplacementMap in="SourceGraphic" in2="btnMap" scale="1.6" xChannelSelector="R" yChannelSelector="G" result="btnG"/>
+   <feDisplacementMap in="SourceGraphic" in2="btnMap" scale="2.1" xChannelSelector="R" yChannelSelector="G" result="btnB"/>
+   <feColorMatrix in="btnR" type="matrix" values="1 0 0 0 0  0 0 0 0 0  0 0 0 0 0  0 0 0 1 0" result="br"/>
+   <feColorMatrix in="btnG" type="matrix" values="0 0 0 0 0  0 1 0 0 0  0 0 0 0 0  0 0 0 1 0" result="bg"/>
+   <feColorMatrix in="btnB" type="matrix" values="0 0 0 0 0  0 0 0 0 0  0 0 1 0 0  0 0 0 1 0" result="bb"/>
+   <feBlend in="br" in2="bg" mode="screen" result="brg"/>
+   <feBlend in="brg" in2="bb" mode="screen" result="brgb"/>
+   <feComposite in="brgb" in2="SourceAlpha" operator="in"/>
   </filter>
  </defs>`;
  document.body.appendChild(svg);

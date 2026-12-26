@@ -796,12 +796,13 @@ def api_status():
         except ValueError:
             is_logged = False
             staged_session = False
+        active_groups = [g for g in groups if g['enabled']]
         accounts.append({'name': account['name'], 'status': '上次已登录' if is_logged else '待扫码',
                          'enabled': account.get('enabled') is not False,
                          'web_proxy': str(account.get('web_proxy') or ''),
                          'staged_session': staged_session,
                          'last_error': acc_last_error,
-                         'done': sum(g['confirm'] == 'success' for g in groups), 'total': len(groups), 'groups': groups})
+                         'done': sum(g['confirm'] == 'success' for g in active_groups), 'total': len(active_groups), 'groups': groups})
     with _lock:
         _refresh_login()
         busy = BOT['busy']

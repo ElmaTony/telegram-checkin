@@ -623,7 +623,8 @@ function messagerView(){
  const runs=extractMessagerRuns(m,live);
  const activeAccounts=new Set(runs.filter(isMessagerSlotActive).map(r=>r.account).filter(Boolean));
  const zone=s?.automation?.settings?.timezone||'Asia/Hong_Kong';
- const nowMs=s?.server_time?s.server_time*1000:Date.now();
+ const liveSec=liveServerSeconds(s);
+ const nowMs=liveSec?liveSec*1000:Date.now();
 
  const rtHtml=renderMessagerRuntimeHtml();
  const upcoming=Array.isArray(m.upcoming_reservations)?m.upcoming_reservations:(Array.isArray(live?.upcoming_reservations)?live.upcoming_reservations:[]);
@@ -2728,7 +2729,9 @@ document.addEventListener('visibilitychange',()=>{
 });
 
 window.addEventListener('hashchange',()=>{
+ const prevTab=state.tab;
  const hadTok=handleMobileHash();
+ if(sheet?.open&&state.tab!==prevTab)closeSheet();
  const seq=++tabReqSeq;
  syncTabbarUi();
  syncLiquidGlassLenses(false);

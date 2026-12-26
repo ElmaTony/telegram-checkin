@@ -1827,7 +1827,7 @@ class MessagerService:
                                             *(str(x) for x in rtv if isinstance(x, str) and x.strip()),
                                             *(str(x) for x in (cur_recent.get(rtk) or []) if isinstance(x, str) and x.strip()),
                                         ]))
-                                        cur_recent[rtk] = merged_r[-RECENT_HISTORY_PER_TARGET:]
+                                        cur_recent[rtk] = merged_r[-MAX_RECENT_TEXTS:]
                             disk_cursors = disk_st.get('task_cursors')
                             if isinstance(disk_cursors, dict):
                                 cur_cursors = self._state.setdefault('task_cursors', {})
@@ -4807,7 +4807,13 @@ class MessagerService:
                     scheme_stop = str(task.get('stop_time') or res_cfg.get('stop_time') or '').strip()
                     if scheme_stop:
                         try:
-                            stop_dt_q = resolve_stop_deadline(scheme_stop, win_start)
+                            stop_dt_q = resolve_task_stop_dt(
+                                scheme_stop,
+                                now_dt,
+                                anchor_date=win_start.date(),
+                                anchor_start_hhmm=res_cfg.get('start_time') or '',
+                                tzinfo=now_dt.tzinfo,
+                            )
                             if stop_dt_q is not None:
                                 queued_kw['_expires_at_ts'] = stop_dt_q.timestamp()
                         except ValueError:

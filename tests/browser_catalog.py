@@ -111,7 +111,7 @@ async def main():
   await page.evaluate('window.scrollTo(0,0)')
   await page.get_by_role('button',name='夜间模式',exact=True).click()
   assert await page.evaluate('document.documentElement.dataset.theme')=='dark'
-  assert await page.locator('.row-run button').first.evaluate("b=>getComputedStyle(b).backgroundColor===getComputedStyle(document.querySelector('.inspector')).backgroundColor")
+  assert await page.locator('.row-run button').first.evaluate("b=>{const s=getComputedStyle(b);const m=(s.backgroundColor||'').match(/\\d+/g)||[];const avg=m.length>=3?(+m[0]+ +m[1]+ +m[2])/3:255;return avg<120 && s.color!==s.backgroundColor && s.backgroundImage!=='none';}")
   assert await page.locator('.metric-success').evaluate("b=>getComputedStyle(b).color!==getComputedStyle(b).backgroundColor")
   await page.screenshot(path=str(OUT/'catalog-dark.png'))
   await browser.close()

@@ -3065,6 +3065,114 @@ class AuditV1130FixesAndPerfTests(unittest.TestCase):
             self.assertTrue(auto_obj.get('only_on_issues'))
             self.assertTrue(auto_obj.get('sendkey_configured'))
 
+    def test_v1144_messager_state_merge_schedule_stop_and_status_counts(self):
+        from core import messager
+        import gui
+
+        # 1) MessagerService._save_state() 跨进程合并外部 recent_sent_texts / task_cursors / recent_send_timestamps / daily_runs 不因 NameError 中断
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            state_file = root / 'data' / 'messager-state.json'
+            state_file.parent.mkdir(parents=True, exist_ok=True)
+            svc = messager.MessagerService(lambda: {'accounts': []}, lambda: False, base_dir=root)
+            ext_texts = [f'外部语料-{i}' for i in range(10)]
+            disk_payload = {
+                'version': 2,
+                'runs': {},
+                'recent_sent_texts': {'ExtAcc::-101': ext_texts},
+                'task_cursors': {'ext-task': 42},
+                'recent_send_timestamps': {'ExtAcc': [1700000100.0, 1700000120.0]},
+                'daily_runs': {'ext-task': {'last_date': '2026-12-26', 'sent': 5, 'status': 'completed'}},
+                'pending_deletes': [],
+            }
+            state_file.write_text(json.dumps(disk_payload, ensure_ascii=False), encoding='utf-8')
+            svc._state['recent_sent_texts'] = {'ExtAcc::-101': ['本地语料-1']}
+            svc._state['task_cursors'] = {'ext-task': 10, 'local-task': 3}
+            svc._state['recent_send_timestamps'] = {'ExtAcc': [1700000150.0]}
+            svc._save_state()
+            merged = json.loads(state_file.read_text(encoding='utf-8'))
+            self.assertIn('外部语料-0', merged['recent_sent_texts']['ExtAcc::-101'])
+            self.assertIn('本地语料-1', merged['recent_sent_texts']['ExtAcc::-101'])
+            self.assertEqual(merged['task_cursors']['ext-task'], 42)
+            self.assertEqual(merged['task_cursors']['local-task'], 3)
+            self.assertEqual(merged['recent_send_timestamps']['ExtAcc'], [1700000100.0, 1700000120.0, 1700000150.0])
+            self.assertEqual(merged['daily_runs']['ext-task']['last_date'], '2026-12-26')
+
+        # 2) scheduler_tick() Pass 1 预约方案带 stop_time 且忙碌入队时正常计算 _expires_at_ts，不抛 NameError
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cfg = {
+                'schedule': {'timezone': 'Asia/Hong_Kong'},
+                'accounts': [{'name': 'BusyAcc', 'groups': [{'chat': '-101', 'title': 'DemoGrp', 'message': 'hi'}]}],
+            }
+            svc = messager.MessagerService(lambda: cfg, lambda: True, base_dir=root)
+            svc.save_tasks([{
+                'id': 'res-stop-q',
+                'name': '带停止时间预约方案',
+                'account': 'BusyAcc',
+                'chat': '-101',
+                'messages': ['你好呀'],
+                'total_count': 5,
+                'batch_size': 5,
+                'interval_min_seconds': 5,
+                'interval_max_seconds': 10,
+                'stop_time': '23:30',
+                'reservation': {
+                    'enabled': True,
+                    'schedule_mode': 'daily',
+                    'start_time': '20:00',
+                    'end_time': '20:30',
+                    'stop_time': '23:30',
+                    'random_start': False,
+                },
+            }], cfg)
+            tz = ZoneInfo('Asia/Hong_Kong')
+            tick_now = datetime(2026, 12, 26, 20, 5, 0, tzinfo=tz)
+            fake_loop = type('FakeLoop', (), {'is_running': lambda self: True})()
+            with patch.object(messager, 'local_now', return_value=tick_now), \
+                 patch.object(svc._auth, 'check_account_prelaunch', return_value={'authorized': True}):
+                triggered = svc.scheduler_tick(fake_loop)
+            self.assertTrue(triggered)
+            queue = svc._pending_queues.get('BusyAcc') or []
+            self.assertEqual(len(queue), 1)
+            queued_kw = queue[0][3]
+            expected_stop = datetime(2026, 12, 26, 23, 30, 0, tzinfo=tz).timestamp()
+            self.assertAlmostEqual(float(queued_kw.get('_expires_at_ts') or 0), expected_stop, delta=1.0)
+
+        # 3) gui /api/status 账号 done / total 仅统计 enabled=True 的活跃群
+        client = gui.app.test_client()
+        today = f'{gui.local_now():%Y-%m-%d}'
+        cfg_disabled = {
+            'accounts': [{
+                'name': 'AccCount',
+                'groups': [
+                    {'chat': '-101', 'title': '活跃成功群', 'enabled': True, 'method': 'text', 'message': 'hi'},
+                    {'chat': '-102', 'title': '活跃待签群', 'enabled': True, 'method': 'text', 'message': 'hi'},
+                    {'chat': '-103', 'title': '已停用旧群', 'enabled': False, 'method': 'text', 'message': 'hi'},
+                ],
+            }]
+        }
+        st_disabled = {
+            'AccCount': {'-101': today, '-103': today},
+            '_last': {
+                'AccCount': {
+                    '-101': {'date': today, 'confirm': 'success', 'sent': True},
+                    '-103': {'date': today, 'confirm': 'success', 'sent': True},
+                }
+            },
+        }
+        with patch.object(gui, 'read_cfg', return_value=cfg_disabled), \
+             patch.object(gui, '_fast_load_state', return_value=st_disabled), \
+             patch.object(gui, '_refresh_login'), \
+             patch.object(gui.notifications, 'key_status', return_value={'configured': False, 'source': ''}), \
+             patch.object(gui.MESSAGER, 'summary', return_value={'active': False, 'status': 'idle', 'runs': [], 'tasks_summary': [], 'queued_ids': [], 'upcoming_reservations': []}), \
+             patch.object(gui.updater, 'read_update_status', return_value={'current_version': '1.14.4', 'progress': {}}):
+            resp = client.get('/api/status')
+            self.assertEqual(resp.status_code, 200)
+            acc_row = resp.get_json()['accounts'][0]
+            self.assertEqual(acc_row['total'], 2)
+            self.assertEqual(acc_row['done'], 1)
+
 
 if __name__ == '__main__':
     unittest.main()

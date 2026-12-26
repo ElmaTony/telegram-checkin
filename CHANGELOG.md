@@ -1,5 +1,21 @@
 # 更新记录
 
+## 1.14.4 — 2026-12-26
+
+- **后端调度与状态合并缺陷修复**（`core/messager.py`、`gui.py`）：
+  - **跨进程状态合并修复**：修复 `MessagerService._save_state()` 中误写未定义常量 `RECENT_HISTORY_PER_TARGET` 引发 `NameError` 被静默捕获、导致后续外部进程 `task_cursors`、每分钟限速滑窗 `recent_send_timestamps` 与 `daily_runs` 合并提前中断的问题，统一修正为 `MAX_RECENT_TEXTS`。
+  - **预约方案忙碌排队崩溃修复**：修复 `MessagerService.scheduler_tick()` Pass 1 在带 `stop_time` 的整套预约方案因账号或系统忙碌入队时调用未定义函数 `resolve_stop_deadline` 抛出 `NameError` 崩溃调度循环的问题，统一修正为 `resolve_task_stop_dt(...)`。
+  - **工作台状态统计口径对齐**：修复 `gui.py` 的 `/api/status` 账号汇总 `done` / `total` 仍统计已停用群的问题，统一仅计入 `enabled=True` 的活跃群，与工作台顶部 KPI 卡及移动端口径完全一致。
+- **桌面端 `/` 与移动端 `/m` 全页面交互链路缺陷修复**（`static/app.js`、`static/workbench.js`、`static/views.js`、`static/mobile.js`）：
+  - **消除假脏态与草稿账号删不掉死锁**：扩展 `canonicalCfgSnapshot()` 归一化默认 `web_browser_channel`、`reply_mode`、`web_headless`、`reply_second_pass`、`skip_proxy_preflight`、`low_resource_mode`、关键词列表与延迟区间，根除全局设置改完改回误判未保存草稿；支持直接删除尚未保存到磁盘的新建草稿账号（`confirm-delete-draft-account`），不再死锁要求先保存。
+  - **导航防悬空弹窗、历史翻页与禁用态闭环**：桌面端 `navigate()` 切页前自动关闭打开的 `#chooser`/`#modal` 并安全终止活跃扫码会话，移动端 `hashchange` 切换 Tab 时同步关闭悬空底部抽屉（保留同 Tab 草稿编辑）；执行记录页翻页前自动读取 `#history-filters` 并在筛选变更时从第 1 页重新查询；拆分 `updateOnlyActions`，避免后台检查/下载更新期间错误锁死「保存配置」「测试代理」等普通业务按钮；工作台全选框禁用并跳过已停用行，账号卡片对已停用账号同步禁用「账号签到」；双端发言页面实时推进 `nowMs` 与服务端时钟增量。
+- **Apple Liquid Glass 按钮体系与光学质感精修**（`static/design-tokens.css`、`static/app.css`、`static/liquid-glass.js`）：
+  - 全站按钮由过圆大药丸升级为 Apple 连续曲率 Squircle（`10px` / `8.5px`，图标按钮保持圆形 `999px`），将 `.tag` 调整为紧凑无阴影 `6px` 信息徽标、`.status-badge` 保持扁平细胶囊，彻底区分操作按钮与状态标签。
+  - 全面重构四级液态玻璃按钮光学表面（Clear Glass 顶部弧面高光 + 冷蓝底棱、Primary Tinted Apple Blue 蓝水晶渐变与焦散影、Danger Tinted Crimson 宝石红透光玻璃、Subtle Ghost 清晰深墨高对比玻璃彻底摆脱发灰禁用观感），接入悬停态轻量 Squircle 边缘折射滤镜 `#lg-refract-btn`（静止 100% 锐利零脏边）。
+  - 修复工作台操作列（扩宽至 `204px` 改为单行右对齐水平排版，移除旧覆写底色）与右侧详情栏 2 列规整按钮网格，轻量化工作台底部状态条快捷按钮。
+- **防回归测试与公开截图更新**（`tests/test_audit_fixes.py`、`tests/browser_ui.py`、`tests/browser_catalog.py`、`tests/browser_mobile.py`、`docs/assets/`）：
+  - 新增 `test_v1144_messager_state_merge_schedule_stop_and_status_counts` 及双端浏览器防回归用例，消除移动端测试保存方案异步竞态；全部 **511 项单元测试 + 52 项自检 + 7 套 GUI 浏览器验证** 100% 通过且零 JS 错误；更新 3 张视觉审阅后的匿名公开截图与 SHA-256 清单。
+
 ## 1.14.3 — 2026-12-26
 
 - **后端控制面、调度引擎、授权语料与更新迁移深度修复**（`core/messager.py`、`core/messager_schedule.py`、`core/messager_auth.py`、`core/messager_corpus.py`、`core/updater.py`、`core/migration.py`、`gui.py`）：
