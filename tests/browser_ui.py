@@ -399,14 +399,28 @@ async def main():
   assert await page.evaluate("() => window.__navLensRef === document.querySelector('#navigation > .lg-lens') && window.__tableRef === document.querySelector('.task-table')"), 'inspect should patch locally without rebuilding lens/table'
   await page.locator('.overview-row-check').first.click()
   assert await page.evaluate("() => window.__navLensRef === document.querySelector('#navigation > .lg-lens') && window.__tableRef === document.querySelector('.task-table')"), 'checkbox toggle should patch locally without rebuilding lens/table'
-  # v1.14.1: failed+can_recheck 行显示行内补查按钮，且编辑群 ID 直接点取消不触发抢跑 /api/topics
+  # v1.14.1 & v1.14.2: failed+can_recheck（含存在 error 时）表格行与右侧 inspector 同步显示补查按钮
   status['accounts'][0]['groups'][0]['can_recheck']=True
-  status['accounts'][0]['groups'][0]['error']=''
+  status['accounts'][0]['groups'][0]['error']='网络波动待核对'
   async with page.expect_response('**/api/status'):pass
   await page.locator('tr[data-row-key=\'["主账号","-101"]\'] [data-action="recheck"]').wait_for(state='visible')
+  await page.locator('tr[data-row-key=\'["主账号","-101"]\'] .row-title').click()
+  await page.locator('.inspector [data-action="recheck"]').wait_for(state='visible')
   status['accounts'][0]['groups'][0]['can_recheck']=False
   status['accounts'][0]['groups'][0]['error']='目标会话核对失败，未发送'
   await page.get_by_role('button',name='账号与规则',exact=True).click()
+  # v1.14.2: 全局设置 reply_wait_seconds 缺省（未显式保存）时改后再改回默认值 6 不误判脏态
+  if not await page.locator('.global-settings').evaluate('el=>el.open'):
+   await page.locator('.global-settings summary').click()
+  rw_inp=page.locator('[data-global="reply_wait_seconds"]')
+  await rw_inp.fill('')
+  await click_api(page,page.get_by_role('button',name='保存所有配置',exact=True),'/api/config')
+  await page.wait_for_function("document.querySelectorAll('.save-bar.is-dirty').length===0")
+  assert 'reply_wait_seconds' not in cfg
+  await rw_inp.fill('9')
+  assert await page.locator('.save-bar.is-dirty').count()==1
+  await rw_inp.fill('6')
+  assert await page.locator('.save-bar.is-dirty').count()==0
   await page.get_by_role('button',name='添加群',exact=True).click()
   before_topic_calls=len(topic_calls)
   await page.locator('[data-editor="chat"]').fill('-999888')
@@ -414,6 +428,17 @@ async def main():
   await page.locator('#modal').wait_for(state='hidden')
   await page.wait_for_timeout(120)
   assert len(topic_calls)==before_topic_calls,(before_topic_calls,topic_calls)
+  # v1.14.2: 规则编辑器修改 chat 后直接点提交按钮「保存到草稿」不抢跑触发 /api/topics
+  await page.get_by_role('button',name='添加群',exact=True).click()
+  before_submit_topics=len(topic_calls)
+  await page.locator('[data-editor="chat"]').fill('-777666')
+  await page.locator('#group-form button[type="submit"]').click()
+  await page.locator('#modal').wait_for(state='hidden')
+  await page.wait_for_timeout(120)
+  assert len(topic_calls)==before_submit_topics,(before_submit_topics,topic_calls)
+  await page.get_by_role('button',name='重新载入',exact=True).click()
+  await page.get_by_role('button',name='放弃草稿并载入',exact=True).click()
+  await page.locator('#modal').wait_for(state='hidden')
   await page.get_by_role('button',name='签到工作台',exact=True).click()
   # Deleting filtered account clears stale accountFilter
   await page.get_by_role('combobox',name='筛选账号',exact=True).select_option('备用账号')

@@ -204,6 +204,7 @@ function canonicalCfgSnapshot(raw){
  if(!snap.web_proxy)delete snap.web_proxy;
  if(typeof snap.web_proxy_host==='string')snap.web_proxy_host=snap.web_proxy_host.trim();
  if(!snap.web_proxy_host)delete snap.web_proxy_host;
+ if(snap.reply_wait_seconds===6||snap.reply_wait_seconds===''||snap.reply_wait_seconds===null)delete snap.reply_wait_seconds;
  if(Array.isArray(snap.accounts)){
   snap.accounts=snap.accounts.map(a=>{
    const acc={...a};
@@ -862,7 +863,10 @@ function renderMessagerAuthBarOnly(){
   const busy=Boolean(state.status?.busy&&!state.status?.scanning);
   const modalHtml=messagerAuthModalHtml(state.messager,{closeAction:'close-modal',busy,syncing:Boolean(state.messagerAuthSyncing),detectingAcc:state.messagerAuthDetecting||'',error:state.messagerAuthErr||''});
   if(modalHtml!==state._lastAuthModalHtml){
-   const savedDraft=modal.querySelector('#messager-auth-tokens-input')?.value||'';
+   const prevInp=modal.querySelector('#messager-auth-tokens-input');
+   const savedDraft=prevInp?.value||'';
+   const savedSelStart=typeof prevInp?.selectionStart==='number'?prevInp.selectionStart:null;
+   const savedSelEnd=typeof prevInp?.selectionEnd==='number'?prevInp.selectionEnd:savedSelStart;
    const prevScroll=modal.scrollTop;
    const focusId=modal.contains(document.activeElement)?document.activeElement.id:'';
    modal.innerHTML=modalHtml;
@@ -870,7 +874,10 @@ function renderMessagerAuthBarOnly(){
    const nextInp=modal.querySelector('#messager-auth-tokens-input');
    if(nextInp&&savedDraft)nextInp.value=savedDraft;
    modal.scrollTop=prevScroll;
-   if(focusId==='messager-auth-tokens-input'&&nextInp)nextInp.focus({preventScroll:true});
+   if(focusId==='messager-auth-tokens-input'&&nextInp){
+    nextInp.focus({preventScroll:true});
+    if(savedSelStart!==null&&nextInp.setSelectionRange){try{nextInp.setSelectionRange(savedSelStart,savedSelEnd??savedSelStart);}catch{}}
+   }
    const authErr=modal.querySelector('#messager-auth-err');
    if(authErr&&!authErr.hidden&&authErr.textContent.trim())authErr.scrollIntoView({block:'nearest'});
   }
@@ -1372,10 +1379,14 @@ async function saveConfig(){
   try{prevAutoBase=state.automationExtBaseline?JSON.parse(state.automationExtBaseline):null;}catch{prevAutoBase=null;}
   autoLowResUnchanged=Boolean(!prevAutoBase||prevAutoBase.lowRes===Boolean(state.lowResourceMode));
   state.automation.revision=saved.revision;
+  const validNames=new Set((state.draft.accounts||[]).map(a=>a.name));
+  if(state.automation.settings?.accounts?.length){
+   state.automation.settings.accounts=[...new Set(state.automation.settings.accounts.map(n=>renames[n]||n).filter(n=>validNames.has(n)))];
+  }
   if(state.automationDraft?.schedule?.accounts?.length){
-   const validNames=new Set((state.draft.accounts||[]).map(a=>a.name));
    state.automationDraft.schedule.accounts=[...new Set(state.automationDraft.schedule.accounts.map(n=>renames[n]||n).filter(n=>validNames.has(n)))];
   }
+  syncAutomationDirty();
  }else if(state.automation){state.automation=null;state.automationDraft=null;}
  if(state.accountFilter&&renames[state.accountFilter])state.accountFilter=renames[state.accountFilter];
  if(state.messagerDraft?.account&&renames[state.messagerDraft.account])state.messagerDraft.account=renames[state.messagerDraft.account];
@@ -1578,7 +1589,7 @@ function showModal(html,label='操作窗口',{keepEditor=false,keepAuth=false,ke
  modal.innerHTML=html;
  if(!modal.open)modal.showModal();
 }
-function closeModal(){const cancelEditorTopicScan=Boolean(state.editor?.topicsLoading&&state.editor?.topicsRemotePending);pendingEditorRedraw=false;state.editor=null;state.pendingPlan=null;state.pendingDelete=null;state.pendingCopy=null;state.pendingStartPresetId=null;state.pendingStartFromDirty=false;state.messagerAuthOpen=false;state.messagerAuthErr='';state._lastAuthModalHtml='';modal.close();if(cancelEditorTopicScan)api('/api/cancel',{}).catch(()=>{});}
+function closeModal(){const cancelEditorTopicScan=Boolean(state.editor?.topicsLoading&&state.editor?.topicsRemotePending);pendingEditorRedraw=false;state.editor=null;state.pendingPlan=null;state.pendingDelete=null;state.pendingCopy=null;state.pendingStartPresetId=null;state.pendingStartFromDirty=false;state.pendingStartIsPreset=false;state.pendingStartTodaySent=0;state.messagerAuthOpen=false;state.messagerAuthErr='';state._lastAuthModalHtml='';modal.close();if(cancelEditorTopicScan)api('/api/cancel',{}).catch(()=>{});}
 function stopQrPoll(){if(qrPollTimer){clearTimeout(qrPollTimer);qrPollTimer=null;}}
 function qrLoginModalHtml(qr){
  const acc=esc(qr?.account||'');
@@ -2120,7 +2131,7 @@ function messagerRenameModalHtml(target){
  </form>`;
 }
 
-function messagerStartModalHtml(src,todaySent=0,isPreset=false,{zone='Asia/Hong_Kong',nowMs=Date.now(),draftDirty=false}={}){
+function messagerStartModalHtml(src,todaySent=0,isPreset=false,{zone='Asia/Hong_Kong',nowMs=Date.now(),draftDirty=false,saveChecked=true,ignoreWindowsChecked=null}={}){
  const batch=Number(src.batch_size||10),total=Number(src.total_count||0);
  const needRest=batch>1&&batch<total;
  const restPart=needRest?`；批间休息 ${src.rest_min_seconds}–${src.rest_max_seconds} 秒`:'';
@@ -2141,13 +2152,15 @@ function messagerStartModalHtml(src,todaySent=0,isPreset=false,{zone='Asia/Hong_
  const poolText=hasCf?`语料 TXT「${esc(cfEntry?.name||cfLabel)}」共 ${msgCount} 条`:`共 ${msgCount} 条`;
  const heading=isPreset?`确认运行预设「${esc(src.name||src.title||src.chat)}」？`:'确认启动群聊定量发言？';
  const winStatus=wins.length?inspectWindowStatusForNow(wins,zone,nowMs):null;
+ const ignChecked=ignoreWindowsChecked!==null?Boolean(ignoreWindowsChecked):Boolean(winStatus?.ended?.length);
  const winBypassHtml=wins.length
   ?(winStatus.ended.length
-   ?`<div class="dialog-error">提示：今日已有 ${winStatus.ended.length} 个时间段（${esc(winStatus.ended.map(w=>`${w.start_time}–${w.end_time}`).join('、'))}）已过结束时间（涉及 ${winStatus.endedCountSum} 条）${winStatus.allEnded?'，当前已无法按设定时间段启动。':'，未勾选下方选项时将跳过已过时段。'}</div><label class="check-label"><input type="checkbox" id="messager-ignore-windows" checked>忽略今日已过时间段限制，按分批间隔立即发送全部 ${total} 条（不改动预设的每日定时配置）</label>`
-   :`<label class="check-label"><input type="checkbox" id="messager-ignore-windows">跳过时间段等待，本次按分批间隔立即发送全部 ${total} 条</label>`)
+   ?`<div class="dialog-error">提示：今日已有 ${winStatus.ended.length} 个时间段（${esc(winStatus.ended.map(w=>`${w.start_time}–${w.end_time}`).join('、'))}）已过结束时间（涉及 ${winStatus.endedCountSum} 条）${winStatus.allEnded?'，当前已无法按设定时间段启动。':'，未勾选下方选项时将跳过已过时段。'}</div><label class="check-label"><input type="checkbox" id="messager-ignore-windows" ${ignChecked?'checked':''}>忽略今日已过时间段限制，按分批间隔立即发送全部 ${total} 条（不改动预设的每日定时配置）</label>`
+   :`<label class="check-label"><input type="checkbox" id="messager-ignore-windows" ${ignChecked?'checked':''}>跳过时间段等待，本次按分批间隔立即发送全部 ${total} 条</label>`)
   :'';
+ const dirtyHint='启动前同步保存当前修改到预设（取消勾选则不保存，仅按当前表单临时运行）';
  const dirtySaveHtml=draftDirty
-  ?`<label class="check-label"><input type="checkbox" id="messager-save-before-start" checked>启动前同步保存当前修改到预设</label>`
+  ?`<label class="check-label"><input type="checkbox" id="messager-save-before-start" ${saveChecked?'checked':''}>${dirtyHint}</label>`
   :'';
  const etaNow=estimateMessagerCompletion(src,{nowMs,zone,startMsOverride:nowMs});
  const etaDesc=`预计总耗时约 ${formatDuration(etaNow.totalSeconds)}${etaNow.clockText?`（若现在启动预计 ${etaNow.clockText} 完成）`:''}`;
@@ -2962,7 +2975,9 @@ async function onAction(el){
   }
   state.pendingStartPresetId=item.id;
   state.pendingStartFromDirty=editingDirty;
-  showModal(messagerStartModalHtml(editingDirty?state.messagerDraft:item,sentToday,true,{...messagerClockContext(),draftDirty:editingDirty}),'确认启动预设发言');
+  state.pendingStartIsPreset=true;
+  state.pendingStartTodaySent=sentToday;
+  showModal(messagerStartModalHtml(editingDirty?state.messagerDraft:item,sentToday,true,{...messagerClockContext(),draftDirty:editingDirty,saveChecked:true}),'确认启动预设发言');
   return;
  }
  if(el.dataset.action==='start-messager'){
@@ -2974,7 +2989,9 @@ async function onAction(el){
   const draftDirty=hasSavedPreset&&isMessagerDraftDirty(draft,state.messager?.tasks||[]);
   state.pendingStartPresetId=hasSavedPreset&&!draftDirty?draft.id:null;
   state.pendingStartFromDirty=draftDirty;
-  showModal(messagerStartModalHtml(draft,risk.todaySent,false,{...messagerClockContext(),draftDirty}),'确认启动群聊发言');
+  state.pendingStartIsPreset=false;
+  state.pendingStartTodaySent=risk.todaySent;
+  showModal(messagerStartModalHtml(draft,risk.todaySent,false,{...messagerClockContext(),draftDirty,saveChecked:true}),'确认启动群聊发言');
   return;
  }
  if(el.dataset.action==='confirm-start-messager'){
@@ -2992,6 +3009,8 @@ async function onAction(el){
   await api('/api/messager/start',payload);
   state.pendingStartPresetId=null;
   state.pendingStartFromDirty=false;
+  state.pendingStartIsPreset=false;
+  state.pendingStartTodaySent=0;
   closeModal();
   await Promise.all([refreshStatus(),loadMessager(false)]);
   render();notify('群聊发言任务已启动');
@@ -3245,6 +3264,7 @@ async function onAction(el){
   };
   state.lowResourceMode=true;
   state.messagerMaxConcurrency=1;
+  state.openPicker=null;
   markAutomationDirty();
   render();
   notify('已套用低配云主机省资源与全链路容错策略，点击「保存设置」即可生效');
@@ -3588,6 +3608,13 @@ async function onAction(el){
   if(chooserState.loading)return;
   const selected=state.chooser.dialogs.filter(d=>state.chooser.checked.has(String(d.id)));
   if(selected.some(d=>d.is_forum||String(d.id).startsWith('-')&&d.is_forum===undefined))throw new Error('论坛群需要逐个选择话题；请刷新列表后单独选用这些群。');
+  const normChat=v=>String(v||'').trim().replace(/^#/,'').toLowerCase();
+  const existingPre=new Set(account.groups.map(g=>normChat(g.chat)));
+  // 在扫描远端话题前先本地预校验所有候选动作，避免耗时扫描后才发现规则填写不全
+  for(const id of state.chooser.checked){
+   if(existingPre.has(normChat(id)))continue;
+   normalizeActions(state.editor.actions,id);
+  }
   chooserState.loading=true;chooserState.error='';drawChooser();
   try{
    for(const dialog of selected.filter(d=>String(d.id).startsWith('-'))){
@@ -3595,7 +3622,6 @@ async function onAction(el){
     if(!chooser.open||state.chooser!==chooserState||state.editor!==editor)return;
     if(info.is_forum){dialog.is_forum=true;state.chooser.checked.delete(String(dialog.id));throw new Error('「'+dialog.title+'」是论坛群，请单独选择话题后添加。');}
    }
-   const normChat=v=>String(v||'').trim().replace(/^#/,'').toLowerCase();
    const existing=new Set(account.groups.map(g=>normChat(g.chat)));
    const toAdd=[];
    for(const id of state.chooser.checked){
@@ -3692,8 +3718,8 @@ async function onAction(el){
  if(action==='import-config')document.querySelector('#config-file').click();
 }
 
-const inFlightActions=new Set(['open-remote-mobile','detect-remote-public-ip','save-remote-public-url','recheck','probe-chat','save-config','save-automation','reload-automation','confirm-run','confirm-probe','recheck-all','recheck-selected-chats','recheck-from-plan','confirm-delete','confirm-clear-session','confirm-delete-messager-preset','confirm-delete-corpus-file','cancel','login','retry-qr-login','switch-window-login','history-prev','history-next','history-reset','history-range','export-history','download-logs','refresh-logs','log-reset','choose-batch','refresh-chooser','save-messager-preset','messager-save-new-preset','messager-open-reserve','messager-preset-reserve','messager-preset-cancel-reserve','duplicate-messager-preset','toggle-messager-daily','toggle-messager-checkin','run-messager-preset','run-checkin-messager','confirm-start-messager','continue-messager','pause-messager','resume-messager','stop-messager','apply-messager-adjust','apply-resume-messager-adjust','dismiss-messager-run','cleanup-messager-deletes','clear-messager-deletes','messager-probe-target','messager-sync-auth','messager-detect-uid','messager-remove-auth','check-update','cancel-update','apply-update','restart-service','export-cloud-bundle','cloud-diagnose','test-proxy','test-proxy-cloud','import-cloud-bundle']);
-const busyAllowedActions=new Set(['open-remote-mobile','detect-remote-public-ip','save-remote-public-url','cancel','cancel-update','refresh-chooser','history-prev','history-next','history-reset','history-range','export-history','download-logs','refresh-logs','log-reset','pause-messager','resume-messager','stop-messager','apply-messager-adjust','apply-resume-messager-adjust','dismiss-messager-run','messager-sync-auth','messager-detect-uid','messager-remove-auth','messager-probe-target']);
+const inFlightActions=new Set(['open-remote-mobile','detect-remote-public-ip','save-remote-public-url','recheck','probe-chat','save-config','save-automation','reload-automation','confirm-run','confirm-probe','recheck-all','recheck-selected-chats','recheck-from-plan','confirm-delete','confirm-clear-session','confirm-delete-messager-preset','confirm-delete-corpus-file','cancel','login','retry-qr-login','switch-window-login','history-prev','history-next','history-reset','history-range','export-history','download-logs','refresh-logs','log-reset','choose-batch','refresh-chooser','save-messager-preset','messager-save-new-preset','messager-open-reserve','messager-preset-reserve','messager-preset-cancel-reserve','duplicate-messager-preset','toggle-messager-daily','toggle-messager-checkin','run-messager-preset','run-checkin-messager','confirm-start-messager','continue-messager','pause-messager','resume-messager','stop-messager','apply-messager-adjust','apply-resume-messager-adjust','dismiss-messager-run','cleanup-messager-deletes','clear-messager-deletes','messager-probe-target','messager-open-auth-modal','messager-sync-auth','messager-detect-uid','messager-remove-auth','check-update','cancel-update','apply-update','restart-service','export-cloud-bundle','cloud-diagnose','test-proxy','test-proxy-cloud','import-cloud-bundle']);
+const busyAllowedActions=new Set(['open-remote-mobile','detect-remote-public-ip','save-remote-public-url','cancel','cancel-update','refresh-chooser','history-prev','history-next','history-reset','history-range','export-history','download-logs','refresh-logs','log-reset','pause-messager','resume-messager','stop-messager','apply-messager-adjust','apply-resume-messager-adjust','dismiss-messager-run','messager-open-auth-modal','messager-sync-auth','messager-detect-uid','messager-remove-auth','messager-probe-target']);
 document.addEventListener('pointerdown',ev=>{isPointerDown=true;lastPointerDownEl=ev.target instanceof Element?ev.target:null;},true);
 const endPointer=()=>{
  isPointerDown=false;
@@ -3754,7 +3780,10 @@ document.addEventListener('click',event=>{
      else el.disabled=isUpdateBusy||serverBusy||wasDisabled;
     }
     syncExecutionButtons();syncAccountsRuntime();
-    if(state.page==='messager')syncMessagerPrecheck();
+    if(state.page==='messager'){
+     syncMessagerPrecheck();
+     if(el.closest?.('#messager-presets'))renderMessagerAuthBarOnly();
+    }
     if(state.page==='automation')syncAutomationRuntime();
    }
   });
@@ -4162,6 +4191,11 @@ document.addEventListener('change',event=>{
   const targetPresetId=targetDraft.id||'';
   if(state.uploadingCorpusFiles)return;
   state.uploadingCorpusFiles=true;
+  const upBtn=main.querySelector('[data-action="messager-upload-corpus-files"]');
+  const cfSel=main.querySelector('#messager-corpus-file');
+  const origBtnHtml=upBtn?upBtn.innerHTML:'';
+  if(upBtn){upBtn.disabled=true;upBtn.textContent='正在上传…';}
+  if(cfSel)cfSel.disabled=true;
   (async()=>{
    const fd=new FormData();
    for(const f of files)fd.append('files',f,f.name);
@@ -4180,13 +4214,19 @@ document.addEventListener('change',event=>{
     state.messagerDraft.corpus_file_count=Number(firstUploaded.line_count||0);
    }
    await refreshStatus();
+   state.uploadingCorpusFiles=false;
    if(state.page==='messager')render();
    const upCnt=Array.isArray(res.uploaded)?res.uploaded.length:files.length;
    const skipLong=Number(res.skipped_too_long||0);
    const warns=Array.isArray(res.warnings)?res.warnings.filter(Boolean):[];
    const extraMsg=[skipLong>0?`已自动跳过 ${skipLong} 行超长（>500 字）内容`:'',...warns].filter(Boolean).join('；');
    notify(`已上传 ${upCnt} 份语料 TXT${firstUploaded&&sameCtx?`并切换至「${firstUploaded.name}（${firstUploaded.line_count} 条）」`:''}${extraMsg?`（${extraMsg}）`:''}`,warns.length?'warn':false);
-  })().catch(e=>notify('上传语料 TXT 失败：'+e.message,true)).finally(()=>{state.uploadingCorpusFiles=false;});
+  })().catch(e=>notify('上传语料 TXT 失败：'+e.message,true)).finally(()=>{
+   state.uploadingCorpusFiles=false;
+   const msgBusy=isDraftAccountActive();
+   if(upBtn?.isConnected){upBtn.disabled=msgBusy;if(origBtnHtml)upBtn.innerHTML=origBtnHtml;}
+   if(cfSel?.isConnected)cfSel.disabled=msgBusy;
+  });
   return;
  }
  if(el.id==='reserve-preset-id'){
@@ -4216,8 +4256,9 @@ document.addEventListener('change',event=>{
  }
  if(el.dataset.messager==='chat'&&state.messagerDraft){
   const v=el.value.trim().replace(/^#/,'');
-  const nextClickAct=lastPointerDownEl?.closest?.('button')?.dataset?.action||'';
-  const skipAutoTopic=['messager-open-chooser','messager-probe-target','messager-load-topics','close-modal'].includes(nextClickAct);
+  const nextBtn=lastPointerDownEl?.closest?.('button');
+  const nextClickAct=nextBtn?.dataset?.action||'';
+  const skipAutoTopic=['messager-open-chooser','messager-probe-target','messager-load-topics','close-modal','save-messager-preset','messager-save-new-preset','start-messager','new-messager-draft','messager-open-reserve','load-messager-preset'].includes(nextClickAct)||nextBtn?.type==='submit';
   if(!skipAutoTopic&&/^-?\d+$/.test(v)&&state.messagerDraft.account)loadMessagerTopics().catch(e=>notify(e.message,true));
   else renderMessagerTopicsOnly();
  }
@@ -4275,7 +4316,7 @@ document.addEventListener('change',event=>{
   const upBtn=modal.querySelector(`[data-action="upload-action-image"][data-index="${actIdx}"]`);
   if(upBtn)upBtn.disabled=true;
   uploadFile('/api/images/upload',file).then(res=>{
-   if(state.editor!==targetEditor||!modal.open)return;
+   if(state.editor!==targetEditor||!modal.open||!targetEditor.actions?.includes(act))return;
    targetEditor.lastError='';
    const list=words(lines(act.image||''));
    if(!list.includes(res.path))list.push(res.path);
@@ -4297,8 +4338,9 @@ document.addEventListener('change',event=>{
  }
  if(el.dataset.editor==='chat'){
   const v=el.value.trim().replace(/^#/,'');
-  const nextClickAct=lastPointerDownEl?.closest?.('button')?.dataset?.action||'';
-  const skipAutoTopic=['close-modal','open-chooser','load-topics'].includes(nextClickAct);
+  const nextBtn=lastPointerDownEl?.closest?.('button');
+  const nextClickAct=nextBtn?.dataset?.action||'';
+  const skipAutoTopic=['close-modal','open-chooser','load-topics'].includes(nextClickAct)||nextBtn?.type==='submit';
   const curAcc=state.draft?.accounts?.[state.accountIndex];
   const origName=curAcc?state.origins.get(curAcc):'';
   const liveAcc=(state.status?.accounts||[]).find(a=>a.name===(origName||curAcc?.name));
@@ -4531,6 +4573,19 @@ document.addEventListener('submit',event=>{
    const randomStart=Boolean(form.querySelector('#reserve-random-start')?.checked);
    const saveBefore=Boolean(form.querySelector('#reserve-save-before-submit')?.checked);
    let presetId=String(fd.get('preset_id')||'');
+   const tasksList=state.messager?.tasks||[];
+   const targetTask=tasksList.find(t=>t.id===presetId);
+   const useDraftStop=Boolean(saveBefore&&state.messagerDraft?.id===presetId);
+   const checkStop=useDraftStop?(state.messagerDraft.stop_time_enabled===false?'':normalizeHmTime(state.messagerDraft.stop_time||'')):normalizeHmTime(targetTask?.stop_time||targetTask?.reservation?.stop_time||'');
+   if(/^(?:[01]\d|2[0-3]):[0-5]\d$/.test(checkStop)){
+    const toMin=hm=>Number(hm.slice(0,2))*60+Number(hm.slice(3,5));
+    const sm=toMin(startTime),em=toMin(endTime),stm=toMin(checkStop);
+    const span=(em>sm)?(em-sm):(em+1440-sm);
+    const stopOff=(stm>=sm)?(stm-sm):(stm+1440-sm);
+    if(stopOff===0||stopOff<span){
+     return showErr(stopOff===0?`方案最晚停止时间（${checkStop}）不能与预约开始时间相同`:`方案最晚停止时间（${checkStop}）早于预约启动窗口结束时间（${endTime}），请先调晚方案停止时间或调整预约窗`);
+    }
+   }
    let savedDraftInModal=false;
    try{
     if(saveBefore&&state.messagerDraft?.id===presetId){
@@ -4630,8 +4685,28 @@ document.addEventListener('submit',event=>{
     }else if(res.restarting&&portChanged){
      notify(`已开启远程监听并切换到端口 ${res.gui_port}，请在新端口页面重新打开`,'warn');
     }else if(res.deferred_restart){
+     const warnBlock=form.closest('.evidence-block');
+     if(warnBlock){
+      warnBlock.classList.remove('draft-warning');
+      const eb=warnBlock.querySelector('.eyebrow');
+      if(eb)eb.textContent='远程监听配置已保存 · 待重启生效';
+      const note=warnBlock.querySelector('p.small-note');
+      if(note)note.textContent=res.message||'已保存局域网/公网监听与访问令牌；当前有任务正在运行，未自动重启，待任务空闲后可再次点击下方按钮或手动重启控制台生效。';
+     }
+     const submitSpan=form.querySelector('button[type="submit"] span');
+     if(submitSpan)submitSpan.textContent='更新配置并重启';
      notify(res.message||'远程监听配置与访问令牌已保存；当前有任务正在运行，未自动重启，待任务空闲或手动重启控制台后生效','warn');
     }else{
+     const warnBlock=form.closest('.evidence-block');
+     if(warnBlock){
+      warnBlock.classList.remove('draft-warning');
+      const eb=warnBlock.querySelector('.eyebrow');
+      if(eb)eb.textContent='远程监听配置已保存 · 待重启生效';
+      const note=warnBlock.querySelector('p.small-note');
+      if(note)note.textContent='局域网/公网监听地址与访问令牌已写入配置，请手动重启本服务后生效，或在下方修改后重新提交。';
+     }
+     const submitSpan=form.querySelector('button[type="submit"] span');
+     if(submitSpan)submitSpan.textContent='更新配置并重启';
      notify('远程访问配置已保存，请手动重启本服务后生效','warn');
     }
    }catch(err){
@@ -4676,7 +4751,7 @@ document.addEventListener('submit',event=>{
 
 modal.addEventListener('click',event=>{const disLink=event.target.closest('a#remote-open-link[aria-disabled="true"]');if(disLink)event.preventDefault();});
 modal.addEventListener('cancel',event=>{if(state.editor){event.preventDefault();notify('请使用保存到草稿或取消按钮关闭，避免丢失规则修改');return;}if(state.qrLogin&&['starting','waiting_qr','awaiting_password'].includes(state.qrLogin.status)){event.preventDefault();closeQrLoginModal().catch(()=>{});}});
-modal.addEventListener('close',()=>{if(modal.open)return;pendingEditorRedraw=false;const activeQr=state.qrLogin&&['starting','waiting_qr','awaiting_password'].includes(state.qrLogin.status);const cancelEditorTopicScan=Boolean(state.editor?.topicsLoading&&state.editor?.topicsRemotePending);const wasAuthOpen=Boolean(state.messagerAuthOpen);qrStateEpoch++;qrPollInFlight=0;qrPasswordSubmitting=false;stopQrPoll();state.qrLogin=null;state.editor=null;state.pendingPlan=null;state.pendingDelete=null;state.pendingCopy=null;state.pendingStartPresetId=null;state.pendingStartFromDirty=false;state.messagerAuthOpen=false;state.messagerAuthErr='';state._lastAuthModalHtml='';if(activeQr||cancelEditorTopicScan){api('/api/cancel',{}).catch(()=>{});}if(wasAuthOpen&&state.page==='messager')renderMessagerAuthBarOnly();if(state._pendingProbeResult){const pr=state._pendingProbeResult;state._pendingProbeResult=null;setTimeout(()=>{if(!modal.open)showProbe(pr);},0);}});
+modal.addEventListener('close',()=>{if(modal.open)return;pendingEditorRedraw=false;const activeQr=state.qrLogin&&['starting','waiting_qr','awaiting_password'].includes(state.qrLogin.status);const cancelEditorTopicScan=Boolean(state.editor?.topicsLoading&&state.editor?.topicsRemotePending);const wasAuthOpen=Boolean(state.messagerAuthOpen);qrStateEpoch++;qrPollInFlight=0;qrPasswordSubmitting=false;stopQrPoll();state.qrLogin=null;state.editor=null;state.pendingPlan=null;state.pendingDelete=null;state.pendingCopy=null;state.pendingStartPresetId=null;state.pendingStartFromDirty=false;state.pendingStartIsPreset=false;state.pendingStartTodaySent=0;state.messagerAuthOpen=false;state.messagerAuthErr='';state._lastAuthModalHtml='';if(activeQr||cancelEditorTopicScan){api('/api/cancel',{}).catch(()=>{});}if(wasAuthOpen&&state.page==='messager')renderMessagerAuthBarOnly();if(state._pendingProbeResult){const pr=state._pendingProbeResult;state._pendingProbeResult=null;setTimeout(()=>{if(!modal.open)showProbe(pr);},0);}});
 modal.addEventListener('toggle',event=>{if(event.target.matches('.advanced-editor')&&state.editor)state.editor.advancedOpen=event.target.open;},true);
 chooser.addEventListener('close',()=>{const wasDialogChooser=state.chooserMode==='dialogs';const wasScanning=wasDialogChooser&&Boolean(state.chooser?.loading||(state.status?.busy&&state.status?.job?.mode==='scan'));state.chooser.loading=false;state.chooserMode='';if(state.chooserTarget==='accounts'&&state.editor?.standaloneBatch)state.editor=null;state.chooserTarget='accounts';if(wasScanning)api('/api/cancel',{}).catch(()=>{});});
 main.addEventListener('toggle',event=>{if(event.target.matches('.global-settings'))state.globalOpen=event.target.open;},true);

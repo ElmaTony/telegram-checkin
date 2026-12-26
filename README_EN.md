@@ -11,7 +11,7 @@
   <p>No <code>api_id</code> or <code>api_hash</code> required. Sign in once via QR code and run 24/7 unattended on desktop or low-spec Windows &amp; Linux cloud servers.</p>
 
   <p>
-    <a href="#download"><strong>Download v1.14.1</strong></a> ·
+    <a href="#download"><strong>Download v1.14.2</strong></a> ·
     <a href="#key-features">Features</a> ·
     <a href="#screenshots">Screenshots</a> ·
     <a href="#quick-start">Quick Start</a> ·
@@ -46,7 +46,7 @@
 | **Evidence Attribution & Anti-Resend** | Anchors bot replies, modals, toasts, and button updates to message IDs and send timestamps to separate **Confirmed / Unconfirmed / Failed**; already-sent or uncertain chats default to read-only rechecks instead of blind resends. |
 | **Lossless Cloud Draft Protection** | Automatically backs up and clears existing input drafts before acting, then restores them to the exact account, chat, and forum topic upon success, failure, or cancellation; keeps a local backup and warning if safe restoration cannot be verified. |
 | **Unattended Schedule & WeChat Summaries** | Custom-timezone daily scheduler with ServerChan WeChat summaries that orchestrates **Messager yield → main check-in → safe retry for unsent transient failures → delayed read-only recheck → summary push → Messager resume & linked dispatch**. |
-| **Unified Liquid Glass & Mobile `/m`** | Desktop `/` and mobile `/m` share a four-tier Liquid Glass spatial hierarchy and light/dark/system optical material system (featuring dual high-res SVG refraction maps with subtle RGB dispersion, dynamic tilt-angle 1px Fresnel rim highlights, spring micro-feedback, smooth specular fade, and reduced-motion/no-blur fallbacks). Topbar includes an offline SVG QR modal with public-IP probing (`gui_public_url`), validated `gui_host`, CSRF/Host/proxy-redacted management guards, and deferred listener reloads, while `/m` adds resend confirmation sheets, full error/draft warning/candidate reply details, flicker-free incremental log/ETA updates, 2FA poll-epoch guards, and polling-safe drafts. |
+| **Unified Liquid Glass & Mobile `/m`** | Desktop `/` and mobile `/m` share a four-tier Liquid Glass spatial hierarchy and light/dark/system optical material system (featuring dual high-res SVG refraction maps with subtle RGB dispersion, dome-glint press micro-expansion, dynamic tilt-angle 1px Fresnel rim highlights, spring micro-feedback, smooth specular fade, and reduced-motion/no-blur fallbacks). Topbar includes an offline SVG QR modal with public-IP probing (`gui_public_url`), validated `gui_host`, CSRF/Host/proxy-redacted management guards, and deferred listener reloads, while `/m` adds resend confirmation sheets, full error/draft warning/candidate reply details, flicker-free incremental log/ETA updates, 2FA poll-epoch guards, and polling-safe drafts. |
 | **Parallel Messaging & UID Auth Gate** | Independent per-account concurrent messaging with **hybrid Ed25519 offline token + async signed revocation verification and dual-gate real Telegram UID checks** (automatically reads local Chromium LevelDB profiles offline so upgrades/token imports match logged-in accounts immediately without blocking check-ins), **scheme-level `max_per_minute` (60s sliding-window cap)** and **`stop_time`**, inline paused edits, multi-file `.txt` corpora, and anti-flood breakers. |
 
 ```mermaid
@@ -79,32 +79,32 @@ flowchart LR
 
 ## Download
 
-Current stable release: **v1.14.1** (standalone archives bundle the full Python runtime—no separate Python installation required; the browser kernel is downloaded on first setup).
+Current stable release: **v1.14.2** (standalone archives bundle the full Python runtime—no separate Python installation required; the browser kernel is downloaded on first setup).
 
 | Platform & Architecture | Standalone Archive | SHA-256 |
 | --- | --- | --- |
-| **Windows x64** | [`telegram-checkin-v1.14.1-windows-x64.zip`](https://github.com/ElmaTony/telegram-checkin/releases/download/v1.14.1/telegram-checkin-v1.14.1-windows-x64.zip) | [`.sha256`](https://github.com/ElmaTony/telegram-checkin/releases/download/v1.14.1/telegram-checkin-v1.14.1-windows-x64.zip.sha256) |
-| **Linux x64** | [`telegram-checkin-v1.14.1-linux-x64.tar.gz`](https://github.com/ElmaTony/telegram-checkin/releases/download/v1.14.1/telegram-checkin-v1.14.1-linux-x64.tar.gz) | [`.sha256`](https://github.com/ElmaTony/telegram-checkin/releases/download/v1.14.1/telegram-checkin-v1.14.1-linux-x64.tar.gz.sha256) |
-| **Linux ARM64** | [`telegram-checkin-v1.14.1-linux-arm64.tar.gz`](https://github.com/ElmaTony/telegram-checkin/releases/download/v1.14.1/telegram-checkin-v1.14.1-linux-arm64.tar.gz) | [`.sha256`](https://github.com/ElmaTony/telegram-checkin/releases/download/v1.14.1/telegram-checkin-v1.14.1-linux-arm64.tar.gz.sha256) |
-| **macOS Apple Silicon** | [`telegram-checkin-v1.14.1-macos-arm64.tar.gz`](https://github.com/ElmaTony/telegram-checkin/releases/download/v1.14.1/telegram-checkin-v1.14.1-macos-arm64.tar.gz) | [`.sha256`](https://github.com/ElmaTony/telegram-checkin/releases/download/v1.14.1/telegram-checkin-v1.14.1-macos-arm64.tar.gz.sha256) |
-| **macOS Intel** | [`telegram-checkin-v1.14.1-macos-x64.tar.gz`](https://github.com/ElmaTony/telegram-checkin/releases/download/v1.14.1/telegram-checkin-v1.14.1-macos-x64.tar.gz) | [`.sha256`](https://github.com/ElmaTony/telegram-checkin/releases/download/v1.14.1/telegram-checkin-v1.14.1-macos-x64.tar.gz.sha256) |
+| **Windows x64** | [`telegram-checkin-v1.14.2-windows-x64.zip`](https://github.com/ElmaTony/telegram-checkin/releases/download/v1.14.2/telegram-checkin-v1.14.2-windows-x64.zip) | [`.sha256`](https://github.com/ElmaTony/telegram-checkin/releases/download/v1.14.2/telegram-checkin-v1.14.2-windows-x64.zip.sha256) |
+| **Linux x64** | [`telegram-checkin-v1.14.2-linux-x64.tar.gz`](https://github.com/ElmaTony/telegram-checkin/releases/download/v1.14.2/telegram-checkin-v1.14.2-linux-x64.tar.gz) | [`.sha256`](https://github.com/ElmaTony/telegram-checkin/releases/download/v1.14.2/telegram-checkin-v1.14.2-linux-x64.tar.gz.sha256) |
+| **Linux ARM64** | [`telegram-checkin-v1.14.2-linux-arm64.tar.gz`](https://github.com/ElmaTony/telegram-checkin/releases/download/v1.14.2/telegram-checkin-v1.14.2-linux-arm64.tar.gz) | [`.sha256`](https://github.com/ElmaTony/telegram-checkin/releases/download/v1.14.2/telegram-checkin-v1.14.2-linux-arm64.tar.gz.sha256) |
+| **macOS Apple Silicon** | [`telegram-checkin-v1.14.2-macos-arm64.tar.gz`](https://github.com/ElmaTony/telegram-checkin/releases/download/v1.14.2/telegram-checkin-v1.14.2-macos-arm64.tar.gz) | [`.sha256`](https://github.com/ElmaTony/telegram-checkin/releases/download/v1.14.2/telegram-checkin-v1.14.2-macos-arm64.tar.gz.sha256) |
+| **macOS Intel** | [`telegram-checkin-v1.14.2-macos-x64.tar.gz`](https://github.com/ElmaTony/telegram-checkin/releases/download/v1.14.2/telegram-checkin-v1.14.2-macos-x64.tar.gz) | [`.sha256`](https://github.com/ElmaTony/telegram-checkin/releases/download/v1.14.2/telegram-checkin-v1.14.2-macos-x64.tar.gz.sha256) |
 
-[Release Source Archive](https://github.com/ElmaTony/telegram-checkin/releases/download/v1.14.1/telegram-checkin-v1.14.1.zip) ([`.sha256`](https://github.com/ElmaTony/telegram-checkin/releases/download/v1.14.1/telegram-checkin-v1.14.1.zip.sha256)) · [Latest Release](https://github.com/ElmaTony/telegram-checkin/releases/latest) · [All Releases](https://github.com/ElmaTony/telegram-checkin/releases)
+[Release Source Archive](https://github.com/ElmaTony/telegram-checkin/releases/download/v1.14.2/telegram-checkin-v1.14.2.zip) ([`.sha256`](https://github.com/ElmaTony/telegram-checkin/releases/download/v1.14.2/telegram-checkin-v1.14.2.zip.sha256)) · [Latest Release](https://github.com/ElmaTony/telegram-checkin/releases/latest) · [All Releases](https://github.com/ElmaTony/telegram-checkin/releases)
 
 <details>
 <summary>Verify SHA-256 checksums</summary>
 
 ```powershell
 # Windows (PowerShell)
-Get-FileHash .\telegram-checkin-v1.14.1-windows-x64.zip -Algorithm SHA256
+Get-FileHash .\telegram-checkin-v1.14.2-windows-x64.zip -Algorithm SHA256
 ```
 
 ```bash
 # Linux
-sha256sum -c telegram-checkin-v1.14.1-linux-x64.tar.gz.sha256
+sha256sum -c telegram-checkin-v1.14.2-linux-x64.tar.gz.sha256
 
 # macOS
-shasum -a 256 -c telegram-checkin-v1.14.1-macos-arm64.tar.gz.sha256
+shasum -a 256 -c telegram-checkin-v1.14.2-macos-arm64.tar.gz.sha256
 ```
 
 </details>

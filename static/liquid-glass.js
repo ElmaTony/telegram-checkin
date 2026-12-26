@@ -12,10 +12,14 @@ const DEFAULT_LENS_SPECS = [
 const DEFAULT_HIGHLIGHT_SELECTOR = [
  'button.primary',
  '#navigation button',
+ '.topbar',
  '.metric-card',
  '.overview-summary',
+ '.classification-bar',
  '.task-surface',
  '.messager-checkin-surface',
+ '.messager-reservations-bar',
+ '.messager-auth-bar',
  '.messager-preset-card',
  '.messager-runtime-card',
  '.messager-runtime-slot',
@@ -57,6 +61,7 @@ let activeGlowTarget = null;
 let activeGlowRect = null;
 let activeGlowRectTs = 0;
 let activePressTarget = null;
+let activePressLens = null;
 let pendingPointer = null;
 let pointerRafId = 0;
 let touchGlowTimer = 0;
@@ -218,7 +223,8 @@ function applyLensTransform(st){
  }else{
   st.el.classList.remove('is-traveling');
   st.el.style.removeProperty('--lg-travel');
-  st.el.style.transform=`translate3d(${st.x.toFixed(2)}px, ${st.y.toFixed(2)}px, 0)`;
+  const swell=st.el.classList.contains('is-pressed')?' scale(1.028, 1.04)':'';
+  st.el.style.transform=`translate3d(${st.x.toFixed(2)}px, ${st.y.toFixed(2)}px, 0)${swell}`;
  }
  st.el.style.opacity='1';
 }
@@ -445,6 +451,12 @@ function bindGlobalPointerPhysics(){
    activePressTarget.removeAttribute('data-lg-pressed');
    activePressTarget=null;
   }
+  if(activePressLens){
+   const st=activePressLens;
+   activePressLens=null;
+   if(st.el)st.el.classList.remove('is-pressed');
+   if(!st.animating)applyLensTransform(st);
+  }
  };
  window.addEventListener('scroll',invalidateGlowRect,{capture:true,passive:true});
  window.addEventListener('resize',invalidateGlowRect,{passive:true});
@@ -458,6 +470,24 @@ function bindGlobalPointerPhysics(){
    if(activePressTarget&&activePressTarget!==pressTarget)activePressTarget.removeAttribute('data-lg-pressed');
    pressTarget.setAttribute('data-lg-pressed','1');
    activePressTarget=pressTarget;
+  }
+  if(!prefersReducedMotion()){
+   for(const spec of activeLensSpecs){
+    const activeBtn=rawEl.closest(spec.activeSelector);
+    if(activeBtn&&activeBtn.closest(spec.selector)){
+     const st=lensStates.get(spec.key);
+     if(st?.el&&st.visible&&!st.animating){
+      if(activePressLens&&activePressLens!==st){
+       activePressLens.el?.classList.remove('is-pressed');
+       applyLensTransform(activePressLens);
+      }
+      st.el.classList.add('is-pressed');
+      applyLensTransform(st);
+      activePressLens=st;
+     }
+     break;
+    }
+   }
   }
   if(ev.pointerType==='touch'&&!prefersReducedMotion()){
    const glowTarget=rawEl.closest(activeHighlightSelector);

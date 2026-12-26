@@ -141,12 +141,6 @@ def _cached_gui_token():
     return str(read_cfg().get('gui_token') or '').strip()
 
 
-def _invalidate_state_cache():
-    with _CACHE_LOCK:
-        _STATE_CACHE['sig'] = None
-        _STATE_CACHE['data'] = None
-
-
 def _fast_load_state(*, readonly=False):
     if load_state is not _ORIGINAL_LOAD_STATE:
         return load_state()

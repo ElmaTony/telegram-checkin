@@ -1712,7 +1712,8 @@ export function messagerView(state){
       ...(cfMissing ? [option(selectedCfId, `${draft.corpus_file_name || selectedCfId}（文件已不存在）`, selectedCfId)] : []),
       ...corpusFiles.map(f => option(f.id, `${f.name}（${Number(f.line_count || 0).toLocaleString()} 条）`, selectedCfId)),
      ].join('');
-     const libraryBar = `<div class="messager-corpus-library-bar"><label class="messager-corpus-lib-select"><span>语料来源 / TXT 切换</span><select id="messager-corpus-file" data-messager="corpus_file" aria-label="选择语料 TXT 文件" ${msgActive?'disabled':''}>${cfSelectOptions}</select></label><div class="actions">${button('messager-upload-corpus-files', '批量上传语料 TXT', {kind:'small', iconName:'upload', disabled:msgActive})}</div></div><input id="messager-corpus-files-input" type="file" accept=".txt,text/plain" multiple class="file-import" ${msgActive?'disabled':''}>`;
+     const uploadingCorpus = Boolean(state.uploadingCorpusFiles);
+     const libraryBar = `<div class="messager-corpus-library-bar"><label class="messager-corpus-lib-select"><span>语料来源 / TXT 切换</span><select id="messager-corpus-file" data-messager="corpus_file" aria-label="选择语料 TXT 文件" ${msgActive||uploadingCorpus?'disabled':''}>${cfSelectOptions}</select></label><div class="actions">${button('messager-upload-corpus-files', uploadingCorpus ? '正在上传…' : '批量上传语料 TXT', {kind:'small', iconName:'upload', disabled:msgActive||uploadingCorpus})}</div></div><input id="messager-corpus-files-input" type="file" accept=".txt,text/plain" multiple class="file-import" ${msgActive||uploadingCorpus?'disabled':''}>`;
 
      if (selectedCfId) {
       const cfName = selectedCf?.name || draft.corpus_file_name || selectedCfId;

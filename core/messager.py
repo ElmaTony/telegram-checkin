@@ -1734,12 +1734,13 @@ class MessagerService:
         except Exception:
             lock = None
         try:
-            if path.is_file() and getattr(self, '_state_mtime_ns', 0):
+            if path.is_file():
                 try:
                     cur_mtime = path.stat().st_mtime_ns
                 except OSError:
                     cur_mtime = 0
-                if cur_mtime and cur_mtime != self._state_mtime_ns:
+                prev_mtime = getattr(self, '_state_mtime_ns', None)
+                if cur_mtime and cur_mtime != prev_mtime:
                     try:
                         disk_st = load_runtime_state(base_dir=self._base_dir, recover=False)
                         if isinstance(disk_st, dict):

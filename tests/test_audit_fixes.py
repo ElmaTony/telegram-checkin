@@ -2834,6 +2834,80 @@ class AuditV1130FixesAndPerfTests(unittest.TestCase):
         self.assertFalse(messager.MessagerService._is_finished_slot_sticky(cutoff_slot))
         self.assertFalse(messager.MessagerService._slot_can_continue('stopped', cutoff_slot, 3, 10, True))
 
+    def test_v1142_backend_audit_regressions(self):
+        from core import messager, notifications
+
+        # 1) gui.py 不应重复定义 _invalidate_state_cache
+        gui_src = (ROOT / 'gui.py').read_text(encoding='utf-8')
+        self.assertEqual(gui_src.count('def _invalidate_state_cache('), 1)
+
+        # 2) notifications.round_message 检测候选反馈应使用群专属判定词规则
+        today = f'{gui.local_now():%Y-%m-%d}'
+        cfg_n = {
+            'accounts': [{
+                'name': 'FixtureNoti',
+                'groups': [{
+                    'chat': '-100301',
+                    'title': '专属词通知群',
+                    'message': '签到',
+                    'success_keywords': ['今日专属积分已入账'],
+                }],
+            }]
+        }
+        st_n = {
+            '_last': {
+                'FixtureNoti': {
+                    '-100301': {
+                        'date': today,
+                        'confirm': 'unconfirmed',
+                        'sent': True,
+                        'evidence': [
+                            {'source': 'unrelated', 'mid': '99', 't': '签到回执：今日专属积分已入账'},
+                        ],
+                    }
+                }
+            }
+        }
+        _title, desc, issues = notifications.round_message(cfg_n, st_n, today=today)
+        self.assertTrue(issues)
+        self.assertIn('捕获到候选反馈，归属尚未确认', desc)
+
+        # 3) MessagerService._save_state 在本进程尚未落盘(_state_mtime_ns is None)但磁盘已出现外部进程状态时仍会合并
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            svc = messager.MessagerService(lambda: {'accounts': []}, lambda: False, base_dir=root)
+            self.assertIsNone(svc._state_mtime_ns)
+            state_file = messager._state_file(root)
+            state_file.parent.mkdir(parents=True, exist_ok=True)
+            ext_state = {
+                'runs': {
+                    'ExtAcc': {
+                        'run_id': 'ext-1',
+                        'account': 'ExtAcc',
+                        'status': 'completed',
+                        'sent_count': 2,
+                        'total_count': 2,
+                    }
+                },
+                'pending_deletes': [
+                    {'id': 'pd-ext-1', 'mid': '501', 'text': '测试待删消息', 'account': 'ExtAcc', 'chat': '-1001', 'due_ts': 9999999999.0}
+                ],
+                'daily_counts': {},
+            }
+            state_file.write_text(json.dumps(ext_state, ensure_ascii=False), encoding='utf-8')
+            svc._state.setdefault('runs', {})['LocalAcc'] = {
+                'run_id': 'loc-1',
+                'account': 'LocalAcc',
+                'status': 'completed',
+                'sent_count': 1,
+                'total_count': 1,
+            }
+            svc._save_state()
+            merged = json.loads(state_file.read_text(encoding='utf-8'))
+            self.assertIn('ExtAcc', merged.get('runs') or {})
+            self.assertIn('LocalAcc', merged.get('runs') or {})
+            self.assertTrue(any(it.get('id') == 'pd-ext-1' for it in (merged.get('pending_deletes') or [])))
+
 
 if __name__ == '__main__':
     unittest.main()

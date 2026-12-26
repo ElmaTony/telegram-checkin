@@ -914,6 +914,30 @@ async def main():
         await page.locator('.toast').filter(has_text='未保存输入').wait_for(state='visible')
         await page.locator('#sheet [data-action="close-sheet"]').first.click()
 
+        # v1.14.2: 移动端启动已过子时段方案时自动提示并勾选 #m-start-ignore-wins；系统 Tab 自动同步远端 automation 变更
+        orig_preset0 = copy.deepcopy(messager_data['tasks'][0])
+        messager_data['tasks'][0]['windows_enabled'] = True
+        messager_data['tasks'][0]['windows'] = [{'id': 'w-past', 'start_time': '00:05', 'end_time': '00:15', 'count': 5}]
+        status['server_time'] = 1797336000  # 2026-12-15 20:00 HKT，远晚于 00:15
+        async with page.expect_response('**/api/messager**'):
+            await page.locator('#m-refresh-btn').click()
+        await page.locator('[data-preset-id="preset-m1"] [data-action="m-start-preset"]').click()
+        await page.locator('#m-start-ignore-wins').wait_for(state='visible')
+        assert await page.locator('#m-start-ignore-wins').is_checked()
+        assert '已过结束时间' in (await page.locator('#sheet').inner_text())
+        await page.locator('#sheet [data-action="close-sheet"]').first.click()
+        messager_data['tasks'][0] = orig_preset0
+
+        await page.locator('#tab-system').click()
+        await page.locator('#m-sch-time').wait_for(state='visible')
+        if await page.locator('[data-action="reset-automation-draft"]').is_visible():
+            await page.locator('[data-action="reset-automation-draft"]').click()
+        automation_data['settings']['time'] = '11:25'
+        status['automation']['settings']['time'] = '11:25'
+        async with page.expect_response('**/api/automation'):
+            await page.locator('#m-refresh-btn').click()
+        await page.wait_for_function("document.querySelector('#m-sch-time')?.value === '11:25'", timeout=5000)
+
         assert not errors, errors
         await browser.close()
         print('Mobile UI verification passed across 390px and 320px viewports')

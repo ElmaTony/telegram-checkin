@@ -278,10 +278,11 @@ def _reason(result, cfg):
         )
         if uncertain or result.get('sent') is not True:
             return '发送状态待核对；请先查看 Telegram，勿直接重发。'
+        group_rule = result.get('_group') if isinstance(result.get('_group'), dict) else {}
         candidate = result.get('candidate_replies') or any(
             item.get('source') == 'unrelated'
             and any(word in item.get('t', '') for word in ('签到', '打卡', '积分'))
-            and judge_replies({}, cfg, [item.get('t', '')]) != 'unconfirmed'
+            and judge_replies(group_rule, cfg, [item.get('t', '')]) != 'unconfirmed'
             for item in result.get('evidence') or [])
         if candidate:
             return '已发出；捕获到候选反馈，归属尚未确认。'
@@ -380,7 +381,7 @@ def round_message(cfg, state, *, only=None, chats=None, chats_by_account=None, a
             name = str(group.get('title') or chat)
             if group.get('topic'):
                 name += ' / ' + group['topic']
-            rows.append({**result, 'account': acc_name, 'name': name, 'chat': chat, 'confirm': confirm})
+            rows.append({**result, 'account': acc_name, 'name': name, 'chat': chat, 'confirm': confirm, '_group': group})
     drafts = [row for row in rows if row.get('draft_warning')]
     shared = sum(row['confirm'] == 'success' and row.get('source') == 'shared' for row in rows)
     issues = bool(counts['unconfirmed'] or counts['failed'] or counts['pending'] or drafts or error or cancelled)

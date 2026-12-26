@@ -193,7 +193,7 @@
   background: var(--glass-sheen), var(--paper);
   backdrop-filter: blur(var(--glass-blur)) saturate(var(--glass-sat));
   -webkit-backdrop-filter: blur(var(--glass-blur)) saturate(var(--glass-sat));
-  box-shadow: var(--glass-rim), var(--shadow-md), 0 0 0 1px rgba(255, 255, 255, 0.22);
+  box-shadow: var(--glass-rim), var(--shadow-md), 0 0 0 1px rgba(255, 255, 255, 0.28), 0 24px 60px -18px rgba(0, 62, 148, 0.14);
 }
 
 .topbar {
@@ -210,10 +210,10 @@
   border-bottom: 1px solid var(--glass-border);
   border-top-left-radius: var(--r-2xl);
   border-top-right-radius: var(--r-2xl);
-  background: var(--glass-sheen), color-mix(in srgb, var(--glass) 84%, var(--panel-solid) 16%);
+  background: var(--glass-sheen), color-mix(in srgb, var(--glass) 82%, var(--panel-solid) 18%);
   backdrop-filter: blur(var(--glass-blur)) saturate(var(--glass-sat));
   -webkit-backdrop-filter: blur(var(--glass-blur)) saturate(var(--glass-sat));
-  box-shadow: var(--glass-rim), var(--shadow-xs);
+  box-shadow: var(--glass-rim), 0 8px 24px rgba(0, 52, 120, 0.06);
   font-size: 13px;
 }
 .breadcrumb {
@@ -996,7 +996,8 @@ button.filter-chip:hover:not(:disabled) { background: var(--accent-fill); border
 .row-run button {
   min-height: 28px;
   padding: 3px 10px;
-  background: var(--panel);
+  background-color: var(--panel);
+  background-image: var(--btn-sheen);
   white-space: nowrap;
   font-size: 12px;
   transition: none;
@@ -1033,7 +1034,7 @@ button.filter-chip:hover:not(:disabled) { background: var(--accent-fill); border
   backdrop-filter: blur(var(--glass-blur-sm)) saturate(var(--glass-sat));
   -webkit-backdrop-filter: blur(var(--glass-blur-sm)) saturate(var(--glass-sat));
   overflow-wrap: anywhere;
-  box-shadow: var(--glass-rim), var(--shadow-sm);
+  box-shadow: var(--glass-rim), var(--shadow-sm), inset 0 0 0 0.5px rgba(255, 255, 255, 0.36);
   transition: border-color 0.22s ease, box-shadow 0.22s ease;
   scroll-margin-top: 12px;
 }
@@ -1233,9 +1234,10 @@ button.filter-chip:hover:not(:disabled) { background: var(--accent-fill); border
 .save-bar.is-dirty .save-state { color: var(--warn); font-weight: 600; }
 .advanced-editor {
   padding: 13px 16px;
-  border: 1px solid var(--line);
+  border: 1px solid color-mix(in srgb, var(--glass-border) 68%, var(--line));
   border-radius: var(--r-lg);
-  background: var(--soft);
+  background: var(--glass-sheen), color-mix(in srgb, var(--soft) 84%, var(--panel) 16%);
+  box-shadow: var(--glass-rim), var(--shadow-xs);
 }
 .advanced-editor .fields { margin-top: 14px; }
 .account-meta-controls {
@@ -1745,9 +1747,10 @@ button.stats-row:hover:not(:disabled) {
 
 .topic-field {
   padding: 12px 13px;
-  border: 1px solid var(--line);
+  border: 1px solid color-mix(in srgb, var(--glass-border) 68%, var(--line));
   border-radius: var(--r-lg);
-  background: var(--soft);
+  background: var(--glass-sheen), color-mix(in srgb, var(--soft) 84%, var(--panel) 16%);
+  box-shadow: var(--glass-rim), var(--shadow-xs);
 }
 .topic-field button { align-self: flex-start; }
 .topic-field .required-mark, .topic-error { color: var(--bad); font-weight: 600; }
@@ -1981,9 +1984,10 @@ button.stats-row:hover:not(:disabled) {
 .action-editor {
   margin-top: 12px;
   padding: 14px 16px;
-  border: 1px solid var(--line);
+  border: 1px solid color-mix(in srgb, var(--glass-border) 70%, var(--line));
   border-radius: var(--r-lg);
-  background: var(--soft);
+  background: var(--glass-sheen), color-mix(in srgb, var(--soft) 84%, var(--panel) 16%);
+  box-shadow: var(--glass-rim), var(--shadow-xs);
 }
 .action-editor-head {
   display: flex;

@@ -1314,7 +1314,7 @@ async def main():
         await page.locator('#modal [data-action="close-modal"]').first.click()
         await page.locator('#modal').wait_for(state='hidden')
 
-        # v1.14.1: 预约弹窗取消勾选「同步保存表单修改」时，预览条数回退为已保存方案而非未保存草稿
+        # v1.14.1 & v1.14.2: 预约弹窗取消勾选同步保存预览回退 + 停止时间早于预约窗结束时间前端预检
         await page.locator('#messager-presets .messager-preset-card').first.locator('[data-action="load-messager-preset"]').click()
         saved_tot_v1141 = int(await page.locator('#messager-total').input_value() or '10')
         dirty_tot_v1141 = saved_tot_v1141 + 11
@@ -1324,8 +1324,22 @@ async def main():
         assert f'共 {dirty_tot_v1141} 条' in (await page.locator('#reserve-preset-meta').inner_text())
         await page.locator('#reserve-save-before-submit').uncheck()
         assert f'共 {saved_tot_v1141} 条' in (await page.locator('#reserve-preset-meta').inner_text())
+        # 勾选保存并测试当草稿启用 stop_time 早于预约窗结束时间时，前端直接报错拦截不提交 /api/messager/reserve
         await page.locator('#modal [data-action="close-modal"]').first.click()
         await page.locator('#modal').wait_for(state='hidden')
+        await page.locator('#messager-stop-enabled').check()
+        await page.locator('#messager-stop-time').fill('20:15')
+        await page.locator('#messager-presets .messager-preset-card').first.locator('[data-action="messager-preset-reserve"]').click()
+        await page.locator('#reserve-start-time').fill('20:00')
+        await page.locator('#reserve-end-time').fill('20:30')
+        reserve_posts_before = len([p for p in posts if p['path'] == '/api/messager/reserve'])
+        await page.locator('#messager-reserve-form button[type="submit"]').click()
+        await page.locator('#reserve-error').wait_for(state='visible')
+        assert '早于预约启动窗口结束时间' in (await page.locator('#reserve-error').inner_text())
+        assert len([p for p in posts if p['path'] == '/api/messager/reserve']) == reserve_posts_before
+        await page.locator('#modal [data-action="close-modal"]').first.click()
+        await page.locator('#modal').wait_for(state='hidden')
+        await page.locator('#messager-stop-enabled').uncheck()
 
         # v1.14.1: 手机遥控弹窗已有自定义 public_url 时，清空并保存不会把旧自定义公网地址弹回输入框
         remote_state['public_url'] = 'https://custom.example.invalid/m'

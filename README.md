@@ -11,7 +11,7 @@
   <p>无需申请 <code>api_id</code> / <code>api_hash</code>，一次扫码持久登录，支持桌面端与低配 Windows / Linux 云服务器 7×24 无人值守运行。</p>
 
   <p>
-    <a href="#下载"><strong>下载 v1.14.1</strong></a> ·
+    <a href="#下载"><strong>下载 v1.14.2</strong></a> ·
     <a href="#核心功能">核心功能</a> ·
     <a href="#界面预览">界面预览</a> ·
     <a href="#快速开始">快速开始</a> ·
@@ -46,7 +46,7 @@
 | **可信证据归属与防重发机制** | 结合消息 ID 与发送时间边界，关联捕获机器人回复、弹窗、Toast 与按钮更新，清晰区分**已确认 / 待核对 / 失败**；当日已发或状态不明的目标默认只读补查，绝不盲目重发。 |
 | **云端草稿无损保护** | 进入会话前自动备份并清空原输入框草稿，无论签到成功、失败或中途取消均原样恢复，交由 Telegram 云端保存；无法可靠恢复时保留本地备份并醒目提示。 |
 | **无人值守闭环与微信推送** | 内置自定义时区每日定时调度与 Server酱微信结果汇总，自动串起**发言避让 → 主轮签到 → 未发瞬时故障补试 → 待核对延迟只读补查 → 推送汇总 → 恢复发言与联动**。 |
-| **双端 Liquid Glass 与手机遥控** | 桌面端 `/` 与手机端 `/m` 共享 Liquid Glass 四级空间层次与日夜三段光学材质真源（搭载高分辨率双 SVG 微色散折射透镜、动态倾角 1px 菲涅尔棱线高光、弹性微馈与平滑镜面追踪，含降级/减动效保护）；顶栏内置纯前端 SVG 二维码（支持云服务器公网 IP 探测保存、`gui_host` 校验与本地管理接口 CSRF/Host/代理脱敏防护，以及任务运行中延迟生效与 `#token=` 免输接入），`/m` 支持防误触二次确认弹窗、完整错误与草稿告警详情、发言日志局部无闪烁刷新、2FA 轮询纪元防护与跨轮询草稿保留。 |
+| **双端 Liquid Glass 与手机遥控** | 桌面端 `/` 与手机端 `/m` 共享 Liquid Glass 四级空间层次与日夜三段光学材质真源（搭载高分辨率双 SVG 微色散折射透镜、按压穹顶微膨胀交互反馈、动态倾角 1px 菲涅尔棱线高光、弹性微馈与平滑镜面追踪，含降级/减动效保护）；顶栏内置纯前端 SVG 二维码（支持云服务器公网 IP 探测保存、`gui_host` 校验与本地管理接口 CSRF/Host/代理脱敏防护，以及任务运行中延迟生效与 `#token=` 免输接入），`/m` 支持防误触二次确认弹窗、完整错误与草稿告警详情、发言日志局部无闪烁刷新、2FA 轮询纪元防护与跨轮询草稿保留。 |
 | **多账号并发发言与滑窗限速** | 支持多账号独立并发发言，**内置基于 Ed25519 绑定真实账号 UID 的自动发言授权门禁与多层级防错护栏**（自动离线只读 Chromium LevelDB 提取已登录账号 UID 免重启匹配生效；仅授权限于自动发言任务，每日签到、只读补查、草稿恢复与通知推送永久不受限），提供**方案级「每分钟（60 秒）内发言数量上限」持久滑窗限速**与**「最晚停止时间（`stop_time`）」**，支持暂停内微调、热切大 `.txt` 语料库及网络/慢速/防漏记账自愈与熔断保护。 |
 
 ```mermaid
@@ -79,32 +79,32 @@ flowchart LR
 
 ## 下载
 
-当前稳定版本：**v1.14.1**（独立发行包已内置运行环境，无需单独安装 Python；浏览器内核在首次使用时按命令下载）。
+当前稳定版本：**v1.14.2**（独立发行包已内置运行环境，无需单独安装 Python；浏览器内核在首次使用时按命令下载）。
 
 | 平台与架构 | 独立发行包 | SHA-256 校验 |
 | --- | --- | --- |
-| **Windows x64** | [`telegram-checkin-v1.14.1-windows-x64.zip`](https://github.com/ElmaTony/telegram-checkin/releases/download/v1.14.1/telegram-checkin-v1.14.1-windows-x64.zip) | [`.sha256`](https://github.com/ElmaTony/telegram-checkin/releases/download/v1.14.1/telegram-checkin-v1.14.1-windows-x64.zip.sha256) |
-| **Linux x64** | [`telegram-checkin-v1.14.1-linux-x64.tar.gz`](https://github.com/ElmaTony/telegram-checkin/releases/download/v1.14.1/telegram-checkin-v1.14.1-linux-x64.tar.gz) | [`.sha256`](https://github.com/ElmaTony/telegram-checkin/releases/download/v1.14.1/telegram-checkin-v1.14.1-linux-x64.tar.gz.sha256) |
-| **Linux ARM64** | [`telegram-checkin-v1.14.1-linux-arm64.tar.gz`](https://github.com/ElmaTony/telegram-checkin/releases/download/v1.14.1/telegram-checkin-v1.14.1-linux-arm64.tar.gz) | [`.sha256`](https://github.com/ElmaTony/telegram-checkin/releases/download/v1.14.1/telegram-checkin-v1.14.1-linux-arm64.tar.gz.sha256) |
-| **macOS Apple Silicon** | [`telegram-checkin-v1.14.1-macos-arm64.tar.gz`](https://github.com/ElmaTony/telegram-checkin/releases/download/v1.14.1/telegram-checkin-v1.14.1-macos-arm64.tar.gz) | [`.sha256`](https://github.com/ElmaTony/telegram-checkin/releases/download/v1.14.1/telegram-checkin-v1.14.1-macos-arm64.tar.gz.sha256) |
-| **macOS Intel** | [`telegram-checkin-v1.14.1-macos-x64.tar.gz`](https://github.com/ElmaTony/telegram-checkin/releases/download/v1.14.1/telegram-checkin-v1.14.1-macos-x64.tar.gz) | [`.sha256`](https://github.com/ElmaTony/telegram-checkin/releases/download/v1.14.1/telegram-checkin-v1.14.1-macos-x64.tar.gz.sha256) |
+| **Windows x64** | [`telegram-checkin-v1.14.2-windows-x64.zip`](https://github.com/ElmaTony/telegram-checkin/releases/download/v1.14.2/telegram-checkin-v1.14.2-windows-x64.zip) | [`.sha256`](https://github.com/ElmaTony/telegram-checkin/releases/download/v1.14.2/telegram-checkin-v1.14.2-windows-x64.zip.sha256) |
+| **Linux x64** | [`telegram-checkin-v1.14.2-linux-x64.tar.gz`](https://github.com/ElmaTony/telegram-checkin/releases/download/v1.14.2/telegram-checkin-v1.14.2-linux-x64.tar.gz) | [`.sha256`](https://github.com/ElmaTony/telegram-checkin/releases/download/v1.14.2/telegram-checkin-v1.14.2-linux-x64.tar.gz.sha256) |
+| **Linux ARM64** | [`telegram-checkin-v1.14.2-linux-arm64.tar.gz`](https://github.com/ElmaTony/telegram-checkin/releases/download/v1.14.2/telegram-checkin-v1.14.2-linux-arm64.tar.gz) | [`.sha256`](https://github.com/ElmaTony/telegram-checkin/releases/download/v1.14.2/telegram-checkin-v1.14.2-linux-arm64.tar.gz.sha256) |
+| **macOS Apple Silicon** | [`telegram-checkin-v1.14.2-macos-arm64.tar.gz`](https://github.com/ElmaTony/telegram-checkin/releases/download/v1.14.2/telegram-checkin-v1.14.2-macos-arm64.tar.gz) | [`.sha256`](https://github.com/ElmaTony/telegram-checkin/releases/download/v1.14.2/telegram-checkin-v1.14.2-macos-arm64.tar.gz.sha256) |
+| **macOS Intel** | [`telegram-checkin-v1.14.2-macos-x64.tar.gz`](https://github.com/ElmaTony/telegram-checkin/releases/download/v1.14.2/telegram-checkin-v1.14.2-macos-x64.tar.gz) | [`.sha256`](https://github.com/ElmaTony/telegram-checkin/releases/download/v1.14.2/telegram-checkin-v1.14.2-macos-x64.tar.gz.sha256) |
 
-[完整发行源码包](https://github.com/ElmaTony/telegram-checkin/releases/download/v1.14.1/telegram-checkin-v1.14.1.zip)（[`.sha256`](https://github.com/ElmaTony/telegram-checkin/releases/download/v1.14.1/telegram-checkin-v1.14.1.zip.sha256)） · [最新发行页](https://github.com/ElmaTony/telegram-checkin/releases/latest) · [全部历史版本](https://github.com/ElmaTony/telegram-checkin/releases)
+[完整发行源码包](https://github.com/ElmaTony/telegram-checkin/releases/download/v1.14.2/telegram-checkin-v1.14.2.zip)（[`.sha256`](https://github.com/ElmaTony/telegram-checkin/releases/download/v1.14.2/telegram-checkin-v1.14.2.zip.sha256)） · [最新发行页](https://github.com/ElmaTony/telegram-checkin/releases/latest) · [全部历史版本](https://github.com/ElmaTony/telegram-checkin/releases)
 
 <details>
 <summary>如何校验下载包的 SHA-256 摘要</summary>
 
 ```powershell
 # Windows (PowerShell)
-Get-FileHash .\telegram-checkin-v1.14.1-windows-x64.zip -Algorithm SHA256
+Get-FileHash .\telegram-checkin-v1.14.2-windows-x64.zip -Algorithm SHA256
 ```
 
 ```bash
 # Linux
-sha256sum -c telegram-checkin-v1.14.1-linux-x64.tar.gz.sha256
+sha256sum -c telegram-checkin-v1.14.2-linux-x64.tar.gz.sha256
 
 # macOS
-shasum -a 256 -c telegram-checkin-v1.14.1-macos-arm64.tar.gz.sha256
+shasum -a 256 -c telegram-checkin-v1.14.2-macos-arm64.tar.gz.sha256
 ```
 
 </details>
