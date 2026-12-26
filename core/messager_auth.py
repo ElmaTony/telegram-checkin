@@ -1008,7 +1008,7 @@ class MessagerAuthService:
         rev = self._load_revocation_locked()
         max_seen = int(rev.get('max_seen_utc') or 0)
         if max_seen > 0 and wall < max_seen - CLOCK_SKEW_TOLERANCE:
-            return max_seen - CLOCK_SKEW_TOLERANCE, True
+            return max_seen, True
         if wall > max_seen + MAX_CLOCK_PERSIST_INTERVAL:
             self._persist_revocation_state_locked(max_seen_utc=wall)
         return wall, False
@@ -1079,6 +1079,8 @@ class MessagerAuthService:
             has_auth = has_auth or sess_auth
             if uid:
                 return uid, src, True
+            if src == 'ambiguous':
+                return '', 'ambiguous', True
 
         has_ldb = _profile_has_leveldb_data(profile_dir)
         if has_ldb:
@@ -1765,7 +1767,9 @@ class MessagerAuthService:
                 uid = cached['uid'] if cached else ''
                 if uid:
                     known_uid_accounts += 1
-                    logged_in_accounts += 1
+                    has_login_ev = self._account_has_login_evidence_locked(name)
+                    if has_login_ev:
+                        logged_in_accounts += 1
                     clean_uid = try_normalize_uid(uid)
                     ver = self._verify_uid_locked(clean_uid, eff_now, rollback) if clean_uid else self.verify_uid(uid, now_ts=eff_now)
                     if ver['authorized']:
@@ -1774,7 +1778,7 @@ class MessagerAuthService:
                         'account': name,
                         'uid': uid,
                         'uid_known': True,
-                        'logged_in': True,
+                        'logged_in': has_login_ev,
                         'uid_source': cached.get('source', ''),
                         'authorized': ver['authorized'],
                         'status': ver['status'],

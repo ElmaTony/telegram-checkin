@@ -108,7 +108,7 @@ export function messagerAuthBarHtml(messagerPayload,selectedAccount='',{compact=
   const uidPart=info.uid_known
    ?`<span class="mono messager-auth-uid">UID ${esc(info.uid)}</span>${button('messager-copy-uid','复制 UID',{kind:'small ghost',extra:`data-uid="${esc(info.uid)}"`})}`
    :((info.status==='not_logged_in'||info.logged_in===false)
-    ?'<span class="small-note">尚未扫码登录（请先在「账号与规则」登录）</span>'
+    ?`<span class="small-note">尚未扫码登录（请先在${compact?'「总览」扫码':'「账号与规则」'}登录）</span>`
     :`<span class="small-note">尚未缓存真实 UID</span>${button('messager-detect-uid',isDetecting?'识别中…':'识别 UID',{kind:'small',disabled:busy||isDetecting,extra:`data-account="${esc(curAcc)}"`})}`);
   accountDetail=`<div class="messager-auth-account-row">
    <span class="messager-auth-acc-name"><strong>${esc(curAcc)}</strong></span>
@@ -450,7 +450,7 @@ function canonicalMessagerTask(src,fromDraft=false){
   delete_after_enabled:Boolean(src?.delete_after_enabled),
   delete_after_seconds:Number(src?.delete_after_seconds||MESSAGER_DEFAULT_DELETE_AFTER),
   join_checkin:Boolean(src?.join_checkin),
-  show_browser:Boolean(src?.show_browser),
+  show_browser:src?.show_browser!==undefined?Boolean(src.show_browser):true,
  };
 }
 
@@ -1404,16 +1404,9 @@ function messagerAccountAttr(runtime){
  return `${acc?` data-account="${esc(acc)}"`:''}${rid?` data-run-id="${esc(rid)}"`:''}`;
 }
 
-function messagerSlotBodyHtml(runtime,zone='Asia/Hong_Kong',serverTime=null,{showAccountControls=false,adjustDrafts=null,corpusFiles=[],visibleOk=true,maxTotal=MESSAGER_MAX_TOTAL}={}){
- const pendingCount=Number(runtime?.pending_delete_count ?? (runtime?.pending_deletes||[]).length ?? 0);
- const meta=STATUS_META[runtime.status]||STATUS_META.idle;
+function buildMessagerPhaseLineInnerHtml(runtime,zone='Asia/Hong_Kong',nowMs=Date.now()){
  const isActive=isMessagerSlotActive(runtime);
- const isPaused=runtime.status==='paused';
- const isStopping=runtime.status==='stopping';
- const pauseRequested=Boolean(!isPaused&&!isStopping&&runtime.pause_requested);
- const sent=Number(runtime.sent_count||0),total=Math.max(1,Number(runtime.total_count||1));
- const pct=Math.min(100,Math.round(sent*100/total));
- const nowMs=serverTime?serverTime*1000:Date.now();
+ const effectiveStopTime=String(runtime.hard_stop_time||runtime.stop_time||runtime.task?.stop_time||'').trim();
  let countdown='';
  let etaTag='';
  if(isActive&&runtime.next_send_at){
@@ -1428,6 +1421,66 @@ function messagerSlotBodyHtml(runtime,zone='Asia/Hong_Kong',serverTime=null,{sho
   const remEta=Number(runtime.estimated_remaining_seconds||0);
   if(finClk)etaTag=`预计 ${finClk} 完成${remEta>0?`（余约 ${formatDuration(remEta)}）`:''}`;
  }
+ return `${esc(runtime.phase||runtime.stop_reason||'准备就绪')}${effectiveStopTime?` · 最晚停止：${esc(effectiveStopTime)}`:''}${countdown?` · <strong>${esc(countdown)}</strong>`:''}${etaTag?` · <span class="messager-eta-badge">${esc(etaTag)}</span>`:''}`;
+}
+
+function buildMessagerRetryBannerInnerHtml(runtime,nowMs=Date.now()){
+ if(isMessagerSlotActive(runtime)||!runtime?.recoverable_failure||!runtime?.next_auto_retry_at)return '';
+ const rawRetry=runtime.next_auto_retry_at;
+ const retryAtMs=typeof rawRetry==='number'?(rawRetry<1e12?rawRetry*1000:rawRetry):Date.parse(String(rawRetry));
+ if(Number.isNaN(retryAtMs))return '';
+ const retryWaitSec=Math.max(0,Math.ceil((retryAtMs-nowMs)/1000));
+ const retryAttempt=Math.max(1,Number(runtime.auto_retry_count||0)+1);
+ const maxRetries=Math.max(1,Number(runtime.max_auto_retries||6));
+ return `网络/页面临时异常，将在约 <strong>${esc(formatDuration(retryWaitSec))}</strong> 后自动续发重试（第 ${retryAttempt}/${maxRetries} 次），也可手动点击下方「继续发送」立即重试。`;
+}
+
+export function patchMessagerCountdowns(container,runs,zone='Asia/Hong_Kong',nowMs=Date.now()){
+ if(!container)return false;
+ const slots=(Array.isArray(runs)?runs:[]).filter(r=>{
+  if(!r||typeof r!=='object')return false;
+  const pCnt=Number(r.pending_delete_count??(r.pending_deletes||[]).length??0);
+  return Boolean(r.run_id||r.status!=='idle'||pCnt>0);
+ });
+ if(!slots.length)return false;
+ const patchHost=(host,slot)=>{
+  if(!host||!slot)return;
+  const phaseEl=host.querySelector('.messager-phase-line');
+  if(phaseEl){
+   const nextHtml=buildMessagerPhaseLineInnerHtml(slot,zone,nowMs);
+   if(phaseEl.innerHTML!==nextHtml)phaseEl.innerHTML=nextHtml;
+  }
+  const retryEl=host.querySelector('.messager-retry-banner');
+  if(retryEl){
+   const nextRetry=buildMessagerRetryBannerInnerHtml(slot,nowMs);
+   if(nextRetry&&retryEl.innerHTML!==nextRetry)retryEl.innerHTML=nextRetry;
+  }
+ };
+ if(slots.length===1){
+  patchHost(container,slots[0]);
+  return true;
+ }
+ const slotEls=[...container.querySelectorAll('.messager-runtime-slot')];
+ if(!slotEls.length)return false;
+ const byAcc=new Map(slotEls.map(el=>[el.dataset.runAccount||'',el]));
+ for(const slot of slots){
+  const host=byAcc.get(String(slot.account||''));
+  if(host)patchHost(host,slot);
+ }
+ return true;
+}
+
+function messagerSlotBodyHtml(runtime,zone='Asia/Hong_Kong',serverTime=null,{showAccountControls=false,adjustDrafts=null,corpusFiles=[],visibleOk=true,maxTotal=MESSAGER_MAX_TOTAL}={}){
+ const pendingCount=Number(runtime?.pending_delete_count ?? (runtime?.pending_deletes||[]).length ?? 0);
+ const meta=STATUS_META[runtime.status]||STATUS_META.idle;
+ const isActive=isMessagerSlotActive(runtime);
+ const isPaused=runtime.status==='paused';
+ const isStopping=runtime.status==='stopping';
+ const pauseRequested=Boolean(!isPaused&&!isStopping&&runtime.pause_requested);
+ const sent=Number(runtime.sent_count||0),total=Math.max(1,Number(runtime.total_count||1));
+ const pct=Math.min(100,Math.round(sent*100/total));
+ const nowMs=serverTime?serverTime*1000:Date.now();
+ const phaseInner=buildMessagerPhaseLineInnerHtml(runtime,zone,nowMs);
  const unmetList=Array.isArray(runtime.unmet_conditions)?runtime.unmet_conditions:[];
  const deletedCount=Number(runtime.deleted_count||0);
  const delStat=deletedCount>0||pendingCount>0||runtime.delete_after_enabled
@@ -1454,17 +1507,8 @@ function messagerSlotBodyHtml(runtime,zone='Asia/Hong_Kong',serverTime=null,{sho
  const canResumeStatus=['stopped','failed','interrupted'].includes(runtime.status);
  const canContinue=Boolean(!isActive&&(runtime.can_continue||(canResumeStatus&&(sent>0||['failed','interrupted'].includes(runtime.status))&&sent<totalCountNum&&!runtime.stopped_by_cutoff&&hasCorpus)));
  const remContinue=Math.max(0,totalCountNum-sent);
- let autoRetryBanner='';
- if(!isActive&&runtime.recoverable_failure&&runtime.next_auto_retry_at){
-  const rawRetry=runtime.next_auto_retry_at;
-  const retryAtMs=typeof rawRetry==='number'?(rawRetry<1e12?rawRetry*1000:rawRetry):Date.parse(String(rawRetry));
-  if(!Number.isNaN(retryAtMs)){
-   const retryWaitSec=Math.max(0,Math.ceil((retryAtMs-nowMs)/1000));
-   const retryAttempt=Math.max(1,Number(runtime.auto_retry_count||0)+1);
-   const maxRetries=Math.max(1,Number(runtime.max_auto_retries||6));
-   autoRetryBanner=`<div class="messager-retry-banner" role="status">网络/页面临时异常，将在约 <strong>${esc(formatDuration(retryWaitSec))}</strong> 后自动续发重试（第 ${retryAttempt}/${maxRetries} 次），也可手动点击下方「继续发送」立即重试。</div>`;
-  }
- }
+ const retryInner=buildMessagerRetryBannerInnerHtml(runtime,nowMs);
+ const autoRetryBanner=retryInner?`<div class="messager-retry-banner" role="status">${retryInner}</div>`:'';
  const continueBar=canContinue
   ?`<div class="messager-runtime-actions"><span class="small-note">${sent===0?`当前任务尚未发出消息（共 <strong>${totalCountNum}</strong> 条），可从断点直接接续发送。`:`当前已发送 <strong>${sent} / ${totalCountNum}</strong> 条，尚余 <strong>${remContinue}</strong> 条未完成，可从断点直接接续发送。`}</span><div class="actions">${button('continue-messager',sent===0?`继续发送全部 ${remContinue} 条`:`继续发送剩余 ${remContinue} 条`,{kind:'small',primary:true,iconName:'play',extra:accAttr})}</div></div>`
   :'';
@@ -1482,7 +1526,7 @@ function messagerSlotBodyHtml(runtime,zone='Asia/Hong_Kong',serverTime=null,{sho
    <div class="messager-runtime-right">${linkedTag}${cfTag}${stopCutTag}${queueTag}<span class="status-badge ${meta.cls}"><span aria-hidden="true">${meta.symbol}</span>${esc(meta.label)}</span><strong class="messager-progress-num">${sent} / ${Number(runtime.total_count||0)}${esc(delStat)}</strong>${inlineSlotCtrls}${dismissBtn}</div>
   </div>
   <div class="messager-progress-track" role="progressbar" aria-valuenow="${sent}" aria-valuemin="0" aria-valuemax="${Number(runtime.total_count||0)}"><span class="messager-progress-fill ${meta.cls}" style="width:${pct}%"></span></div>
-  <p class="small-note messager-phase-line">${esc(runtime.phase||runtime.stop_reason||'准备就绪')}${effectiveStopTime?` · 最晚停止：${esc(effectiveStopTime)}`:''}${countdown?` · <strong>${esc(countdown)}</strong>`:''}${etaTag?` · <span class="messager-eta-badge">${esc(etaTag)}</span>`:''}</p>
+  <p class="small-note messager-phase-line">${phaseInner}</p>
   ${adjustBoxHtml}${autoRetryBanner}${unmetBar}${continueBar}${pendingBar}
   ${runtime.risk_error&&(runtime.status==='halted_risk'||runtime.status==='failed')?`<div class="evidence-block error-block"><div class="eyebrow">${runtime.status==='halted_risk'?'Telegram 官方风控 / 限制熔断详情':'异常终止详情'}</div><pre>${esc(runtime.risk_error)}</pre></div>`:''}
   ${logs.length?`<details class="messager-logs"><summary>最近发送记录（${logs.length} 条）</summary><div class="messager-log-list">${logs.map(item=>{const dtag=item.delete_status?`<span class="tag">${esc(DELETE_STATUS_LABELS[item.delete_status]||item.delete_status)}</span>`:'';return `<div class="messager-log-item ${item.ok?'':'is-error'}"><span class="mono">${esc(formatTime(item.time,zone)||item.time||'')}</span><span>${item.ok?`#${item.index||''} ${esc(item.text)}`:esc(item.text)}</span>${item.mid?`<span class="muted mono">mid:${esc(item.mid)}</span>`:''}${dtag}</div>`;}).join('')}</div></details>`:''}`;

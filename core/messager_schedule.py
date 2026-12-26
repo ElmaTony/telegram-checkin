@@ -580,6 +580,8 @@ def estimate_scheme_completion(task, start_dt=None, *, cfg=None, next_reservatio
             if roll_ended_windows:
                 w_start += timedelta(days=1)
                 w_end += timedelta(days=1)
+            else:
+                continue
         win_timeline.append((w_start, w_end, cnt))
 
     win_timeline.sort(key=lambda item: item[0])
@@ -685,8 +687,11 @@ def compute_upcoming_reservations(tasks, runtime_state=None, now_dt=None, cfg=No
             smode = win.get('schedule_mode') or ('daily' if win.get('daily_enabled') else 'once')
             run_key = f"{tid}::{win['id']}"
             claimed = daily_runs.get(run_key) or (daily_runs.get(tid) if len(sched_wins) == 1 else None) or {}
-            expired = bool(smode == 'once' and cur_dt >= end_dt)
-            if smode == 'daily' and isinstance(claimed, dict) and str(claimed.get('last_date') or '') >= anchor_date:
+            claimed_date = str(claimed.get('last_date') or '') if isinstance(claimed, dict) else ''
+            expired = bool(smode == 'once' and (cur_dt >= end_dt or claimed_date >= anchor_date))
+            if expired:
+                is_active_now = False
+            if smode == 'daily' and claimed_date >= anchor_date:
                 next_d = datetime.strptime(anchor_date, '%Y-%m-%d').date() + timedelta(days=1)
                 sh, sm = map(int, win['start_time'].split(':'))
                 eh, em = map(int, win['end_time'].split(':'))

@@ -155,7 +155,9 @@ export async function api(path,body,options={}){
  }
  if(response.status===401){
   if(options.tokenOverride===undefined)handleUnauthorized(tok);
-  throw new Error('请输入有效访问令牌');
+  const err=new Error('请输入有效访问令牌');
+  err.status=401;
+  throw err;
  }
  const rawText=await response.text().catch(()=>'');
  let result=null;
@@ -174,7 +176,7 @@ export async function api(path,body,options={}){
 export async function download(path,filename){
  const tok=getSavedToken();
  const response=await fetch(path,{headers:{'X-Requested-With':'fetch','X-Token':tok}});
- if(response.status===401){handleUnauthorized(tok);throw new Error('请输入访问令牌');}
+ if(response.status===401){handleUnauthorized(tok);const err=new Error('请输入访问令牌');err.status=401;throw err;}
  if(!response.ok){const info=await response.json().catch(()=>null);throw new Error(info?.error||`下载失败 (${response.status})`);}
  const url=URL.createObjectURL(await response.blob());const link=document.createElement('a');link.href=url;link.download=filename;link.click();setTimeout(()=>URL.revokeObjectURL(url),1000);
 }
@@ -183,7 +185,7 @@ export async function uploadFile(path,file){
  const fd=new FormData();
  fd.append('file',file);
  const response=await fetch(path,{method:'POST',headers:{'X-Requested-With':'fetch','X-Token':tok},body:fd});
- if(response.status===401){handleUnauthorized(tok);throw new Error('请输入有效访问令牌');}
+ if(response.status===401){handleUnauthorized(tok);const err=new Error('请输入有效访问令牌');err.status=401;throw err;}
  const result=await response.json().catch(()=>({error:'上传响应异常，请查看运行日志'}));
  if(!response.ok||result.ok===false)throw new Error(result.error||`上传失败 (${response.status})`);
  return result;

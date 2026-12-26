@@ -1,5 +1,21 @@
 # 更新记录
 
+## 1.14.3 — 2026-12-26
+
+- **后端控制面、调度引擎、授权语料与更新迁移深度修复**（`core/messager.py`、`core/messager_schedule.py`、`core/messager_auth.py`、`core/messager_corpus.py`、`core/updater.py`、`core/migration.py`、`gui.py`）：
+  - **发言调度与并发收尾修复**：`estimate_scheme_completion(..., roll_ended_windows=False)` 跳过已结束子时段不再累加过期耗时；`compute_upcoming_reservations()` 对已认领的单次子时段正确置 `expired=True, active_now=False`；`scheduler_tick` 对冲突 `join_checkin` 衍生子时段执行 30 分钟签到保护窗过滤，并对排队子时段与设最晚停止点的方案预约记录 `_expires_at_ts` 过期阈值；`start()` 校验 `scheduled_anchor` 防止过期跨午夜窗口顺延 24 小时，`continue_unfinished(..., auto_resume=True)` 放宽跨午夜多段未来窗判断；`enqueue_checkin_tasks` 仅在真实签到触发时放行保护窗；`pause()` 全局暂停跳过 `sending_finished=True` 槽位，`sending_finished` 收尾清空 `pause_requested` 并为撤回收尾循环与 `not_in_view`/`deferred_retry` 补齐递增计数与上限防死循环；`_sync_primary_state_locked` 补齐 `auto_resume_blocked`/`sending_finished`，`reload_from_disk()` 清空内存排队、墓碑与语料缓存，`_save_state()` 完善外部进程运行槽、`_owned_pd_sigs`、`recent_sent_texts` 与 `task_cursors` 合并。
+  - **授权、语料、更新与迁移加固**：`core/messager_auth.py` 时钟回拨直接采信 `max_seen` 不再倒退宽限秒，`.session.json` 出现多账号 `ambiguous` 提前返回不穿透旧 LevelDB，`get_status_summary()` 核验登录证据准确统计 `logged_in`；`core/messager_corpus.py` 返回深拷贝防外部污染缓存，写入/重命名/删除接入跨进程 `messager-corpus.lock` 文件锁并在失败时原子回滚；`core/updater.py` 校验 `cached_mode`/`cached_target` 根治跨平台 304 ETag 缓存中毒，`_default_download` 对 502/503/504 与代理 407 关闭响应并切换候选通道，升级 `_install_staging_files` 与延迟替换 PowerShell 脚本抗锁回滚；`core/migration.py` 拒绝已有真实 Profile 时静默回退旧 `.session.applied.bak`，导入前按排序统一持锁并在覆写状态/授权/调度文件时同步 `.bak`，异步打包临时 zip 增加随机后缀防覆盖。
+  - **控制面 API 闭环**：`gui.py` 的 `/api/status` 补齐 `automation.only_on_issues` 与 `sendkey_configured`；`/api/messager/tasks`、`/api/messager/presets/rename`、`/api/messager/reserve`、`/api/messager/clear_deletes` 补齐锁与重启/升级/导出并发门禁；`/api/messager/run_checkin_linked` 显式传 `scheduled_run=False`；`/api/update/apply` 同步分支修正返回值判断；`/api/cloud/import` 成功后失效调度与通知缓存。
+- **桌面端 `/` 与移动端 `/m` 全页面交互链路修复**（`static/core.js`、`static/workbench.js`、`static/messager.js`、`static/app.js`、`static/mobile.js`）：
+  - **全站统计、认证与 1 秒原地倒计时**：`core.js` 为 401 错统一附带 `err.status = 401`；修复桌面工作台顶部 4 张 KPI 卡片统计口径（停用会话不计入 `已完成` 分子，杜绝确认率 > 100%）；新增 `patchMessagerCountdowns()`，桌面端与移动端 1 秒定时器仅原地更新 `.messager-phase-line` / `.messager-retry-banner`，不再每秒重建整张运行卡片 DOM；修复双端暂停调参关闭自动撤回后下发非法 `delete_after_seconds` 触发 400、以及已保存方案初次载入 `show_browser` 误判脏态问题。
+  - **桌面端 `/` 交互加固**：`logout-token` 与 401 清空内存敏感态、关弹窗并展示带「输入令牌」入口的顶部锁定横幅，首屏锁定跳过 `loadMessager()`，令牌失败透传真实报错；授权操作递增 `reqSeq.messager` 防慢 GET 回滚且输入清错；更新应用增加 `applyReqInFlight` 防止轮询误清进度；规则编辑器 `chat` 失焦失败时同步清理旧论坛话题 UI；`confirm-start-messager` 局部保存后启动失败同步更新表单状态；点击锁释放按调参校验函数恢复按钮真实禁用态。
+  - **移动端 `/m` 交互全面补齐**：精简 `computeStructSig` 高频字段，发言页轮询优先局部刷新授权/运行/预约区；401 清空敏感态并暂停自动重弹，403 防刷屏提示；只读体检追踪 `pendingProbeJobId` 并在抽屉打开时暂存结果待关闭后自动展示；重连超时清理假死进度并弹提示，升级后无脏稿自动重载；顶部横幅补齐 `draft_warning` 告警、推送失败告警、并行风控提示与 `cancelling` 禁用态；系统页对齐 `only_on_issues`/`sendkey_configured`、保留日志滚动位置、修复加载态与重连期检查更新按钮禁用；2FA 报错滚入视口并输入清错，启动弹窗对齐实时服务端时钟与全过期时段联动防护，补充 `beforeunload` 离开提醒与重连期快速退避。
+- **Apple Liquid Glass 按钮体系彻底重构与双主题空间质感升级**（`static/design-tokens.css`、`static/app.css`、`static/mobile.css`、`static/liquid-glass.js`）：
+  - 彻底重塑全站五级液态玻璃胶囊按钮体系（主按钮 Apple Tinted Liquid Glass 柔和纵深渐变与彩色焦散底影、次级按钮 Clear Frosted Glass 清晰半透明边界与立体底影、幽灵按钮 Subtle Floating Glass 轻雾微玻璃胶囊、危险按钮 Tinted Crimson Glass 红宝石微染色玻璃、统一小按钮与图标按钮曲率尺寸），彻底消除主按钮横切果冻断层、日间次级按钮发虚糊白及夜间刺眼硬白框问题。
+  - 为全部操作按钮接入动态 1px 菲涅尔光棱 `::before`、指针动态镜面反射追光 `::after`、`backdrop-filter` 折射与阻尼弹簧按压反馈（保持静止零 rAF 消耗并完整兼容 `.row-run button` 计算底色契约与账号卡片整卡点击热区）；精调日间冰川极光光场与夜间黑曜水晶层次感。
+- **防回归测试与公开截图更新**（`tests/test_audit_fixes.py`、`tests/browser_ui.py`、`tests/browser_messager.py`、`tests/browser_mobile.py`、`docs/assets/`）：
+  - 新增 `test_v1143_backend_audit_regressions`（7 组后端防回归断言）及桌面端、群聊发言、移动端交互回归测试，全部 **510 项单元测试 + 52 项自检 + 7 套 GUI 浏览器验证** 100% 通过且零 JS 错误；更新 3 张视觉审阅后的匿名公开截图与 SHA-256 清单。
+
 ## 1.14.2 — 2026-12-26
 
 - **后端控制面、通知归属与跨进程状态合并修复**（`gui.py`、`core/notifications.py`、`core/messager.py`）：

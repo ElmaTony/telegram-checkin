@@ -938,6 +938,47 @@ async def main():
             await page.locator('#m-refresh-btn').click()
         await page.wait_for_function("document.querySelector('#m-sch-time')?.value === '11:25'", timeout=5000)
 
+        # v1.14.3: 移动端 draft_warning 顶部横幅显示 + 1 秒倒计时原地更新不重建 #m-messager-runtime + 暂停调参关闭撤回不传 delete_after_seconds
+        status['accounts'][0]['groups'][0]['draft_warning'] = '草稿未能自动恢复'
+        async with page.expect_response('**/api/status'):
+            await page.locator('#m-refresh-btn').click()
+        await page.locator('#m-banner').filter(has_text='原草稿恢复待核对').wait_for(state='visible')
+        status['accounts'][0]['groups'][0].pop('draft_warning', None)
+
+        await page.locator('#tab-messager').click()
+        paused_m_slot = [{
+            'run_id': 'm-v1143-p', 'account': '示例账号甲', 'chat': '-100101',
+            'target_name': '日常交流群', 'status': 'paused', 'paused': True,
+            'phase': '已暂停等待调整', 'sent_count': 1, 'total_count': 6,
+            'adjustable_remaining': 5, 'batch_size': 5,
+            'interval_min_seconds': 5, 'interval_max_seconds': 10,
+            'rest_min_seconds': 60, 'rest_max_seconds': 120,
+            'delete_after_enabled': True, 'delete_after_seconds': 60,
+            'next_send_at': '2099-01-01T00:00:00Z',
+            'task': copy.deepcopy(messager_data['tasks'][0]),
+            'logs': [],
+        }]
+        messager_data['runs'] = copy.deepcopy(paused_m_slot)
+        status['messager']['runs'] = copy.deepcopy(paused_m_slot)
+        status['messager']['active'] = True
+        async with page.expect_response('**/api/status'):
+            await page.locator('#m-refresh-btn').click()
+        await page.locator('#m-messager-runtime .messager-adjust-box').wait_for(state='visible')
+        await page.evaluate("() => { window.__mRtHeadRef = document.querySelector('#m-messager-runtime .messager-runtime-head'); }")
+        await page.wait_for_timeout(1200)
+        assert await page.evaluate("() => window.__mRtHeadRef === document.querySelector('#m-messager-runtime .messager-runtime-head')"), 'mobile 1s countdown should patch in-place'
+        await page.locator('#m-messager-runtime [data-adjust-field="delete_after_seconds"]').fill('')
+        await page.locator('#m-messager-runtime [data-adjust-field="delete_after_enabled"]').uncheck()
+        m_adj_before = len([p for p in posts if p['path'] == '/api/messager/adjust'])
+        await page.locator('#m-messager-runtime [data-action="apply-messager-adjust"]').click()
+        await page.wait_for_timeout(200)
+        m_adj_posts = [p for p in posts if p['path'] == '/api/messager/adjust']
+        assert len(m_adj_posts) > m_adj_before
+        assert 'delete_after_seconds' not in m_adj_posts[-1]['body'], m_adj_posts[-1]['body']
+        messager_data['runs'] = []
+        status['messager']['runs'] = []
+        status['messager']['active'] = False
+
         assert not errors, errors
         await browser.close()
         print('Mobile UI verification passed across 390px and 320px viewports')

@@ -10,6 +10,7 @@ from pathlib import Path
 
 from . import BASE_DIR as CORE_BASE_DIR
 from .config import clean_title
+from .locks import FileLock
 from .storage import atomic_write
 
 LOCAL_CORPUS_FILE = 'local-corpus.json'
@@ -72,6 +73,19 @@ def _file_sig(path):
         return None
 
 
+def invalidate_corpus_caches():
+    with _CACHE_LOCK:
+        _LOCAL_CORPUS_CACHE.clear()
+        _CORPUS_INDEX_CACHE.clear()
+        _CORPUS_STAT_CACHE.clear()
+
+
+def _corpus_file_lock(base_dir=None):
+    lock_path = _root_dir(base_dir) / 'data' / 'locks' / 'messager-corpus.lock'
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    return FileLock(lock_path, busy_message='语料库正在被其他进程写入，请稍后重试')
+
+
 def load_local_corpus(base_dir=None, *, local_corpus_file=None, max_msg_len=None):
     """Load optional private categorized corpus from local data/local-corpus.json with mtime/size cache."""
     empty = {'available': False, 'count': 0, 'categories': {}}
@@ -85,7 +99,7 @@ def load_local_corpus(base_dir=None, *, local_corpus_file=None, max_msg_len=None
     if sig is not None:
         cached = _cache_get(_LOCAL_CORPUS_CACHE, cache_key, sig)
         if cached is not None:
-            return cached
+            return copy.deepcopy(cached)
     try:
         payload = json.loads(path.read_text(encoding='utf-8'))
     except (OSError, ValueError):
@@ -125,7 +139,7 @@ def load_local_corpus(base_dir=None, *, local_corpus_file=None, max_msg_len=None
     result = {'available': True, 'count': count, 'categories': clean_cats}
     if sig is not None:
         _cache_set(_LOCAL_CORPUS_CACHE, cache_key, sig, result)
-    return result
+    return copy.deepcopy(result)
 
 
 def _corpus_txt_dir(base_dir=None):
@@ -292,15 +306,26 @@ def save_corpus_txt_file(
         'preview': [line[:120] for line in cleaned[:8]],
     }
     with _CORPUS_INDEX_LOCK:
-        items = list(_load_corpus_index_locked(base_dir=base_dir, use_cache=False))
-        if len(items) >= eff_max_files:
-            raise ValueError(f'本地语料库最多保存 {eff_max_files} 份 TXT，请先删除不再使用的旧语料')
-        cdir = _corpus_txt_dir(base_dir)
-        cdir.mkdir(parents=True, exist_ok=True)
-        fp = _corpus_file_path(file_id, base_dir=base_dir)
-        atomic_write(fp, encoded)
-        items.insert(0, entry)
-        _save_corpus_index_locked(items, base_dir=base_dir)
+        flock = _corpus_file_lock(base_dir).acquire(timeout=5.0)
+        try:
+            items = list(_load_corpus_index_locked(base_dir=base_dir, use_cache=False))
+            if len(items) >= eff_max_files:
+                raise ValueError(f'本地语料库最多保存 {eff_max_files} 份 TXT，请先删除不再使用的旧语料')
+            cdir = _corpus_txt_dir(base_dir)
+            cdir.mkdir(parents=True, exist_ok=True)
+            fp = _corpus_file_path(file_id, base_dir=base_dir)
+            atomic_write(fp, encoded)
+            items.insert(0, entry)
+            try:
+                _save_corpus_index_locked(items, base_dir=base_dir)
+            except BaseException:
+                try:
+                    fp.unlink(missing_ok=True)
+                except OSError:
+                    pass
+                raise
+        finally:
+            flock.release()
     return {'entry': copy.deepcopy(entry), 'skipped_too_long': skipped_too_long}
 
 
@@ -356,27 +381,42 @@ def rename_corpus_txt_file(file_id, new_name, base_dir=None):
         raise ValueError('请输入有效的语料名称')
     _corpus_file_path(file_id, base_dir=base_dir)
     with _CORPUS_INDEX_LOCK:
-        items = copy.deepcopy(_load_corpus_index_locked(base_dir=base_dir, use_cache=False))
-        target = next((it for it in items if it.get('id') == file_id), None)
-        if target is None:
-            raise ValueError('找不到指定的本地语料 TXT 文件')
-        target['name'] = clean_name
-        target['updated_at'] = datetime.now().isoformat(timespec='seconds')
-        _save_corpus_index_locked(items, base_dir=base_dir)
-        return copy.deepcopy(target)
+        flock = _corpus_file_lock(base_dir).acquire(timeout=5.0)
+        try:
+            items = copy.deepcopy(_load_corpus_index_locked(base_dir=base_dir, use_cache=False))
+            target = next((it for it in items if it.get('id') == file_id), None)
+            if target is None:
+                raise ValueError('找不到指定的本地语料 TXT 文件')
+            target['name'] = clean_name
+            target['updated_at'] = datetime.now().isoformat(timespec='seconds')
+            _save_corpus_index_locked(items, base_dir=base_dir)
+            return copy.deepcopy(target)
+        finally:
+            flock.release()
 
 
 def delete_corpus_txt_file(file_id, base_dir=None):
     """Delete a stored corpus TXT file and remove it from the index."""
     fp = _corpus_file_path(file_id, base_dir=base_dir)
     with _CORPUS_INDEX_LOCK:
-        items = list(_load_corpus_index_locked(base_dir=base_dir, use_cache=False))
-        new_items = [it for it in items if it.get('id') != file_id]
-        if len(new_items) == len(items) and not fp.exists():
-            raise ValueError('找不到指定的本地语料 TXT 文件')
-        if fp.is_file():
-            fp.unlink()
-        _save_corpus_index_locked(new_items, base_dir=base_dir)
+        flock = _corpus_file_lock(base_dir).acquire(timeout=5.0)
+        try:
+            items = list(_load_corpus_index_locked(base_dir=base_dir, use_cache=False))
+            new_items = [it for it in items if it.get('id') != file_id]
+            if len(new_items) == len(items) and not fp.exists():
+                raise ValueError('找不到指定的本地语料 TXT 文件')
+            _save_corpus_index_locked(new_items, base_dir=base_dir)
+            if fp.is_file():
+                try:
+                    fp.unlink()
+                except OSError:
+                    pass
+            resolved_fp = str(fp.resolve())
+            with _CACHE_LOCK:
+                for ck in [k for k in _CORPUS_STAT_CACHE if isinstance(k, tuple) and k and k[0] == resolved_fp]:
+                    _CORPUS_STAT_CACHE.pop(ck, None)
+        finally:
+            flock.release()
 
 
 def resolve_task_messages(task, base_dir=None, *, max_msg_len=None):

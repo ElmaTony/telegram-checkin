@@ -482,6 +482,8 @@ def read_update_status(base_dir=None, app_dir=None, *, can_self_restart=None, re
         "update_available": update_avail,
         "mode": "portable" if is_frozen_install() else "source",
         "target": current_target(),
+        "cached_mode": str(data.get("mode") or ""),
+        "cached_target": str(data.get("target") or ""),
         "asset_name": str(data.get("asset_name") or ""),
         "asset_url": str(data.get("asset_url") or ""),
         "sha256_url": str(data.get("sha256_url") or ""),
@@ -717,13 +719,17 @@ def _default_download(url, dest_path, cfg=None, *, on_progress=None, cancel_even
                     headers=req_headers,
                 )
             except urllib.error.HTTPError as http_err:
-                if cand[0] is not None and http_err.code in (407, 502, 503, 504):
+                if http_err.code in (502, 503, 504) or (cand[0] is not None and http_err.code == 407):
                     try:
                         http_err.close()
                     except Exception:
                         pass
                     last_err = http_err
                     continue
+                try:
+                    http_err.close()
+                except Exception:
+                    pass
                 raise
             except Exception as open_err:
                 last_err = open_err
@@ -784,13 +790,17 @@ def _default_download(url, dest_path, cfg=None, *, on_progress=None, cancel_even
             except UpdateCancelledError:
                 raise
             except urllib.error.HTTPError as http_err:
-                if cand[0] is not None and http_err.code in (407, 502, 503, 504):
+                if http_err.code in (502, 503, 504) or (cand[0] is not None and http_err.code == 407):
                     try:
                         http_err.close()
                     except Exception:
                         pass
                     last_err = http_err
                     continue
+                try:
+                    http_err.close()
+                except Exception:
+                    pass
                 raise
             except Exception as dl_err:
                 if cancel_event is not None and cancel_event.is_set():
@@ -897,8 +907,8 @@ def check_for_updates(cfg=None, *, base_dir=None, app_dir=None, repo=None, froze
             prev.get("latest_version")
             and prev.get("asset_url")
             and prev.get("sha256_url")
-            and prev.get("mode") == mode_str
-            and prev.get("target") == tgt
+            and prev.get("cached_mode") == mode_str
+            and prev.get("cached_target") == tgt
         )
         new_etag = "" if (force_refresh or not cache_complete) else str(prev.get("etag") or "")
         if fetch_json is not None:
@@ -1282,10 +1292,17 @@ def _install_staging_files(staging_root, verified_files, manifest_name, app_dir,
                 if not replaced:
                     trash_dir.mkdir(parents=True, exist_ok=True)
                     trashed = trash_dir / f"{uuid.uuid4().hex[:6]}_{dest_file.name}"
+                    moved_to_trash = False
                     try:
                         os.replace(dest_file, trashed)
+                        moved_to_trash = True
                         os.replace(tmp_dest, dest_file)
                     except PermissionError:
+                        if moved_to_trash and trashed.is_file() and not dest_file.exists():
+                            try:
+                                os.replace(trashed, dest_file)
+                            except OSError:
+                                pass
                         if last_perm_err is not None:
                             raise last_perm_err
                         raise
@@ -1328,13 +1345,15 @@ def _install_staging_files(staging_root, verified_files, manifest_name, app_dir,
             tmp_bak = orig_file.parent / f".rb_{uuid.uuid4().hex[:8]}_{orig_file.name}"
             try:
                 shutil.copy2(bak_file, tmp_bak)
-                _clear_readonly(orig_file)
+                if orig_file.exists():
+                    _clear_readonly(orig_file)
                 try:
-                    os.replace(tmp_bak, orig_file)
+                    _with_win_lock_retry(lambda: os.replace(tmp_bak, orig_file))
                 except PermissionError:
                     trash_dir.mkdir(parents=True, exist_ok=True)
-                    os.replace(orig_file, trash_dir / f"rb_{uuid.uuid4().hex[:6]}_{orig_file.name}")
-                    os.replace(tmp_bak, orig_file)
+                    if orig_file.exists():
+                        os.replace(orig_file, trash_dir / f"rb_{uuid.uuid4().hex[:6]}_{orig_file.name}")
+                    _with_win_lock_retry(lambda: os.replace(tmp_bak, orig_file))
             except OSError:
                 pass
             finally:
@@ -1807,7 +1826,19 @@ try {{
                 if ([System.IO.File]::Exists($item.dst)) {{
                     [System.IO.File]::SetAttributes($item.dst, [System.IO.FileAttributes]::Normal)
                 }}
-                [System.IO.File]::Copy($item.bak, $item.dst, $true)
+                $rbTmp = Join-Path $rbParent (".rb_" + [guid]::NewGuid().ToString("N").Substring(0, 8) + "_" + [System.IO.Path]::GetFileName($item.dst))
+                [System.IO.File]::Copy($item.bak, $rbTmp, $true)
+                try {{
+                    if ([System.IO.File]::Exists($item.dst)) {{
+                        $rbTrash = Join-Path $trashDir ("rb_" + [guid]::NewGuid().ToString("N").Substring(0, 6) + "_" + [System.IO.Path]::GetFileName($item.dst))
+                        [System.IO.File]::Move($item.dst, $rbTrash)
+                    }}
+                    [System.IO.File]::Move($rbTmp, $item.dst)
+                }} finally {{
+                    if ([System.IO.File]::Exists($rbTmp)) {{
+                        try {{ [System.IO.File]::Delete($rbTmp) }} catch {{}}
+                    }}
+                }}
                 $rbOk = $true
                 break
             }} catch {{

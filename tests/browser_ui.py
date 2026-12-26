@@ -449,6 +449,13 @@ async def main():
   await page.locator('#modal').wait_for(state='hidden')
   await page.get_by_role('button',name='签到工作台',exact=True).click()
   assert await page.get_by_role('combobox',name='筛选账号',exact=True).input_value()==''
+  # v1.14.3: 停用会话即便带有今日 success 记录也不计入顶部 KPI 已完成分子，防止确认率超过 100%
+  before_succ_txt=' '.join((await page.locator('#metric-success').inner_text()).split())
+  status['accounts'][0]['groups'].append({'chat':'-909','name':'已停用旧群','enabled':False,'method':'text','confirm':'success','done':True,'sent':True})
+  async with page.expect_response('**/api/status'):pass
+  after_succ_txt=' '.join((await page.locator('#metric-success').inner_text()).split())
+  assert after_succ_txt==before_succ_txt,(before_succ_txt,after_succ_txt)
+  assert '1 个已停用' in await page.locator('.overview-page .subtitle').inner_text() or '已停用' in await page.locator('.overview-page .subtitle').inner_text()
   await browser.close()
  assert not errors,errors
  result={'passed':True,'js_errors':errors,'tested':['filters','search','filtered_inspector','progress_without_repaint','live_row_stage','single_chat_probe','row_feedback_recheck','evidence_expansion_preserved','completion_summary','scalar_delay','draft_preservation','group_field_roundtrip','multilevel_buttons','random_messages','quoted_chat_title','account_card_checkin','filtered_account_checkin','config_single_chat','successful_chat_recheck_send','processed_account_no_send','busy_execution_buttons','run_preview','cancel','history_filter','stats','logs','responsive_1024_736_390_320','theme_persistence','mobile_inspector_return'],'writes_intercepted':len(posts)}

@@ -416,11 +416,19 @@ button.icon-only,
   border: 0;
   border-radius: var(--r-pill);
   background: transparent;
+  backdrop-filter: none;
+  -webkit-backdrop-filter: none;
   box-shadow: none;
   color: var(--muted);
   font-size: 12px;
   font-weight: 560;
   white-space: nowrap;
+}
+.m-seg button:hover:not(:disabled) {
+  background: transparent;
+  box-shadow: none;
+  transform: none;
+  color: var(--text);
 }
 .m-seg button[aria-pressed="true"] {
   color: var(--text);
@@ -464,12 +472,20 @@ html.lg-refract-ready .m-tabbar {
   border: 0;
   border-radius: 20px;
   background: transparent;
+  backdrop-filter: none;
+  -webkit-backdrop-filter: none;
   box-shadow: none;
   color: var(--muted);
   font-size: 11px;
   font-weight: 560;
   line-height: 1.15;
   transition: color 0.16s ease, transform 0.18s cubic-bezier(0.22, 1.28, 0.36, 1);
+}
+.m-tabbar button:hover:not(:disabled) {
+  background: transparent;
+  box-shadow: none;
+  transform: none;
+  color: var(--text);
 }
 @media (prefers-reduced-motion: reduce) {
   .m-tabbar button[aria-current="page"] {

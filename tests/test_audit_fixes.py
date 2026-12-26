@@ -2908,6 +2908,163 @@ class AuditV1130FixesAndPerfTests(unittest.TestCase):
             self.assertIn('LocalAcc', merged.get('runs') or {})
             self.assertTrue(any(it.get('id') == 'pd-ext-1' for it in (merged.get('pending_deletes') or [])))
 
+    def test_v1143_backend_audit_regressions(self):
+        from core import messager, messager_auth, messager_corpus, messager_schedule, updater
+        import gui
+
+        # 1) estimate_scheme_completion(..., roll_ended_windows=False) 跳过已结束时段，不叠加其耗时
+        tz = ZoneInfo('Asia/Hong_Kong')
+        now_dt = datetime(2026, 12, 26, 15, 0, 0, tzinfo=tz)
+        task_est = {
+            'total_count': 10,
+            'batch_size': 10,
+            'interval_min_seconds': 5,
+            'interval_max_seconds': 5,
+            'rest_min_seconds': 60,
+            'rest_max_seconds': 60,
+            'windows_enabled': True,
+            'windows': [{'id': 'w-ended', 'start_time': '09:00', 'end_time': '10:00', 'count': 10}],
+        }
+        est_no_roll = messager_schedule.estimate_scheme_completion(task_est, start_dt=now_dt, roll_ended_windows=False)
+        self.assertEqual(est_no_roll['total_seconds'], 0)
+
+        # 2) compute_upcoming_reservations 对 kind='window' 且 once 已认领子时段标记 expired=True, is_active_now=False
+        task_once_win = {
+            'id': 't-once-w',
+            'name': '单次子时段',
+            'account': 'FixtureAcc',
+            'chat': '-100101',
+            'total_count': 5,
+            'batch_size': 5,
+            'interval_min_seconds': 5,
+            'interval_max_seconds': 5,
+            'windows_enabled': True,
+            'windows': [{
+                'id': 'w1',
+                'start_time': '14:00',
+                'end_time': '16:00',
+                'count': 5,
+                'schedule_mode': 'once',
+                'once_enabled': True,
+                'once_anchor_date': '2026-12-26',
+            }],
+        }
+        up_list = messager_schedule.compute_upcoming_reservations(
+            [task_once_win],
+            runtime_state={'daily_runs': {'t-once-w::w1': {'last_date': '2026-12-26', 'status': 'started'}}},
+            now_dt=now_dt,
+        )
+        self.assertEqual(len(up_list), 1)
+        self.assertTrue(up_list[0]['expired'])
+        self.assertFalse(up_list[0]['active_now'])
+
+        # 3) messager_auth 时钟回拨直接返回 max_seen（不回退宽限秒）+ ambiguous 不穿透 LevelDB + logged_in 核验
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            auth_mgr = messager_auth.MessagerAuthService(base_dir=root, wall_ts=lambda: 1_999_999_000, sync_enabled=False)
+            with patch.object(auth_mgr, '_load_revocation_locked', return_value={'max_seen_utc': 2_000_000_000}):
+                eff_now, rolled_back = auth_mgr._effective_now_locked()
+            self.assertEqual((eff_now, rolled_back), (2_000_000_000, True))
+
+            profiles_root = root / 'data' / 'web_profiles'
+            profiles_root.mkdir(parents=True, exist_ok=True)
+            (profiles_root / 'AmbAcc.session.json').write_text(json.dumps({
+                'local_storage': {'dc2_auth_key': '"abcd1234"', 'account1': '{"userId":111111}', 'account2': '{"userId":222222}'}
+            }), encoding='utf-8')
+            with patch.object(messager_auth, 'extract_local_storage_from_leveldb', side_effect=AssertionError('should not scan leveldb')):
+                uid, src, has_auth = auth_mgr._detect_account_uid_and_auth_offline('AmbAcc', profiles_dir=profiles_root)
+            self.assertEqual((uid, src, has_auth), ('', 'ambiguous', True))
+
+            (profiles_root / 'GhostAcc.uid.json').write_text(json.dumps({'uid': '123456', 'source': 'cache', 'updated_at': 100}), encoding='utf-8')
+            summary = auth_mgr.get_status_summary({'accounts': [{'name': 'GhostAcc', 'groups': []}]})
+            self.assertFalse(summary['accounts']['GhostAcc']['logged_in'])
+            self.assertEqual(summary['logged_in_account_count'], 0)
+
+        # 4) messager_corpus.load_local_corpus 返回深拷贝防外部污染缓存
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            lc_file = root / 'data' / 'local-corpus.json'
+            lc_file.parent.mkdir(parents=True, exist_ok=True)
+            lc_file.write_text(json.dumps({'categories': {'demo': ['今天天气真好呀']}}, ensure_ascii=False), encoding='utf-8')
+            first = messager_corpus.load_local_corpus(base_dir=root)
+            first['categories']['demo'].append('污染数据')
+            second = messager_corpus.load_local_corpus(base_dir=root)
+            self.assertEqual(second['categories']['demo'], [['今天天气真好呀']])
+
+        # 5) updater.check_for_updates 切换 mode/target 时忽略旧 304 缓存，不返回错误目标附件
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            st_file = root / 'data' / 'update-status.json'
+            st_file.parent.mkdir(parents=True, exist_ok=True)
+            st_file.write_text(json.dumps({
+                'etag': '"etag-old"',
+                'mode': 'portable',
+                'target': 'linux-x64',
+                'latest_version': '9.9.9',
+                'asset_name': 'telegram-checkin-v9.9.9-linux-x64.tar.gz',
+                'asset_url': 'https://example.invalid/linux.tar.gz',
+                'sha256_url': 'https://example.invalid/linux.tar.gz.sha256',
+            }), encoding='utf-8')
+            seen_etags = []
+
+            def fake_default_fetch(url, cfg_arg, etag=None):
+                seen_etags.append(etag)
+                return {
+                    '_etag': '"etag-new"',
+                    'tag_name': 'v9.9.9',
+                    'assets': [
+                        {'name': 'telegram-checkin-v9.9.9-windows-x64.zip', 'browser_download_url': 'https://example.invalid/win.zip'},
+                        {'name': 'telegram-checkin-v9.9.9-windows-x64.zip.sha256', 'browser_download_url': 'https://example.invalid/win.zip.sha256'},
+                    ],
+                }
+
+            (root / 'VERSION').write_text('1.0.0\n', encoding='utf-8')
+            with patch.object(updater, '_default_fetch_json', side_effect=fake_default_fetch):
+                res_upd = updater.check_for_updates(
+                    base_dir=root,
+                    app_dir=root,
+                    frozen_mode=True,
+                    target='windows-x64',
+                )
+            self.assertEqual(seen_etags, [None])
+            self.assertEqual(res_upd.get('asset_name'), 'telegram-checkin-v9.9.9-windows-x64.zip')
+
+        # 6) MessagerService.pause() 全局暂停过滤 sending_finished 槽位，正常暂停其余账号；reload_from_disk 清理内存队列
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            svc = messager.MessagerService(lambda: {'accounts': []}, lambda: False, base_dir=root)
+            ctx_fin = svc._ctx_for('AccFin')
+            ctx_fin['sending_finished'] = True
+            ctx_act = svc._ctx_for('AccAct')
+            ctx_act['sending_finished'] = False
+            svc._state['runs'] = {
+                'AccFin': {'run_id': 'rf', 'account': 'AccFin', 'status': 'waiting', 'sending_finished': True},
+                'AccAct': {'run_id': 'ra', 'account': 'AccAct', 'status': 'waiting', 'sending_finished': False},
+            }
+            svc._pending_queues['AccAct'] = [({'id': 'q1'}, False, False, {})]
+            with patch.object(svc, '_sync_external_state'), patch.object(svc, '_save_state'):
+                pause_res = svc.pause()
+                self.assertTrue(pause_res['ok'])
+                self.assertEqual(svc._state['runs']['AccAct'].get('status'), 'paused')
+                self.assertEqual(svc._state['runs']['AccFin'].get('status'), 'waiting')
+            svc._state['runs'].clear()
+            svc._state['status'] = 'idle'
+            self.assertTrue(svc.reload_from_disk())
+            self.assertEqual(svc._pending_queues, {})
+
+        # 7) gui /api/status 返回的 automation 补齐 only_on_issues 与 sendkey_configured
+        client = gui.app.test_client()
+        with patch.object(gui, 'read_cfg', return_value={'accounts': [], 'notifications': {'enabled': True, 'only_on_issues': True}}), \
+             patch.object(gui, '_fast_load_state', return_value={'_last': {}}), \
+             patch.object(gui.notifications, 'key_status', return_value={'configured': True, 'source': 'env'}), \
+             patch.object(gui.MESSAGER, 'summary', return_value={'active': False, 'status': 'idle', 'runs': [], 'tasks_summary': [], 'queued_ids': [], 'upcoming_reservations': []}), \
+             patch.object(gui.updater, 'read_update_status', return_value={'current_version': '1.14.3', 'progress': {}}):
+            resp = client.get('/api/status')
+            self.assertEqual(resp.status_code, 200)
+            auto_obj = resp.get_json().get('automation') or {}
+            self.assertTrue(auto_obj.get('only_on_issues'))
+            self.assertTrue(auto_obj.get('sendkey_configured'))
+
 
 if __name__ == '__main__':
     unittest.main()

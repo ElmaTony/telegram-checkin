@@ -816,7 +816,9 @@ def api_status():
                    progress=progress_snapshot, job=job_snapshot, cfg_error=cfg_error, probe=probe_snapshot,
                    automation={**scheduler.describe(cfg), 'active': bool(SCHEDULER and SCHEDULER.active),
                                'service_error': SCHEDULER.error if SCHEDULER else '',
-                               'notifications_enabled': bool((cfg.get('notifications') or {}).get('enabled'))},
+                               'notifications_enabled': bool((cfg.get('notifications') or {}).get('enabled')),
+                               'only_on_issues': bool((cfg.get('notifications') or {}).get('only_on_issues')),
+                               'sendkey_configured': bool(notifications.key_status().get('configured'))},
                    notification=notifications.last_status(),
                    auto_update=copy.deepcopy(cfg.get('auto_update') if isinstance(cfg.get('auto_update'), dict) else {}),
                    update_status=updater.read_update_status(base_dir=BASE_DIR, can_self_restart=can_restart),
@@ -2072,6 +2074,11 @@ def api_messager_get():
 def api_messager_save_tasks():
     data = body()
     with _lock:
+        _assert_not_restarting()
+        _assert_not_updating()
+        _refresh_login()
+        if BOT['busy'] and (BOT.get('job') or {}).get('mode') == 'cloud_export':
+            raise RuntimeError('当前正在导出云端迁移包，请稍后再保存发言方案')
         cfg = read_cfg()
         normalize_config(cfg)
         return jsonify(ok=True, **MESSAGER.save_tasks(data.get('tasks'), cfg))
@@ -2081,6 +2088,11 @@ def api_messager_save_tasks():
 def api_messager_rename_preset():
     data = body()
     with _lock:
+        _assert_not_restarting()
+        _assert_not_updating()
+        _refresh_login()
+        if BOT['busy'] and (BOT.get('job') or {}).get('mode') == 'cloud_export':
+            raise RuntimeError('当前正在导出云端迁移包，请稍后再重命名方案')
         cfg = read_cfg()
         normalize_config(cfg)
         return jsonify(ok=True, **MESSAGER.rename_preset(data.get('id'), data.get('name'), cfg))
@@ -2090,6 +2102,11 @@ def api_messager_rename_preset():
 def api_messager_reserve():
     data = body()
     with _lock:
+        _assert_not_restarting()
+        _assert_not_updating()
+        _refresh_login()
+        if BOT['busy'] and (BOT.get('job') or {}).get('mode') == 'cloud_export':
+            raise RuntimeError('当前正在导出云端迁移包，请稍后再修改预约配置')
         cfg = read_cfg()
         error = validate_config(cfg)
         if error:
@@ -2275,6 +2292,7 @@ def api_messager_run_checkin_linked():
             visible_ok=visible_browser_available(),
             show_browser=show_browser,
             triggered_by_checkin=False,
+            scheduled_run=False,
         )
         if not res.get('queued'):
             if res.get('deferred'):
@@ -2530,8 +2548,12 @@ def api_update_apply():
         if not still_busy:
             ver = res.get('applied_version', '')
             if updater.is_systemd_managed() or auto_restart or res.get('deferred_swap'):
-                _schedule_graceful_restart(cb, res, 1.5, ver)
-                did_restart = True
+                msg_txt = (
+                    f'正在退出服务并由独立更新器无锁替换 v{ver}，随后自动重启…'
+                    if res.get('deferred_swap')
+                    else f'v{ver} 安装完成，正在平滑重启服务…'
+                )
+                did_restart = bool(_schedule_graceful_restart(cb, res, 1.5, ver, from_update=True, progress_msg=msg_txt))
     if not did_restart and res.get('updated') and res.get('restart_required') and res.get('deferred_swap'):
         ver = res.get('applied_version', '')
         updater._set_progress(
@@ -2685,6 +2707,8 @@ def api_cloud_import():
                     pass
             MESSAGER.reload_from_disk()
             MESSAGER.auth_service.invalidate_all_caches()
+            scheduler._invalidate_runtime_cache()
+            notifications._invalidate_status_cache()
     finally:
         shutil.rmtree(tmp_dir, ignore_errors=True)
     return jsonify(**res)
@@ -2823,9 +2847,15 @@ def api_messager_cleanup():
 @app.post('/api/messager/clear_deletes')
 def api_messager_clear_deletes():
     body()
-    cfg = read_cfg()
-    normalize_config(cfg)
-    return jsonify(ok=True, **MESSAGER.clear_pending_deletes(cfg))
+    with _lock:
+        _assert_not_restarting()
+        _assert_not_updating()
+        _refresh_login()
+        if BOT['busy'] and (BOT.get('job') or {}).get('mode') == 'cloud_export':
+            raise RuntimeError('当前正在导出云端迁移包，请稍后再清理待删记录')
+        cfg = read_cfg()
+        normalize_config(cfg)
+        return jsonify(ok=True, **MESSAGER.clear_pending_deletes(cfg))
 
 
 @app.get('/api/messager/auth')

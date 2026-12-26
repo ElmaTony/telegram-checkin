@@ -10,7 +10,8 @@ const DEFAULT_LENS_SPECS = [
 ];
 
 const DEFAULT_HIGHLIGHT_SELECTOR = [
- 'button.primary',
+ 'button:not(.row-title):not(.stats-row):not(.theme-btn):not(.picker-trigger):not(.time-cell):not(.tz-option):not([disabled])',
+ 'a.btn-link',
  '#navigation button',
  '.topbar',
  '.metric-card',

@@ -1351,6 +1351,44 @@ async def main():
         assert await page.locator('#remote-qr-frame svg path').count() > 0
         await page.locator('#modal [data-action="close-modal"]').first.click()
 
+        # v1.14.3: 1 秒倒计时定时器原地刷新 .messager-phase-line 不重建 #messager-runtime-card 子节点 + 暂停调参关闭撤回不发 delete_after_seconds
+        paused_slot = {
+            'run_id': 'run-v1143-p', 'account': '示例账号甲', 'chat': '-1001',
+            'target_name': '示例交流群', 'status': 'paused', 'paused': True,
+            'phase': '已暂停（待恢复）', 'sent_count': 2, 'total_count': 10,
+            'adjustable_remaining': 8, 'batch_size': 5,
+            'interval_min_seconds': 5, 'interval_max_seconds': 10,
+            'rest_min_seconds': 60, 'rest_max_seconds': 120,
+            'delete_after_enabled': True, 'delete_after_seconds': 60,
+            'next_send_at': '2099-01-01T00:00:00Z',
+            'task': copy.deepcopy(messager_data['tasks'][0]),
+            'logs': [],
+        }
+        messager_data['runs'] = [copy.deepcopy(paused_slot)]
+        status['messager']['runs'] = [copy.deepcopy(paused_slot)]
+        status['messager']['active'] = True
+        status['messager']['status'] = 'paused'
+        async with page.expect_response('**/api/status'):
+            pass
+        await page.locator('#messager-runtime-card .messager-adjust-box').wait_for(state='visible')
+        await page.evaluate("() => { window.__rtHeadRef = document.querySelector('#messager-runtime-card .messager-runtime-head'); }")
+        await page.wait_for_timeout(1200)
+        assert await page.evaluate("() => window.__rtHeadRef === document.querySelector('#messager-runtime-card .messager-runtime-head')"), '1s countdown should patch in-place without rebuilding runtime card'
+        # 关闭自动撤回并将秒数置空，提交应用调整不应下发非法 delete_after_seconds
+        await page.locator('.messager-adjust-box [data-adjust-field="delete_after_seconds"]').fill('')
+        await page.locator('.messager-adjust-box [data-adjust-field="delete_after_enabled"]').uncheck()
+        adj_before = len([p for p in posts if p['path'] == '/api/messager/adjust'])
+        await page.locator('.messager-adjust-box [data-action="apply-messager-adjust"]').click()
+        await page.wait_for_function(f"() => true")
+        await page.wait_for_timeout(200)
+        adj_posts = [p for p in posts if p['path'] == '/api/messager/adjust']
+        assert len(adj_posts) > adj_before
+        assert 'delete_after_seconds' not in adj_posts[-1]['body'], adj_posts[-1]['body']
+        messager_data['runs'] = []
+        status['messager']['runs'] = []
+        status['messager']['active'] = False
+        status['messager']['status'] = 'idle'
+
         await browser.close()
 
     assert not errors, errors

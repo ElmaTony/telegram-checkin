@@ -11,6 +11,7 @@ import socket
 import sys
 import tempfile
 import urllib.parse
+import uuid
 from datetime import datetime, timezone
 from pathlib import Path
 from zipfile import ZipFile, ZipInfo, ZIP_DEFLATED
@@ -645,8 +646,9 @@ async def _export_single_account_session(sname, profiles_root, root, channel, se
     has_marker = marker_file.is_file()
     storage = {}
 
-    def _read_staged_storage():
-        for cand in (staged_file, backup_file):
+    def _read_staged_storage(*, allow_backup=True):
+        cands = (staged_file, backup_file) if allow_backup else (staged_file,)
+        for cand in cands:
             if cand.is_file() and not cand.is_symlink():
                 try:
                     staged_payload = json.loads(cand.read_text(encoding='utf-8'))
@@ -670,13 +672,13 @@ async def _export_single_account_session(sname, profiles_root, root, channel, se
             try:
                 storage = await extract_profile_local_storage(pdir, lock_base_dir=root, channel=channel)
             except Exception:
-                staged_fallback = _read_staged_storage()
+                staged_fallback = _read_staged_storage(allow_backup=not has_browser_data)
                 if staged_fallback:
                     storage = staged_fallback
                 else:
                     raise
     if not storage or not has_telegram_auth_storage(storage):
-        staged_fallback = _read_staged_storage()
+        staged_fallback = _read_staged_storage(allow_backup=not has_browser_data)
         if staged_fallback and (not storage or has_telegram_auth_storage(staged_fallback)):
             storage = staged_fallback
     has_auth = has_telegram_auth_storage(storage)
@@ -722,7 +724,7 @@ async def export_cloud_bundle_async(
     root = Path(base_dir or BASE_DIR).resolve()
     out_path = Path(output_path).resolve()
     out_path.parent.mkdir(parents=True, exist_ok=True)
-    tmp_path = out_path.with_name(f'.{out_path.name}.tmp-{os.getpid()}')
+    tmp_path = out_path.with_name(f'.{out_path.name}.tmp-{os.getpid()}-{uuid.uuid4().hex[:8]}')
 
     cfg = {}
     cfg_path = root / 'config.yaml'
@@ -1295,7 +1297,11 @@ def import_cloud_bundle(bundle_path, *, base_dir=None, cloud_adapt=True, force_h
     staged_profile_backups = []
     backed_profile_files = []
     created_profile_artifacts = []
+    held_account_locks = []
     try:
+        lock_names = sorted({sname for sname, _pdir, _sess in parsed_sessions}, key=lambda s: s.casefold())
+        for sname in lock_names:
+            held_account_locks.append(FileLock(account_lock_path(root, sname)).acquire())
         for rel in backup_rels:
             raw_existing = root / rel
             if raw_existing.is_symlink():
@@ -1308,115 +1314,114 @@ def import_cloud_bundle(bundle_path, *, base_dir=None, cloud_adapt=True, force_h
         for sname, pdir, sess in parsed_sessions:
             profiles_root.mkdir(parents=True, exist_ok=True)
             account_names.append(sname)
-            with FileLock(account_lock_path(root, sname)):
-                for comp in (
-                    profiles_root / f'{sname}.session.json',
-                    profiles_root / f'{sname}.session.applied.bak',
-                    profiles_root / f'{sname}.loggedin',
-                    profiles_root / f'{sname}.uid.json',
-                ):
-                    if comp.is_file() and not comp.is_symlink():
-                        comp_bak = profiles_root / f'.{comp.name}.pre-import.bak'
-                        shutil.copy2(comp, comp_bak)
-                        backed_profile_files.append((comp, comp_bak))
-                storage = sess.get('local_storage') or {}
-                has_fresh_auth = bool(isinstance(storage, dict) and has_telegram_auth_storage(storage))
-                preserved_topics = None
-                preserved_drafts = {}
-                if has_fresh_auth and pdir.is_dir() and not pdir.is_symlink():
-                    t_path = pdir / 'checkin-topics.json'
-                    if t_path.is_file() and not t_path.is_symlink():
-                        try:
-                            preserved_topics = t_path.read_text(encoding='utf-8')
-                        except OSError:
-                            preserved_topics = None
-                    d_dir = pdir / 'checkin-drafts'
-                    if d_dir.is_dir() and not d_dir.is_symlink():
-                        for df in sorted(d_dir.iterdir()):
-                            if df.is_file() and not df.is_symlink():
-                                try:
-                                    preserved_drafts[df.name] = df.read_text(encoding='utf-8')
-                                except OSError:
-                                    pass
-                    bak_dir = profiles_root / f'.{sname}.pre-import.dirbak'
-                    if bak_dir.exists():
-                        shutil.rmtree(bak_dir, ignore_errors=True)
-                    pdir.rename(bak_dir)
-                    staged_profile_backups.append((pdir, bak_dir))
-                if not pdir.exists():
-                    created_profile_artifacts.append(pdir)
-                pdir.mkdir(parents=True, exist_ok=True)
-                if preserved_topics is not None and sess.get('topics') is None:
-                    atomic_write(pdir / 'checkin-topics.json', preserved_topics)
-                if preserved_drafts:
-                    ddir = pdir / 'checkin-drafts'
-                    ddir.mkdir(parents=True, exist_ok=True)
-                    for dname, dval in preserved_drafts.items():
-                        atomic_write(ddir / dname, dval)
-                if isinstance(storage, dict) and storage:
-                    staged_file = profiles_root / f'{sname}.session.json'
-                    if not staged_file.exists():
-                        created_profile_artifacts.append(staged_file)
-                    atomic_write(staged_file, json.dumps({'local_storage': storage}, ensure_ascii=False))
-                    (profiles_root / f'{sname}.session.applied.bak').unlink(missing_ok=True)
-                    if os.name != 'nt':
-                        staged_file.chmod(0o600)
-                    sessions_staged += 1
-                elif has_fresh_auth:
-                    (profiles_root / f'{sname}.session.applied.bak').unlink(missing_ok=True)
-                if has_fresh_auth:
-                    sessions_with_auth += 1
-                if has_fresh_auth or sess.get('loggedin_marker'):
-                    marker = profiles_root / f'{sname}.loggedin'
-                    if not marker.exists():
-                        created_profile_artifacts.append(marker)
-                    atomic_write(marker, 'ok')
-                uid_val = try_normalize_uid(sess.get('uid')) or extract_uid_from_local_storage(storage)[0]
-                uid_cache_file = profiles_root / f'{sname}.uid.json'
-                if uid_val:
-                    if not uid_cache_file.exists():
-                        created_profile_artifacts.append(uid_cache_file)
-                    atomic_write(
-                        uid_cache_file,
-                        json.dumps({'uid': uid_val, 'source': 'migration_bundle', 'updated_at': datetime.now(timezone.utc).isoformat(timespec='seconds')}, ensure_ascii=False, indent=2),
-                    )
-                elif has_fresh_auth and uid_cache_file.is_file():
-                    uid_cache_file.unlink(missing_ok=True)
-                if sess.get('topics') is not None:
-                    t_dst = pdir / 'checkin-topics.json'
-                    if not has_fresh_auth and t_dst.is_file() and not t_dst.is_symlink():
-                        t_bak = pdir / '.checkin-topics.json.pre-import.bak'
-                        shutil.copy2(t_dst, t_bak)
-                        backed_profile_files.append((t_dst, t_bak))
-                    elif not t_dst.exists():
-                        created_profile_artifacts.append(t_dst)
-                    atomic_write(t_dst, json.dumps(sess['topics'], ensure_ascii=False, indent=2))
-                drafts = sess.get('drafts')
-                if isinstance(drafts, dict) and drafts:
-                    ddir = pdir / 'checkin-drafts'
-                    ddir.mkdir(parents=True, exist_ok=True)
-                    ddir_res = ddir.resolve()
-                    for dname, dval in drafts.items():
-                        raw_dn = str(dname or '').strip()
-                        clean_dname = Path(raw_dn).name
-                        if (
-                            not clean_dname
-                            or clean_dname in ('.', '..')
-                            or '/' in clean_dname
-                            or '\\' in clean_dname
-                            or not isinstance(dval, str)
-                        ):
-                            continue
-                        d_dst = (ddir / clean_dname).resolve()
-                        if d_dst.parent != ddir_res:
-                            continue
-                        if not has_fresh_auth and d_dst.is_file() and not d_dst.is_symlink():
-                            d_bak = ddir / f'.{clean_dname}.pre-import.bak'
-                            shutil.copy2(d_dst, d_bak)
-                            backed_profile_files.append((d_dst, d_bak))
-                        elif not d_dst.exists():
-                            created_profile_artifacts.append(d_dst)
-                        atomic_write(d_dst, dval)
+            for comp in (
+                profiles_root / f'{sname}.session.json',
+                profiles_root / f'{sname}.session.applied.bak',
+                profiles_root / f'{sname}.loggedin',
+                profiles_root / f'{sname}.uid.json',
+            ):
+                if comp.is_file() and not comp.is_symlink():
+                    comp_bak = profiles_root / f'.{comp.name}.pre-import.bak'
+                    shutil.copy2(comp, comp_bak)
+                    backed_profile_files.append((comp, comp_bak))
+            storage = sess.get('local_storage') or {}
+            has_fresh_auth = bool(isinstance(storage, dict) and has_telegram_auth_storage(storage))
+            preserved_topics = None
+            preserved_drafts = {}
+            if has_fresh_auth and pdir.is_dir() and not pdir.is_symlink():
+                t_path = pdir / 'checkin-topics.json'
+                if t_path.is_file() and not t_path.is_symlink():
+                    try:
+                        preserved_topics = t_path.read_text(encoding='utf-8')
+                    except OSError:
+                        preserved_topics = None
+                d_dir = pdir / 'checkin-drafts'
+                if d_dir.is_dir() and not d_dir.is_symlink():
+                    for df in sorted(d_dir.iterdir()):
+                        if df.is_file() and not df.is_symlink():
+                            try:
+                                preserved_drafts[df.name] = df.read_text(encoding='utf-8')
+                            except OSError:
+                                pass
+                bak_dir = profiles_root / f'.{sname}.pre-import.dirbak'
+                if bak_dir.exists():
+                    shutil.rmtree(bak_dir, ignore_errors=True)
+                pdir.rename(bak_dir)
+                staged_profile_backups.append((pdir, bak_dir))
+            if not pdir.exists():
+                created_profile_artifacts.append(pdir)
+            pdir.mkdir(parents=True, exist_ok=True)
+            if preserved_topics is not None and sess.get('topics') is None:
+                atomic_write(pdir / 'checkin-topics.json', preserved_topics)
+            if preserved_drafts:
+                ddir = pdir / 'checkin-drafts'
+                ddir.mkdir(parents=True, exist_ok=True)
+                for dname, dval in preserved_drafts.items():
+                    atomic_write(ddir / dname, dval)
+            if isinstance(storage, dict) and storage:
+                staged_file = profiles_root / f'{sname}.session.json'
+                if not staged_file.exists():
+                    created_profile_artifacts.append(staged_file)
+                atomic_write(staged_file, json.dumps({'local_storage': storage}, ensure_ascii=False))
+                (profiles_root / f'{sname}.session.applied.bak').unlink(missing_ok=True)
+                if os.name != 'nt':
+                    staged_file.chmod(0o600)
+                sessions_staged += 1
+            elif has_fresh_auth:
+                (profiles_root / f'{sname}.session.applied.bak').unlink(missing_ok=True)
+            if has_fresh_auth:
+                sessions_with_auth += 1
+            if has_fresh_auth or sess.get('loggedin_marker'):
+                marker = profiles_root / f'{sname}.loggedin'
+                if not marker.exists():
+                    created_profile_artifacts.append(marker)
+                atomic_write(marker, 'ok')
+            uid_val = try_normalize_uid(sess.get('uid')) or extract_uid_from_local_storage(storage)[0]
+            uid_cache_file = profiles_root / f'{sname}.uid.json'
+            if uid_val:
+                if not uid_cache_file.exists():
+                    created_profile_artifacts.append(uid_cache_file)
+                atomic_write(
+                    uid_cache_file,
+                    json.dumps({'uid': uid_val, 'source': 'migration_bundle', 'updated_at': datetime.now(timezone.utc).isoformat(timespec='seconds')}, ensure_ascii=False, indent=2),
+                )
+            elif has_fresh_auth and uid_cache_file.is_file():
+                uid_cache_file.unlink(missing_ok=True)
+            if sess.get('topics') is not None:
+                t_dst = pdir / 'checkin-topics.json'
+                if not has_fresh_auth and t_dst.is_file() and not t_dst.is_symlink():
+                    t_bak = pdir / '.checkin-topics.json.pre-import.bak'
+                    shutil.copy2(t_dst, t_bak)
+                    backed_profile_files.append((t_dst, t_bak))
+                elif not t_dst.exists():
+                    created_profile_artifacts.append(t_dst)
+                atomic_write(t_dst, json.dumps(sess['topics'], ensure_ascii=False, indent=2))
+            drafts = sess.get('drafts')
+            if isinstance(drafts, dict) and drafts:
+                ddir = pdir / 'checkin-drafts'
+                ddir.mkdir(parents=True, exist_ok=True)
+                ddir_res = ddir.resolve()
+                for dname, dval in drafts.items():
+                    raw_dn = str(dname or '').strip()
+                    clean_dname = Path(raw_dn).name
+                    if (
+                        not clean_dname
+                        or clean_dname in ('.', '..')
+                        or '/' in clean_dname
+                        or '\\' in clean_dname
+                        or not isinstance(dval, str)
+                    ):
+                        continue
+                    d_dst = (ddir / clean_dname).resolve()
+                    if d_dst.parent != ddir_res:
+                        continue
+                    if not has_fresh_auth and d_dst.is_file() and not d_dst.is_symlink():
+                        d_bak = ddir / f'.{clean_dname}.pre-import.bak'
+                        shutil.copy2(d_dst, d_bak)
+                        backed_profile_files.append((d_dst, d_bak))
+                    elif not d_dst.exists():
+                        created_profile_artifacts.append(d_dst)
+                    atomic_write(d_dst, dval)
 
         for arcname, data in verified_entries.items():
             if arcname.startswith('sessions/') and arcname.endswith('.session.json'):
@@ -1434,6 +1439,13 @@ def import_cloud_bundle(bundle_path, *, base_dir=None, cloud_adapt=True, force_h
                 created_files.append(dst)
             if os.name != 'nt' and arcname in ('data/secrets.json', 'config.yaml'):
                 dst.chmod(0o600)
+            if arcname in ('state.json', 'data/messager-license.json', 'data/schedule-state.json'):
+                stale_bak = dst.with_suffix(dst.suffix + '.bak')
+                if stale_bak.is_file() and not stale_bak.is_symlink():
+                    try:
+                        atomic_write(stale_bak, data)
+                    except OSError:
+                        pass
             restored_files += 1
     except BaseException:
         for new_p in reversed(created_files):
@@ -1485,6 +1497,11 @@ def import_cloud_bundle(bundle_path, *, base_dir=None, cloud_adapt=True, force_h
             try:
                 bak_p.unlink(missing_ok=True)
             except OSError:
+                pass
+        for lk in reversed(held_account_locks):
+            try:
+                lk.release()
+            except Exception:
                 pass
 
     adaptations = list(host_adapt_notes)
@@ -1751,7 +1768,7 @@ async def build_cloud_ready_package_async(
         raise ValueError(f'--pack-cloud-ready 需要 Windows 独立程序目录（缺少 telegram-checkin.exe）：{portable_dir}')
     out_path = Path(output_path).resolve()
     out_path.parent.mkdir(parents=True, exist_ok=True)
-    tmp_zip = out_path.with_name(f'.{out_path.name}.tmp-{os.getpid()}')
+    tmp_zip = out_path.with_name(f'.{out_path.name}.tmp-{os.getpid()}-{uuid.uuid4().hex[:8]}')
 
     ver_file = portable_dir / 'VERSION'
     version = ver_file.read_text(encoding='utf-8').strip() if ver_file.is_file() else 'latest'
