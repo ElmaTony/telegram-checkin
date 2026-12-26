@@ -516,6 +516,20 @@ async def main():
   await page.wait_for_timeout(120)
   assert not await save_btn.is_disabled()
   status.pop('update_status',None)
+
+  # v1.14.5: 已停用账号的「账号签到」按钮在刷新与轮询后保持禁用，不被 syncExecutionButtons 误解锁
+  cfg['accounts'][0]['enabled']=False
+  status['accounts'][0]['enabled']=False
+  await page.get_by_role('button',name='签到工作台',exact=True).click()
+  await page.get_by_role('button',name='账号与规则',exact=True).click()
+  await page.get_by_role('button',name='重新载入',exact=True).click()
+  await page.get_by_role('button',name='放弃草稿并载入',exact=True).click()
+  await page.locator('#modal').wait_for(state='hidden')
+  async with page.expect_response('**/api/status'):pass
+  acc_run_btn=page.locator('[data-action="run-account"][data-account="主账号"]')
+  assert await acc_run_btn.is_disabled()
+  cfg['accounts'][0]['enabled']=True
+  status['accounts'][0]['enabled']=True
   await browser.close()
  assert not errors,errors
  result={'passed':True,'js_errors':errors,'tested':['filters','search','filtered_inspector','progress_without_repaint','live_row_stage','single_chat_probe','row_feedback_recheck','evidence_expansion_preserved','completion_summary','scalar_delay','draft_preservation','group_field_roundtrip','multilevel_buttons','random_messages','quoted_chat_title','account_card_checkin','filtered_account_checkin','config_single_chat','successful_chat_recheck_send','processed_account_no_send','busy_execution_buttons','run_preview','cancel','history_filter','stats','logs','responsive_1024_736_390_320','theme_persistence','mobile_inspector_return'],'writes_intercepted':len(posts)}

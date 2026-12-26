@@ -58,9 +58,6 @@ const lensStates = new Map();
 let initialized = false;
 let lensRafId = 0;
 let lastFrameMs = 0;
-let activeGlowTarget = null;
-let activeGlowRect = null;
-let activeGlowRectTs = 0;
 let activePressTarget = null;
 let activePressLens = null;
 let pendingPointer = null;
@@ -393,29 +390,49 @@ export function syncLiquidGlassLenses(immediate=false){
  }
 }
 
+const GLASS_SURFACE_SELECTOR=[
+ '.panel',
+ '.task-surface',
+ '.metric-card',
+ '.account-card',
+ '.m-card',
+ '.m-kpi',
+ '.m-row-card',
+ '.messager-preset-card',
+ '.messager-runtime-slot',
+ '.topbar',
+ '.m-topbar',
+ '.m-banner',
+ '.sidebar',
+ '#m-tabbar',
+].join(', ');
+
+let activeGlowTargets=[];
+const glowRectCache=new WeakMap();
+
 function invalidateGlowRect(){
- activeGlowRect=null;
- activeGlowRectTs=0;
+ activeGlowTargets.forEach(el=>glowRectCache.delete(el));
 }
 
 function clearGlowTarget(){
  clearTimeout(touchGlowTimer);
  touchGlowTimer=0;
- if(activeGlowTarget){
-  activeGlowTarget.style.setProperty('--lg-active','0');
-  activeGlowTarget=null;
+ for(const el of activeGlowTargets){
+  el.style.setProperty('--lg-active','0');
+  glowRectCache.delete(el);
  }
- invalidateGlowRect();
+ activeGlowTargets=[];
 }
 
 function applyPointerLight(target,x,y){
  if(!target)return false;
  const nowMs=performance.now();
- if(target!==activeGlowTarget||!activeGlowRect||nowMs-activeGlowRectTs>250){
-  activeGlowRect=target.getBoundingClientRect();
-  activeGlowRectTs=nowMs;
+ let cached=glowRectCache.get(target);
+ if(!cached||nowMs-cached.ts>250){
+  cached={rect:target.getBoundingClientRect(),ts:nowMs};
+  glowRectCache.set(target,cached);
  }
- const rect=activeGlowRect;
+ const rect=cached.rect;
  if(rect.width<=0||rect.height<=0)return false;
  const px=Math.max(0,Math.min(100,((x-rect.left)/rect.width)*100));
  const py=Math.max(0,Math.min(100,((y-rect.top)/rect.height)*100));
@@ -428,18 +445,39 @@ function applyPointerLight(target,x,y){
  return true;
 }
 
+function collectGlowTargets(el){
+ if(!(el instanceof Element))return [];
+ const primary=el.closest(activeHighlightSelector);
+ if(!primary)return [];
+ const list=[primary];
+ const outer=primary.parentElement?.closest(GLASS_SURFACE_SELECTOR);
+ if(outer&&outer!==primary&&outer.matches(activeHighlightSelector)){
+  list.push(outer);
+ }
+ return list;
+}
+
 function flushPointerGlow(){
  pointerRafId=0;
  const pt=pendingPointer;
  pendingPointer=null;
  if(!pt)return;
- const target=pt.target instanceof Element?pt.target.closest(activeHighlightSelector):null;
- if(!target){
+ const nextTargets=collectGlowTargets(pt.target);
+ if(!nextTargets.length){
   clearGlowTarget();
   return;
  }
- if(activeGlowTarget&&activeGlowTarget!==target)clearGlowTarget();
- if(applyPointerLight(target,pt.x,pt.y))activeGlowTarget=target;
+ for(const prev of activeGlowTargets){
+  if(!nextTargets.includes(prev)){
+   prev.style.setProperty('--lg-active','0');
+   glowRectCache.delete(prev);
+  }
+ }
+ const applied=[];
+ for(const t of nextTargets){
+  if(applyPointerLight(t,pt.x,pt.y))applied.push(t);
+ }
+ activeGlowTargets=applied;
 }
 
 function bindGlobalPointerPhysics(){
@@ -477,7 +515,7 @@ function bindGlobalPointerPhysics(){
  document.addEventListener('pointerdown',ev=>{
   const rawEl=ev.target instanceof Element?ev.target:null;
   if(!rawEl)return;
-  const pressTarget=rawEl.matches('[data-action="manage-account"]')
+  const pressTarget=rawEl.closest('[data-action="manage-account"]')
    ?rawEl.closest('.account-card')
    :rawEl.closest(activePressSelector);
   if(pressTarget&&!pressTarget.disabled){
@@ -504,21 +542,28 @@ function bindGlobalPointerPhysics(){
    }
   }
   if(ev.pointerType==='touch'&&!prefersReducedMotion()){
-   const glowTarget=rawEl.closest(activeHighlightSelector);
-   if(glowTarget){
+   const nextTargets=collectGlowTargets(rawEl);
+   if(nextTargets.length){
     clearTimeout(touchGlowTimer);
-    if(activeGlowTarget&&activeGlowTarget!==glowTarget)clearGlowTarget();
-    if(applyPointerLight(glowTarget,ev.clientX,ev.clientY)){
-     activeGlowTarget=glowTarget;
-     touchGlowTimer=setTimeout(()=>clearGlowTarget(),320);
+    for(const prev of activeGlowTargets){
+     if(!nextTargets.includes(prev)){
+      prev.style.setProperty('--lg-active','0');
+      glowRectCache.delete(prev);
+     }
     }
+    const applied=[];
+    for(const t of nextTargets){
+     if(applyPointerLight(t,ev.clientX,ev.clientY))applied.push(t);
+    }
+    activeGlowTargets=applied;
+    if(applied.length)touchGlowTimer=setTimeout(()=>clearGlowTarget(),320);
    }
   }
  },{passive:true});
  document.addEventListener('pointerup',clearPress,{passive:true});
  document.addEventListener('pointercancel',clearPress,{passive:true});
  window.addEventListener('blur',()=>{clearPress();clearGlowTarget();});
- window.addEventListener('scroll',()=>{if(!pendingPointer&&activeGlowTarget)clearGlowTarget();},{passive:true});
+ window.addEventListener('scroll',()=>{if(!pendingPointer&&activeGlowTargets.length)clearGlowTarget();},{passive:true});
 
  let resizeTimer=0;
  window.addEventListener('resize',()=>{

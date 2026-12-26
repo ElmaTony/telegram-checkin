@@ -3173,6 +3173,101 @@ class AuditV1130FixesAndPerfTests(unittest.TestCase):
             self.assertEqual(acc_row['total'], 2)
             self.assertEqual(acc_row['done'], 1)
 
+    def test_v1145_messager_rename_hardstop_updater_rollback_and_cli_status(self):
+        import subprocess
+        import yaml
+        from core import messager, timeutil, updater
+
+        # 1) app.py --status 排除已停用账号与已停用群，并汇报 disabled_groups
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            today = f'{timeutil.now():%Y-%m-%d}'
+            cli_cfg = {
+                'accounts': [
+                    {
+                        'name': 'AccOn',
+                        'enabled': True,
+                        'groups': [
+                            {'chat': '-101', 'title': '活跃成功群', 'enabled': True, 'message': 'hi'},
+                            {'chat': '-102', 'title': '活跃待签群', 'enabled': True, 'message': 'hi'},
+                            {'chat': '-103', 'title': '已停用旧群', 'enabled': False, 'message': 'hi'},
+                        ],
+                    },
+                    {
+                        'name': 'AccOff',
+                        'enabled': False,
+                        'groups': [
+                            {'chat': '-201', 'title': '停用账号下群', 'enabled': True, 'message': 'hi'},
+                        ],
+                    },
+                ]
+            }
+            cli_state = {
+                'AccOn': {'-101': today, '-103': today},
+                'AccOff': {'-201': today},
+                '_last': {
+                    'AccOn': {
+                        '-101': {'date': today, 'confirm': 'success', 'sent': True},
+                        '-103': {'date': today, 'confirm': 'success', 'sent': True},
+                    },
+                    'AccOff': {
+                        '-201': {'date': today, 'confirm': 'success', 'sent': True},
+                    },
+                },
+            }
+            (root / 'config.yaml').write_text(yaml.safe_dump(cli_cfg, allow_unicode=True), encoding='utf-8')
+            (root / 'state.json').write_text(json.dumps(cli_state, ensure_ascii=False), encoding='utf-8')
+            proc = subprocess.run(
+                [sys.executable, str(ROOT / 'app.py'), '--home', str(root), '--status'],
+                capture_output=True,
+                text=True,
+                encoding='utf-8',
+                timeout=30,
+            )
+            self.assertEqual(proc.returncode, 0, proc.stderr or proc.stdout)
+            cli_out = json.loads(proc.stdout)
+            self.assertEqual(cli_out['groups_total'], 2)
+            self.assertEqual(cli_out['disabled_groups'], 2)
+            self.assertEqual(cli_out['today_counts']['success'], 1)
+            self.assertEqual(cli_out['today_counts']['pending'], 1)
+
+        # 2) MessagerService.rename_account 同步主态 account / primary_account
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            svc = messager.MessagerService(lambda: {'accounts': []}, lambda: False, base_dir=root)
+            svc._state['runs'] = {
+                'OldAcc': {
+                    'run_id': 'run-rn-1',
+                    'account': 'OldAcc',
+                    'status': 'completed',
+                    'sent_count': 2,
+                    'total_count': 2,
+                    'task': {'account': 'OldAcc', 'chat': '-101'},
+                }
+            }
+            svc._primary_account = 'OldAcc'
+            svc._state['primary_account'] = 'OldAcc'
+            svc._state['task'] = {'account': 'OldAcc', 'chat': '-101'}
+            with patch.object(svc, '_sync_external_state'), patch.object(svc, '_save_state'):
+                svc.rename_account('OldAcc', 'NewAcc')
+            self.assertIn('NewAcc', svc._state['runs'])
+            self.assertNotIn('OldAcc', svc._state['runs'])
+            self.assertEqual(svc._state.get('primary_account'), 'NewAcc')
+            self.assertEqual((svc._state.get('task') or {}).get('account'), 'NewAcc')
+            self.assertEqual(svc.summary({'accounts': []}).get('account'), 'NewAcc')
+
+        # 3) _run_loop 非末段命中硬停止时不错误缩减 total_count
+        src_messager = (Path(messager.__file__)).read_text(encoding='utf-8')
+        self.assertIn(
+            'if not hit_hard_stop and not hit_auth_stop and seg_sent < seg_total and seg_idx < len(segments) - 1:',
+            src_messager,
+        )
+
+        # 4) Windows 延迟替换脚本回滚分支优先原子 File.Replace 并在降级移动前创建 $trashDir
+        ps1 = updater._build_windows_swap_ps1(Path('C:/demo/swap-plan.json'), relaunch=True)
+        self.assertIn('[System.IO.File]::Replace($rbTmp, $item.dst, [NullString]::Value)', ps1)
+        self.assertIn('[System.IO.Directory]::CreateDirectory($trashDir)', ps1)
+
 
 if __name__ == '__main__':
     unittest.main()

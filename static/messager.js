@@ -849,7 +849,7 @@ export function resolveCheckinSchedule(messagerPayload,cfg,status){
  };
 }
 
-export function evaluateMessagerRisk(draft,messagerPayload=null,cfg=null,status=null){
+export function evaluateMessagerRisk(draft,messagerPayload=null,cfg=null,status=null,liveNowMs=null){
  const g=messagerPayload?.guardrails||{};
  const maxTotal=Number(g.max_total_count)||MESSAGER_MAX_TOTAL;
  const maxBatch=Number(g.max_batch_size)||MESSAGER_MAX_BATCH;
@@ -1045,7 +1045,7 @@ export function evaluateMessagerRisk(draft,messagerPayload=null,cfg=null,status=
 
  let estimateText='';
  const zone=checkinSchedule.timezone||status?.automation?.settings?.timezone||'Asia/Hong_Kong';
- const nowMs=status?.server_time?status.server_time*1000:Date.now();
+ const nowMs=(typeof liveNowMs==='number'&&Number.isFinite(liveNowMs))?liveNowMs:(status?.server_time?status.server_time*1000:Date.now());
  if(!violations.length&&Number.isInteger(total)&&total>=1){
   const batches=Math.ceil(total/batch);
   const interBreaks=Math.max(0,batches-1);
@@ -1074,8 +1074,8 @@ export function evaluateMessagerRisk(draft,messagerPayload=null,cfg=null,status=
  return {ok:errors.length===0,hasViolations:violations.length>0,errors,violations,missing,warnings,estimateText,messageCount,uniqueCount,corpusFileId,corpusFileEntry,maxCorpusLines,todaySent,checkinSchedule,needRest,windowsEnabled,windowSum,immediateCount,windowsCount:windows.length,rateLimitEnabled,maxPerMin:effectiveMpm,deleteAfterEnabled,deleteSec,stopTimeEnabled,stopTime,joinCheckin,maxTotal,maxBatch,maxPool};
 }
 
-export function messagerPrecheckHtml(draft,visibleAvailable=true,messagerPayload=null,cfg=null,status=null){
- const risk=evaluateMessagerRisk(draft,messagerPayload,cfg,status);
+export function messagerPrecheckHtml(draft,visibleAvailable=true,messagerPayload=null,cfg=null,status=null,liveNowMs=null){
+ const risk=evaluateMessagerRisk(draft,messagerPayload,cfg,status,liveNowMs);
  const boxClass=risk.hasViolations?'is-blocked':risk.ok?'is-safe':'is-pending';
  const heading=risk.hasViolations?'校验未通过（无法启动）':risk.ok?'节奏与官方风控校验通过':'请先完善目标会话与发言内容';
  const countTag=risk.todaySent>0?` · 今日已发 ${risk.todaySent} 条`:'';
@@ -1710,7 +1710,8 @@ export function messagerView(state){
  const pauseRequested=Boolean(!isPaused&&!isStopping&&draftRun?.pause_requested);
  const scanAcc=state.status?.scanning?(state.status?.job?.scan_account||''):'';
  const busy=Boolean((state.status?.busy&&!state.status?.scanning)||(scanAcc&&scanAcc===draft.account));
- const risk=evaluateMessagerRisk(draft,state.messager,state.cfg||state.draft,state.status);
+ const nowMs=state.status?.server_time?state.status.server_time*1000+Math.max(0,Date.now()-(state.statusReceivedAt||Date.now())):Date.now();
+ const risk=evaluateMessagerRisk(draft,state.messager,state.cfg||state.draft,state.status,nowMs);
  const visibleOk=state.status?.browser?.visible_available!==false;
  const zone=state.status?.automation?.settings?.timezone||'Asia/Hong_Kong';
  const hasRuntime=runs.length>0;
@@ -1723,13 +1724,12 @@ export function messagerView(state){
 
  const upcomingReservations=Array.isArray(state.messager.upcoming_reservations)?state.messager.upcoming_reservations:(Array.isArray(liveSummary?.upcoming_reservations)?liveSummary.upcoming_reservations:[]);
  const summaryMap=new Map((liveSummary?.tasks_summary||[]).map(x=>[x.id,x]));
- const nowMs=state.status?.server_time?state.status.server_time*1000:Date.now();
  const reservationsHtml=messagerReservationsBarHtml(upcomingReservations,busy,{zone,nowMs});
  const hasReservations=Boolean(reservationsHtml);
  const draftAccAttr=draft.account?`data-account="${esc(draft.account)}"`:'';
  const corpusFiles=Array.isArray(state.messager.corpus_files)?state.messager.corpus_files:[];
  const authBarHtml=messagerAuthBarHtml(state.messager,draft.account,{busy,syncing:Boolean(state.messagerAuthSyncing),detectingAcc:state.messagerAuthDetecting||''});
- const runtimeCardHtml=hasRuntime?messagerRuntimeCardHtml(runs,zone,state.status?.server_time,{adjustDrafts:state.messagerAdjustDrafts,corpusFiles,visibleOk,maxTotal:risk.maxTotal}):'';
+ const runtimeCardHtml=hasRuntime?messagerRuntimeCardHtml(runs,zone,nowMs/1000,{adjustDrafts:state.messagerAdjustDrafts,corpusFiles,visibleOk,maxTotal:risk.maxTotal}):'';
  const hasVisibleRuntime=Boolean(runtimeCardHtml);
 
  return `<div class="page-heading"><div><h1>群聊定量发言</h1><p class="subtitle">支持多账号并行独立发言（同账号自动排队防冲突）；已保存方案置顶显示并默认载入，支持预约启动时段、特定子时段最低条数及预计完成时间。</p></div><div class="actions"><span id="messager-dirty-tag" class="tag" ${draftDirty?'':'hidden'}>修改未保存</span>${(draft.id||msgActive)?button('new-messager-draft','新建草稿',{disabled:cleanupBusy}):''}${draft.id&&!msgActive?button('messager-save-new-preset','另存为新方案',{disabled:msgActive||busy||risk.hasViolations}):''}${button('save-messager-preset','保存为常用预设',{disabled:msgActive||busy||risk.hasViolations})}${button('messager-open-reserve','预约发言任务',{iconName:'clock',disabled:msgActive||busy})}${msgActive?`${isPaused?button('resume-messager','继续发言',{primary:true,iconName:'play',disabled:busy,extra:draftAccAttr}):pauseRequested?`${button('pause-messager','正在暂停…',{disabled:true,extra:draftAccAttr})}${button('resume-messager','继续发言',{primary:true,iconName:'play',disabled:busy,extra:draftAccAttr})}`:button('pause-messager','暂停发言',{disabled:isStopping||busy,extra:draftAccAttr})}${button('stop-messager','停止发言任务',{kind:'danger',iconName:'stop',disabled:isStopping,extra:draftAccAttr})}`:button('start-messager','立即启动发送',{primary:true,iconName:'play',disabled:busy||!risk.ok||state.messagerTopicsLoading})}</div></div>
@@ -1858,7 +1858,7 @@ export function messagerView(state){
     <label class="check-label span-full"><input id="messager-join-checkin" type="checkbox" data-messager="join_checkin" ${draft.join_checkin?'checked':''} ${msgActive?'disabled':''}>加入签到任务（在「签到工作台」显示，并随每日定时或手动签到自动接续发送）</label>
     <label class="check-label span-full"><input id="messager-show-browser" type="checkbox" data-messager="show_browser" ${draft.show_browser&&visibleOk?'checked':''} ${msgActive||!visibleOk?'disabled':''}>显示发送过程（打开 Telegram 浏览器窗口）</label>
    </div>
-   <div id="messager-precheck">${messagerPrecheckHtml(draft,visibleOk,state.messager,state.cfg||state.draft,state.status)}</div>
+   <div id="messager-precheck">${messagerPrecheckHtml(draft,visibleOk,state.messager,state.cfg||state.draft,state.status,nowMs)}</div>
   </section>
  </div>`;
 }

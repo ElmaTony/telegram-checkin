@@ -1,5 +1,22 @@
 # 更新记录
 
+## 1.14.5 — 2026-12-27
+
+- **后端调度、重命名同步、升级回滚与 CLI 状态口径修复**（`core/messager.py`、`core/updater.py`、`app.py`）：
+  - **账号重命名主态同步**：修复 `MessagerService.rename_account()` 修改运行槽账号名后未调用 `_sync_primary_state_locked()` 导致主态汇总视图滞后的问题。
+  - **非末段硬停止配额保护**：修复 `MessagerService._run_loop()` 在非末段命中 `hard_stop_ts` 或运行中授权终止提前退出时仍执行未发配额扣减、错误缩减 `total_count` 的问题。
+  - **Windows 延迟替换回滚加固**：改进 `core/updater.py` `_build_windows_swap_ps1` 回滚分支，优先使用 `[System.IO.File]::Replace` 原子恢复，仅在降级移动时确保先创建 `$trashDir` 再移出占用目标，防止目录不存在导致回滚失败。
+  - **CLI `--status` 统计口径对齐**：修复 `app.py --status` 统计 `groups_total` 与 `today_counts` 时未排除已停用账号与已停用群的问题，与工作台 `/api/status` 及双端界面口径一致，并新增 `disabled_groups` 字段。
+- **桌面端 `/` 与移动端 `/m` 全页面交互链路缺陷修复**（`static/app.js`、`static/messager.js`、`static/mobile.js`、`static/liquid-glass.js`）：
+  - **工作台、账号管理与群聊发言联动修复**：`syncExecutionButtons()` 对 `run-account` 补全 `enabled === false` 校验，修复已停用账号「账号签到」按钮在刷新与轮询后被错误解锁的缺陷；删除账号时若存在未保存定时草稿，自动同步剔除已删账号并同步后端自动关闭的 `schedule.enabled`；群聊发言启动确认弹窗支持勾选/取消 `#messager-ignore-windows` 时实时刷新计划摘要、预计完成时间及全过期子时段下的按钮禁用与本地告警；`messagerView`、`syncMessagerPrecheck` 与 `syncOverviewMessager` 全面接入服务端时间戳增量实时时钟。
+  - **移动端 `/m` 并发门禁与路由修复**：拆分 `systemView()` 的 `checkinBusy` 与 `serviceBusy`，修复群聊发言运行期间「保存设置」被误禁用而仅需约束重启/更新按钮的问题；拆分 `MOBILE_UPDATE_ONLY_ACTIONS`，修复后台更新状态导致普通业务动作解锁时被误锁死；修复输入框聚焦态跨 Tab `hashchange` 路由跳转停留在旧页的问题；对齐移动端启动抽屉存在立即配额时的全过期判定与初始 ETA。
+  - **光学交互引擎修复**：修复 `static/liquid-glass.js` 中 `manage-account` 按钮子元素点击未命中 `closest()` 导致卡片按压反馈缺失，并升级为 `activeGlowTargets` 双层高光追踪，消除指针在玻璃卡片与内部按钮之间移动时外层高光闪灭竞争。
+- **Apple Liquid Glass 控件与双端空间视觉深化**（`static/design-tokens.css`、`static/app.css`、`static/mobile.css`）：
+  - 全站原生复选框与单选框全面升级为 Apple Liquid Glass 连续曲率 Squircle 水晶复选框与水晶单选框（保留原生 `<input>` 语义、自定义不确定态与选中态蓝水晶折射高光、深浅双主题适配、键盘焦点环及 `prefers-reduced-motion` 降级）。
+  - 深化弹窗 `dialog` 与移动端 Bottom Sheet 通透磨砂玻璃与顶部镜面冠、工作台 `.topbar` 顶部反光冠、KPI `.metric-icon` 水滴透镜与语义光晕、`.completion-track` 玻璃光泽槽、表格选中行渐变折射高亮、`.pipeline-step` 序号水晶徽标与 `.status-badge`/`.tag` 微顶光棱；移除 `.m-seg` 横向滚动容器的绝对伪元素避免滚动裁切。
+- **防回归测试与公开截图更新**（`tests/test_audit_fixes.py`、`tests/browser_ui.py`、`tests/browser_messager.py`、`tests/browser_mobile.py`、`docs/assets/`）：
+  - 新增 `test_v1145_messager_rename_hardstop_updater_rollback_and_cli_status` 及双端浏览器防回归用例，全部 **512 项单元测试 + 52 项自检 + 7 套 GUI 浏览器验证** 100% 通过且零 JS 错误；更新 3 张视觉审阅后的匿名公开截图与 SHA-256 清单。
+
 ## 1.14.4 — 2026-12-26
 
 - **后端调度与状态合并缺陷修复**（`core/messager.py`、`gui.py`）：

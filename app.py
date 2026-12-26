@@ -171,6 +171,7 @@ def main():
         staged_sessions = 0
         counts = {'success': 0, 'unconfirmed': 0, 'failed': 0, 'pending': 0}
         total_groups = 0
+        disabled_groups = 0
         for acc in accounts:
             if not isinstance(acc, dict) or not isinstance(acc.get('name'), str):
                 continue
@@ -182,7 +183,13 @@ def main():
                 logged_in_count += 1
             if sname and (profiles_dir / f'{sname}.session.json').is_file():
                 staged_sessions += 1
+            acc_disabled = acc.get('enabled') is False
             for grp in acc.get('groups') or []:
+                if not isinstance(grp, dict):
+                    continue
+                if acc_disabled or grp.get('enabled') is False:
+                    disabled_groups += 1
+                    continue
                 total_groups += 1
                 chat = str(grp.get('chat') or '')
                 latest = (st.get('_last') or {}).get(acc['name'], {}).get(chat, {})
@@ -227,6 +234,7 @@ def main():
             'accounts_logged_in': logged_in_count,
             'staged_sessions': staged_sessions,
             'groups_total': total_groups,
+            'disabled_groups': disabled_groups,
             'today_counts': counts,
             'schedule': scheduler.describe(cfg),
             'messager': msg_svc.summary(cfg),

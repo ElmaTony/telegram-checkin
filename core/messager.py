@@ -3205,6 +3205,7 @@ class MessagerService:
                         item['account'] = new_name
                         state_changed = True
             if state_changed:
+                self._sync_primary_state_locked()
                 self._save_state()
         self._auth.invalidate_uid_cache()
 
@@ -8062,7 +8063,7 @@ class MessagerService:
                         hit_hard_stop = True
                         break
 
-                if seg_sent < seg_total and seg_idx < len(segments) - 1:
+                if not hit_hard_stop and not hit_auth_stop and seg_sent < seg_total and seg_idx < len(segments) - 1:
                     # 前一段因到点未发满自然结束时收敛该段与总计划数，防止后续暂停微调把作废配额加到下一段
                     unspent = max(0, seg_total - seg_sent)
                     with self._lock:

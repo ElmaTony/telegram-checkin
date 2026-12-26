@@ -797,19 +797,23 @@ input, select, textarea {
   max-width: 100%;
   min-height: var(--control-h);
   padding: 6px 11px;
-  background: color-mix(in srgb, var(--panel-solid) 68%, var(--soft) 32%);
-  border: 1px solid var(--line-strong);
+  background: color-mix(in srgb, var(--panel-solid) 62%, var(--soft) 38%);
+  border: 1px solid color-mix(in srgb, var(--line-strong) 86%, var(--glass-border));
   border-radius: var(--r-md);
   color: var(--text);
   font-size: 13px;
-  box-shadow: inset 0 1.5px 3.5px rgba(15, 23, 42, 0.08), inset 0 -1px 0 rgba(255, 255, 255, 0.56), var(--shadow-xs);
+  box-shadow: inset 0 1.5px 3.5px rgba(15, 23, 42, 0.08), inset 0 -1px 0 rgba(255, 255, 255, 0.62), var(--shadow-xs);
 }
 input::placeholder, textarea::placeholder { color: var(--faint); }
-input:hover, select:hover, textarea:hover { border-color: color-mix(in srgb, var(--text) 24%, var(--line-strong)); }
+input:hover, select:hover, textarea:hover {
+  border-color: color-mix(in srgb, var(--accent) 26%, var(--line-strong));
+  background: color-mix(in srgb, var(--panel-solid) 74%, var(--soft) 26%);
+}
 input:focus, select:focus, textarea:focus {
   outline: none;
   border-color: var(--accent);
-  box-shadow: var(--focus-ring), inset 0 1px 2px rgba(0, 122, 255, 0.08), inset 0 -1px 0 rgba(255, 255, 255, 0.50);
+  background: color-mix(in srgb, var(--panel-solid) 86%, var(--soft) 14%);
+  box-shadow: var(--focus-ring), inset 0 1px 2.5px rgba(0, 122, 255, 0.10), inset 0 -1px 0 rgba(255, 255, 255, 0.68);
 }
 input:disabled, select:disabled, textarea:disabled {
   background: var(--soft);
@@ -828,16 +832,147 @@ select:not([multiple]):not([size]) {
 }
 select option { background: var(--panel-solid); color: var(--text); }
 textarea { resize: vertical; min-height: 86px; line-height: 1.65; }
-input[type="checkbox"], input[type="radio"] {
-  width: 16px;
-  height: 16px;
-  min-height: 0;
+
+/* Apple Liquid Glass 水晶复选框与单选框（原生语义 + 连续曲率 Squircle + 折射高光） */
+input[type="checkbox"],
+input[type="radio"] {
+  appearance: none;
+  -webkit-appearance: none;
+  position: relative;
+  display: inline-grid;
+  place-items: center;
+  width: 17px;
+  height: 17px;
+  min-width: 17px;
+  min-height: 17px;
+  margin: 0;
   padding: 0;
-  accent-color: var(--accent);
+  border: 1.25px solid color-mix(in srgb, var(--line-strong) 92%, var(--glass-border-strong));
+  border-radius: 5.5px;
+  background-color: color-mix(in srgb, var(--panel-solid) 76%, var(--soft) 24%);
+  background-image: linear-gradient(180deg, rgba(255, 255, 255, 0.72) 0%, rgba(255, 255, 255, 0.08) 100%);
+  box-shadow: inset 0 1.25px 2.5px rgba(15, 23, 42, 0.11), inset 0 -1px 0 rgba(255, 255, 255, 0.76), 0 1px 2px rgba(15, 23, 42, 0.05);
   vertical-align: middle;
   flex-shrink: 0;
-  box-shadow: none;
   cursor: pointer;
+  transition: background-color 0.18s ease, border-color 0.18s ease, box-shadow 0.2s ease, transform 0.18s cubic-bezier(0.22, 1.32, 0.36, 1);
+}
+input[type="radio"] {
+  border-radius: var(--r-pill);
+}
+:root[data-theme="dark"] input[type="checkbox"],
+:root[data-theme="dark"] input[type="radio"] {
+  background-color: rgba(24, 34, 58, 0.72);
+  background-image: linear-gradient(180deg, rgba(255, 255, 255, 0.12) 0%, rgba(255, 255, 255, 0.02) 100%);
+  border-color: rgba(255, 255, 255, 0.24);
+  box-shadow: inset 0 1.5px 3px rgba(0, 0, 0, 0.38), inset 0 -1px 0 rgba(255, 255, 255, 0.12);
+}
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]) input[type="checkbox"],
+  :root:not([data-theme="light"]) input[type="radio"] {
+    background-color: rgba(24, 34, 58, 0.72);
+    background-image: linear-gradient(180deg, rgba(255, 255, 255, 0.12) 0%, rgba(255, 255, 255, 0.02) 100%);
+    border-color: rgba(255, 255, 255, 0.24);
+    box-shadow: inset 0 1.5px 3px rgba(0, 0, 0, 0.38), inset 0 -1px 0 rgba(255, 255, 255, 0.12);
+  }
+}
+input[type="checkbox"]:hover:not(:disabled),
+input[type="radio"]:hover:not(:disabled) {
+  border-color: color-mix(in srgb, var(--accent) 62%, var(--line-strong));
+  box-shadow: 0 0 0 3px color-mix(in srgb, var(--accent) 12%, transparent), inset 0 1px 0 rgba(255, 255, 255, 0.68);
+}
+input[type="checkbox"]:active:not(:disabled),
+input[type="radio"]:active:not(:disabled) {
+  transform: scale(0.91);
+}
+input[type="checkbox"]:checked,
+input[type="checkbox"]:indeterminate,
+input[type="radio"]:checked {
+  border-color: color-mix(in srgb, var(--accent) 78%, rgba(255, 255, 255, 0.36));
+  background-color: var(--accent);
+  background-image:
+    radial-gradient(115% 75% at 50% -20%, rgba(255, 255, 255, 0.56) 0%, transparent 62%),
+    linear-gradient(168deg, color-mix(in srgb, var(--accent) 82%, #6ec2ff) 0%, var(--accent) 55%, color-mix(in srgb, var(--accent) 82%, #0046b8) 100%);
+  box-shadow:
+    0 2.5px 8px -1px color-mix(in srgb, var(--accent) 44%, transparent),
+    inset 0 1.25px 0 rgba(255, 255, 255, 0.62),
+    inset 0 -1px 0 rgba(0, 44, 128, 0.26);
+}
+:root[data-theme="dark"] input[type="checkbox"]:checked,
+:root[data-theme="dark"] input[type="checkbox"]:indeterminate,
+:root[data-theme="dark"] input[type="radio"]:checked {
+  border-color: rgba(154, 214, 255, 0.62);
+  background-color: #2589ff;
+  background-image:
+    radial-gradient(115% 75% at 50% -20%, rgba(255, 255, 255, 0.50) 0%, transparent 62%),
+    linear-gradient(168deg, #6cb8ff 0%, #2b8dff 52%, #0b66e4 100%);
+  box-shadow:
+    0 3px 10px -1px rgba(42, 140, 255, 0.54),
+    inset 0 1.25px 0 rgba(255, 255, 255, 0.58),
+    inset 0 -1px 0 rgba(0, 38, 114, 0.34);
+}
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]) input[type="checkbox"]:checked,
+  :root:not([data-theme="light"]) input[type="checkbox"]:indeterminate,
+  :root:not([data-theme="light"]) input[type="radio"]:checked {
+    border-color: rgba(154, 214, 255, 0.62);
+    background-color: #2589ff;
+    background-image:
+      radial-gradient(115% 75% at 50% -20%, rgba(255, 255, 255, 0.50) 0%, transparent 62%),
+      linear-gradient(168deg, #6cb8ff 0%, #2b8dff 52%, #0b66e4 100%);
+    box-shadow:
+      0 3px 10px -1px rgba(42, 140, 255, 0.54),
+      inset 0 1.25px 0 rgba(255, 255, 255, 0.58),
+      inset 0 -1px 0 rgba(0, 38, 114, 0.34);
+  }
+}
+input[type="checkbox"]::after {
+  content: "";
+  width: 11px;
+  height: 11px;
+  background-repeat: no-repeat;
+  background-position: center;
+  background-size: contain;
+  opacity: 0;
+  transform: scale(0.55);
+  transition: opacity 0.14s ease, transform 0.2s cubic-bezier(0.22, 1.38, 0.36, 1);
+}
+input[type="checkbox"]:checked::after {
+  opacity: 1;
+  transform: scale(1);
+  background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 12 12' fill='none' stroke='%23ffffff' stroke-width='2.1' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M2.3 6.3 4.8 8.8 9.7 3.4'/%3E%3C/svg%3E");
+}
+input[type="checkbox"]:indeterminate::after {
+  opacity: 1;
+  transform: scale(1);
+  background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 12 12' fill='none' stroke='%23ffffff' stroke-width='2.2' stroke-linecap='round'%3E%3Cpath d='M2.8 6h6.4'/%3E%3C/svg%3E");
+}
+input[type="radio"]::after {
+  content: "";
+  width: 6.5px;
+  height: 6.5px;
+  border-radius: var(--r-pill);
+  background: radial-gradient(circle at 38% 32%, #ffffff 0%, rgba(236, 246, 255, 0.96) 100%);
+  box-shadow: 0 1px 2.5px rgba(0, 38, 108, 0.36);
+  opacity: 0;
+  transform: scale(0.35);
+  transition: opacity 0.15s ease, transform 0.22s cubic-bezier(0.22, 1.38, 0.36, 1);
+}
+input[type="radio"]:checked::after {
+  opacity: 1;
+  transform: scale(1);
+}
+input[type="checkbox"]:focus-visible,
+input[type="radio"]:focus-visible {
+  outline: none;
+  box-shadow: var(--focus-ring), inset 0 1px 0 rgba(255, 255, 255, 0.56);
+}
+input[type="checkbox"]:disabled,
+input[type="radio"]:disabled {
+  opacity: 0.46;
+  cursor: not-allowed;
+  filter: saturate(0.5);
+  transform: none;
 }
 input[type="time"], input[type="number"] { font-variant-numeric: tabular-nums; }
 
@@ -959,19 +1094,30 @@ h1, h2, h3, .eyebrow, .small-note, .surface-title > h2, .surface-title > .small-
   display: inline-flex;
   align-items: center;
   gap: 4px;
-  padding: 1.5px 8px;
+  padding: 1.5px 8.5px;
   border: 1px solid color-mix(in srgb, var(--line) 85%, transparent);
   border-radius: var(--r-pill);
   background: color-mix(in srgb, var(--soft) 80%, transparent);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.52);
   color: var(--muted);
   font-size: 11px;
   font-weight: 600;
   line-height: 1.55;
   white-space: nowrap;
 }
-.status-badge.success { background: var(--ok-fill); color: var(--ok); border-color: color-mix(in srgb, var(--ok) 24%, transparent); }
-.status-badge.unconfirmed { background: var(--warn-fill); color: var(--warn); border-color: color-mix(in srgb, var(--warn) 26%, transparent); }
-.status-badge.failed { background: var(--bad-fill); color: var(--bad); border-color: color-mix(in srgb, var(--bad) 24%, transparent); }
+:root[data-theme="dark"] .status-badge,
+:root[data-theme="dark"] .tag {
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.14);
+}
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]) .status-badge,
+  :root:not([data-theme="light"]) .tag {
+    box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.14);
+  }
+}
+.status-badge.success { background: var(--ok-fill); color: var(--ok); border-color: color-mix(in srgb, var(--ok) 28%, transparent); }
+.status-badge.unconfirmed { background: var(--warn-fill); color: var(--warn); border-color: color-mix(in srgb, var(--warn) 30%, transparent); }
+.status-badge.failed { background: var(--bad-fill); color: var(--bad); border-color: color-mix(in srgb, var(--bad) 28%, transparent); }
 .status-badge.legacy,
 .status-badge.disabled { background: var(--soft); color: var(--muted); border-color: var(--line); }
 
@@ -980,8 +1126,9 @@ h1, h2, h3, .eyebrow, .small-note, .surface-title > h2, .surface-title > .small-
   align-items: center;
   padding: 1.5px 8px;
   border: 1px solid color-mix(in srgb, var(--accent-line) 72%, transparent);
-  border-radius: 6px;
+  border-radius: 6.5px;
   background: color-mix(in srgb, var(--accent-fill) 82%, transparent);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.48);
   color: var(--accent-text);
   font-size: 11px;
   font-weight: 600;
@@ -1040,7 +1187,6 @@ h1, h2, h3, .eyebrow, .small-note, .surface-title > h2, .surface-title > .small-
 .account-card::after,
 .sidebar-footer::after,
 .m-topbar::after,
-.m-seg::after,
 .m-card::after,
 .m-kpi::after,
 .m-row-card::after,
@@ -1133,10 +1279,11 @@ h1, h2, h3, .eyebrow, .small-note, .surface-title > h2, .surface-title > .small-
 }
 .plan-list {
   margin: 16px 0;
-  padding: 13px 16px;
-  border: 1px solid var(--line);
+  padding: 14px 16px;
+  border: 1px solid color-mix(in srgb, var(--glass-border) 74%, var(--line));
   border-radius: var(--r-lg);
-  background: var(--soft);
+  background: var(--glass-sheen), color-mix(in srgb, var(--soft) 78%, var(--panel) 22%);
+  box-shadow: var(--glass-rim), var(--shadow-xs);
   font-size: 13px;
 }
 .plan-list p + p { margin-top: 8px; }
@@ -1190,21 +1337,45 @@ dialog {
   padding: 22px 24px;
   border: 1px solid var(--glass-border-strong);
   border-radius: var(--r-2xl);
-  background: linear-gradient(172deg, rgba(255, 255, 255, 0.56) 0%, rgba(255, 255, 255, 0.12) 22%, transparent 48%), color-mix(in srgb, var(--raised) 90%, var(--panel) 10%);
-  backdrop-filter: blur(var(--glass-blur)) saturate(var(--glass-sat));
-  -webkit-backdrop-filter: blur(var(--glass-blur)) saturate(var(--glass-sat));
+  background:
+    radial-gradient(120% 42% at 50% -14%, rgba(255, 255, 255, 0.86) 0%, rgba(255, 255, 255, 0.18) 54%, transparent 76%),
+    linear-gradient(172deg, rgba(255, 255, 255, 0.62) 0%, rgba(255, 255, 255, 0.14) 24%, transparent 52%, rgba(168, 214, 255, 0.08) 100%),
+    color-mix(in srgb, var(--raised) 80%, var(--glass) 20%);
+  backdrop-filter: blur(calc(var(--glass-blur) + 8px)) saturate(245%);
+  -webkit-backdrop-filter: blur(calc(var(--glass-blur) + 8px)) saturate(245%);
   color: var(--text);
   overflow: auto;
-  box-shadow: var(--glass-rim), var(--shadow-lg), inset 0 1.75px 0 rgba(255, 255, 255, 0.72), 0 0 0 1px rgba(255, 255, 255, 0.20);
+  box-shadow:
+    var(--glass-rim),
+    var(--shadow-lg),
+    inset 0 2px 0 rgba(255, 255, 255, 0.92),
+    inset 0 -1.5px 0 rgba(0, 82, 186, 0.12),
+    0 0 0 1px rgba(255, 255, 255, 0.36);
 }
 :root[data-theme="dark"] dialog {
-  background: var(--glass-sheen), color-mix(in srgb, var(--raised) 90%, var(--panel) 10%);
-  box-shadow: var(--glass-rim), var(--shadow-lg), inset 0 1.5px 0 rgba(255, 255, 255, 0.44);
+  background:
+    radial-gradient(120% 42% at 50% -14%, rgba(164, 214, 255, 0.16) 0%, transparent 70%),
+    var(--glass-sheen),
+    color-mix(in srgb, var(--raised) 84%, var(--panel) 16%);
+  box-shadow:
+    var(--glass-rim),
+    var(--shadow-lg),
+    inset 0 1.5px 0 rgba(255, 255, 255, 0.36),
+    inset 0 -1px 0 rgba(0, 0, 0, 0.56),
+    0 0 0 1px rgba(132, 198, 255, 0.12);
 }
 @media (prefers-color-scheme: dark) {
   :root:not([data-theme="light"]) dialog {
-    background: var(--glass-sheen), color-mix(in srgb, var(--raised) 90%, var(--panel) 10%);
-    box-shadow: var(--glass-rim), var(--shadow-lg), inset 0 1.5px 0 rgba(255, 255, 255, 0.44);
+    background:
+      radial-gradient(120% 42% at 50% -14%, rgba(164, 214, 255, 0.16) 0%, transparent 70%),
+      var(--glass-sheen),
+      color-mix(in srgb, var(--raised) 84%, var(--panel) 16%);
+    box-shadow:
+      var(--glass-rim),
+      var(--shadow-lg),
+      inset 0 1.5px 0 rgba(255, 255, 255, 0.36),
+      inset 0 -1px 0 rgba(0, 0, 0, 0.56),
+      0 0 0 1px rgba(132, 198, 255, 0.12);
   }
 }
 html.lg-refract-ready dialog[open],
@@ -1214,8 +1385,28 @@ html.lg-refract-ready .save-bar.is-dirty {
   -webkit-backdrop-filter: blur(var(--glass-blur)) saturate(var(--glass-sat)) url(#lg-refract-rim);
 }
 dialog[open]:not(.m-sheet):hover {
-  border-color: color-mix(in srgb, var(--accent) 26%, var(--glass-border-strong));
-  box-shadow: var(--glass-rim), var(--shadow-lg), 0 0 0 1px rgba(255, 255, 255, 0.24), inset 0 1.5px 0 rgba(255, 255, 255, 0.56);
+  border-color: color-mix(in srgb, var(--accent) 28%, var(--glass-border-strong));
+  box-shadow:
+    var(--glass-rim),
+    var(--shadow-lg),
+    0 0 0 1px rgba(255, 255, 255, 0.42),
+    inset 0 2px 0 rgba(255, 255, 255, 0.94);
+}
+:root[data-theme="dark"] dialog[open]:not(.m-sheet):hover {
+  box-shadow:
+    var(--glass-rim),
+    var(--shadow-lg),
+    0 0 0 1px rgba(148, 206, 255, 0.22),
+    inset 0 1.5px 0 rgba(255, 255, 255, 0.42);
+}
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]) dialog[open]:not(.m-sheet):hover {
+    box-shadow:
+      var(--glass-rim),
+      var(--shadow-lg),
+      0 0 0 1px rgba(148, 206, 255, 0.22),
+      inset 0 1.5px 0 rgba(255, 255, 255, 0.42);
+  }
 }
 @media (prefers-reduced-motion: no-preference) {
   dialog[open]:not(.m-sheet) {
@@ -1224,8 +1415,8 @@ dialog[open]:not(.m-sheet):hover {
 }
 dialog::backdrop {
   background: var(--backdrop);
-  backdrop-filter: blur(8px) saturate(140%);
-  -webkit-backdrop-filter: blur(8px) saturate(140%);
+  backdrop-filter: blur(12px) saturate(155%);
+  -webkit-backdrop-filter: blur(12px) saturate(155%);
 }
 dialog h2 { margin-bottom: 10px; font-size: 17px; letter-spacing: -0.015em; }
 dialog > p, dialog form > p { margin-bottom: 18px; }
@@ -1959,7 +2150,6 @@ html.lg-refract-ready .picker-popover {
   .account-card::after,
   .sidebar-footer::after,
   .m-topbar::after,
-  .m-seg::after,
   .m-card::after,
   .m-kpi::after,
   .m-row-card::after,
@@ -2000,6 +2190,7 @@ html.lg-refract-ready .picker-popover {
   appearance: none;
   -webkit-appearance: none;
   position: relative;
+  display: inline-block;
   width: 38px;
   height: 22px;
   min-width: 38px;
@@ -2008,10 +2199,15 @@ html.lg-refract-ready .picker-popover {
   padding: 0;
   border: 1px solid color-mix(in srgb, var(--line-strong) 82%, var(--glass-border));
   border-radius: var(--r-pill);
-  background: color-mix(in srgb, var(--soft-hover) 86%, rgba(15, 23, 42, 0.10));
+  background-color: color-mix(in srgb, var(--soft-hover) 86%, rgba(15, 23, 42, 0.10));
+  background-image: none;
   box-shadow: inset 0 1.5px 3.5px rgba(15, 23, 42, 0.16), inset 0 -1px 0 rgba(255, 255, 255, 0.45);
   transition: background-color 0.22s ease, border-color 0.22s ease, box-shadow 0.22s ease;
   cursor: pointer;
+}
+.switch-toggle input[type="checkbox"]:active:not(:disabled),
+.m-switch-row input[type="checkbox"]:active:not(:disabled) {
+  transform: none;
 }
 .switch-toggle input[type="checkbox"]::after,
 .m-switch-row input[type="checkbox"]::after {
@@ -2023,7 +2219,10 @@ html.lg-refract-ready .picker-popover {
   height: 16px;
   border-radius: var(--r-pill);
   background: linear-gradient(180deg, #ffffff 0%, rgba(242, 248, 255, 0.96) 100%);
+  background-image: linear-gradient(180deg, #ffffff 0%, rgba(242, 248, 255, 0.96) 100%);
   box-shadow: 0 2px 5px rgba(15, 23, 42, 0.24), inset 0 1px 0 rgba(255, 255, 255, 1), inset 0 -1px 1px rgba(0, 82, 180, 0.12);
+  opacity: 1;
+  transform: none;
   transition: transform 0.24s cubic-bezier(0.22, 1.32, 0.36, 1), width 0.16s ease;
 }
 .switch-toggle input[type="checkbox"]:active:not(:disabled)::after,
@@ -2033,11 +2232,14 @@ html.lg-refract-ready .picker-popover {
 .switch-toggle input[type="checkbox"]:checked,
 .m-switch-row input[type="checkbox"]:checked {
   border-color: color-mix(in srgb, var(--accent) 72%, rgba(255, 255, 255, 0.45));
-  background: linear-gradient(180deg, color-mix(in srgb, var(--accent) 88%, #ffffff) 0%, var(--accent) 100%);
+  background-color: var(--accent);
+  background-image: linear-gradient(180deg, color-mix(in srgb, var(--accent) 88%, #ffffff) 0%, var(--accent) 100%);
   box-shadow: inset 0 1px 2px rgba(0, 48, 128, 0.22), 0 0 10px color-mix(in srgb, var(--accent) 34%, transparent);
 }
 .switch-toggle input[type="checkbox"]:checked::after,
 .m-switch-row input[type="checkbox"]:checked::after {
+  opacity: 1;
+  background-image: linear-gradient(180deg, #ffffff 0%, rgba(242, 248, 255, 0.96) 100%);
   transform: translateX(16px);
 }
 .switch-toggle input[type="checkbox"]:checked:active:not(:disabled)::after,
@@ -2050,6 +2252,10 @@ html.lg-refract-ready .picker-popover {
   cursor: not-allowed;
 }
 @media (prefers-reduced-motion: reduce) {
+  input[type="checkbox"],
+  input[type="checkbox"]::after,
+  input[type="radio"],
+  input[type="radio"]::after,
   .switch-toggle input[type="checkbox"],
   .switch-toggle input[type="checkbox"]::after,
   .m-switch-row input[type="checkbox"],

@@ -891,7 +891,7 @@ async def main():
         messager_data['runs'] = copy.deepcopy(live_slot)
         status['messager']['runs'] = copy.deepcopy(live_slot)
         status['messager']['active'] = True
-        async with page.expect_response('**/api/status'):
+        async with page.expect_response('**/api/messager**'):
             await page.locator('#m-refresh-btn').click()
         await page.locator('#m-messager-runtime').get_by_text('阶段一初始化', exact=False).wait_for(state='visible')
         before_msg_reqs = len(messager_get_queries)
@@ -986,6 +986,35 @@ async def main():
         await page.locator('#sheet[open]').wait_for(state='visible')
         await page.evaluate("window.location.hash='#overview'")
         await page.locator('#sheet').wait_for(state='hidden')
+
+        # v1.14.5: 1) 群聊发言运行期间移动端「保存设置」保持可用而重启/更新禁用；2) 聚焦输入时跨 Tab hashchange 不卡死；3) 后台更新态不误锁普通业务按钮
+        active_m_slot = [{
+            'run_id': 'm-v1145-run', 'account': '示例账号甲', 'chat': '-100101',
+            'target_name': '日常交流群', 'status': 'running', 'phase': '发送中',
+            'sent_count': 1, 'total_count': 5, 'batch_size': 5,
+            'task': copy.deepcopy(messager_data['tasks'][0]), 'logs': [],
+        }]
+        messager_data['runs'] = copy.deepcopy(active_m_slot)
+        status['messager']['runs'] = copy.deepcopy(active_m_slot)
+        status['messager']['active'] = True
+        await page.locator('#tab-system').click()
+        await page.locator('#m-automation-form button[type="submit"]').wait_for(state='visible')
+        assert not await page.locator('#m-automation-form button[type="submit"]').is_disabled()
+        if await page.locator('[data-action="apply-update"]').count() > 0:
+            assert await page.locator('[data-action="apply-update"]').first.is_disabled()
+        # 聚焦系统页输入框时触发 hashchange 切到签到 Tab，立即切换渲染不卡死
+        await page.locator('#m-sch-time').focus()
+        await page.evaluate("window.location.hash='#checkin'")
+        await page.locator('#m-checkin-query').wait_for(state='visible')
+        # 后台更新中时普通刷新/操作锁释放不被误锁死
+        status['update_status'] = {'current_version': '1.14.4', 'progress': {'in_progress': True, 'phase': 'downloading'}}
+        messager_data['runs'] = []
+        status['messager']['runs'] = []
+        status['messager']['active'] = False
+        async with page.expect_response('**/api/status'):
+            await page.locator('#m-refresh-btn').click()
+        await page.wait_for_function("() => !document.querySelector('#m-refresh-btn')?.disabled", timeout=3000)
+        status['update_status'] = {'current_version': '1.14.4', 'progress': {}}
 
         assert not errors, errors
         await browser.close()

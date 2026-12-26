@@ -682,7 +682,8 @@ function systemView(){
  const draft=state.automationDraft||(a?{enabled:Boolean(sch.enabled),time:sch.time||'09:00',notiEnabled:Boolean(noti.enabled),notiIssues:Boolean(noti.only_on_issues)}:null);
  const upd=state.updateStatus||a?.update_status||s?.update_status||{};
  const prog=upd.progress||{};
- const busy=Boolean(s?.busy||extractMessagerRuns(state.messager,s?.messager).some(isMessagerSlotActive));
+ const checkinBusy=Boolean(s?.busy);
+ const serviceBusy=Boolean(s?.busy||extractMessagerRuns(state.messager,s?.messager).some(isMessagerSlotActive));
  const canRestart=upd.can_self_restart!==false;
  const appWritable=upd.app_writable!==false;
  const hasReleaseAssets=Boolean(upd.asset_url&&upd.sha256_url);
@@ -698,7 +699,7 @@ function systemView(){
    <label class="m-switch-row"><span>仅存在失败或待确认时推送</span><input id="m-noti-issues" type="checkbox" ${draft.notiIssues?'checked':''} ${(a.key?.configured||draft.notiIssues||noti.only_on_issues)?'':'disabled'}></label>
    ${a.key?.configured?'':`<p class="small-note">${(draft.notiEnabled||noti.enabled)?'当前未检测到有效 SendKey，可先取消勾选并保存，或在桌面端补充密钥。':'尚未配置 SendKey，请在桌面版工作台填写并保存密钥后再启用推送。'}</p>`}
    <div class="actions">
-    <button type="submit" class="primary small" ${busy?'disabled':''}>保存设置</button>
+    <button type="submit" class="primary small" ${checkinBusy?'disabled':''}>保存设置</button>
     ${button('reset-automation-draft','放弃修改',{kind:'small ghost',disabled:!state.automationDirty,extra:state.automationDirty?'':'hidden'})}
     ${button('test-notification','测试推送',{kind:'small',disabled:state.automationDirty||!a.key?.configured})}
    </div>
@@ -728,10 +729,10 @@ function systemView(){
   </div>`;
   })():(upd.restart_required?`<div class="update-progress-box">
    <div class="update-progress-head"><strong>新版本 v${esc(upd.applied_version||upd.latest_version||'')} 已就绪</strong></div>
-   <div class="actions">${button('restart-service','立即平滑重启启用',{kind:'small',primary:true,disabled:!canRestart||busy||isReconnectingNow})}</div>
+   <div class="actions">${button('restart-service','立即平滑重启启用',{kind:'small',primary:true,disabled:!canRestart||serviceBusy||isReconnectingNow})}</div>
    ${canRestart?'':`<p class="small-note">当前嵌入运行环境不支持远程自重启，请在服务器终端手动重启进程后生效。</p>`}
   </div>`:(upd.update_available?`<div class="update-progress-box">
-   <div class="update-progress-head"><strong>发现新版本 v${esc(upd.latest_version||'')}</strong>${button('apply-update','下载并重启更新',{kind:'small',primary:true,disabled:state.applyingUpdate||busy||!appWritable||!hasReleaseAssets})}</div>
+   <div class="update-progress-head"><strong>发现新版本 v${esc(upd.latest_version||'')}</strong>${button('apply-update','下载并重启更新',{kind:'small',primary:true,disabled:state.applyingUpdate||serviceBusy||!appWritable||!hasReleaseAssets})}</div>
    ${!appWritable?`<p class="small-note">当前程序目录只读，无法在线覆盖安装；请手动下载并替换程序目录。</p>`:(!hasReleaseAssets?`<p class="small-note">此版本尚未匹配到完整可下载附件，请前往 GitHub Releases 页手动下载。</p>`:'')}
    ${(!appWritable&&upd.asset_url)?`<div class="actions"><a class="btn-link small" href="${esc(upd.asset_url)}" target="_blank" rel="noopener noreferrer">前往下载更新包</a></div>`:''}
   </div>`:''))}
@@ -1500,11 +1501,15 @@ function openReserveSheet(task){
 function openStartSheet(task){
  const zone=state.status?.automation?.settings?.timezone||'Asia/Hong_Kong';
  const nowMs=(liveServerSeconds(state.status)||Date.now()/1000)*1000;
- const eta=estimateMessagerCompletion(task,{nowMs,zone,startMsOverride:nowMs});
  const stopTime=String(task.stop_time||task.reservation?.stop_time||'').trim();
  const wins=task.windows_enabled&&Array.isArray(task.windows)&&task.windows.length?task.windows:[];
+ const winSum=wins.reduce((acc,w)=>acc+(Number(w?.count)||0),0);
+ const imm=Math.max(0,Number(task.total_count||0)-winSum);
  const winStatus=wins.length?inspectWindowStatusForNow(wins,zone,nowMs):null;
- const allEnded=Boolean(winStatus?.allEnded);
+ const allEnded=Boolean(winStatus?.allEnded&&imm===0);
+ const defaultIgn=Boolean(winStatus?.ended?.length);
+ const etaTask=defaultIgn?{...task,windows_enabled:false,windows:[]}:task;
+ const eta=estimateMessagerCompletion(etaTask,{nowMs,zone,startMsOverride:nowMs});
  const winBypassHtml=wins.length
   ?(winStatus.ended.length
    ?`<div class="dialog-error">提示：今日已有 ${winStatus.ended.length} 个时间段（${esc(winStatus.ended.map(w=>`${w.start_time}–${w.end_time}`).join('、'))}）已过结束时间（涉及 ${winStatus.endedCountSum} 条）${allEnded?'，当前已无法按设定时间段启动。':'，未勾选下方选项时将跳过已过时段。'}</div><label class="check-label"><input id="m-start-ignore-wins" type="checkbox" data-all-ended="${allEnded?'1':'0'}" checked>忽略今日已过时间段限制，按分批间隔立即发送全部</label>`
@@ -2134,6 +2139,7 @@ async function handleAction(el){
 
 const MOBILE_UI_ONLY_ACTIONS=new Set(['set-theme','close-sheet','go-tab','filter-checkin','set-status-filter','reset-automation-draft','inspect-chat','run-todo','run-account','run-chat-confirm-prompt','probe-account','reopen-token-dialog','m-start-preset','m-edit-preset','messager-preset-reserve','messager-adjust-step','reset-messager-adjust','messager-copy-uid']);
 const MOBILE_BUSY_ALLOWED_ACTIONS=new Set(['refresh','refresh-messager','logout-token','cancel-job','cancel-update','pause-messager','resume-messager','stop-messager','apply-messager-adjust','apply-resume-messager-adjust','dismiss-messager-run','messager-open-auth-modal','messager-detect-uid','messager-sync-auth','messager-remove-auth','test-proxy','check-update','refresh-logs','cancel-qr-login','test-notification']);
+const MOBILE_UPDATE_ONLY_ACTIONS=new Set(['check-update','apply-update','restart-service','cancel-update']);
 let sheetBackdropDown=false;
 let sheetFormDirty=false;
 function hasDirtyProtectedSheetForm(){
@@ -2208,8 +2214,14 @@ document.addEventListener('click',ev=>{
      }else{
       const uBusy=Boolean(state.checkingUpdate||state.applyingUpdate||state.reconnectingUntil>Date.now()||state.updateStatus?.progress?.in_progress);
       const effectiveBusy=state.tab==='messager'?Boolean(state.status?.busy&&!state.status?.scanning):Boolean(state.status?.busy);
-      if(MOBILE_BUSY_ALLOWED_ACTIONS.has(actKey))btn.disabled=wasDisabled;
-      else btn.disabled=uBusy||effectiveBusy||wasDisabled;
+      if(MOBILE_UPDATE_ONLY_ACTIONS.has(actKey)){
+       const sBusy=Boolean(state.status?.busy||extractMessagerRuns(state.messager,state.status?.messager).some(isMessagerSlotActive));
+       btn.disabled=uBusy||(actKey==='apply-update'||actKey==='restart-service'?sBusy:false)||wasDisabled;
+      }else if(MOBILE_BUSY_ALLOWED_ACTIONS.has(actKey)){
+       btn.disabled=wasDisabled;
+      }else{
+       btn.disabled=effectiveBusy||wasDisabled;
+      }
      }
     }
    }
@@ -2731,10 +2743,17 @@ document.addEventListener('visibilitychange',()=>{
 window.addEventListener('hashchange',()=>{
  const prevTab=state.tab;
  const hadTok=handleMobileHash();
- if(sheet?.open&&state.tab!==prevTab)closeSheet();
+ const tabChanged=state.tab!==prevTab;
+ if(sheet?.open&&tabChanged)closeSheet();
  const seq=++tabReqSeq;
  syncTabbarUi();
- syncLiquidGlassLenses(false);
+ if(tabChanged){
+  pendingDeferredRender=false;
+  render({force:true});
+  window.scrollTo({top:0,behavior:'instant'});
+ }else{
+  syncLiquidGlassLenses(false);
+ }
  if(hadTok){
   state.authBlockedMsg='';
   const dlg=document.querySelector('#token-dialog');

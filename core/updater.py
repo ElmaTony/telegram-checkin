@@ -1830,10 +1830,19 @@ try {{
                 [System.IO.File]::Copy($item.bak, $rbTmp, $true)
                 try {{
                     if ([System.IO.File]::Exists($item.dst)) {{
-                        $rbTrash = Join-Path $trashDir ("rb_" + [guid]::NewGuid().ToString("N").Substring(0, 6) + "_" + [System.IO.Path]::GetFileName($item.dst))
-                        [System.IO.File]::Move($item.dst, $rbTrash)
+                        try {{
+                            [System.IO.File]::Replace($rbTmp, $item.dst, [NullString]::Value)
+                        }} catch {{
+                            if (-not [System.IO.Directory]::Exists($trashDir)) {{
+                                [System.IO.Directory]::CreateDirectory($trashDir) | Out-Null
+                            }}
+                            $rbTrash = Join-Path $trashDir ("rb_" + [guid]::NewGuid().ToString("N").Substring(0, 6) + "_" + [System.IO.Path]::GetFileName($item.dst))
+                            [System.IO.File]::Move($item.dst, $rbTrash)
+                            [System.IO.File]::Move($rbTmp, $item.dst)
+                        }}
+                    }} else {{
+                        [System.IO.File]::Move($rbTmp, $item.dst)
                     }}
-                    [System.IO.File]::Move($rbTmp, $item.dst)
                 }} finally {{
                     if ([System.IO.File]::Exists($rbTmp)) {{
                         try {{ [System.IO.File]::Delete($rbTmp) }} catch {{}}

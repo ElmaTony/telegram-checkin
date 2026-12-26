@@ -1389,6 +1389,35 @@ async def main():
         status['messager']['active'] = False
         status['messager']['status'] = 'idle'
 
+        # v1.14.5: 全过期子时段启动弹窗切换 #messager-ignore-windows 实时禁用/启用确认按钮与告警，且计划摘要同步变化
+        past_preset = {
+            'id': 'preset-all-ended-1145', 'name': '全过期时段测试', 'account': '示例账号甲',
+            'chat': '-101', 'title': '日常交流群', 'messages': ['匿名测试语句甲', '匿名测试语句乙'],
+            'order': 'random', 'total_count': 6, 'batch_size': 3,
+            'interval_min_seconds': 5, 'interval_max_seconds': 10,
+            'rest_min_seconds': 60, 'rest_max_seconds': 120,
+            'windows_enabled': True,
+            'windows': [{'id': 'w-past-1', 'start_time': '00:05', 'end_time': '00:15', 'count': 6}],
+        }
+        messager_data['tasks'].append(past_preset)
+        status['server_time'] = 1797336000  # 2026-12-15 20:00 HKT
+        await page.get_by_role('button', name='签到工作台', exact=True).click()
+        await page.get_by_role('button', name='群聊发言', exact=True).click()
+        await page.locator('[data-preset-id="preset-all-ended-1145"] [data-action="run-messager-preset"]').click()
+        await page.locator('#messager-ignore-windows').wait_for(state='visible')
+        assert await page.locator('#messager-ignore-windows').is_checked()
+        assert not await page.locator('#modal [data-action="confirm-start-messager"]').is_disabled()
+        assert '本次忽略时间段限制' in (await page.locator('#modal').inner_text())
+        await page.locator('#messager-ignore-windows').uncheck()
+        assert await page.locator('#modal [data-action="confirm-start-messager"]').is_disabled()
+        await page.locator('#messager-start-modal-err').wait_for(state='visible')
+        await page.locator('#messager-ignore-windows').check()
+        assert not await page.locator('#modal [data-action="confirm-start-messager"]').is_disabled()
+        await page.locator('#messager-start-modal-err').wait_for(state='hidden')
+        await page.locator('#modal [data-action="close-modal"]').first.click()
+        await page.locator('#modal').wait_for(state='hidden')
+        messager_data['tasks'] = [t for t in messager_data['tasks'] if t.get('id') != 'preset-all-ended-1145']
+
         await browser.close()
 
     assert not errors, errors
