@@ -3268,6 +3268,139 @@ class AuditV1130FixesAndPerfTests(unittest.TestCase):
         self.assertIn('[System.IO.File]::Replace($rbTmp, $item.dst, [NullString]::Value)', ps1)
         self.assertIn('[System.IO.Directory]::CreateDirectory($trashDir)', ps1)
 
+    def test_v1150_backend_tools_and_api_regressions(self):
+        import hashlib
+        import yaml
+        from core import messager, migration, updater
+        from tools import maintenance as maint_mod
+        from tools import publish_release as pub_mod
+
+        # 1) gui.py RevisionConflictError 返回 HTTP 409 与稳定 code='revision_conflict'
+        cfg = {'accounts': [{'name': 'AccRev', 'groups': [{'chat': '-101', 'title': 'G1', 'message': 'hi'}]}]}
+        client = gui.app.test_client()
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg_file = Path(tmp) / 'config.yaml'
+            cfg_file.write_text(yaml.safe_dump(cfg, allow_unicode=True), encoding='utf-8')
+            with patch.object(gui, 'CONFIG_PATH', cfg_file), \
+                 patch.object(config, 'CONFIG_PATH', cfg_file), \
+                 patch.object(gui, 'BASE_DIR', Path(tmp)), \
+                 patch.object(state, 'STATE_PATH', Path(tmp) / 'state.json'):
+                resp_409 = client.post('/api/config', json={'cfg': cfg, 'revision': 'stale-rev-xyz'})
+        self.assertEqual(resp_409.status_code, 409)
+        body_409 = resp_409.get_json()
+        self.assertFalse(body_409.get('ok'))
+        self.assertEqual(body_409.get('code'), 'revision_conflict')
+
+        # 2) core/messager.py summary() 补齐 rest_min/max 与 auth_sig / corpus_sig
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            mcfg = {'accounts': [{'name': 'AccM', 'groups': [{'chat': '-101', 'title': 'G1', 'message': 'hi'}]}]}
+            svc = messager.MessagerService(lambda: mcfg, lambda: False, base_dir=root)
+            svc.save_tasks([{
+                'id': 't-sum-1', 'name': '汇总测试方案', 'account': 'AccM', 'chat': '-101',
+                'messages': ['你好呀测试消息'], 'total_count': 10, 'batch_size': 5,
+                'interval_min_seconds': 5, 'interval_max_seconds': 8,
+                'rest_min_seconds': 90, 'rest_max_seconds': 150,
+            }], mcfg)
+            summary = svc.summary(mcfg)
+            self.assertIn('auth_sig', summary)
+            self.assertIn('corpus_sig', summary)
+            ts_item = summary['tasks_summary'][0]
+            self.assertEqual(ts_item['rest_min_seconds'], 90)
+            self.assertEqual(ts_item['rest_max_seconds'], 150)
+
+        # 3) core/updater.py 瞬态字段清理、304 保留 mode/target、退避复用、PS1 校验前置与非法间隔安全解析
+        self.assertIn('cached_mode', updater._TRANSIENT_STATUS_KEYS)
+        self.assertIn('cached_target', updater._TRANSIENT_STATUS_KEYS)
+        with tempfile.TemporaryDirectory() as tmp:
+            bdir = Path(tmp)
+            updater._save_update_status({
+                'deferred_swap': True,
+                'deferred_plan_path': str(bdir / 'plan.json'),
+                'deferred_target_version': '1.15.0',
+                'cached_etag': 'W/"abc"',
+                'cached_mode': 'portable',
+                'cached_target': 'win-x64',
+                'latest_version': '1.15.0',
+            }, base_dir=bdir)
+            updater._record_update_failure(bdir, '1.15.0', '模拟网络错误', clear_deferred=True)
+            st_fail = updater.read_update_status(base_dir=bdir)
+            self.assertFalse(st_fail.get('deferred_swap'))
+            self.assertEqual(st_fail.get('consecutive_failures'), 1)
+            self.assertTrue(st_fail.get('next_retry_at'))
+
+            # 304 Not Modified 保留 mode / target，且落盘不写入 cached_mode/cached_target 瞬态键
+            import urllib.error
+            updater._save_update_status({
+                'etag': 'W/"same"',
+                'mode': 'portable',
+                'target': 'win-x64',
+                'cached_mode': 'should-be-stripped',
+                'cached_target': 'should-be-stripped',
+                'latest_version': '1.15.0',
+                'asset_url': 'https://example.invalid/portable.zip',
+                'sha256_url': 'https://example.invalid/portable.zip.sha256',
+                'update_available': True,
+            }, base_dir=bdir)
+            raw_saved = json.loads(updater.update_status_path(bdir).read_text(encoding='utf-8'))
+            self.assertNotIn('cached_mode', raw_saved)
+            self.assertNotIn('cached_target', raw_saved)
+            def _raise_304(*a, **k):
+                raise urllib.error.HTTPError('https://api.github.com/repos/x/y/releases/latest', 304, 'Not Modified', {}, None)
+            with patch.object(updater, '_default_fetch_json', side_effect=_raise_304):
+                checked = updater.check_for_updates(
+                    {},
+                    base_dir=bdir,
+                    app_dir=bdir,
+                    frozen_mode=True,
+                    target='win-x64',
+                )
+            self.assertTrue(checked.get('ok'))
+            self.assertEqual(checked.get('mode'), 'portable')
+            self.assertEqual(checked.get('target'), 'win-x64')
+
+            # AutoUpdateScheduler.tick 安全处理非法 check_interval_hours
+            sched = updater.AutoUpdateScheduler(
+                lambda: {'auto_update': {'enabled': True, 'check_interval_hours': 'invalid-num'}},
+                lambda: False,
+                base_dir=bdir,
+                app_dir=bdir,
+            )
+            with patch.object(updater, 'check_for_updates', return_value={'ok': True, 'update_available': False}):
+                asyncio.run(sched.tick())
+
+        ps1_v115 = updater._build_windows_swap_ps1(Path('C:/demo/swap-plan.json'), relaunch=True)
+        self.assertIn('python|pythonw', ps1_v115)
+        self.assertLess(ps1_v115.index('VERSION 文件校验不匹配'), ps1_v115.index('pip_cmd'))
+
+        # 4) core/migration.py 并发阈值与 .bak 备份清单 / casefold 锁去重
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg_path = Path(tmp) / 'config.yaml'
+            cfg_path.write_text(yaml.safe_dump({'messager_max_concurrency': 5, 'accounts': []}, allow_unicode=True), encoding='utf-8')
+            migration.adapt_config_for_host(cfg_path, target_platform='linux', headless_env=True, memory_total_mb=2048)
+            c1 = yaml.safe_load(cfg_path.read_text(encoding='utf-8'))
+            self.assertEqual(c1['messager_max_concurrency'], 1)
+            cfg_path.write_text(yaml.safe_dump({'messager_max_concurrency': 5, 'accounts': []}, allow_unicode=True), encoding='utf-8')
+            migration.adapt_config_for_host(cfg_path, target_platform='linux', headless_env=True, memory_total_mb=4096)
+            c2 = yaml.safe_load(cfg_path.read_text(encoding='utf-8'))
+            self.assertEqual(c2['messager_max_concurrency'], 2)
+        mig_src = Path(migration.__file__).read_text(encoding='utf-8')
+        self.assertIn('data/messager-license.json.bak', mig_src)
+        self.assertIn('data/schedule-state.json.bak', mig_src)
+        self.assertIn('.casefold()', mig_src)
+
+        # 5) tools/publish_release.py 兼容 HTTPS / SSH 与流式 SHA-256，maintenance.py 兼容 UTF-8 BOM VERSION
+        self.assertEqual(pub_mod._parse_github_repo('https://github.com/example-owner/example-repo.git'), 'example-owner/example-repo')
+        self.assertEqual(pub_mod._parse_github_repo('git@github.com:example-owner/example-repo.git'), 'example-owner/example-repo')
+        self.assertEqual(pub_mod._parse_github_repo('ssh://git@github.com/example-owner/example-repo.git'), 'example-owner/example-repo')
+        with tempfile.TemporaryDirectory() as tmp:
+            sample = Path(tmp) / 'blob.bin'
+            payload = b'liquid-glass-v1150-' * 10000
+            sample.write_bytes(payload)
+            self.assertEqual(pub_mod._sha256_file(sample), hashlib.sha256(payload).hexdigest())
+            (Path(tmp) / 'VERSION').write_bytes('\ufeff1.15.0\n'.encode('utf-8'))
+            self.assertEqual(maint_mod.candidates(root=Path(tmp)), [])
+
 
 if __name__ == '__main__':
     unittest.main()

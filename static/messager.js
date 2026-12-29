@@ -1497,8 +1497,9 @@ function messagerSlotBodyHtml(runtime,zone='Asia/Hong_Kong',serverTime=null,{sho
  const cfName=String(runtime.corpus_file_name||runtime.task?.corpus_file_name||'').trim();
  const cfTag=cfName?`<span class="tag">语料：${esc(cfName)}</span>`:'';
  const accAttr=messagerAccountAttr(runtime);
+ const canPause=Boolean(!runtime.cleanup_mode&&!runtime.sending_finished);
  const inlineSlotCtrls=(showAccountControls&&isActive)
-  ?`<div class="messager-slot-controls actions">${isPaused?button('resume-messager','继续',{kind:'small',primary:true,iconName:'play',extra:accAttr}):pauseRequested?`${button('pause-messager','正在暂停…',{kind:'small',disabled:true,extra:accAttr})}${button('resume-messager','继续',{kind:'small',primary:true,iconName:'play',extra:accAttr})}`:button('pause-messager','暂停',{kind:'small',disabled:isStopping,extra:accAttr})}${button('stop-messager','停止',{kind:'small danger',iconName:'stop',disabled:isStopping,extra:accAttr})}</div>`
+  ?`<div class="messager-slot-controls actions">${canPause?(isPaused?button('resume-messager','继续',{kind:'small',primary:true,iconName:'play',extra:accAttr}):pauseRequested?`${button('pause-messager','正在暂停…',{kind:'small',disabled:true,extra:accAttr})}${button('resume-messager','继续',{kind:'small',primary:true,iconName:'play',extra:accAttr})}`:button('pause-messager','暂停',{kind:'small',disabled:isStopping,extra:accAttr})):''}${button('stop-messager','停止',{kind:'small danger',iconName:'stop',disabled:isStopping,extra:accAttr})}</div>`
   :'';
  const dismissBtn=!isActive?button('dismiss-messager-run','关闭',{kind:'small ghost',iconName:'close',extra:accAttr}):'';
  const logs=(runtime.logs||[]).slice(-15).reverse();
@@ -1532,7 +1533,7 @@ function messagerSlotBodyHtml(runtime,zone='Asia/Hong_Kong',serverTime=null,{sho
   ${logs.length?`<details class="messager-logs"><summary>最近发送记录（${logs.length} 条）</summary><div class="messager-log-list">${logs.map(item=>{const dtag=item.delete_status?`<span class="tag">${esc(DELETE_STATUS_LABELS[item.delete_status]||item.delete_status)}</span>`:'';return `<div class="messager-log-item ${item.ok?'':'is-error'}"><span class="mono">${esc(formatTime(item.time,zone)||item.time||'')}</span><span>${item.ok?`#${item.index||''} ${esc(item.text)}`:esc(item.text)}</span>${item.mid?`<span class="muted mono">mid:${esc(item.mid)}</span>`:''}${dtag}</div>`;}).join('')}</div></details>`:''}`;
 }
 
-export function messagerRuntimeCardHtml(runtimeOrRuns,zone='Asia/Hong_Kong',serverTime=null,{adjustDrafts=null,corpusFiles=[],visibleOk=true,maxTotal=MESSAGER_MAX_TOTAL}={}){
+export function messagerRuntimeCardHtml(runtimeOrRuns,zone='Asia/Hong_Kong',serverTime=null,{adjustDrafts=null,corpusFiles=[],visibleOk=true,maxTotal=MESSAGER_MAX_TOTAL,singleSlotControls=true}={}){
  const slotOpts={adjustDrafts,corpusFiles,visibleOk,maxTotal};
  if(Array.isArray(runtimeOrRuns)){
   const slots=runtimeOrRuns.filter(r=>{
@@ -1541,7 +1542,7 @@ export function messagerRuntimeCardHtml(runtimeOrRuns,zone='Asia/Hong_Kong',serv
    return Boolean(r.run_id||r.status!=='idle'||pCnt>0);
   });
   if(!slots.length)return '';
-  if(slots.length===1)return messagerSlotBodyHtml(slots[0],zone,serverTime,{...slotOpts,showAccountControls:false});
+  if(slots.length===1)return messagerSlotBodyHtml(slots[0],zone,serverTime,{...slotOpts,showAccountControls:singleSlotControls});
   const activeSlots=slots.filter(isMessagerSlotActive);
   const hasFinished=slots.some(s=>!isMessagerSlotActive(s));
   const allPaused=activeSlots.length>0&&activeSlots.every(r=>r.status==='paused');
@@ -1554,7 +1555,7 @@ export function messagerRuntimeCardHtml(runtimeOrRuns,zone='Asia/Hong_Kong',serv
  }
  const pendingCount=Number(runtimeOrRuns?.pending_delete_count ?? (runtimeOrRuns?.pending_deletes||[]).length ?? 0);
  if(!runtimeOrRuns||(!runtimeOrRuns.run_id&&runtimeOrRuns.status==='idle'&&pendingCount<=0))return '';
- return messagerSlotBodyHtml(runtimeOrRuns,zone,serverTime,{...slotOpts,showAccountControls:false});
+ return messagerSlotBodyHtml(runtimeOrRuns,zone,serverTime,{...slotOpts,showAccountControls:singleSlotControls});
 }
 
 export function messagerReservationsBarHtml(reservations,active=false,{zone='Asia/Hong_Kong',nowMs=Date.now()}={}){

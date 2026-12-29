@@ -117,11 +117,11 @@
 .sidebar nav button:hover:not(:disabled) .icon { transform: scale(1.06); }
 .sidebar nav button[aria-current="page"] {
   background: transparent;
-  color: var(--text);
-  font-weight: 630;
+  color: var(--lens-active-text);
+  font-weight: 640;
   box-shadow: none;
 }
-.sidebar nav button[aria-current="page"] .icon { color: var(--accent-text); transform: scale(1.05); }
+.sidebar nav button[aria-current="page"] .icon { color: var(--lens-active-text); transform: scale(1.05); }
 /* 无 JS 降级或透镜未展示时保持清晰兜底 */
 @media (prefers-reduced-motion: reduce) {
   .sidebar nav button[aria-current="page"] {
@@ -166,7 +166,7 @@
   padding: 11px 13px;
   border: 1px solid var(--glass-border);
   border-radius: var(--r-lg);
-  background: var(--glass-sheen), var(--panel);
+  background: var(--glass-specular-bg), var(--glass-sheen), var(--panel);
   backdrop-filter: blur(var(--glass-blur-sm)) saturate(var(--glass-sat));
   -webkit-backdrop-filter: blur(var(--glass-blur-sm)) saturate(var(--glass-sat));
   color: var(--text-2);
@@ -184,7 +184,7 @@
   line-height: 1.5;
 }
 
-/* 悬浮毛玻璃主工作区（L1 空间容器） */
+/* 悬浮轻透主工作区（L1 空间壳层：去除多余 backdrop-filter 嵌套，让 L0 极光与 L2/L3 玻璃层次分明） */
 .main-shell {
   position: relative;
   display: flex;
@@ -194,16 +194,14 @@
   margin: var(--shell-gap) var(--shell-gap) var(--shell-gap) 0;
   border: 1px solid var(--glass-border-strong);
   border-radius: var(--r-2xl);
-  background: var(--glass-sheen), var(--paper);
-  backdrop-filter: blur(var(--glass-blur)) saturate(var(--glass-sat));
-  -webkit-backdrop-filter: blur(var(--glass-blur)) saturate(var(--glass-sat));
-  box-shadow: var(--glass-rim), var(--shadow-md), 0 0 0 1px rgba(255, 255, 255, 0.28), 0 24px 60px -18px rgba(0, 62, 148, 0.14);
+  background: var(--paper);
+  box-shadow: var(--glass-rim), var(--shadow-md), 0 0 0 1px var(--surface-lip-soft), 0 24px 60px -18px rgba(0, 62, 148, 0.14);
 }
 
 .topbar {
   position: sticky;
   top: 0;
-  z-index: 85;
+  z-index: 40;
   overflow: hidden;
   display: flex;
   align-items: center;
@@ -221,7 +219,7 @@
     color-mix(in srgb, var(--glass) 82%, var(--panel-solid) 18%);
   backdrop-filter: blur(var(--glass-blur)) saturate(var(--glass-sat));
   -webkit-backdrop-filter: blur(var(--glass-blur)) saturate(var(--glass-sat));
-  box-shadow: var(--glass-rim), inset 0 1.5px 0 rgba(255, 255, 255, 0.88), 0 8px 24px rgba(0, 52, 120, 0.06);
+  box-shadow: var(--glass-rim), inset 0 1.5px 0 var(--surface-lip), 0 8px 24px rgba(0, 52, 120, 0.06);
   font-size: 13px;
 }
 :root[data-theme="dark"] .topbar {
@@ -356,7 +354,7 @@ main {
   padding: 12px 16px 12px 18px;
   border: 1px solid var(--accent-line);
   border-radius: var(--r-lg);
-  background: color-mix(in srgb, var(--accent-fill) 78%, var(--panel));
+  background: var(--glass-specular-bg), color-mix(in srgb, var(--accent-fill) 78%, var(--panel));
   backdrop-filter: blur(var(--glass-blur-sm)) saturate(var(--glass-sat));
   -webkit-backdrop-filter: blur(var(--glass-blur-sm)) saturate(var(--glass-sat));
   font-size: 13px;
@@ -369,6 +367,17 @@ main {
   inset: 0 auto 0 0;
   width: 3px;
   background: var(--accent);
+}
+@media (prefers-reduced-motion: no-preference) {
+  .job-banner:not(.is-error):not(.is-warn):not(.is-done)::after {
+    content: "";
+    position: absolute;
+    inset: 0;
+    width: 38%;
+    background: linear-gradient(90deg, transparent, color-mix(in srgb, var(--surface-lip) 42%, transparent), transparent);
+    animation: lg-sheen-slide 3.6s cubic-bezier(0.4, 0, 0.2, 1) infinite;
+    pointer-events: none;
+  }
 }
 .job-banner.is-error {
   border-color: color-mix(in srgb, var(--bad) 36%, var(--line));
@@ -461,7 +470,7 @@ button:not(.primary) .btn-count {
   margin-bottom: 18px;
   border: 1px solid var(--glass-border);
   border-radius: var(--r-xl);
-  background: var(--glass-sheen), var(--panel);
+  background: var(--glass-specular-bg), var(--glass-sheen), var(--panel);
   backdrop-filter: blur(var(--glass-blur-sm)) saturate(var(--glass-sat));
   -webkit-backdrop-filter: blur(var(--glass-blur-sm)) saturate(var(--glass-sat));
   overflow: hidden;
@@ -654,11 +663,11 @@ button:not(.primary) .btn-count {
   border-radius: var(--r-pill);
   border: 1px solid color-mix(in srgb, var(--glass-border) 70%, var(--line));
   background: color-mix(in srgb, var(--line-strong) 62%, transparent);
-  box-shadow: inset 0 1.5px 3px rgba(15, 23, 42, 0.12), inset 0 -1px 0 rgba(255, 255, 255, 0.44);
+  box-shadow: inset 0 1.5px 3px var(--input-inset-top), inset 0 -1px 0 var(--input-inset-bottom);
 }
 .completion-track span {
   border-radius: var(--r-pill);
-  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.52);
+  box-shadow: inset 0 1px 0 var(--badge-lip);
 }
 .completion-track .ok { background: var(--ok); }
 .completion-track .warn { background: var(--warn); }
@@ -737,7 +746,7 @@ button:not(.primary) .btn-count {
   border: 1px solid var(--line-strong);
   border-radius: var(--r-md);
   color: var(--faint);
-  box-shadow: inset 0 1.5px 3.5px rgba(15, 23, 42, 0.07), inset 0 -1px 0 rgba(255, 255, 255, 0.56), var(--shadow-xs);
+  box-shadow: inset 0 1.5px 3.5px var(--input-inset-top), inset 0 -1px 0 var(--input-inset-bottom), var(--shadow-xs);
   transition: border-color 0.16s ease, box-shadow 0.16s ease, background-color 0.16s ease;
 }
 .search-input .icon { width: 15px; height: 15px; }
@@ -813,7 +822,7 @@ button.filter-chip:hover:not(:disabled) { background: var(--accent-fill); border
   min-width: 0;
   border: 1px solid var(--glass-border);
   border-radius: var(--r-xl);
-  background: var(--glass-sheen), var(--panel);
+  background: var(--glass-specular-bg), var(--glass-sheen), var(--panel);
   backdrop-filter: blur(var(--glass-blur-sm)) saturate(var(--glass-sat));
   -webkit-backdrop-filter: blur(var(--glass-blur-sm)) saturate(var(--glass-sat));
   overflow: hidden;
@@ -940,8 +949,8 @@ button.filter-chip:hover:not(:disabled) { background: var(--accent-fill); border
 }
 .task-surface > .filters button:hover:not(:disabled) { color: var(--text); background: transparent; box-shadow: none; transform: none; }
 .task-surface > .filters button[aria-pressed="true"] {
-  color: var(--text);
-  font-weight: 620;
+  color: var(--lens-active-text);
+  font-weight: 630;
   background: transparent;
   box-shadow: none;
 }
@@ -997,7 +1006,7 @@ button.filter-chip:hover:not(:disabled) { background: var(--accent-fill); border
 .task-table tbody tr:hover { background: color-mix(in srgb, var(--soft) 66%, transparent); }
 .task-table tbody tr.selected {
   background: linear-gradient(90deg, color-mix(in srgb, var(--accent-fill) 86%, transparent) 0%, color-mix(in srgb, var(--accent-fill) 42%, transparent) 64%, transparent 100%);
-  box-shadow: inset 3px 0 0 var(--accent), inset 0 1px 0 rgba(255, 255, 255, 0.34);
+  box-shadow: inset 3px 0 0 var(--accent), inset 0 1px 0 var(--badge-lip);
 }
 .task-table tr.is-running { box-shadow: inset 3px 0 0 var(--accent); }
 .task-table tbody tr.is-checked { background: color-mix(in srgb, var(--accent-fill) 48%, transparent); }
@@ -1122,11 +1131,11 @@ button.filter-chip:hover:not(:disabled) { background: var(--accent-fill); border
   border: 1px solid var(--glass-border-strong);
   border-radius: var(--r-xl);
   background-color: var(--panel);
-  background-image: var(--glass-sheen);
+  background-image: var(--glass-specular-bg), var(--glass-sheen);
   backdrop-filter: blur(var(--glass-blur-sm)) saturate(var(--glass-sat));
   -webkit-backdrop-filter: blur(var(--glass-blur-sm)) saturate(var(--glass-sat));
   overflow-wrap: anywhere;
-  box-shadow: var(--glass-rim), var(--shadow-sm), inset 0 0 0 0.5px rgba(255, 255, 255, 0.36);
+  box-shadow: var(--glass-rim), var(--shadow-sm), inset 0 0 0 0.5px var(--surface-lip-soft);
   transition: border-color 0.22s ease, box-shadow 0.22s ease;
   scroll-margin-top: 12px;
 }
@@ -1206,7 +1215,7 @@ button.filter-chip:hover:not(:disabled) { background: var(--accent-fill); border
   padding: 16px 18px;
   border: 1px solid var(--glass-border);
   border-radius: var(--r-xl);
-  background: var(--glass-sheen), var(--panel);
+  background: var(--glass-specular-bg), var(--glass-sheen), var(--panel);
   backdrop-filter: blur(var(--glass-blur-sm)) saturate(var(--glass-sat));
   -webkit-backdrop-filter: blur(var(--glass-blur-sm)) saturate(var(--glass-sat));
   box-shadow: var(--glass-rim), var(--shadow-sm);
@@ -1399,7 +1408,7 @@ button.filter-chip:hover:not(:disabled) { background: var(--accent-fill); border
   padding: 16px 18px;
   border: 1px solid var(--glass-border);
   border-radius: var(--r-xl);
-  background: var(--glass-sheen), var(--panel);
+  background: var(--glass-specular-bg), var(--glass-sheen), var(--panel);
   backdrop-filter: blur(var(--glass-blur-sm)) saturate(var(--glass-sat));
   -webkit-backdrop-filter: blur(var(--glass-blur-sm)) saturate(var(--glass-sat));
   box-shadow: var(--glass-rim), var(--shadow-sm);
@@ -1637,7 +1646,7 @@ button.stats-row:hover:not(:disabled) {
   padding: 15px 18px;
   border: 1px solid var(--glass-border);
   border-radius: var(--r-xl);
-  background: var(--glass-sheen), var(--panel);
+  background: var(--glass-specular-bg), var(--glass-sheen), var(--panel);
   backdrop-filter: blur(var(--glass-blur-sm)) saturate(var(--glass-sat));
   -webkit-backdrop-filter: blur(var(--glass-blur-sm)) saturate(var(--glass-sat));
   box-shadow: var(--glass-rim), var(--shadow-sm);
@@ -1922,7 +1931,7 @@ button.stats-row:hover:not(:disabled) {
   padding: 13px 15px;
   border: 1px solid var(--accent-line);
   border-radius: var(--r-lg);
-  background: var(--glass-sheen), color-mix(in srgb, var(--accent-fill) 32%, var(--panel));
+  background: var(--glass-specular-bg), var(--glass-sheen), color-mix(in srgb, var(--accent-fill) 32%, var(--panel));
   box-shadow: var(--glass-rim), var(--shadow-xs);
   transition: border-color 0.18s ease, box-shadow 0.18s ease;
 }

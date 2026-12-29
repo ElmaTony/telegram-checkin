@@ -21,14 +21,22 @@ def candidates(root=ROOT, current=None):
     root = root.resolve()
     current = current or time.time()
     items = []
+    build_dir = root / 'build'
+    has_managed_build = (build_dir / '.telegram-checkin-build').is_file() and not build_dir.is_symlink()
     for folder, directories, _ in os.walk(root, followlinks=False):
-        directories[:] = [d for d in directories if d not in EXCLUDED and not (Path(folder)/d).is_symlink()]
+        folder_path = Path(folder)
+        directories[:] = [
+            d for d in directories
+            if d not in EXCLUDED
+            and not (folder_path / d).is_symlink()
+            and not (has_managed_build and folder_path == root and d == 'build')
+        ]
         if '__pycache__' in directories:
-            items.append((Path(folder)/'__pycache__', 'Python 缓存'))
+            items.append((folder_path / '__pycache__', 'Python 缓存'))
             directories.remove('__pycache__')
         for cache in ('.pytest_cache', '.ruff_cache'):
             if cache in directories:
-                items.append((Path(folder)/cache, '开发工具缓存'))
+                items.append((folder_path / cache, '开发工具缓存'))
                 directories.remove(cache)
     for path in (root/'logs').glob('*'):
         if path.is_symlink() or not path.is_file():
@@ -58,10 +66,10 @@ def candidates(root=ROOT, current=None):
             continue
         if path.name not in {'live_review_gui.py','review_gui_live.py','refined-ui-capture.py'}:
             items.append((path, '已完成审计的一次性辅助脚本；保留审计结果'))
-    if (root/'build'/'.telegram-checkin-build').is_file() and not (root/'build').is_symlink():
-        items.append((root/'build', '已识别的独立程序构建中间文件'))
+    if has_managed_build:
+        items.append((build_dir, '已识别的独立程序构建中间文件'))
     # Current artifacts are temporary: publishing removes them after remote verification.
-    version=(root/'VERSION').read_text(encoding='utf-8').strip() if (root/'VERSION').is_file() else None
+    version=(root/'VERSION').read_text(encoding='utf-8-sig').strip() if (root/'VERSION').is_file() else None
     for path in (root/'dist').glob('telegram-checkin-v*'):
         match=re.fullmatch(r'telegram-checkin-v(\d+\.\d+\.\d+)(?:-(?:windows|linux|macos)-(?:x64|arm64))?\.(?:zip|tar\.gz)(?:\.sha256)?',path.name)
         if not path.is_symlink() and path.is_file() and match and version and match[1]!=version:
@@ -119,18 +127,19 @@ def main():
         if args.apply:
             raise RuntimeError('当前有签到或清理任务正在运行，请等待结束后再执行清理')
     if args.apply and locks_dir.is_dir():
-        for lp in sorted([*locks_dir.glob('account-*.lock'), locks_dir / 'messager-state.lock']):
-            if lp.is_file():
-                el = FileLock(lp)
-                try:
-                    el.acquire()
-                    extra_locks.append(el)
-                except RuntimeError:
-                    for held in reversed(extra_locks):
-                        held.release()
-                    if lock is not None:
-                        lock.release()
-                    raise RuntimeError(f'当前有账号会话或状态写入任务正在运行（{lp.name}），请等待结束后再执行清理')
+        for lp in sorted(locks_dir.glob('*.lock')):
+            if lp.name in ('round.lock', 'updater.lock') or not lp.is_file():
+                continue
+            el = FileLock(lp)
+            try:
+                el.acquire()
+                extra_locks.append(el)
+            except RuntimeError:
+                for held in reversed(extra_locks):
+                    held.release()
+                if lock is not None:
+                    lock.release()
+                raise RuntimeError(f'当前有服务、账号会话或状态写入任务正在运行（{lp.name}），请等待结束后再执行清理')
     try:
         try:
             upd_lock.acquire()

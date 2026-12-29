@@ -530,6 +530,33 @@ async def main():
   assert await acc_run_btn.is_disabled()
   cfg['accounts'][0]['enabled']=True
   status['accounts'][0]['enabled']=True
+
+  # v1.15.0: 1) 点击顶部「已完成」KPI 卡片筛选后，列表排除已停用且带今日成功记录的群，与 KPI 计数 1:1 对齐
+  await page.get_by_role('button',name='签到工作台',exact=True).click()
+  await page.locator('#metric-success').click()
+  succ_rows=await page.locator('tbody tr[data-row-key]').count()
+  assert await page.locator('tr[data-row-key=\'["主账号","-909"]\']').count()==0
+  assert succ_rows==2,succ_rows
+  await page.locator('#metric-success').click()
+
+  # 2) Liquid Glass 2.0 SVG 光学滤镜使用 feComposite[operator="arithmetic"] 且移除旧 feBlend / #lg-refract-btn
+  lg_info=await page.evaluate('''() => ({
+   pillArith: document.querySelectorAll('#lg-refract-pill feComposite[operator="arithmetic"]').length,
+   rimArith: document.querySelectorAll('#lg-refract-rim feComposite[operator="arithmetic"]').length,
+   blendCount: document.querySelectorAll('#lg-optical-defs feBlend').length,
+   oldBtnFilter: Boolean(document.querySelector('#lg-refract-btn')),
+  })''')
+  assert lg_info['pillArith']==2 and lg_info['rimArith']==2 and lg_info['blendCount']==0 and not lg_info['oldBtnFilter'],lg_info
+
+  # 3) 退出令牌立即清敏并渲染「工作台已锁定」空态，关闭弹窗后点导航在免令牌环境下自动恢复
+  await page.evaluate("() => { localStorage.setItem('checkin_gui_token','demo-tok'); const b=document.querySelector('#logout-token-btn'); if(b)b.hidden=false; }")
+  await page.locator('#logout-token-btn').click()
+  await page.locator('#token-dialog').wait_for(state='visible')
+  assert '工作台已锁定' in await page.locator('#main').inner_text()
+  assert await page.locator('tbody tr[data-row-key]').count()==0
+  await page.evaluate("() => { const d=document.querySelector('#token-dialog'); if(d?.open)d.close(); }")
+  await page.get_by_role('button',name='账号与规则',exact=True).click()
+  await page.get_by_role('textbox',name='账号名称',exact=True).wait_for(state='visible')
   await browser.close()
  assert not errors,errors
  result={'passed':True,'js_errors':errors,'tested':['filters','search','filtered_inspector','progress_without_repaint','live_row_stage','single_chat_probe','row_feedback_recheck','evidence_expansion_preserved','completion_summary','scalar_delay','draft_preservation','group_field_roundtrip','multilevel_buttons','random_messages','quoted_chat_title','account_card_checkin','filtered_account_checkin','config_single_chat','successful_chat_recheck_send','processed_account_no_send','busy_execution_buttons','run_preview','cancel','history_filter','stats','logs','responsive_1024_736_390_320','theme_persistence','mobile_inspector_return'],'writes_intercepted':len(posts)}

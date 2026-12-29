@@ -1026,12 +1026,18 @@ def _is_loopback_proxy(proxy_url):
 
 
 def _port_listening(host, port):
-    probe_host = '127.0.0.1' if host in ('localhost', '0.0.0.0') else ('::1' if host in ('::1', '[::1]') else host)
-    try:
-        with socket.create_connection((probe_host, int(port)), timeout=0.3):
-            return True
-    except OSError:
-        return False
+    candidates = ('127.0.0.1', '::1') if host == 'localhost' else (
+        ('127.0.0.1',) if host == '0.0.0.0' else (
+            ('::1',) if host in ('::1', '[::1]') else (host,)
+        )
+    )
+    for probe_host in candidates:
+        try:
+            with socket.create_connection((probe_host, int(port)), timeout=0.3):
+                return True
+        except OSError:
+            continue
+    return False
 
 
 def _detect_host_memory_mb():
@@ -1115,7 +1121,7 @@ def adapt_config_for_host(cfg_path, *, target_platform=None, headless_env=None, 
             adaptations.append('已将每日定时任务切换为后台无头浏览器执行')
 
     if isinstance(mem_mb, int) and mem_mb > 0:
-        safe_cap = 1 if mem_mb <= 1800 else (2 if mem_mb <= 3200 else None)
+        safe_cap = 1 if mem_mb <= 2600 else (2 if mem_mb <= 4096 else None)
         cur_conc = raw.get('messager_max_concurrency')
         cur_val = int(cur_conc) if isinstance(cur_conc, int) and not isinstance(cur_conc, bool) else 3
         if safe_cap is not None and cur_val > safe_cap:
@@ -1283,6 +1289,8 @@ def import_cloud_bundle(bundle_path, *, base_dir=None, cloud_adapt=True, force_h
     backup_rels = list(dict.fromkeys([
         *_ROOT_IMPORT_ALLOWED_FILES,
         *_DATA_JSON_FILES,
+        'data/messager-license.json.bak',
+        'data/schedule-state.json.bak',
         *(
             arc for arc in verified_entries
             if not (arc.startswith('sessions/') and arc.endswith('.session.json'))
@@ -1299,7 +1307,10 @@ def import_cloud_bundle(bundle_path, *, base_dir=None, cloud_adapt=True, force_h
     created_profile_artifacts = []
     held_account_locks = []
     try:
-        lock_names = sorted({sname for sname, _pdir, _sess in parsed_sessions}, key=lambda s: s.casefold())
+        dedup_locks = {}
+        for sname, _pdir, _sess in parsed_sessions:
+            dedup_locks.setdefault(sname.casefold(), sname)
+        lock_names = [dedup_locks[k] for k in sorted(dedup_locks)]
         for sname in lock_names:
             held_account_locks.append(FileLock(account_lock_path(root, sname)).acquire())
         for rel in backup_rels:

@@ -35,6 +35,8 @@ def main():
             server.close()
             server.task_dispatcher.shutdown()
             thread.join(timeout=5)
+            import logging
+            logging.shutdown()
 
 
 

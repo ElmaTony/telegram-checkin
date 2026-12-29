@@ -41,7 +41,7 @@ body.m-body:has(dialog[open]) {
 .m-topbar {
   position: sticky;
   top: 0;
-  z-index: 85;
+  z-index: 40;
   overflow: hidden;
   display: flex;
   align-items: center;
@@ -49,7 +49,7 @@ body.m-body:has(dialog[open]) {
   gap: 8px;
   padding: calc(10px + env(safe-area-inset-top, 0px)) 14px 10px;
   border-bottom: 1px solid var(--glass-border-strong);
-  background: var(--glass-sheen), color-mix(in srgb, var(--glass) 84%, var(--panel-solid) 16%);
+  background: var(--glass-specular-bg), var(--glass-sheen), color-mix(in srgb, var(--glass) 84%, var(--panel-solid) 16%);
   backdrop-filter: blur(var(--glass-blur)) saturate(var(--glass-sat));
   -webkit-backdrop-filter: blur(var(--glass-blur)) saturate(var(--glass-sat));
   box-shadow: var(--glass-rim), 0 8px 26px rgba(0, 52, 120, 0.09);
@@ -138,7 +138,7 @@ button.icon-only,
   flex-shrink: 0;
 }
 
-/* 实时任务横幅 */
+/* 实时任务横幅（保持 position: relative + overflow: hidden 承接光带与圆角） */
 .m-banner {
   position: relative;
   overflow: hidden;
@@ -150,10 +150,21 @@ button.icon-only,
   padding: 10px 13px 10px 15px;
   border: 1px solid var(--accent-line);
   border-radius: var(--r-lg);
-  background: var(--glass-sheen), var(--raised);
+  background: var(--glass-specular-bg), var(--glass-sheen), var(--raised);
   backdrop-filter: blur(var(--glass-blur-sm)) saturate(var(--glass-sat));
   -webkit-backdrop-filter: blur(var(--glass-blur-sm)) saturate(var(--glass-sat));
   box-shadow: var(--glass-rim), var(--shadow-sm), inset 3px 0 0 var(--accent);
+}
+@media (prefers-reduced-motion: no-preference) {
+  .m-banner::after {
+    content: "";
+    position: absolute;
+    inset: 0;
+    width: 40%;
+    background: linear-gradient(90deg, transparent, color-mix(in srgb, var(--surface-lip) 36%, transparent), transparent);
+    animation: lg-sheen-slide 3.8s cubic-bezier(0.4, 0, 0.2, 1) infinite;
+    pointer-events: none;
+  }
 }
 .m-banner:hover { box-shadow: var(--glass-rim), var(--shadow-md), inset 3px 0 0 var(--accent); }
 .m-banner[hidden] { display: none; }
@@ -181,14 +192,13 @@ button.icon-only,
 
 .m-card {
   position: relative;
-  overflow: hidden;
   display: grid;
   gap: 10px;
   min-width: 0;
   padding: 14px;
   border: 1px solid var(--glass-border);
   border-radius: var(--r-xl);
-  background: var(--glass-sheen), var(--glass);
+  background: var(--glass-specular-bg), var(--glass-sheen), var(--glass);
   backdrop-filter: blur(var(--glass-blur-sm)) saturate(var(--glass-sat));
   -webkit-backdrop-filter: blur(var(--glass-blur-sm)) saturate(var(--glass-sat));
   box-shadow: var(--glass-rim), var(--shadow-sm);
@@ -247,7 +257,7 @@ button.icon-only,
   padding: 13px 14px;
   border: 1px solid var(--glass-border);
   border-radius: var(--r-xl);
-  background: var(--glass-sheen), var(--glass);
+  background: var(--glass-specular-bg), var(--glass-sheen), var(--glass);
   backdrop-filter: blur(var(--glass-blur-sm)) saturate(var(--glass-sat));
   -webkit-backdrop-filter: blur(var(--glass-blur-sm)) saturate(var(--glass-sat));
   box-shadow: var(--glass-rim), var(--shadow-xs);
@@ -311,14 +321,13 @@ button.icon-only,
 
 .m-row-card {
   position: relative;
-  overflow: hidden;
   display: grid;
   gap: 8px;
   min-width: 0;
   padding: 12px 13px;
   border: 1px solid var(--glass-border);
   border-radius: var(--r-lg);
-  background: var(--glass-sheen), var(--glass);
+  background: var(--glass-specular-bg), var(--glass-sheen), var(--glass);
   backdrop-filter: blur(var(--glass-blur-sm)) saturate(var(--glass-sat));
   -webkit-backdrop-filter: blur(var(--glass-blur-sm)) saturate(var(--glass-sat));
   box-shadow: var(--glass-rim), var(--shadow-xs);
@@ -387,7 +396,14 @@ button.icon-only,
 .m-filter-row select,
 .m-filter-row input {
   min-height: 36px;
-  font-size: 13.5px;
+  font-size: 16px;
+}
+
+/* 防止 iOS Safari 聚焦输入自动放大页面 */
+body.m-body input:not([type="checkbox"]):not([type="radio"]),
+body.m-body select,
+body.m-body textarea {
+  font-size: 16px;
 }
 
 .m-seg {
@@ -401,9 +417,10 @@ button.icon-only,
   background: color-mix(in srgb, var(--soft) 84%, transparent);
   backdrop-filter: blur(var(--glass-blur-sm)) saturate(var(--glass-sat));
   -webkit-backdrop-filter: blur(var(--glass-blur-sm)) saturate(var(--glass-sat));
-  box-shadow: inset 0 1px 3px rgba(15, 23, 42, 0.08), var(--glass-rim);
+  box-shadow: inset 0 1px 3px var(--input-inset-top), var(--glass-rim);
   overflow-x: auto;
   scrollbar-width: none;
+  touch-action: pan-y;
 }
 .m-seg::-webkit-scrollbar { display: none; }
 .m-seg .lg-lens { border-radius: var(--r-pill); }
@@ -431,11 +448,11 @@ button.icon-only,
   color: var(--text);
 }
 .m-seg button[aria-pressed="true"] {
-  color: var(--text);
+  color: var(--lens-active-text);
   font-weight: 650;
 }
 
-/* 悬浮液态玻璃底部 4-Tab 栏 */
+/* 悬浮液态玻璃底部 4-Tab 栏（L3 折射悬浮胶囊，支持横向跟手滑动水透镜） */
 .m-tabbar {
   position: fixed;
   left: 50%;
@@ -452,11 +469,12 @@ button.icon-only,
   background: var(--glass-sheen), color-mix(in srgb, var(--raised) 86%, var(--glass) 14%);
   backdrop-filter: blur(var(--glass-blur)) saturate(var(--glass-sat));
   -webkit-backdrop-filter: blur(var(--glass-blur)) saturate(var(--glass-sat));
-  box-shadow: var(--glass-rim), var(--shadow-lg), inset 0 1.75px 0 rgba(255, 255, 255, 0.72), 0 0 30px color-mix(in srgb, var(--accent) 12%, transparent);
+  box-shadow: var(--glass-rim), var(--shadow-lg), inset 0 1.75px 0 var(--tabbar-lip), 0 0 30px color-mix(in srgb, var(--accent) 12%, transparent);
+  touch-action: pan-y;
 }
 html.lg-refract-ready .m-tabbar {
-  backdrop-filter: blur(var(--glass-blur)) saturate(var(--glass-sat)) url(#lg-refract-rim);
-  -webkit-backdrop-filter: blur(var(--glass-blur)) saturate(var(--glass-sat)) url(#lg-refract-rim);
+  backdrop-filter: url(#lg-refract-rim) blur(var(--glass-blur)) saturate(var(--glass-sat));
+  -webkit-backdrop-filter: url(#lg-refract-rim) blur(var(--glass-blur)) saturate(var(--glass-sat));
 }
 .m-tabbar .lg-lens {
   border-radius: 20px;
@@ -499,39 +517,30 @@ html.lg-refract-ready .m-tabbar {
   transition: transform 0.18s cubic-bezier(0.22, 1.28, 0.36, 1);
 }
 .m-tabbar button[aria-current="page"] {
-  color: var(--accent-text);
+  color: var(--lens-active-text);
   font-weight: 660;
 }
 .m-tabbar button[aria-current="page"] .icon {
   transform: scale(1.08);
 }
 
-/* 底部液态玻璃抽屉 Bottom Sheet */
+/* 底部液态玻璃抽屉 Bottom Sheet（响应 visualViewport 软键盘弹出） */
 @keyframes sheet-in {
   from { opacity: 0; transform: translateY(22px) scale(0.985); }
   to { opacity: 1; transform: none; }
 }
 dialog.m-sheet {
   position: fixed;
-  inset: auto 0 0 0;
+  inset: auto 0 var(--vv-offset-bottom, 0px) 0;
   width: min(680px, 100%);
   max-width: 100%;
-  max-height: 88vh;
-  max-height: 88dvh;
+  max-height: min(88dvh, calc(var(--vv-height, 100dvh) - 18px));
   margin: 0 auto;
   padding: 14px 16px calc(18px + env(safe-area-inset-bottom, 0px));
   border-radius: 26px 26px 0 0;
   border-bottom: 0;
-  box-shadow: var(--glass-rim), 0 -18px 56px rgba(10, 28, 60, 0.28), inset 0 2px 0 rgba(255, 255, 255, 0.86);
+  box-shadow: var(--glass-rim), var(--sheet-shadow), inset 0 2px 0 var(--sheet-top-lip);
   overscroll-behavior: contain;
-}
-:root[data-theme="dark"] dialog.m-sheet {
-  box-shadow: var(--glass-rim), 0 -20px 60px rgba(0, 0, 0, 0.68), inset 0 1.5px 0 rgba(255, 255, 255, 0.34);
-}
-@media (prefers-color-scheme: dark) {
-  :root:not([data-theme="light"]) dialog.m-sheet {
-    box-shadow: var(--glass-rim), 0 -20px 60px rgba(0, 0, 0, 0.68), inset 0 1.5px 0 rgba(255, 255, 255, 0.34);
-  }
 }
 @media (prefers-reduced-motion: no-preference) {
   dialog.m-sheet[open] {
@@ -543,8 +552,8 @@ dialog.m-sheet {
   height: 5px;
   margin: 0 auto 12px;
   border-radius: 999px;
-  background: linear-gradient(180deg, rgba(255, 255, 255, 0.72), color-mix(in srgb, var(--glass-border-strong) 80%, var(--line-strong)));
-  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.72), 0 1px 3px rgba(15, 23, 42, 0.14);
+  background: linear-gradient(180deg, var(--surface-lip), color-mix(in srgb, var(--glass-border-strong) 80%, var(--line-strong)));
+  box-shadow: inset 0 1px 0 var(--surface-lip), 0 1px 3px rgba(15, 23, 42, 0.14);
 }
 
 .m-detail-grid {
@@ -560,7 +569,7 @@ dialog.m-sheet {
   border: 1px solid color-mix(in srgb, var(--glass-border) 68%, var(--line));
   border-radius: var(--r-md);
   background: var(--glass-sheen), color-mix(in srgb, var(--soft) 82%, var(--panel) 18%);
-  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.44);
+  box-shadow: inset 0 1px 0 var(--badge-lip);
   font-size: 12.5px;
 }
 .m-detail-item span:first-child { color: var(--muted); flex-shrink: 0; }

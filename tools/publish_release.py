@@ -20,6 +20,26 @@ from tools.build_portable import TARGETS, artifact_paths, validate_artifact
 PACKAGE_NAME = re.compile(r'telegram-checkin-v(\d+\.\d+\.\d+)(?:-(?:windows|linux|macos)-(?:x64|arm64))?\.(?:zip|tar\.gz)(?:\.sha256)?')
 
 
+def _sha256_file(path):
+    h = hashlib.sha256()
+    with path.open('rb') as stream:
+        while chunk := stream.read(256 * 1024):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def _parse_github_repo(remote):
+    for pat in (
+        r'https://github\.com/([\w.-]+/[\w.-]+?)(?:\.git)?',
+        r'git@github\.com:([\w.-]+/[\w.-]+?)(?:\.git)?',
+        r'ssh://git@github\.com/([\w.-]+/[\w.-]+?)(?:\.git)?',
+    ):
+        match = re.fullmatch(pat, remote.strip())
+        if match:
+            return match[1]
+    raise RuntimeError(f'origin 必须指向明确的 GitHub 仓库（HTTPS 或 SSH）：{remote}')
+
+
 def verified_packages(assets, remote, root=ROOT):
     """Validate all files before deleting any; never follow a link out of dist."""
     directory = (root/'dist').resolve()
@@ -30,10 +50,11 @@ def verified_packages(assets, remote, root=ROOT):
     for path in assets:
         if path.is_symlink() or path.resolve().parent != directory or not PACKAGE_NAME.fullmatch(path.name):
             raise ValueError('清理仅允许 dist 中已识别的发行附件')
-        data = path.read_bytes()
+        size = path.stat().st_size
+        digest = 'sha256:' + _sha256_file(path)
         asset = by_name.get(path.name, {})
-        if (asset.get('state') != 'uploaded' or asset.get('size') != len(data)
-                or asset.get('digest') != 'sha256:'+hashlib.sha256(data).hexdigest()):
+        if (asset.get('state') != 'uploaded' or asset.get('size') != size
+                or asset.get('digest') != digest):
             raise RuntimeError('远端附件未通过校验，保留全部本地包：'+path.name)
         verified.append(path)
     return verified
@@ -96,7 +117,7 @@ def upload_assets(api, release, assets):
         existing = uploaded.get(path.name)
         if existing:
             if (existing.get('state') != 'uploaded' or existing.get('size') != path.stat().st_size
-                    or existing.get('digest') != 'sha256:' + hashlib.sha256(path.read_bytes()).hexdigest()):
+                    or existing.get('digest') != 'sha256:' + _sha256_file(path)):
                 raise RuntimeError('草稿版本存在未完成或内容不同的同名附件，已停止，未覆盖附件')
         else:
             pending.append(path)
@@ -128,10 +149,7 @@ def main():
             return
         if git('status','--porcelain'):
             raise RuntimeError('存在未提交修改；请完成验证并提交本次源代码后发布')
-    match=re.fullmatch(r'https://github.com/([\w.-]+/[\w.-]+?)(?:\.git)?',git('remote','get-url','origin'))
-    if not match:
-        raise RuntimeError('origin 必须指向明确的 GitHub HTTPS 仓库')
-    repository=match[1]
+    repository=_parse_github_repo(git('remote','get-url','origin'))
     token=credential()
 
     def api(method, url, data=None, content_type='application/json'):
@@ -190,7 +208,7 @@ def main():
         for target in TARGETS:
             archive,checksum=artifact_paths(ROOT/'dist',version,target)
             validate_artifact(archive,version,target,commit)
-            if checksum.read_text(encoding='ascii').split()[0]!=hashlib.sha256(archive.read_bytes()).hexdigest():
+            if checksum.read_text(encoding='ascii').split()[0]!=_sha256_file(archive):
                 raise RuntimeError('平台包校验失败：'+target)
             assets.extend([archive,checksum])
     if not branch:

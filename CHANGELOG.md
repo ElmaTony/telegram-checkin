@@ -1,5 +1,21 @@
 # 更新记录
 
+## 1.15.0 — 2026-12-29
+
+- **后端控制面、升级迁移与维护工具深度修复**（`gui.py`、`core/messager.py`、`core/updater.py`、`core/migration.py`、`deploy/install-cloud.sh`、`tools/maintenance.py`、`tools/verify_gui.py`、`tools/fetch_builds.py`、`tools/publish_release.py`）：
+  - **并发版本冲突精准状态码**：`gui.py` 新增 `RevisionConflictError` 与全局 409 错误处理器，配置冲突统一返回 HTTP 409 与稳定错误码 `code: "revision_conflict"`，双端前端不再仅依赖中文文案匹配。
+  - **发言摘要与升级状态加固**：`core/messager.py` 的 `summary()` 补齐 `rest_min_seconds` / `rest_max_seconds`、`auth_sig` 与 `corpus_sig`；`core/updater.py` 剥离 `cached_mode`/`cached_target` 瞬态键，304 路径保留 `mode`/`target`，失败退避复用统一逻辑并按需清理延迟替换标记，软链清理与回滚更安全，Windows 延迟替换脚本补齐 `python|pythonw` 匹配、将 `VERSION` 校验前移至依赖安装前并隔离状态写盘异常，`AutoUpdateScheduler.tick` 安全解析非法间隔配置。
+  - **迁移、部署与发版工具修复**：`core/migration.py` 对 `localhost` 探活兼容 IPv4/IPv6 双栈、对齐并发内存阈值（`<=2600MB`→1、`<=4096MB`→2）、导入锁按 `casefold()` 去重防 Windows 同进程死锁并同步备份 `messager-license.json.bak`/`schedule-state.json.bak`；`deploy/install-cloud.sh` 修复含空格路径、回滚 env/unit 备份、防 `--bundle` 自拷贝误删与探活重试；`tools/maintenance.py` 扫全量运行锁、去重 `build/` 内部并兼容 UTF-8 BOM `VERSION`；`tools/verify_gui.py` 结束释放日志句柄；`tools/fetch_builds.py` 精选含完整五平台未过期产物的最新成功 CI 运行；`tools/publish_release.py` 兼容 HTTPS/SSH 远端并改为流式 SHA-256 哈希。
+- **桌面端 `/` 与移动端 `/m` 全页面交互链路系统性修复**（`static/core.js`、`static/workbench.js`、`static/views.js`、`static/messager.js`、`static/app.js`、`static/mobile.js`、`mobile.html`）：
+  - **安全锁屏与口径对齐**：双端 401 与退出令牌统一调用 `lockWorkspaceDom()` / `lockMobileWorkspace()` 彻底清空内存敏感态、认证图片 Blob 缓存与 QR 轮询，渲染「工作台已锁定」空态（免令牌环境下用户主动切页可安全重探恢复）；桌面工作台点击顶部 4 张 KPI 卡片筛选排除已停用会话，列表行数与 KPI 计数严格 1:1 对齐；移动端区分 401 锁屏与 403 来源受限横幅；`core.js` 补全 `button_only` 动作推导与 `err.code` 透传；`views.js` 消除共用系统主群双 `<option selected>`。
+  - **指针/选区保护、表单与并发闭环**：桌面端修复远程监听重启误报更新错、轮询保护 `<select>` 聚焦与选择器弹窗、`flushDeferredUiUpdates()` 补全延迟重绘、`choose-one` 同步编辑器表单字段再局部刷新话题区、`chat` 失焦跳过未保存账号与忙碌态、跨页启动预设先拉最新 `/api/messager`、启动弹窗勾选保存实时联动 ETA、保留 `auto_update.repo` 与导入保留本机运维字段、间隔留空不产生反向区间、`inFlightActions` 细粒度解锁及 `hashchange` 带 `#token=` 补拉全页数据。
+  - **移动端 `/m` 全链路补齐**：引入 `messagerReqSeq` 防 `/api/messager` 乱序覆盖；同系统阻断行接入防重发风险校验并在详情与确认抽屉均展示提示；单槽位运行卡去重重复按钮并在 `cleanup_mode`/`sending_finished` 隐藏暂停按钮；完善 `computeStatusSig` / `mobileMessagerSummarySig` 签名字段、QR 扫码防遮罩误关与状态复位、启动/编辑/预约抽屉联动校验（含每日签到 30 分钟避让与工作日/周末/每天快捷按钮）、`visualViewport` 软键盘高度适配与 `interactive-widget=resizes-content`。
+- **Apple Liquid Glass 2.0 深度视觉与物理交互升级**（`static/liquid-glass.js`、`static/design-tokens.css`、`static/app.css`、`static/mobile.css`）：
+  - **真实无色偏光学折射与零发雾层次**：重构 `#lg-refract-pill` 与 `#lg-refract-rim` SVG 折射滤镜（Chromium 专属启用，改用 `feComposite operator="arithmetic"` + Alpha=1 通道矩阵 + `SourceAlpha` 裁切合成，根治预乘绿偏与 `feBlend` Alpha 膨胀泛白）；将玻璃表面高光改为容器背景层合成 `--glass-specular-bg` 彻底消除盖字发雾；梳理 L0→L3 空间通透阶梯，移除 `.main-shell` 嵌套模糊与普通按钮冗余滤镜，全面替换暗色主题硬编码浅白边并提升日间侧栏可读性。
+  - **物理水透镜与细腻微交互**：升级阻尼弹簧引擎与 `ResizeObserver` / 字体加载重对齐，新增横向跟手拖拽水透镜切换（支持 `/m` 底部 `#m-tabbar`、`.m-seg`、`.theme-switch` 与桌面 `.filters`，含 8px 触发阈值与橡皮筋边界阻尼）；运行态横幅注入克制 Merge 流动光带；优化移动端 16px 输入字号防 iOS 缩放、内部滚动清光斑、右键防按压粘连及触屏滑动即时清光斑。
+- **防回归测试与公开截图同步**（`tests/test_audit_fixes.py`、`tests/browser_ui.py`、`tests/browser_mobile.py`、`docs/assets/`）：
+  - 新增 `test_v1150_backend_tools_and_api_regressions` 及双端浏览器防回归断言（同时彻底消除 `browser_mobile.py` 轮询竞态）；全部 **513 项单元测试 + 52 项自检 + 7 套 GUI 浏览器验证** 100% 通过且零 JS 错误；更新 3 张经高清目视审阅的匿名公开截图与 SHA-256 清单。
+
 ## 1.14.5 — 2026-12-27
 
 - **后端调度、重命名同步、升级回滚与 CLI 状态口径修复**（`core/messager.py`、`core/updater.py`、`app.py`）：

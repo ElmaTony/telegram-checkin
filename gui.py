@@ -582,6 +582,15 @@ def messager_auth_error(error):
     ), 403
 
 
+class RevisionConflictError(RuntimeError):
+    """Raised when a save payload carries a stale config revision."""
+
+
+@app.errorhandler(RevisionConflictError)
+def revision_conflict(error):
+    return jsonify(ok=False, error=str(error), code='revision_conflict'), 409
+
+
 @app.errorhandler(RuntimeError)
 def conflict(error):
     return jsonify(ok=False, error=str(error)), 409
@@ -1050,7 +1059,7 @@ def api_config_parse():
 
 def _verify_revision(data, current):
     if data.get('revision') and data['revision'] != revision(current):
-        raise RuntimeError('配置已被其他窗口修改，请重新载入并合并你的草稿')
+        raise RevisionConflictError('配置已被其他窗口修改，请重新载入并合并你的草稿')
 
 
 _ALLOWED_IMAGE_EXTS = {'.png', '.jpg', '.jpeg', '.gif', '.webp', '.bmp'}

@@ -1,12 +1,13 @@
 // ==========================================================================
-// Apple Liquid Glass — 光学折射贴图 + 动态镜面追踪 + 阻尼弹簧滑动透镜
-// 原则：Free at rest（静止零 rAF 消耗）、Your DOM（不改变既有 DOM 语义）
+// Apple Liquid Glass 2.0 — 真实玻璃光学折射 + 动态镜面追踪 + 阻尼弹簧水透镜
+// 交互动词：Press（按压弹性）· Travel（水透镜滑移拉伸）· Hold（通透层叠）· Merge（态变融合）
+// 原则：Free at rest（静止零 rAF 消耗）、Your DOM（零侵入既有语义与测试选择器）
 // ==========================================================================
 
 const DEFAULT_LENS_SPECS = [
  {key:'nav',selector:'#navigation',activeSelector:'button[aria-current="page"]'},
  {key:'theme',selector:'.theme-switch',activeSelector:'button[aria-pressed="true"]'},
- {key:'filters',selector:'.task-surface > .filters',activeSelector:'button[aria-pressed="true"]'},
+ {key:'filters',selector:'.task-surface > .filters',activeSelector:'button[aria-pressed="true"]',draggable:true},
 ];
 
 const DEFAULT_HIGHLIGHT_SELECTOR = [
@@ -45,14 +46,14 @@ const DEFAULT_HIGHLIGHT_SELECTOR = [
  '#m-tabbar',
 ].join(',');
 
-const DEFAULT_PRESS_SELECTOR = 'button,.metric-card,.messager-preset-card,.account-card,.m-kpi,.m-row-card';
+const DEFAULT_PRESS_SELECTOR = 'button,.metric-card,.messager-preset-card,.account-card,.m-kpi[data-action],.m-row-card[data-chat-key]';
 
 let activeLensSpecs = DEFAULT_LENS_SPECS;
 let activeHighlightSelector = DEFAULT_HIGHLIGHT_SELECTOR;
 let activePressSelector = DEFAULT_PRESS_SELECTOR;
 
-const SPRING_OMEGA = 18;
-const SPRING_ZETA = 0.64;
+const SPRING_OMEGA = 20;
+const SPRING_ZETA = 0.68;
 
 const lensStates = new Map();
 let initialized = false;
@@ -63,9 +64,11 @@ let activePressLens = null;
 let pendingPointer = null;
 let pointerRafId = 0;
 let touchGlowTimer = 0;
+let touchStartPos = null;
+let dragLensCtx = null;
 let lensResizeObserver = null;
 let lensResizeTimer = 0;
-const observedContainers = typeof WeakSet !== 'undefined' ? new WeakSet() : null;
+const observedElements = typeof WeakSet !== 'undefined' ? new WeakSet() : null;
 
 function ensureResizeObserver(){
  if(lensResizeObserver||typeof ResizeObserver==='undefined')return lensResizeObserver;
@@ -76,14 +79,32 @@ function ensureResizeObserver(){
  return lensResizeObserver;
 }
 
+function observeEl(el){
+ const ro=ensureResizeObserver();
+ if(!ro||!el||!observedElements||observedElements.has(el))return;
+ observedElements.add(el);
+ ro.observe(el);
+}
+
 function prefersReducedMotion(){
  try{return window.matchMedia('(prefers-reduced-motion: reduce)').matches;}
  catch{return false;}
 }
 
+function isChromiumEngine(){
+ try{
+  const ua=navigator.userAgent||'';
+  if(typeof window.chrome==='object')return true;
+  return /Chrome|Chromium|Edg\//.test(ua)&&!/Firefox|OPR\//.test(ua);
+ }catch{
+  return false;
+ }
+}
+
 /**
- * 依据 liquidglass.onemorethink.dev 的边缘折射曲线，生成圆角玻璃法线置换贴图。
- * 中心保持中性灰 (128,128) 确保内容清晰，仅在边缘折射带产生柔和光线弯折。
+ * 依据 Apple Liquid Glass 凸面 Squircle 边缘折射模型生成法线置换贴图：
+ * 中心绝对保持中性灰 (128,128) 确保文字 100% 锐利零畸变，仅在圆角倒角折射带形成
+ * 柔和的 Snell 光线弯折。
  */
 function buildDisplacementDataUrl(width,height,radius,bezelPx){
  try{
@@ -112,15 +133,13 @@ function buildDisplacementDataUrl(width,height,radius,bezelPx){
     const oy=Math.max(qy,0);
     const outDist=Math.hypot(ox,oy);
     const inDist=Math.min(Math.max(qx,qy),0);
-    const sdf=outDist+inDist-r; // < 0 在圆角矩形内部
+    const sdf=outDist+inDist-r;
 
     let dx=0,dy=0;
     if(sdf<=-1.0&&sdf>-bezelPx){
-     // 依据 Snell 折射定律的凸面 Squircle 边缘折射剖面：中心绝对 (128,128) 零畸变，
-     // 仅在圆角倒角带呈现真实球面法线偏折，并在内外边缘平滑羽化避免硬折痕
      const u=Math.max(0,Math.min(1,(-sdf-1.0)/Math.max(1,bezelPx-1.0)));
-     const outerFeather=Math.min(1,(-sdf-1.0)/2.4);
-     const innerFeather=Math.pow(1-u,1.45);
+     const outerFeather=Math.min(1,(-sdf-1.0)/2.6);
+     const innerFeather=Math.pow(1-u,1.55);
      const sphereProfile=Math.sin(Math.acos(Math.max(-1,Math.min(1,1-u))));
      const strength=innerFeather*sphereProfile*outerFeather;
      let nx=0,ny=0;
@@ -135,8 +154,8 @@ function buildDisplacementDataUrl(width,height,radius,bezelPx){
      dx=nx*strength;
      dy=ny*strength;
     }
-    data[idx]=Math.max(0,Math.min(255,Math.round(128+dx*120)));
-    data[idx+1]=Math.max(0,Math.min(255,Math.round(128+dy*120)));
+    data[idx]=Math.max(0,Math.min(255,Math.round(128+dx*116)));
+    data[idx+1]=Math.max(0,Math.min(255,Math.round(128+dy*116)));
     data[idx+2]=128;
     data[idx+3]=255;
    }
@@ -148,15 +167,26 @@ function buildDisplacementDataUrl(width,height,radius,bezelPx){
  }
 }
 
+/**
+ * 安装真实玻璃色散折射 SVG 滤镜：
+ * 使用 feComposite operator="arithmetic" (k2=1, k3=1) 精确合成 R/G/B 通道，
+ * 避免 feBlend mode="screen" 三重叠加导致 Alpha 膨胀与边缘泛白发雾。
+ */
 function installOpticalSvgDefs(){
- if(document.getElementById('lg-optical-defs'))return;
- if(prefersReducedMotion())return;
+ if(prefersReducedMotion()){
+  document.documentElement.classList.remove('lg-refract-ready');
+  return;
+ }
+ if(!isChromiumEngine())return;
  const supported=typeof CSS!=='undefined'&&CSS.supports&&CSS.supports('backdrop-filter','url(#lg-refract-pill)');
  if(!supported)return;
- const pillUrl=buildDisplacementDataUrl(220,64,30,21);
- const rimUrl=buildDisplacementDataUrl(256,96,26,20);
- const btnUrl=buildDisplacementDataUrl(200,56,10,7);
- if(!pillUrl||!rimUrl||!btnUrl)return;
+ if(document.getElementById('lg-optical-defs')){
+  document.documentElement.classList.add('lg-refract-ready');
+  return;
+ }
+ const pillUrl=buildDisplacementDataUrl(224,64,30,20);
+ const rimUrl=buildDisplacementDataUrl(256,96,26,18);
+ if(!pillUrl||!rimUrl)return;
 
  const ns='http://www.w3.org/2000/svg';
  const svg=document.createElementNS(ns,'svg');
@@ -166,39 +196,27 @@ function installOpticalSvgDefs(){
  svg.innerHTML=`<defs>
   <filter id="lg-refract-pill" x="-6%" y="-6%" width="112%" height="112%" color-interpolation-filters="sRGB">
    <feImage href="${pillUrl}" x="0" y="0" width="100%" height="100%" preserveAspectRatio="none" result="map"/>
-   <feDisplacementMap in="SourceGraphic" in2="map" scale="4.2" xChannelSelector="R" yChannelSelector="G" result="dispR"/>
-   <feDisplacementMap in="SourceGraphic" in2="map" scale="5.8" xChannelSelector="R" yChannelSelector="G" result="dispG"/>
-   <feDisplacementMap in="SourceGraphic" in2="map" scale="7.6" xChannelSelector="R" yChannelSelector="G" result="dispB"/>
-   <feColorMatrix in="dispR" type="matrix" values="1 0 0 0 0  0 0 0 0 0  0 0 0 0 0  0 0 0 1 0" result="rOnly"/>
-   <feColorMatrix in="dispG" type="matrix" values="0 0 0 0 0  0 1 0 0 0  0 0 0 0 0  0 0 0 1 0" result="gOnly"/>
-   <feColorMatrix in="dispB" type="matrix" values="0 0 0 0 0  0 0 0 0 0  0 0 1 0 0  0 0 0 1 0" result="bOnly"/>
-   <feBlend in="rOnly" in2="gOnly" mode="screen" result="rg"/>
-   <feBlend in="rg" in2="bOnly" mode="screen" result="rgb"/>
+   <feDisplacementMap in="SourceGraphic" in2="map" scale="3.6" xChannelSelector="R" yChannelSelector="G" result="dispR"/>
+   <feDisplacementMap in="SourceGraphic" in2="map" scale="5.0" xChannelSelector="R" yChannelSelector="G" result="dispG"/>
+   <feDisplacementMap in="SourceGraphic" in2="map" scale="6.5" xChannelSelector="R" yChannelSelector="G" result="dispB"/>
+   <feColorMatrix in="dispR" type="matrix" values="1 0 0 0 0  0 0 0 0 0  0 0 0 0 0  0 0 0 0 1" result="rOnly"/>
+   <feColorMatrix in="dispG" type="matrix" values="0 0 0 0 0  0 1 0 0 0  0 0 0 0 0  0 0 0 0 1" result="gOnly"/>
+   <feColorMatrix in="dispB" type="matrix" values="0 0 0 0 0  0 0 0 0 0  0 0 1 0 0  0 0 0 0 1" result="bOnly"/>
+   <feComposite in="rOnly" in2="gOnly" operator="arithmetic" k1="0" k2="1" k3="1" k4="0" result="rg"/>
+   <feComposite in="rg" in2="bOnly" operator="arithmetic" k1="0" k2="1" k3="1" k4="0" result="rgb"/>
    <feComposite in="rgb" in2="SourceAlpha" operator="in"/>
   </filter>
   <filter id="lg-refract-rim" x="-4%" y="-4%" width="108%" height="108%" color-interpolation-filters="sRGB">
    <feImage href="${rimUrl}" x="0" y="0" width="100%" height="100%" preserveAspectRatio="none" result="rimMap"/>
-   <feDisplacementMap in="SourceGraphic" in2="rimMap" scale="3.4" xChannelSelector="R" yChannelSelector="G" result="rimR"/>
-   <feDisplacementMap in="SourceGraphic" in2="rimMap" scale="4.4" xChannelSelector="R" yChannelSelector="G" result="rimG"/>
-   <feDisplacementMap in="SourceGraphic" in2="rimMap" scale="5.4" xChannelSelector="R" yChannelSelector="G" result="rimB"/>
-   <feColorMatrix in="rimR" type="matrix" values="1 0 0 0 0  0 0 0 0 0  0 0 0 0 0  0 0 0 1 0" result="rr"/>
-   <feColorMatrix in="rimG" type="matrix" values="0 0 0 0 0  0 1 0 0 0  0 0 0 0 0  0 0 0 1 0" result="rg"/>
-   <feColorMatrix in="rimB" type="matrix" values="0 0 0 0 0  0 0 0 0 0  0 0 1 0 0  0 0 0 1 0" result="rb"/>
-   <feBlend in="rr" in2="rg" mode="screen" result="rrg"/>
-   <feBlend in="rrg" in2="rb" mode="screen" result="rrgb"/>
+   <feDisplacementMap in="SourceGraphic" in2="rimMap" scale="2.6" xChannelSelector="R" yChannelSelector="G" result="rimR"/>
+   <feDisplacementMap in="SourceGraphic" in2="rimMap" scale="3.5" xChannelSelector="R" yChannelSelector="G" result="rimG"/>
+   <feDisplacementMap in="SourceGraphic" in2="rimMap" scale="4.4" xChannelSelector="R" yChannelSelector="G" result="rimB"/>
+   <feColorMatrix in="rimR" type="matrix" values="1 0 0 0 0  0 0 0 0 0  0 0 0 0 0  0 0 0 0 1" result="rr"/>
+   <feColorMatrix in="rimG" type="matrix" values="0 0 0 0 0  0 1 0 0 0  0 0 0 0 0  0 0 0 0 1" result="rg"/>
+   <feColorMatrix in="rimB" type="matrix" values="0 0 0 0 0  0 0 0 0 0  0 0 1 0 0  0 0 0 0 1" result="rb"/>
+   <feComposite in="rr" in2="rg" operator="arithmetic" k1="0" k2="1" k3="1" k4="0" result="rrg"/>
+   <feComposite in="rrg" in2="rb" operator="arithmetic" k1="0" k2="1" k3="1" k4="0" result="rrgb"/>
    <feComposite in="rrgb" in2="SourceAlpha" operator="in"/>
-  </filter>
-  <filter id="lg-refract-btn" x="0%" y="0%" width="100%" height="100%" color-interpolation-filters="sRGB">
-   <feImage href="${btnUrl}" x="0" y="0" width="100%" height="100%" preserveAspectRatio="none" result="btnMap"/>
-   <feDisplacementMap in="SourceGraphic" in2="btnMap" scale="1.2" xChannelSelector="R" yChannelSelector="G" result="btnR"/>
-   <feDisplacementMap in="SourceGraphic" in2="btnMap" scale="1.6" xChannelSelector="R" yChannelSelector="G" result="btnG"/>
-   <feDisplacementMap in="SourceGraphic" in2="btnMap" scale="2.1" xChannelSelector="R" yChannelSelector="G" result="btnB"/>
-   <feColorMatrix in="btnR" type="matrix" values="1 0 0 0 0  0 0 0 0 0  0 0 0 0 0  0 0 0 1 0" result="br"/>
-   <feColorMatrix in="btnG" type="matrix" values="0 0 0 0 0  0 1 0 0 0  0 0 0 0 0  0 0 0 1 0" result="bg"/>
-   <feColorMatrix in="btnB" type="matrix" values="0 0 0 0 0  0 0 0 0 0  0 0 1 0 0  0 0 0 1 0" result="bb"/>
-   <feBlend in="br" in2="bg" mode="screen" result="brg"/>
-   <feBlend in="brg" in2="bb" mode="screen" result="brgb"/>
-   <feComposite in="brgb" in2="SourceAlpha" operator="in"/>
   </filter>
  </defs>`;
  document.body.appendChild(svg);
@@ -215,26 +233,35 @@ function stepSpring(val,vel,target,omega,zeta,dt){
 
 function applyLensTransform(st){
  if(!st.el||!st.el.isConnected)return;
- if(!st.visible||st.w<4||st.h<4){
+ if(!st.visible||st.w<4||st.h<4||prefersReducedMotion()){
   st.el.style.opacity='0';
   return;
  }
  st.el.style.width=`${st.w.toFixed(2)}px`;
  st.el.style.height=`${st.h.toFixed(2)}px`;
- if(st.animating){
+ if(st.dragging){
+  const stretch=Math.min(0.065,Math.abs(st.vx)/1400);
+  const sx=1.038+stretch;
+  const sy=1.055-stretch*0.42;
+  st.el.classList.add('is-dragging');
+  st.el.classList.remove('is-traveling');
+  st.el.style.setProperty('--lg-travel','0.85');
+  st.el.style.transform=`translate3d(${st.x.toFixed(2)}px, ${st.y.toFixed(2)}px, 0) scale(${sx.toFixed(4)}, ${sy.toFixed(4)})`;
+ }else if(st.animating){
   const speed=Math.hypot(st.vx,st.vy);
-  const travelGlow=Math.min(1,speed/900);
-  const ax=Math.min(0.056,Math.abs(st.vx)/1550);
-  const ay=Math.min(0.056,Math.abs(st.vy)/1550);
-  const sx=1+ax-ay*0.56;
-  const sy=1+ay-ax*0.56;
+  const travelGlow=Math.min(1,speed/820);
+  const ax=Math.min(0.068,Math.abs(st.vx)/1350);
+  const ay=Math.min(0.068,Math.abs(st.vy)/1350);
+  const sx=1+ax-ay*0.52;
+  const sy=1+ay-ax*0.52;
+  st.el.classList.remove('is-dragging');
   st.el.classList.add('is-traveling');
   st.el.style.setProperty('--lg-travel',travelGlow.toFixed(3));
   st.el.style.transform=`translate3d(${st.x.toFixed(2)}px, ${st.y.toFixed(2)}px, 0) scale(${sx.toFixed(4)}, ${sy.toFixed(4)})`;
  }else{
-  st.el.classList.remove('is-traveling');
+  st.el.classList.remove('is-traveling','is-dragging');
   st.el.style.removeProperty('--lg-travel');
-  const swell=st.el.classList.contains('is-pressed')?' scale(1.028, 1.04)':'';
+  const swell=st.el.classList.contains('is-pressed')?' scale(1.03, 1.045)':'';
   st.el.style.transform=`translate3d(${st.x.toFixed(2)}px, ${st.y.toFixed(2)}px, 0)${swell}`;
  }
  st.el.style.opacity='1';
@@ -246,8 +273,8 @@ function tickLenses(nowMs){
  let anyActive=false;
 
  for(const st of lensStates.values()){
-  if(!st.animating||!st.el||!st.el.isConnected){
-   st.animating=false;
+  if(!st.animating||st.dragging||!st.el||!st.el.isConnected){
+   if(!st.dragging)st.animating=false;
    continue;
   }
   const [nx,nvx]=stepSpring(st.x,st.vx,st.tx,SPRING_OMEGA,SPRING_ZETA,dt);
@@ -260,10 +287,10 @@ function tickLenses(nowMs){
   st.h=nh;st.vh=nvh;
 
   const settled=
-   Math.abs(st.x-st.tx)<0.2&&Math.abs(st.vx)<0.6&&
-   Math.abs(st.y-st.ty)<0.2&&Math.abs(st.vy)<0.6&&
-   Math.abs(st.w-st.tw)<0.2&&Math.abs(st.vw)<0.6&&
-   Math.abs(st.h-st.th)<0.2&&Math.abs(st.vh)<0.6;
+   Math.abs(st.x-st.tx)<0.18&&Math.abs(st.vx)<0.5&&
+   Math.abs(st.y-st.ty)<0.18&&Math.abs(st.vy)<0.5&&
+   Math.abs(st.w-st.tw)<0.18&&Math.abs(st.vw)<0.5&&
+   Math.abs(st.h-st.th)<0.18&&Math.abs(st.vh)<0.5;
 
   if(settled){
    st.x=st.tx;st.y=st.ty;st.w=st.tw;st.h=st.th;
@@ -284,25 +311,25 @@ function tickLenses(nowMs){
 }
 
 /**
- * 同步所有导航栏、主题切换器与筛选条中的液态玻璃滑动透镜。
- * 即使 app.js 重写了容器 innerHTML，仍记忆上次几何坐标并弹簧飞抵新目标。
+ * 同步所有导航栏、主题切换器与筛选条中的液态玻璃滑动水透镜。
+ * 即使页面局部重写了容器 innerHTML，仍记忆上次几何坐标并以弹簧飞抵新目标。
  */
 export function syncLiquidGlassLenses(immediate=false){
  const reduced=prefersReducedMotion()||document.documentElement.classList.contains('theme-switching');
  const snap=Boolean(immediate||reduced);
  let needStart=false;
 
- // 阶段 1：查询容器与缺失的透镜元素，并集中插入缺失 DOM
- const ro=ensureResizeObserver();
+ // 阶段 1：查询容器与缺失透镜，集中插入 DOM 并监听尺寸变化
  const items=[];
  for(const spec of activeLensSpecs){
   const container=document.querySelector(spec.selector);
   const btn=container?.querySelector(spec.activeSelector);
   let st=lensStates.get(spec.key);
   if(!st){
-   st={hasInit:false,x:0,y:0,w:0,h:0,vx:0,vy:0,vw:0,vh:0,tx:0,ty:0,tw:0,th:0,visible:false,animating:false,el:null,lastContainer:null,lastContainerRect:null};
+   st={hasInit:false,x:0,y:0,w:0,h:0,vx:0,vy:0,vw:0,vh:0,tx:0,ty:0,tw:0,th:0,visible:false,animating:false,dragging:false,el:null,lastContainer:null,lastContainerRect:null};
    lensStates.set(spec.key,st);
   }
+  if(st.dragging)continue;
   const wasVisible=st.visible;
   const sameContainer=!st.lastContainer||st.lastContainer===container;
   if(!container||!btn){
@@ -311,10 +338,8 @@ export function syncLiquidGlassLenses(immediate=false){
    if(st.el?.isConnected)applyLensTransform(st);
    continue;
   }
-  if(ro&&observedContainers&&!observedContainers.has(container)){
-   observedContainers.add(container);
-   ro.observe(container);
-  }
+  observeEl(container);
+  observeEl(btn);
   let lensEl=container.querySelector(':scope > .lg-lens');
   const hadEl=Boolean(lensEl);
   if(!lensEl){
@@ -326,7 +351,7 @@ export function syncLiquidGlassLenses(immediate=false){
   items.push({spec,container,btn,st,wasVisible,sameContainer,hadEl,lensEl});
  }
 
- // 阶段 2：集中读取所有几何尺寸，避免读写交错导致布局抖动
+ // 阶段 2：集中读取所有几何尺寸，避免读写交错
  const measured=items.map(it=>({
   ...it,
   rect:it.container.getBoundingClientRect(),
@@ -363,7 +388,7 @@ export function syncLiquidGlassLenses(immediate=false){
     try{container.scrollTo({left:targetLeft,behavior:snap?'auto':'smooth'});}catch{}
    }
   }
-  const largeJump=st.hasInit&&(Math.abs(tw-st.tw)>tw*1.4||Math.abs(ty-st.ty)>400);
+  const largeJump=st.hasInit&&(Math.abs(tw-st.tw)>tw*1.45||Math.abs(tx-st.tx)>520||Math.abs(ty-st.ty)>400);
   const shouldSnap=!st.hasInit||!wasVisible||snap||largeJump||(!hadEl&&!sameContainer&&!nearPrevContainer);
 
   st.tx=tx;st.ty=ty;st.tw=tw;st.th=th;
@@ -480,9 +505,90 @@ function flushPointerGlow(){
  activeGlowTargets=applied;
 }
 
+function isDraggableLensSpec(spec){
+ if(spec.draggable===false)return false;
+ if(spec.draggable===true)return true;
+ return spec.key==='tab'||spec.key==='seg'||spec.key==='theme';
+}
+
+function findLensTargetButton(container,clientX){
+ const buttons=[...container.querySelectorAll(':scope > button:not(:disabled)')];
+ if(!buttons.length)return null;
+ let best=buttons[0],bestDist=Infinity;
+ for(const b of buttons){
+  const r=b.getBoundingClientRect();
+  const cx=r.left+r.width/2;
+  const d=Math.abs(clientX-cx);
+  if(d<bestDist){bestDist=d;best=b;}
+ }
+ return best;
+}
+
+function finishLensDrag(commit){
+ const ctx=dragLensCtx;
+ dragLensCtx=null;
+ if(!ctx)return;
+ const {st,started,hoverBtn,originBtn}=ctx;
+ st.dragging=false;
+ if(st.el)st.el.classList.remove('is-dragging');
+ if(started&&commit&&hoverBtn&&hoverBtn!==originBtn&&!hoverBtn.disabled){
+  // 拖拽落入新按钮时触发一次真实点击并抑制原生 click 冲突
+  hoverBtn.click();
+  return;
+ }
+ if(started){
+  st.animating=true;
+  if(!lensRafId){
+   lastFrameMs=performance.now();
+   lensRafId=requestAnimationFrame(tickLenses);
+  }
+ }
+}
+
 function bindGlobalPointerPhysics(){
  document.addEventListener('pointermove',ev=>{
-  if(ev.pointerType==='touch'||prefersReducedMotion())return;
+  if(prefersReducedMotion())return;
+  if(ev.pointerType==='touch'&&touchStartPos){
+   if(Math.hypot(ev.clientX-touchStartPos.x,ev.clientY-touchStartPos.y)>8){
+    touchStartPos=null;
+    if(activeGlowTargets.length)clearGlowTarget();
+   }
+  }
+  if(dragLensCtx&&ev.pointerId===dragLensCtx.pointerId){
+   const dx=ev.clientX-dragLensCtx.startX;
+   const dy=ev.clientY-dragLensCtx.startY;
+   if(!dragLensCtx.started){
+    if(Math.abs(dy)>Math.abs(dx)*1.3&&Math.abs(dy)>10){
+     finishLensDrag(false);
+     return;
+    }
+    if(Math.abs(dx)>=8){
+     dragLensCtx.started=true;
+     dragLensCtx.st.dragging=true;
+     dragLensCtx.st.animating=false;
+    }
+   }
+   if(dragLensCtx&&dragLensCtx.started){
+    const {container,st,minX,maxX,originLeft}=dragLensCtx;
+    const rawX=originLeft+dx;
+    let clampedX=rawX;
+    if(rawX<minX)clampedX=minX+(rawX-minX)*0.22;
+    else if(rawX>maxX)clampedX=maxX+(rawX-maxX)*0.22;
+    const now=performance.now();
+    const dt=Math.max(8,now-dragLensCtx.lastTs);
+    st.vx=((clampedX-st.x)/dt)*1000;
+    st.x=clampedX;
+    dragLensCtx.lastTs=now;
+    const candidate=findLensTargetButton(container,ev.clientX);
+    if(candidate){
+     dragLensCtx.hoverBtn=candidate;
+     st.w+=(candidate.offsetWidth-st.w)*0.24;
+    }
+    applyLensTransform(st);
+   }
+   return;
+  }
+  if(ev.pointerType==='touch')return;
   pendingPointer={target:ev.target,x:ev.clientX,y:ev.clientY};
   if(!pointerRafId)pointerRafId=requestAnimationFrame(flushPointerGlow);
  },{passive:true});
@@ -498,7 +604,9 @@ function bindGlobalPointerPhysics(){
   }
  });
 
- const clearPress=()=>{
+ const clearPress=(commitDrag=true)=>{
+  touchStartPos=null;
+  if(dragLensCtx)finishLensDrag(commitDrag);
   if(activePressTarget){
    activePressTarget.removeAttribute('data-lg-pressed');
    activePressTarget=null;
@@ -507,11 +615,16 @@ function bindGlobalPointerPhysics(){
    const st=activePressLens;
    activePressLens=null;
    if(st.el)st.el.classList.remove('is-pressed');
-   if(!st.animating)applyLensTransform(st);
+   if(!st.animating&&!st.dragging)applyLensTransform(st);
   }
  };
- window.addEventListener('scroll',invalidateGlowRect,{capture:true,passive:true});
+
+ window.addEventListener('scroll',()=>{
+  invalidateGlowRect();
+  if(!pendingPointer&&activeGlowTargets.length)clearGlowTarget();
+ },{capture:true,passive:true});
  window.addEventListener('resize',invalidateGlowRect,{passive:true});
+
  document.addEventListener('pointerdown',ev=>{
   const rawEl=ev.target instanceof Element?ev.target:null;
   if(!rawEl)return;
@@ -525,10 +638,12 @@ function bindGlobalPointerPhysics(){
   }
   if(!prefersReducedMotion()){
    for(const spec of activeLensSpecs){
+    const container=rawEl.closest(spec.selector);
+    if(!container)continue;
+    const st=lensStates.get(spec.key);
     const activeBtn=rawEl.closest(spec.activeSelector);
-    if(activeBtn&&activeBtn.closest(spec.selector)){
-     const st=lensStates.get(spec.key);
-     if(st?.el&&st.visible&&!st.animating){
+    if(activeBtn&&container.contains(activeBtn)&&st?.el&&st.visible){
+     if(!st.animating){
       if(activePressLens&&activePressLens!==st){
        activePressLens.el?.classList.remove('is-pressed');
        applyLensTransform(activePressLens);
@@ -537,11 +652,33 @@ function bindGlobalPointerPhysics(){
       applyLensTransform(st);
       activePressLens=st;
      }
-     break;
+     if(isDraggableLensSpec(spec)&&ev.button<=0){
+      const buttons=[...container.querySelectorAll(':scope > button:not(:disabled)')];
+      if(buttons.length>=2){
+       const first=buttons[0],last=buttons[buttons.length-1];
+       dragLensCtx={
+        pointerId:ev.pointerId,
+        spec,
+        container,
+        st,
+        originBtn:activeBtn,
+        hoverBtn:activeBtn,
+        startX:ev.clientX,
+        startY:ev.clientY,
+        originLeft:st.x,
+        minX:first.offsetLeft,
+        maxX:Math.max(first.offsetLeft,last.offsetLeft+last.offsetWidth-st.w),
+        started:false,
+        lastTs:performance.now(),
+       };
+      }
+     }
     }
+    break;
    }
   }
   if(ev.pointerType==='touch'&&!prefersReducedMotion()){
+   touchStartPos={x:ev.clientX,y:ev.clientY};
    const nextTargets=collectGlowTargets(rawEl);
    if(nextTargets.length){
     clearTimeout(touchGlowTimer);
@@ -556,20 +693,40 @@ function bindGlobalPointerPhysics(){
      if(applyPointerLight(t,ev.clientX,ev.clientY))applied.push(t);
     }
     activeGlowTargets=applied;
-    if(applied.length)touchGlowTimer=setTimeout(()=>clearGlowTarget(),320);
+    if(applied.length)touchGlowTimer=setTimeout(()=>clearGlowTarget(),260);
    }
   }
  },{passive:true});
- document.addEventListener('pointerup',clearPress,{passive:true});
- document.addEventListener('pointercancel',clearPress,{passive:true});
- window.addEventListener('blur',()=>{clearPress();clearGlowTarget();});
- window.addEventListener('scroll',()=>{if(!pendingPointer&&activeGlowTargets.length)clearGlowTarget();},{passive:true});
+
+ document.addEventListener('pointerup',()=>clearPress(true),{passive:true});
+ document.addEventListener('pointercancel',()=>clearPress(false),{passive:true});
+ document.addEventListener('contextmenu',()=>clearPress(false),{passive:true});
+ window.addEventListener('blur',()=>{clearPress(false);clearGlowTarget();});
 
  let resizeTimer=0;
  window.addEventListener('resize',()=>{
   clearTimeout(resizeTimer);
   resizeTimer=setTimeout(()=>syncLiquidGlassLenses(true),90);
  },{passive:true});
+
+ if(document.fonts&&document.fonts.ready){
+  document.fonts.ready.then(()=>syncLiquidGlassLenses(true)).catch(()=>{});
+ }
+
+ try{
+  const mq=window.matchMedia('(prefers-reduced-motion: reduce)');
+  const onMotionChange=()=>{
+   if(mq.matches){
+    document.documentElement.classList.remove('lg-refract-ready');
+    clearGlowTarget();
+   }else{
+    installOpticalSvgDefs();
+   }
+   syncLiquidGlassLenses(true);
+  };
+  if(typeof mq.addEventListener==='function')mq.addEventListener('change',onMotionChange);
+  else if(typeof mq.addListener==='function')mq.addListener(onMotionChange);
+ }catch{}
 }
 
 export function initLiquidGlass(options={}){

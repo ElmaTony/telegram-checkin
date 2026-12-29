@@ -92,8 +92,30 @@ if [[ $EUID -ne 0 ]]; then
   exit 1
 fi
 
+read_env_field() {
+  local key="$1"
+  local file="$2"
+  [[ -f "$file" ]] || return 0
+  python3 - "$file" "$key" <<'PY' 2>/dev/null || true
+import sys
+from pathlib import Path
+p = Path(sys.argv[1])
+key = sys.argv[2] + '='
+val = ''
+for raw in p.read_text(encoding='utf-8', errors='replace').splitlines():
+    line = raw.rstrip('\r')
+    if line.startswith(key):
+        v = line[len(key):].strip()
+        if len(v) >= 2 and v[0] == v[-1] and v[0] in ('"', "'"):
+            v = v[1:-1]
+        val = v
+if val:
+    print(val)
+PY
+}
+
 if [[ $HOME_SET -eq 0 && -f "$ENV_FILE" ]]; then
-  EXISTING_HOME="$(grep '^CHECKIN_HOME=' "$ENV_FILE" 2>/dev/null | tail -n 1 | cut -d= -f2- | tr -d "\"' \r" || true)"
+  EXISTING_HOME="$(read_env_field "CHECKIN_HOME" "$ENV_FILE")"
   if [[ -n "$EXISTING_HOME" && "$EXISTING_HOME" != "/" ]]; then
     DATA_DIR="${EXISTING_HOME%/}"
   fi
@@ -241,9 +263,20 @@ TMP_DIR="$(mktemp -d /tmp/tg-checkin-install.XXXXXX)"
 TMP_BUNDLE=""
 WAS_ACTIVE=0
 ROLLED_BAK=0
+ENV_BAK=""
+UNIT_BAK=""
+UNIT_FILE="/etc/systemd/system/${SERVICE_NAME}.service"
 rollback_on_error() {
   local rc=$?
   if [[ $rc -ne 0 ]]; then
+    rm -rf "${INSTALL_DIR}.new" 2>/dev/null || true
+    if [[ -n "${ENV_BAK:-}" && -f "$ENV_BAK" ]]; then
+      cp -p "$ENV_BAK" "$ENV_FILE" 2>/dev/null || true
+    fi
+    if [[ -n "${UNIT_BAK:-}" && -f "$UNIT_BAK" ]]; then
+      cp -p "$UNIT_BAK" "$UNIT_FILE" 2>/dev/null || true
+      systemctl daemon-reload 2>/dev/null || true
+    fi
     if [[ $ROLLED_BAK -eq 1 && -d "${INSTALL_DIR}.bak" ]]; then
       echo "==> [错误] 部署中断或服务自检未通过，正在回滚原有程序目录..." >&2
       rm -rf "${INSTALL_DIR}.failed" 2>/dev/null || true
@@ -315,10 +348,12 @@ echo "==> 正在安装程序文件到 ${INSTALL_DIR}..."
 rm -rf "${INSTALL_DIR}.new"
 mv "$INNER_DIR" "${INSTALL_DIR}.new"
 chmod +x "${INSTALL_DIR}.new/telegram-checkin"
-if [[ -d "$INSTALL_DIR" ]]; then
+if [[ -f "${INSTALL_DIR}/telegram-checkin" ]]; then
   rm -rf "${INSTALL_DIR}.bak"
   mv "$INSTALL_DIR" "${INSTALL_DIR}.bak"
   ROLLED_BAK=1
+elif [[ -d "$INSTALL_DIR" ]]; then
+  rm -rf "$INSTALL_DIR"
 fi
 mv "${INSTALL_DIR}.new" "$INSTALL_DIR"
 if [[ "$SERVICE_GROUP" == "$SERVICE_USER" ]]; then
@@ -358,13 +393,26 @@ if [[ "$FULL_BROWSER" -eq 0 ]]; then
 fi
 if [[ -n "$BUNDLE_PATH" ]]; then
   echo "==> 正在校验并导入跨平台迁移数据包..."
-  TMP_BUNDLE="${DATA_DIR}/.import-bundle.zip"
-  cp "$BUNDLE_PATH" "$TMP_BUNDLE"
-  chown "${SERVICE_USER}:${SERVICE_GROUP}" "$TMP_BUNDLE"
-  chmod 600 "$TMP_BUNDLE"
-  runuser -u "$SERVICE_USER" -- env "${RUN_ENV[@]}" DISPLAY="" WAYLAND_DISPLAY="" "${INSTALL_DIR}/telegram-checkin" --home "$DATA_DIR" --import-data "$TMP_BUNDLE" "${ADAPT_FLAGS[@]}"
-  rm -f "$TMP_BUNDLE"
-  TMP_BUNDLE=""
+  IMPORT_TARGET="${DATA_DIR}/.import-bundle.zip"
+  SAME_BUNDLE="$(python3 - "$BUNDLE_PATH" "$IMPORT_TARGET" <<'PY' 2>/dev/null || echo 0
+import os, sys
+try:
+    print(1 if os.path.exists(sys.argv[2]) and os.path.samefile(sys.argv[1], sys.argv[2]) else 0)
+except OSError:
+    print(0)
+PY
+)"
+  if [[ "$SAME_BUNDLE" != "1" ]]; then
+    TMP_BUNDLE="$IMPORT_TARGET"
+    cp "$BUNDLE_PATH" "$TMP_BUNDLE"
+  fi
+  chown "${SERVICE_USER}:${SERVICE_GROUP}" "$IMPORT_TARGET"
+  chmod 600 "$IMPORT_TARGET"
+  runuser -u "$SERVICE_USER" -- env "${RUN_ENV[@]}" DISPLAY="" WAYLAND_DISPLAY="" "${INSTALL_DIR}/telegram-checkin" --home "$DATA_DIR" --import-data "$IMPORT_TARGET" "${ADAPT_FLAGS[@]}"
+  if [[ -n "$TMP_BUNDLE" ]]; then
+    rm -f "$TMP_BUNDLE"
+    TMP_BUNDLE=""
+  fi
 else
   runuser -u "$SERVICE_USER" -- env "${RUN_ENV[@]}" DISPLAY="" WAYLAND_DISPLAY="" "${INSTALL_DIR}/telegram-checkin" --home "$DATA_DIR" --adapt-cloud "${ADAPT_FLAGS[@]}" >/dev/null 2>&1 || true
 fi
@@ -395,8 +443,10 @@ try:
             continue
         if raw.startswith(prefix):
             val = raw.split(':', 1)[1].strip()
-            if len(val) >= 2 and val[0] == val[-1] and val[0] in ('"', "'"):
-                val = val[1:-1]
+            if val and val[0] in ('"', "'"):
+                q = val[0]
+                end = val.find(q, 1)
+                val = val[1:end] if end != -1 else val[1:]
             else:
                 val = val.split(' #', 1)[0].strip()
             print(val)
@@ -414,6 +464,10 @@ GUI_HOST_CLEAN="${GUI_HOST#[}"
 GUI_HOST_CLEAN="${GUI_HOST_CLEAN%]}"
 NEED_TOKEN="$WITH_TOKEN"
 EXISTING_CFG_TOKEN="$(read_cfg_gui_token)"
+if [[ -f "$ENV_FILE" ]]; then
+  ENV_BAK="${TMP_DIR}/env.bak"
+  cp -p "$ENV_FILE" "$ENV_BAK" 2>/dev/null || true
+fi
 if [[ ! -f "$ENV_FILE" ]]; then
   case "$GUI_HOST_CLEAN" in
     127.0.0.1|localhost|::1) ;;
@@ -443,8 +497,8 @@ EOF
   CREATED_ENV=1
 else
   CREATED_ENV=0
-  ENV_HOST="$(grep '^CHECKIN_GUI_HOST=' "$ENV_FILE" 2>/dev/null | tail -n 1 | cut -d= -f2- | tr -d "\"' \r" || true)"
-  ENV_PORT="$(grep '^CHECKIN_GUI_PORT=' "$ENV_FILE" 2>/dev/null | tail -n 1 | cut -d= -f2- | tr -d "\"' \r" || true)"
+  ENV_HOST="$(read_env_field "CHECKIN_GUI_HOST" "$ENV_FILE")"
+  ENV_PORT="$(read_env_field "CHECKIN_GUI_PORT" "$ENV_FILE")"
   if [[ $HOST_SET -eq 0 ]]; then
     if [[ -n "$ENV_HOST" ]]; then
       GUI_HOST="$ENV_HOST"
@@ -471,7 +525,7 @@ else
     127.0.0.1|localhost|::1) ;;
     *) NEED_TOKEN=1 ;;
   esac
-  EXISTING_ENV_TOKEN="$(grep '^CHECKIN_GUI_TOKEN=' "$ENV_FILE" 2>/dev/null | tail -n 1 | cut -d= -f2- | tr -d "\"' \r" || true)"
+  EXISTING_ENV_TOKEN="$(read_env_field "CHECKIN_GUI_TOKEN" "$ENV_FILE")"
   GEN_EXTRA_TOKEN=""
   if [[ $NEED_TOKEN -eq 1 && -z "$EXISTING_ENV_TOKEN" && -z "$EXISTING_CFG_TOKEN" ]]; then
     GEN_EXTRA_TOKEN="$(python3 -c 'import secrets; print(secrets.token_urlsafe(24))')"
@@ -532,7 +586,10 @@ if ! runuser -u "$SERVICE_USER" -- env "${RUN_ENV[@]}" "${INSTALL_DIR}/telegram-
   runuser -u "$SERVICE_USER" -- env "${RUN_ENV[@]}" "${INSTALL_DIR}/telegram-checkin" --home "$DATA_DIR" --doctor --browser
 fi
 
-UNIT_FILE="/etc/systemd/system/${SERVICE_NAME}.service"
+if [[ -f "$UNIT_FILE" ]]; then
+  UNIT_BAK="${TMP_DIR}/unit.bak"
+  cp -p "$UNIT_FILE" "$UNIT_BAK" 2>/dev/null || true
+fi
 cat > "$UNIT_FILE" <<EOF
 [Unit]
 Description=Telegram check-in dashboard and daily scheduler
@@ -565,7 +622,7 @@ EOF
 
 systemctl daemon-reload
 systemctl enable "$SERVICE_NAME"
-TOKEN_VAL="$(grep '^CHECKIN_GUI_TOKEN=' "$ENV_FILE" 2>/dev/null | tail -n 1 | cut -d= -f2- | tr -d "\"' \r" || true)"
+TOKEN_VAL="$(read_env_field "CHECKIN_GUI_TOKEN" "$ENV_FILE")"
 if [[ -z "$TOKEN_VAL" ]]; then
   TOKEN_VAL="$(read_cfg_gui_token)"
 fi
@@ -588,7 +645,7 @@ if [[ $AUTO_START -eq 1 ]]; then
   fi
   HEALTH_MSG="等待服务端口响应超时，请用 journalctl 查看日志"
   HEALTH_OK=0
-  for _ in $(seq 1 20); do
+  for _ in $(seq 1 30); do
     if STATUS_JSON="$(curl --noproxy '*' -fsS -m 2 "${CURL_AUTH[@]}" "http://${PROBE_ADDR}:${GUI_PORT}/api/status" 2>/dev/null)"; then
       HEALTH_OK=1
       HEALTH_MSG="$(printf '%s' "$STATUS_JSON" | python3 -c '

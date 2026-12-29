@@ -2317,6 +2317,8 @@ class MessagerService:
                     'batch_size': int(t.get('batch_size') or DEFAULT_BATCH_SIZE),
                     'interval_min_seconds': int(t.get('interval_min_seconds') or DEFAULT_INTERVAL_MIN),
                     'interval_max_seconds': int(t.get('interval_max_seconds') or DEFAULT_INTERVAL_MAX),
+                    'rest_min_seconds': int(t.get('rest_min_seconds') or DEFAULT_REST_MIN),
+                    'rest_max_seconds': int(t.get('rest_max_seconds') or DEFAULT_REST_MAX),
                     'max_per_minute': max(0, _safe_int(t.get('max_per_minute'), 0)),
                     'delete_after_enabled': bool(t.get('delete_after_enabled')),
                     'delete_after_seconds': int(t.get('delete_after_seconds') or DEFAULT_DELETE_AFTER_SECONDS),
@@ -2421,7 +2423,39 @@ class MessagerService:
                 'next_auto_retry_at': s.get('next_auto_retry_at') if st_val not in ACTIVE_STATUSES else None,
                 'unmet_conditions': list(s.get('unmet_conditions') or []),
                 'scheduler_active': self.scheduler_active,
+                'auth_sig': self._build_auth_sig_locked(eff_cfg),
+                'corpus_sig': self._build_corpus_sig(),
             }
+
+    def _build_auth_sig_locked(self, eff_cfg):
+        try:
+            a = self._auth.get_status_summary(eff_cfg)
+            rev = a.get('revocation') or {}
+            acc_sig = ';'.join(
+                f"{k}:{v.get('status','')}:{v.get('uid','')}:{int(bool(v.get('authorized')))}:{int(bool(v.get('logged_in')))}"
+                for k, v in sorted((a.get('accounts') or {}).items())
+            )
+            return '|'.join([
+                str(a.get('license_count', 0)),
+                str(a.get('authorized_count', 0)),
+                str(a.get('known_uid_count', 0)),
+                str(rev.get('seq', 0)),
+                str(int(bool(a.get('corrupted_license_file')))),
+                str(int(bool(a.get('clock_rollback_detected')))),
+                acc_sig,
+            ])
+        except Exception:
+            return ''
+
+    def _build_corpus_sig(self):
+        try:
+            files = list_corpus_files(self._base_dir)
+            return '|'.join(
+                f"{f.get('id','')}:{f.get('updated_at','')}:{f.get('count',0)}:{f.get('name','')}"
+                for f in files
+            )
+        except Exception:
+            return ''
 
     def get_payload(self, cfg=None, *, include_local_corpus=True):
         eff_cfg = cfg if cfg is not None else self._safe_cfg()

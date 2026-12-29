@@ -28,7 +28,8 @@ export function isSystemBlocked(row,rows=[]){
  return rows.some(other=>other.account===row.account&&String(other.chat)!==String(row.chat)&&other.share_group===row.share_group&&(other.done||other.confirm==='success'||other.confirm==='unconfirmed'||other.sent===true||(other.sent===null&&Boolean(other.confirm))));
 }
 export const isRunnableTodo = (row,rows=[]) => row.enabled!==false&&row.account_enabled!==false&&!row.done&&row.confirm!=='success'&&!isSystemBlocked(row,rows);
-export const actionsOf = group => copy(group.actions?.length?group.actions:[{method:group.method||(group.image?(group.message?'image_text':'image_only'):group.click_button?'command_button':'text'),message:group.message??'签到',image:group.image||'',click_button:group.click_button||'',button_message:group.button_message||''}]);
+const inferActionMethod = action => action.method || (action.image ? (action.message ? 'image_text' : 'image_only') : action.click_button ? (action.message ? 'command_button' : 'button_only') : 'text');
+export const actionsOf = group => copy(group.actions?.length ? group.actions.map(action => ({...action, method: inferActionMethod(action)})) : [{method: inferActionMethod(group), message: group.message ?? '签到', image: group.image || '', click_button: group.click_button || '', button_message: group.button_message || ''}]);
 export const conversationLabels = {group:'群组/频道',forum:'论坛话题',private:'私聊/机器人',unknown:'类型待识别'};
 export function conversationKind(row){
  const peer=String(row.chat).startsWith('@')&&row.sent===true&&row.source!=='shared'?String(row.expected_peer||row.chat):String(row.chat);
@@ -169,6 +170,7 @@ export async function api(path,body,options={}){
  if(!response.ok||(!options.allowSoftFail&&result?.ok===false)){
   const err=new Error(result?.error||`请求失败 (${response.status})`);
   err.status=response.status;
+  err.code=result?.code||'';
   throw err;
  }
  return result||{};
@@ -192,6 +194,11 @@ export async function uploadFile(path,file){
 }
 const _authImgCache=new Map();
 const _authImgInFlight=new Map();
+export function clearAuthImageCache(){
+ for(const url of _authImgCache.values()){try{URL.revokeObjectURL(url);}catch{}}
+ _authImgCache.clear();
+ _authImgInFlight.clear();
+}
 export async function hydrateAuthImages(root){
  if(!root)return;
  const imgs=[...root.querySelectorAll('img[data-auth-src]')];

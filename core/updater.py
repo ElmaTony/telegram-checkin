@@ -523,6 +523,8 @@ _TRANSIENT_STATUS_KEYS = frozenset({
     "can_self_restart",
     "app_writable",
     "app_dir",
+    "cached_mode",
+    "cached_target",
 })
 
 
@@ -537,18 +539,15 @@ def _record_update_failure(base_dir, target_version, error_msg, *, clear_deferre
                 data = loaded
         except (OSError, ValueError):
             data = {}
-    prev_ver = str(data.get("failed_version") or "")
-    fails = int(data.get("consecutive_failures") or 0)
-    next_fails = fails + 1 if prev_ver == str(target_version or "") else 1
-    backoff_min = min(360, 15 * (2 ** min(5, max(0, next_fails - 1))))
-    data["failed_version"] = str(target_version or "")
-    data["consecutive_failures"] = next_fails
-    data["next_retry_at"] = (datetime.now(timezone.utc) + timedelta(minutes=backoff_min)).isoformat(timespec="seconds")
+    data.update(_failure_backoff_fields(data, target_version))
     data["last_error"] = str(error_msg or "")
     data["last_swap_result"] = "failed"
     if clear_deferred:
         data["deferred_swap"] = False
         data["restart_required"] = False
+        data["swap_plan_path"] = ""
+        data["applied_version"] = ""
+        data["applied_pid"] = None
     _save_update_status(data, base_dir=base_dir)
 
 
@@ -934,6 +933,8 @@ def check_for_updates(cfg=None, *, base_dir=None, app_dir=None, repo=None, froze
                             "ok": True,
                             "current_version": cur_ver,
                             "update_available": up_avail,
+                            "mode": mode_str,
+                            "target": tgt,
                             "checked_at": _utc_now_iso(),
                             "last_error": "",
                         }
@@ -1318,7 +1319,10 @@ def _install_staging_files(staging_root, verified_files, manifest_name, app_dir,
         for rel_posix in sorted(obsolete):
             if _is_protected_rel(rel_posix):
                 continue
-            stale = app_root.joinpath(*rel_posix.split("/")).resolve()
+            raw_stale = app_root.joinpath(*rel_posix.split("/"))
+            if raw_stale.is_symlink():
+                continue
+            stale = raw_stale.resolve()
             if app_root in stale.parents and stale.is_file():
                 _clear_readonly(stale)
                 try:
@@ -1351,9 +1355,20 @@ def _install_staging_files(staging_root, verified_files, manifest_name, app_dir,
                     _with_win_lock_retry(lambda: os.replace(tmp_bak, orig_file))
                 except PermissionError:
                     trash_dir.mkdir(parents=True, exist_ok=True)
+                    rb_trashed = trash_dir / f"rb_{uuid.uuid4().hex[:6]}_{orig_file.name}"
+                    moved_rb = False
                     if orig_file.exists():
-                        os.replace(orig_file, trash_dir / f"rb_{uuid.uuid4().hex[:6]}_{orig_file.name}")
-                    _with_win_lock_retry(lambda: os.replace(tmp_bak, orig_file))
+                        os.replace(orig_file, rb_trashed)
+                        moved_rb = True
+                    try:
+                        _with_win_lock_retry(lambda: os.replace(tmp_bak, orig_file))
+                    except OSError:
+                        if moved_rb and rb_trashed.is_file() and not orig_file.exists():
+                            try:
+                                os.replace(rb_trashed, orig_file)
+                            except OSError:
+                                pass
+                        raise
             except OSError:
                 pass
             finally:
@@ -1600,7 +1615,7 @@ try {{
     while ([DateTime]::UtcNow -lt $waitChildDeadline) {{
         $leftover = @(Get-Process -ErrorAction SilentlyContinue | Where-Object {{
             try {{
-                $_.Id -ne $PID -and $_.Id -ne $parentPid -and $_.Path -and $_.Path.StartsWith($appPrefix, [System.StringComparison]::OrdinalIgnoreCase) -and $_.ProcessName -match '^(telegram-checkin|node|chromium|chrome|msedge|headless_shell)'
+                $_.Id -ne $PID -and $_.Id -ne $parentPid -and $_.Path -and $_.Path.StartsWith($appPrefix, [System.StringComparison]::OrdinalIgnoreCase) -and $_.ProcessName -match '^(telegram-checkin|python|pythonw|node|chromium|chrome|msedge|headless_shell)'
             }} catch {{ $false }}
         }})
         if ($leftover.Count -eq 0) {{ break }}
@@ -1608,7 +1623,7 @@ try {{
     }}
     $leftover = @(Get-Process -ErrorAction SilentlyContinue | Where-Object {{
         try {{
-            $_.Id -ne $PID -and $_.Id -ne $parentPid -and $_.Path -and $_.Path.StartsWith($appPrefix, [System.StringComparison]::OrdinalIgnoreCase) -and $_.ProcessName -match '^(telegram-checkin|node|chromium|chrome|msedge|headless_shell)'
+            $_.Id -ne $PID -and $_.Id -ne $parentPid -and $_.Path -and $_.Path.StartsWith($appPrefix, [System.StringComparison]::OrdinalIgnoreCase) -and $_.ProcessName -match '^(telegram-checkin|python|pythonw|node|chromium|chrome|msedge|headless_shell)'
         }} catch {{ $false }}
     }})
     foreach ($lp in $leftover) {{
@@ -1728,6 +1743,18 @@ try {{
         }}
     }}
 
+    if ($plan.target_version -and ($files -contains 'VERSION')) {{
+        $verFile = Join-Path $appDir 'VERSION'
+        if (-not [System.IO.File]::Exists($verFile)) {{
+            throw "更新后缺少 VERSION 文件"
+        }}
+        $actualVer = ([System.IO.File]::ReadAllText($verFile, $Utf8NoBom)).Trim()
+        $expectVer = ([string]$plan.target_version).Trim()
+        if ($actualVer -ne $expectVer) {{
+            throw "VERSION 文件校验不匹配（期望 $expectVer，实际 $actualVer）"
+        }}
+    }}
+
     $pipWarn = ''
     if ($plan.pip_cmd -and @($plan.pip_cmd).Count -ge 3) {{
         Add-SwapLog "检测到依赖变化，同步更新 Python 依赖..."
@@ -1778,26 +1805,19 @@ try {{
         }}
     }}
 
-    if ($plan.target_version -and ($files -contains 'VERSION')) {{
-        $verFile = Join-Path $appDir 'VERSION'
-        if (-not [System.IO.File]::Exists($verFile)) {{
-            throw "更新后缺少 VERSION 文件"
-        }}
-        $actualVer = ([System.IO.File]::ReadAllText($verFile, $Utf8NoBom)).Trim()
-        $expectVer = ([string]$plan.target_version).Trim()
-        if ($actualVer -ne $expectVer) {{
-            throw "VERSION 文件校验不匹配（期望 $expectVer，实际 $actualVer）"
-        }}
-    }}
     $swapOk = $true
     Add-SwapLog "全部更新文件替换完成，写入状态..."
-    if ($pipWarn -and $plan.success_status) {{
-        $plan.success_status | Add-Member -NotePropertyName 'last_error' -NotePropertyValue $pipWarn -Force
-        $plan.success_status | Add-Member -NotePropertyName 'last_swap_result' -NotePropertyValue 'succeeded_with_warning' -Force
-        $plan.success_status | Add-Member -NotePropertyName 'last_swap_error' -NotePropertyValue $pipWarn -Force
+    try {{
+        if ($pipWarn -and $plan.success_status) {{
+            $plan.success_status | Add-Member -NotePropertyName 'last_error' -NotePropertyValue $pipWarn -Force
+            $plan.success_status | Add-Member -NotePropertyName 'last_swap_result' -NotePropertyValue 'succeeded_with_warning' -Force
+            $plan.success_status | Add-Member -NotePropertyName 'last_swap_error' -NotePropertyValue $pipWarn -Force
+        }}
+        $succJson = $plan.success_status | ConvertTo-Json -Depth 10
+        Write-Utf8NoBom ([string]$plan.status_path) $succJson
+    }} catch {{
+        Add-SwapLog ("写入成功状态文件失败（文件替换已完成）：" + $_.Exception.Message)
     }}
-    $succJson = $plan.success_status | ConvertTo-Json -Depth 10
-    Write-Utf8NoBom ([string]$plan.status_path) $succJson
     Remove-DirTree ([string]$plan.staging_dir)
     Remove-DirTree (Join-Path $appDir '.upgrade_trash')
 }} catch {{
@@ -1838,7 +1858,14 @@ try {{
                             }}
                             $rbTrash = Join-Path $trashDir ("rb_" + [guid]::NewGuid().ToString("N").Substring(0, 6) + "_" + [System.IO.Path]::GetFileName($item.dst))
                             [System.IO.File]::Move($item.dst, $rbTrash)
-                            [System.IO.File]::Move($rbTmp, $item.dst)
+                            try {{
+                                [System.IO.File]::Move($rbTmp, $item.dst)
+                            }} catch {{
+                                if ([System.IO.File]::Exists($rbTrash) -and -not [System.IO.File]::Exists($item.dst)) {{
+                                    try {{ [System.IO.File]::Move($rbTrash, $item.dst) }} catch {{}}
+                                }}
+                                throw
+                            }}
                         }}
                     }} else {{
                         [System.IO.File]::Move($rbTmp, $item.dst)
@@ -2629,7 +2656,11 @@ class AutoUpdateScheduler:
         if is_updater_locked(self.base_dir):
             return {"skipped": True, "reason": "updater_locked"}
 
-        hours = max(1, min(168, int(au.get("check_interval_hours") or 24)))
+        try:
+            raw_hours = int(au.get("check_interval_hours") or 24)
+        except (TypeError, ValueError):
+            raw_hours = 24
+        hours = max(1, min(168, raw_hours))
         snap = read_update_status(base_dir=self.base_dir, app_dir=self.app_dir)
         if (
             allow_apply

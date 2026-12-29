@@ -99,8 +99,8 @@ def main():
             return json.load(r)
     runs=get(base+'/actions/workflows/build.yml/runs?per_page=30&head_sha='+head)['workflow_runs']
     matching=[r for r in runs if r['head_sha']==head]
-    run=next((r for r in matching if r['conclusion']=='success'),None)
-    if not run:
+    success_runs=[r for r in matching if r['conclusion']=='success']
+    if not success_runs:
         pending=[r for r in matching if r.get('status')!='completed']
         failed=[r for r in matching if r.get('status')=='completed' and r.get('conclusion')!='success']
         if pending:
@@ -108,12 +108,27 @@ def main():
         if failed:
             raise RuntimeError(f'当前提交的五平台构建未成功（conclusion={failed[0].get("conclusion")}）：{failed[0].get("html_url","")}')
         raise RuntimeError('未找到当前提交的五平台构建记录；请确认已推送并触发 GitHub Actions')
-    artifacts=get(run['artifacts_url']+'?per_page=100')['artifacts']
+    run=None
     items={}
-    for target in TARGETS:
-        item=next((a for a in artifacts if a['name']=='portable-'+target and not a['expired']),None)
-        if not item:raise RuntimeError('缺少平台构建：'+target)
-        items[target]=item
+    missing_targets=[]
+    for cand in success_runs:
+        artifacts=get(cand['artifacts_url']+'?per_page=100')['artifacts']
+        cand_items={}
+        cand_missing=[]
+        for target in TARGETS:
+            item=next((a for a in artifacts if a['name']=='portable-'+target and not a['expired']),None)
+            if item:
+                cand_items[target]=item
+            else:
+                cand_missing.append(target)
+        if not cand_missing:
+            run=cand
+            items=cand_items
+            break
+        if not missing_targets:
+            missing_targets=cand_missing
+    if not run:
+        raise RuntimeError('缺少平台构建：'+', '.join(missing_targets))
     (ROOT/'dist').mkdir(exist_ok=True)
     downloaded={}
     with ThreadPoolExecutor(max_workers=len(TARGETS)) as pool:

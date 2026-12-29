@@ -880,7 +880,8 @@ async def main():
         automation_data['key'] = {'configured': True, 'masked': 'SCT***'}
 
         # 仅 phase / logs 变化时 mobileMessagerSummarySig 立即触发 /api/messager 同步刷新
-        await page.locator('#tab-messager').click()
+        async with page.expect_response('**/api/messager**'):
+            await page.locator('#tab-messager').click()
         live_slot = [{
             'run_id': 'm-phase-sig', 'account': '示例账号甲', 'chat': '-100101',
             'target_name': '日常交流群', 'status': 'running', 'phase': '阶段一初始化',
@@ -899,10 +900,8 @@ async def main():
         live_slot[0]['logs'].append({'time': '2026-12-15T20:00:10Z', 'ok': True, 'index': 1, 'text': '已记录第二条事件'})
         messager_data['runs'] = copy.deepcopy(live_slot)
         status['messager']['runs'] = copy.deepcopy(live_slot)
-        async with page.expect_response('**/api/messager**'):
-            pass
+        await page.locator('#m-messager-runtime').get_by_text('阶段二等待下句', exact=False).wait_for(state='visible', timeout=10000)
         assert len(messager_get_queries) > before_msg_reqs
-        await page.locator('#m-messager-runtime').get_by_text('阶段二等待下句', exact=False).wait_for(state='visible')
         messager_data['runs'] = []
         status['messager']['runs'] = []
         status['messager']['active'] = False
@@ -1015,6 +1014,52 @@ async def main():
             await page.locator('#m-refresh-btn').click()
         await page.wait_for_function("() => !document.querySelector('#m-refresh-btn')?.disabled", timeout=3000)
         status['update_status'] = {'current_version': '1.14.4', 'progress': {}}
+
+        # v1.15.0: 1) Liquid Glass 2.0 SVG 光学滤镜使用 feComposite[operator="arithmetic"] 且移除 feBlend
+        m_lg = await page.evaluate('''() => ({
+            pillArith: document.querySelectorAll('#lg-refract-pill feComposite[operator="arithmetic"]').length,
+            rimArith: document.querySelectorAll('#lg-refract-rim feComposite[operator="arithmetic"]').length,
+            blendCount: document.querySelectorAll('#lg-optical-defs feBlend').length,
+        })''')
+        assert m_lg['pillArith'] == 2 and m_lg['rimArith'] == 2 and m_lg['blendCount'] == 0, m_lg
+
+        # 2) 同系统阻断行在详情抽屉与点击确认抽屉均提示同系统防重发风险
+        status['accounts'][0]['groups'][0]['share_group'] = '同系统测试'
+        status['accounts'][0]['groups'].append({
+            'chat': '-100103', 'name': '同系统副群', 'method': 'text', 'methods': ['text'],
+            'share_group': '同系统测试', 'confirm': None, 'done': False,
+        })
+        await page.locator('#tab-checkin').click()
+        async with page.expect_response('**/api/status'):
+            await page.locator('#m-refresh-btn').click()
+        await page.locator('.m-row-card', has_text='同系统副群').locator('[data-action="inspect-chat"]').click()
+        await page.locator('#sheet').filter(has_text='同系统其他会话今日已有发送或待核对记录').wait_for(state='visible')
+        await page.locator('#sheet [data-action="run-chat-confirm-prompt"]').click()
+        await page.locator('#sheet').filter(has_text='触发同系统重复签到').wait_for(state='visible')
+        await page.locator('#sheet [data-action="close-sheet"]').first.click()
+        status['accounts'][0]['groups'].pop()
+        status['accounts'][0]['groups'][0].pop('share_group', None)
+
+        # 3) 退出令牌立即清敏并渲染「工作台已锁定」空态（先拍摄亮/暗双主题实拍图供目视复核）
+        await page.locator('#tab-overview').click()
+        await page.set_viewport_size({'width': 390, 'height': 844})
+        await page.locator('#theme-light').click()
+        await page.wait_for_timeout(150)
+        await page.screenshot(path=str(OUT / 'm-overview-light.png'))
+        await page.locator('#theme-dark').click()
+        await page.wait_for_timeout(150)
+        await page.screenshot(path=str(OUT / 'm-overview-dark.png'))
+        await page.locator('#tab-checkin').click()
+        await page.wait_for_timeout(150)
+        await page.screenshot(path=str(OUT / 'm-checkin-dark.png'))
+        await page.locator('#theme-light').click()
+
+        await page.evaluate("() => { localStorage.setItem('checkin_gui_token', 'demo-tok-m'); const b = document.querySelector('#logout-token-btn'); if (b) b.hidden = false; }")
+        await page.locator('#logout-token-btn').click()
+        await page.locator('#token-dialog').wait_for(state='visible')
+        assert '工作台已锁定' in await page.locator('#m-main').inner_text()
+        assert await page.locator('.m-row-card').count() == 0
+        await page.evaluate("() => { const d = document.querySelector('#token-dialog'); if (d?.open) d.close(); }")
 
         assert not errors, errors
         await browser.close()
