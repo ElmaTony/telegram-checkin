@@ -135,7 +135,7 @@ def upload_assets(api, release, assets):
 def main():
     parser=argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--publish',action='store_true',help='push current branch/tag, upload assets and publish GitHub release')
-    parser.add_argument('--with-portable',action='store_true',help='require and attach the five verified native CI packages')
+    parser.add_argument('--with-portable',action='store_true',help='require and attach the verified native CI packages')
     parser.add_argument('--cleanup-published',action='store_true',help='verify uploaded release assets and remove all matching local packages')
     args=parser.parse_args()
     if args.cleanup_published and (args.publish or args.with_portable):

@@ -12,8 +12,9 @@
   - **移动端 `/m` 与拖拽透镜修复**：修复移动端单槽编辑保护期 `syncMobileSlotMeta()` 漏同步状态徽章与操作栏、`flushDeferredMobileRender()` 避开提交中表单及日志页加载失败报错兜底；修复 `liquid-glass.js` 水透镜横向拖拽释放触发 `hoverBtn.click()` 与原生 `click` 冲突的问题（300ms 捕获抑制器 + 合成点击放行）。
 - **Apple Liquid Glass 光学视觉与交互动效精修**（`static/design-tokens.css`、`static/app.css`、`static/mobile.css`）：
   - 深化日/夜双主题 L0 冰川极光光场与午夜靛蓝底色（`#060a16`），升级 `.lg-lens` 顶部反光冠与滑行/拖拽动态亮棱，优化暗色滑动开关轨道对比度；为 `.status-badge` / `.tag` 注入 Flow 通透微光胶囊质感，升级 `.toast` 悬浮玻璃圆角与发光语义条；增强桌面侧栏激活微发光、KPI 图标悬停微放大、运行态行冰蓝流光光棱与悬浮批量条，为移动端 `.m-kpi` 增补柔和语义角晕微光并升级底部 `#m-tabbar` 悬浮玻璃岛层次感。
-- **防回归测试与公开截图更新**（`tests/test_audit_fixes.py`、`tests/browser_ui.py`、`tests/browser_messager.py`、`tests/browser_mobile.py`、`docs/assets/`）：
+- **防回归测试、发版矩阵与公开截图更新**（`tests/test_audit_fixes.py`、`tests/browser_ui.py`、`tests/browser_messager.py`、`tests/browser_mobile.py`、`tests/test_distribution.py`、`.github/workflows/build.yml`、`tools/build_portable.py`、`tools/fetch_builds.py`、`tools/publish_release.py`、`docs/assets/`）：
   - 新增 `V1160StabilityAndInteractionTests`（3 组后端/引擎回归用例）及双端浏览器端到端防回归断言；全部 **516 项单元测试 + 52 项离线自检 + 7 套 GUI 浏览器验证** 100% 通过且零 JS 错误；更新 3 张经高清目视审阅的匿名公开截图与 SHA-256 清单。
+  - **发版构建矩阵精简**：自本版本起 GitHub Actions 与 Release 仅构建并发布 **Windows x64 独立发行包**与完整发行源码包，不再构建 Linux / macOS 预编译平台包（Linux / macOS 可通过源码方式运行）。
 
 ## 1.15.0 — 2026-12-29
 

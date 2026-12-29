@@ -13,7 +13,7 @@ from pathlib import Path
 from zipfile import ZipFile, ZIP_DEFLATED
 
 ROOT = Path(__file__).resolve().parents[1]
-TARGETS = ('windows-x64', 'linux-x64', 'linux-arm64', 'macos-x64', 'macos-arm64')
+TARGETS = ('windows-x64',)
 DEPLOY_FILES = ('telegram-checkin.service', 'telegram-checkin-portable.service', 'telegram-checkin.env.example', 'install-cloud.sh')
 
 

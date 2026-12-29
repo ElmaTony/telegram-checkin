@@ -63,7 +63,7 @@ class DistributionTests(unittest.TestCase):
             root=Path(directory);(root/'dist').mkdir();(root/'VERSION').write_text('1.2.6')
             archive,checksum=stage_release.artifact_paths(root/'dist','1.2.6','windows-x64')
             archive.write_bytes(b'fixture');checksum.write_text(hashlib.sha256(b'fixture').hexdigest()+'  '+archive.name)
-            other={'name':'telegram-checkin-v1.2.6-linux-x64.tar.gz','state':'uploaded','size':3,'digest':'sha256:other'}
+            other={'name':'telegram-checkin-v1.2.6.zip','state':'uploaded','size':3,'digest':'sha256:other'}
             release={'id':12,'draft':True,'tag_name':'v1.2.6','target_commitish':'a'*40,'upload_url':'https://uploads.github.com/repos/example/project/releases/12/assets{?name}','assets':[other]}
             methods=[]
             def api(method,url,data=None,content_type=None):

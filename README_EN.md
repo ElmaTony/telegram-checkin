@@ -133,17 +133,14 @@ Before acting in any chat, the engine backs up the existing draft (including mul
 
 ## Download & Verification
 
-Current stable release: **v1.16.0**. Standalone packages bundle the complete Python runtime—no separate Python installation is needed; only Chromium is installed on first setup.
+Current stable release: **v1.16.0**. Prebuilt standalone packages are provided for **Windows x64** (bundling the complete Python runtime—only Chromium is installed on first setup). Linux and macOS users can run directly from the release source archive or `git clone`.
 
-| Platform & Architecture | Standalone Archive | SHA-256 |
+| Platform & Architecture | Archive | SHA-256 |
 | --- | --- | --- |
-| **Windows x64** | [`telegram-checkin-v1.16.0-windows-x64.zip`](https://github.com/ElmaTony/telegram-checkin/releases/download/v1.16.0/telegram-checkin-v1.16.0-windows-x64.zip) | [`.sha256`](https://github.com/ElmaTony/telegram-checkin/releases/download/v1.16.0/telegram-checkin-v1.16.0-windows-x64.zip.sha256) |
-| **Linux x64** | [`telegram-checkin-v1.16.0-linux-x64.tar.gz`](https://github.com/ElmaTony/telegram-checkin/releases/download/v1.16.0/telegram-checkin-v1.16.0-linux-x64.tar.gz) | [`.sha256`](https://github.com/ElmaTony/telegram-checkin/releases/download/v1.16.0/telegram-checkin-v1.16.0-linux-x64.tar.gz.sha256) |
-| **Linux ARM64** | [`telegram-checkin-v1.16.0-linux-arm64.tar.gz`](https://github.com/ElmaTony/telegram-checkin/releases/download/v1.16.0/telegram-checkin-v1.16.0-linux-arm64.tar.gz) | [`.sha256`](https://github.com/ElmaTony/telegram-checkin/releases/download/v1.16.0/telegram-checkin-v1.16.0-linux-arm64.tar.gz.sha256) |
-| **macOS Apple Silicon** | [`telegram-checkin-v1.16.0-macos-arm64.tar.gz`](https://github.com/ElmaTony/telegram-checkin/releases/download/v1.16.0/telegram-checkin-v1.16.0-macos-arm64.tar.gz) | [`.sha256`](https://github.com/ElmaTony/telegram-checkin/releases/download/v1.16.0/telegram-checkin-v1.16.0-macos-arm64.tar.gz.sha256) |
-| **macOS Intel** | [`telegram-checkin-v1.16.0-macos-x64.tar.gz`](https://github.com/ElmaTony/telegram-checkin/releases/download/v1.16.0/telegram-checkin-v1.16.0-macos-x64.tar.gz) | [`.sha256`](https://github.com/ElmaTony/telegram-checkin/releases/download/v1.16.0/telegram-checkin-v1.16.0-macos-x64.tar.gz.sha256) |
+| **Windows x64 Standalone** | [`telegram-checkin-v1.16.0-windows-x64.zip`](https://github.com/ElmaTony/telegram-checkin/releases/download/v1.16.0/telegram-checkin-v1.16.0-windows-x64.zip) | [`.sha256`](https://github.com/ElmaTony/telegram-checkin/releases/download/v1.16.0/telegram-checkin-v1.16.0-windows-x64.zip.sha256) |
+| **Release Source Archive (All Platforms)** | [`telegram-checkin-v1.16.0.zip`](https://github.com/ElmaTony/telegram-checkin/releases/download/v1.16.0/telegram-checkin-v1.16.0.zip) | [`.sha256`](https://github.com/ElmaTony/telegram-checkin/releases/download/v1.16.0/telegram-checkin-v1.16.0.zip.sha256) |
 
-[Download v1.16.0 Release Source Archive](https://github.com/ElmaTony/telegram-checkin/releases/download/v1.16.0/telegram-checkin-v1.16.0.zip) ([`.sha256`](https://github.com/ElmaTony/telegram-checkin/releases/download/v1.16.0/telegram-checkin-v1.16.0.zip.sha256)) · [Latest Release](https://github.com/ElmaTony/telegram-checkin/releases/latest) · [All Releases](https://github.com/ElmaTony/telegram-checkin/releases)
+[Latest Release](https://github.com/ElmaTony/telegram-checkin/releases/latest) · [All Releases](https://github.com/ElmaTony/telegram-checkin/releases)
 
 <details>
 <summary>Verify SHA-256 checksums</summary>
@@ -154,17 +151,15 @@ Get-FileHash .\telegram-checkin-v1.16.0-windows-x64.zip -Algorithm SHA256
 ```
 
 ```bash
-# Linux
-sha256sum -c telegram-checkin-v1.16.0-linux-x64.tar.gz.sha256
-
-# macOS
-shasum -a 256 -c telegram-checkin-v1.16.0-macos-arm64.tar.gz.sha256
+# Linux / macOS (verify source archive)
+sha256sum -c telegram-checkin-v1.16.0.zip.sha256
+# macOS: shasum -a 256 -c telegram-checkin-v1.16.0.zip.sha256
 ```
 
 </details>
 
 > [!NOTE]
-> Network or proxy access to Telegram Web is required. On Linux, run `sudo ./telegram-checkin --install-browser-deps` if Chromium system libraries are missing. macOS standalone builds are currently unnotarized and must be allowed in **System Settings → Privacy & Security** on first launch.
+> Network or proxy access to Telegram Web is required. Starting with v1.16.0, prebuilt Linux and macOS binaries are no longer published; use **Run from source (Python 3.11+)** below (on Linux, run `sudo .venv/bin/python -m playwright install-deps chromium` if Chromium system libraries are missing).
 
 ---
 
@@ -172,18 +167,12 @@ shasum -a 256 -c telegram-checkin-v1.16.0-macos-arm64.tar.gz.sha256
 
 ### 1. Install Chromium and Launch
 
-Extract the archive while keeping its directory structure intact, install the browser kernel once, and start the workbench:
+Extract the Windows standalone archive while keeping its directory structure intact, install the browser kernel once, and start the workbench (on Linux/macOS, expand **Run from source** below):
 
 ```powershell
 # Windows (PowerShell) — single-kernel install (skips redundant headless shell)
 .\telegram-checkin.exe --install-browser --no-shell
 .\telegram-checkin.exe
-```
-
-```bash
-# macOS / Linux (add --only-shell on headless Linux servers to save disk space)
-./telegram-checkin --install-browser
-./telegram-checkin
 ```
 
 Open **[http://127.0.0.1:8577](http://127.0.0.1:8577)** in your browser, or access **`/m`** from your phone (or scan via the desktop topbar Mobile Remote button).

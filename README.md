@@ -133,17 +133,14 @@ flowchart LR
 
 ## 下载与校验
 
-当前稳定版本：**v1.16.0**。各平台独立发行包已内置完整 Python 运行环境，解压即用，仅需在首次启动前按命令下载 Chromium 浏览器内核。
+当前稳定版本：**v1.16.0**。独立发行包提供 **Windows x64** 版本（内置完整 Python 运行环境，解压即用，首次启动前按命令下载 Chromium 内核即可）；Linux / macOS 用户请下载完整发行源码包或通过源码方式运行。
 
-| 平台与架构 | 独立发行包 | SHA-256 校验 |
+| 平台与架构 | 发行包 | SHA-256 校验 |
 | --- | --- | --- |
-| **Windows x64** | [`telegram-checkin-v1.16.0-windows-x64.zip`](https://github.com/ElmaTony/telegram-checkin/releases/download/v1.16.0/telegram-checkin-v1.16.0-windows-x64.zip) | [`.sha256`](https://github.com/ElmaTony/telegram-checkin/releases/download/v1.16.0/telegram-checkin-v1.16.0-windows-x64.zip.sha256) |
-| **Linux x64** | [`telegram-checkin-v1.16.0-linux-x64.tar.gz`](https://github.com/ElmaTony/telegram-checkin/releases/download/v1.16.0/telegram-checkin-v1.16.0-linux-x64.tar.gz) | [`.sha256`](https://github.com/ElmaTony/telegram-checkin/releases/download/v1.16.0/telegram-checkin-v1.16.0-linux-x64.tar.gz.sha256) |
-| **Linux ARM64** | [`telegram-checkin-v1.16.0-linux-arm64.tar.gz`](https://github.com/ElmaTony/telegram-checkin/releases/download/v1.16.0/telegram-checkin-v1.16.0-linux-arm64.tar.gz) | [`.sha256`](https://github.com/ElmaTony/telegram-checkin/releases/download/v1.16.0/telegram-checkin-v1.16.0-linux-arm64.tar.gz.sha256) |
-| **macOS Apple Silicon** | [`telegram-checkin-v1.16.0-macos-arm64.tar.gz`](https://github.com/ElmaTony/telegram-checkin/releases/download/v1.16.0/telegram-checkin-v1.16.0-macos-arm64.tar.gz) | [`.sha256`](https://github.com/ElmaTony/telegram-checkin/releases/download/v1.16.0/telegram-checkin-v1.16.0-macos-arm64.tar.gz.sha256) |
-| **macOS Intel** | [`telegram-checkin-v1.16.0-macos-x64.tar.gz`](https://github.com/ElmaTony/telegram-checkin/releases/download/v1.16.0/telegram-checkin-v1.16.0-macos-x64.tar.gz) | [`.sha256`](https://github.com/ElmaTony/telegram-checkin/releases/download/v1.16.0/telegram-checkin-v1.16.0-macos-x64.tar.gz.sha256) |
+| **Windows x64 独立发行包** | [`telegram-checkin-v1.16.0-windows-x64.zip`](https://github.com/ElmaTony/telegram-checkin/releases/download/v1.16.0/telegram-checkin-v1.16.0-windows-x64.zip) | [`.sha256`](https://github.com/ElmaTony/telegram-checkin/releases/download/v1.16.0/telegram-checkin-v1.16.0-windows-x64.zip.sha256) |
+| **完整发行源码包（全平台）** | [`telegram-checkin-v1.16.0.zip`](https://github.com/ElmaTony/telegram-checkin/releases/download/v1.16.0/telegram-checkin-v1.16.0.zip) | [`.sha256`](https://github.com/ElmaTony/telegram-checkin/releases/download/v1.16.0/telegram-checkin-v1.16.0.zip.sha256) |
 
-[下载 v1.16.0 完整发行源码包](https://github.com/ElmaTony/telegram-checkin/releases/download/v1.16.0/telegram-checkin-v1.16.0.zip)（[`.sha256`](https://github.com/ElmaTony/telegram-checkin/releases/download/v1.16.0/telegram-checkin-v1.16.0.zip.sha256)） · [最新发行页](https://github.com/ElmaTony/telegram-checkin/releases/latest) · [全部历史版本](https://github.com/ElmaTony/telegram-checkin/releases)
+[最新发行页](https://github.com/ElmaTony/telegram-checkin/releases/latest) · [全部历史版本](https://github.com/ElmaTony/telegram-checkin/releases)
 
 <details>
 <summary>如何校验下载包的 SHA-256 摘要</summary>
@@ -154,17 +151,15 @@ Get-FileHash .\telegram-checkin-v1.16.0-windows-x64.zip -Algorithm SHA256
 ```
 
 ```bash
-# Linux
-sha256sum -c telegram-checkin-v1.16.0-linux-x64.tar.gz.sha256
-
-# macOS
-shasum -a 256 -c telegram-checkin-v1.16.0-macos-arm64.tar.gz.sha256
+# Linux / macOS（校验完整源码包）
+sha256sum -c telegram-checkin-v1.16.0.zip.sha256
+# 或 macOS：shasum -a 256 -c telegram-checkin-v1.16.0.zip.sha256
 ```
 
 </details>
 
 > [!NOTE]
-> 运行主机需具备访问 Telegram Web 的网络或代理条件。Linux 若缺少系统级 Chromium 依赖，请先执行 `sudo ./telegram-checkin --install-browser-deps`；macOS 独立包暂未经过 Apple 公证，首次打开请在「系统设置 → 隐私与安全性」中放行。
+> 运行主机需具备访问 Telegram Web 的网络或代理条件。自 v1.16.0 起不再构建 Linux / macOS 预编译独立包，请使用下方「从源码运行（Python 3.11+）」方式部署；Linux 源码运行若缺少系统级 Chromium 依赖，请先执行 `sudo .venv/bin/python -m playwright install-deps chromium`。
 
 ---
 
@@ -172,18 +167,12 @@ shasum -a 256 -c telegram-checkin-v1.16.0-macos-arm64.tar.gz.sha256
 
 ### 1. 安装浏览器内核并启动
 
-解压对应平台的发行包并保持目录完整，首次运行安装 Chromium 内核：
+解压 Windows 独立发行包并保持目录完整，首次运行安装 Chromium 内核（Linux / macOS 请展开下方源码运行步骤）：
 
 ```powershell
 # Windows (PowerShell) —— 推荐单内核精简安装，避免重复下载无头壳
 .\telegram-checkin.exe --install-browser --no-shell
 .\telegram-checkin.exe
-```
-
-```bash
-# macOS / Linux（无图形桌面的 Linux 云主机推荐追加 --only-shell 节省空间）
-./telegram-checkin --install-browser
-./telegram-checkin
 ```
 
 启动后在浏览器访问 **[http://127.0.0.1:8577](http://127.0.0.1:8577)**；手机浏览器可访问同地址下的 **`/m`** 或通过顶栏「手机遥控」二维码接入。

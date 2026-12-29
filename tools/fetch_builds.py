@@ -1,4 +1,4 @@
-"""Fetch all five successful native CI packages for this exact source commit."""
+"""Fetch all configured successful native CI packages for this exact source commit."""
 from concurrent.futures import ThreadPoolExecutor, as_completed
 import hashlib
 import json
@@ -104,10 +104,10 @@ def main():
         pending=[r for r in matching if r.get('status')!='completed']
         failed=[r for r in matching if r.get('status')=='completed' and r.get('conclusion')!='success']
         if pending:
-            raise RuntimeError(f'当前提交的五平台构建仍在执行（status={pending[0].get("status")}）：{pending[0].get("html_url","")}')
+            raise RuntimeError(f'当前提交的独立包 CI 构建仍在执行（status={pending[0].get("status")}）：{pending[0].get("html_url","")}')
         if failed:
-            raise RuntimeError(f'当前提交的五平台构建未成功（conclusion={failed[0].get("conclusion")}）：{failed[0].get("html_url","")}')
-        raise RuntimeError('未找到当前提交的五平台构建记录；请确认已推送并触发 GitHub Actions')
+            raise RuntimeError(f'当前提交的独立包 CI 构建未成功（conclusion={failed[0].get("conclusion")}）：{failed[0].get("html_url","")}')
+        raise RuntimeError('未找到当前提交的独立包 CI 构建记录；请确认已推送并触发 GitHub Actions')
     run=None
     items={}
     missing_targets=[]

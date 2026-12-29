@@ -24,10 +24,6 @@ jobs:
       matrix:
         include:
           - {runner: windows-2022, target: windows-x64, arch: x64, binary: telegram-checkin.exe}
-          - {runner: ubuntu-22.04, target: linux-x64, arch: x64, binary: telegram-checkin}
-          - {runner: ubuntu-22.04-arm, target: linux-arm64, arch: arm64, binary: telegram-checkin}
-          - {runner: macos-15-intel, target: macos-x64, arch: x64, binary: telegram-checkin}
-          - {runner: macos-15, target: macos-arm64, arch: arm64, binary: telegram-checkin}
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 30
     env:
@@ -44,11 +40,7 @@ jobs:
           python-version: '3.12'
           architecture: ${{ matrix.arch }}
       - run: python -m pip install -r requirements.lock.txt -r requirements-build.txt
-      - name: Install browser and system libraries
-        if: runner.os == 'Linux'
-        run: python -m playwright install --with-deps chromium
       - name: Install browser
-        if: runner.os != 'Linux'
         run: python -m playwright install chromium
       - name: Unit and browser DOM regression
         run: python -m unittest discover -s tests -q
@@ -61,9 +53,6 @@ jobs:
         run: python tools/build_portable.py
       - name: Compiled program verification
         run: python tools/smoke_portable.py build/native/dist/telegram-checkin/${{ matrix.binary }}
-      - name: Linux service startup and crash recovery
-        if: runner.os == 'Linux'
-        run: python tools/verify_deployment.py build/native/dist/telegram-checkin/telegram-checkin
       - uses: actions/upload-artifact@v4
         if: inputs.release_draft_id == ''
         with:
