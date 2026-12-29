@@ -524,16 +524,29 @@ function findLensTargetButton(container,clientX){
  return best;
 }
 
+let suppressClickContainer=null;
+let suppressClickUntil=0;
+let isSyntheticLensClick=false;
+
 function finishLensDrag(commit){
  const ctx=dragLensCtx;
  dragLensCtx=null;
  if(!ctx)return;
- const {st,started,hoverBtn,originBtn}=ctx;
+ const {container,st,started,hoverBtn,originBtn}=ctx;
  st.dragging=false;
  if(st.el)st.el.classList.remove('is-dragging');
+ if(started){
+  suppressClickContainer=container;
+  suppressClickUntil=performance.now()+300;
+ }
  if(started&&commit&&hoverBtn&&hoverBtn!==originBtn&&!hoverBtn.disabled){
-  // 拖拽落入新按钮时触发一次真实点击并抑制原生 click 冲突
-  hoverBtn.click();
+  // 拖拽落入新按钮时触发一次真实点击，并抑制紧随其后的浏览器原生 click 冲突
+  isSyntheticLensClick=true;
+  try{
+   hoverBtn.click();
+  }finally{
+   isSyntheticLensClick=false;
+  }
   return;
  }
  if(started){
@@ -697,6 +710,15 @@ function bindGlobalPointerPhysics(){
    }
   }
  },{passive:true});
+
+ document.addEventListener('click',ev=>{
+  if(!isSyntheticLensClick&&suppressClickContainer&&performance.now()<=suppressClickUntil&&ev.target instanceof Node&&suppressClickContainer.contains(ev.target)){
+   ev.preventDefault();
+   ev.stopImmediatePropagation();
+   suppressClickContainer=null;
+   suppressClickUntil=0;
+  }
+ },true);
 
  document.addEventListener('pointerup',()=>clearPress(true),{passive:true});
  document.addEventListener('pointercancel',()=>clearPress(false),{passive:true});

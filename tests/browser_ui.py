@@ -23,7 +23,7 @@ CFG={'group_delay_seconds':1,'account_delay_seconds':2,'reply_wait_seconds':6,'a
 
 
 async def main():
- cfg=copy.deepcopy(CFG);posts=[];errors=[];topic_calls=[];history_calls=[];history_multi_page=False;revision='initial';busy=False
+ cfg=copy.deepcopy(CFG);posts=[];errors=[];topic_calls=[];history_calls=[];history_multi_page=False;history_fail_once=False;force_401=False;revision='initial';busy=False
  status={'today':'2026-10-30','busy':False,'accounts':[], 'progress':{}, 'probe':{'running':False,'result':None},'job':None}
  for a in cfg['accounts']:
   groups=[]
@@ -41,8 +41,10 @@ async def main():
   status['accounts'].append({'name':a['name'],'status':'上次已登录','total':len(groups),'done':sum(g['confirm']=='success' for g in groups),'groups':groups})
 
  async def intercept(route):
-  nonlocal cfg,revision,busy
+  nonlocal cfg,revision,busy,history_fail_once
   req=route.request;path=urlparse(req.url).path
+  if force_401 and req.headers.get('x-token','')!='valid-v116-tok':
+   return await route.fulfill(status=401,json={'ok':False,'error':'需要访问令牌'})
   if req.method!='GET':
    data=req.post_data_json;posts.append({'path':path,'body':copy.deepcopy(data),'headers':req.headers})
    if path=='/api/config':cfg=copy.deepcopy(data['cfg']);revision='saved-'+str(len(posts));return await route.fulfill(json={'ok':True,'revision':revision})
@@ -64,6 +66,9 @@ async def main():
   if path=='/api/topics':topic_calls.append(req.url);return await route.fulfill(json={'ok':True,'is_forum':False,'topics':[]})
   if path=='/api/history':
    history_calls.append(req.url)
+   if history_fail_once:
+    history_fail_once=False
+    return await route.fulfill(status=500,json={'ok':False,'error':'模拟历史服务暂不可用'})
    if 'q=Target' in req.url:return await route.fulfill(json={'ok':True,'rows':[],'total':0,'counts':{},'page':1,'limit':100})
    rows=[{'time':f'2026-10-{day} 09:32:{i:02}','account':'主账号','group':group,'status':status,'detail':detail}
          for i,(day,group,status,detail) in enumerate([
@@ -557,6 +562,31 @@ async def main():
   await page.evaluate("() => { const d=document.querySelector('#token-dialog'); if(d?.open)d.close(); }")
   await page.get_by_role('button',name='账号与规则',exact=True).click()
   await page.get_by_role('textbox',name='账号名称',exact=True).wait_for(state='visible')
+
+  # v1.16.0: 首屏 401 锁屏不被冲掉、历史首次失败展示「重新加载」重试按钮、非轮询动作 401 立即锁屏清敏
+  page2=await browser.new_page(viewport={'width':1440,'height':900})
+  page2.on('pageerror',lambda e:errors.append(str(e)))
+  await page2.route('**/api/**',intercept)
+  force_401=True
+  await page2.goto(BASE_URL)
+  await page2.locator('#token-dialog').wait_for(state='visible')
+  assert '工作台已锁定' in await page2.locator('#main').inner_text()
+  assert await page2.locator('tbody tr[data-row-key]').count()==0
+  force_401=False
+  await page2.evaluate("() => { const d=document.querySelector('#token-dialog'); if(d?.open)d.close(); }")
+  history_fail_once=True
+  await page2.goto(BASE_URL+'/#history')
+  await page2.locator('[data-action="reload-history"]').wait_for(state='visible')
+  await page2.locator('[data-action="reload-history"]').click()
+  await page2.locator('.history-entry').first.wait_for(state='visible')
+  # 非轮询动作遭遇 401 立即锁定工作台清敏
+  force_401=True
+  await page2.locator('#history-filters button[type="submit"]').click()
+  await page2.locator('#token-dialog').wait_for(state='visible')
+  assert '工作台已锁定' in await page2.locator('#main').inner_text()
+  force_401=False
+  await page2.close()
+
   await browser.close()
  assert not errors,errors
  result={'passed':True,'js_errors':errors,'tested':['filters','search','filtered_inspector','progress_without_repaint','live_row_stage','single_chat_probe','row_feedback_recheck','evidence_expansion_preserved','completion_summary','scalar_delay','draft_preservation','group_field_roundtrip','multilevel_buttons','random_messages','quoted_chat_title','account_card_checkin','filtered_account_checkin','config_single_chat','successful_chat_recheck_send','processed_account_no_send','busy_execution_buttons','run_preview','cancel','history_filter','stats','logs','responsive_1024_736_390_320','theme_persistence','mobile_inspector_return'],'writes_intercepted':len(posts)}

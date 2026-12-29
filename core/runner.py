@@ -235,8 +235,51 @@ def _judge_action(group, cfg, action):
     return 'unconfirmed' if confirm == 'success' and action.get('buttons_complete') is False else confirm
 
 
+def _is_browser_crash_error(error):
+    """Return True when an exception indicates the Playwright page/context/browser crashed or closed."""
+    if error is None:
+        return False
+    cls_name = type(error).__name__
+    msg = str(error).lower()
+    if cls_name == 'TargetClosedError':
+        return True
+    return any(sig in msg for sig in (
+        'target page, context or browser has been closed',
+        'browser has been closed',
+        'page crashed',
+        'execution context was destroyed',
+        'connection closed while reading from the driver',
+        'target closed',
+    ))
+
+
+def _clear_engine_peer_state(engine):
+    if engine is None:
+        return
+    if hasattr(engine, '_dispatch_attempted'):
+        engine._dispatch_attempted = False
+    if hasattr(engine, '_expected_peer'):
+        engine._expected_peer = None
+    if hasattr(engine, '_last_actual_peer'):
+        engine._last_actual_peer = None
+
+
+async def _refresh_boundary_after_wait(engine, boundary):
+    if not (isinstance(boundary, dict) and boundary.get('peer') and hasattr(engine, 'page') and getattr(engine, 'page', None) and hasattr(engine, '_IN_COLLECT_JS')):
+        return
+    try:
+        obs = await engine.page.evaluate(engine._IN_COLLECT_JS, {'peer': boundary['peer'], 'reset': False})
+        seen_set = {str(m) for m in (boundary.get('seen') or ())}
+        seen_set.update(str(it['mid']) for it in (obs.get('items') or []) if it.get('mid') is not None)
+        boundary['seen'] = sorted(seen_set)
+        boundary['cutoff'] = max(float(boundary.get('cutoff') or 0.0), time.time())
+    except Exception:
+        pass
+
+
 async def _execute_group_actions(engine, state, name, group, cfg, lo, hi, today=None, cancelled_holder=None):
     """Each required action has its own boundary, sent IDs, confirmation and error."""
+    from web_engine import ChatRestrictedError
     today = today or f'{local_now():%Y-%m-%d}'
     info = await engine.opened_chat_info()
     title = clean_title(info.get('title'))
@@ -280,15 +323,7 @@ async def _execute_group_actions(engine, state, name, group, cfg, lo, hi, today=
             if remaining > 0:
                 _progress(name, '等待发送间隔', group, action=index, sent_at=group_sent_at)
                 await _wait_until(next_send_at)
-                if boundary.get('peer') and hasattr(engine, 'page') and getattr(engine, 'page', None) and hasattr(engine, '_IN_COLLECT_JS'):
-                    try:
-                        obs = await engine.page.evaluate(engine._IN_COLLECT_JS, {'peer': boundary['peer'], 'reset': False})
-                        seen_set = {str(m) for m in (boundary.get('seen') or ())}
-                        seen_set.update(str(it['mid']) for it in (obs.get('items') or []) if it.get('mid') is not None)
-                        boundary['seen'] = sorted(seen_set)
-                        boundary['cutoff'] = max(float(boundary.get('cutoff') or 0.0), time.time())
-                    except Exception:
-                        pass
+                await _refresh_boundary_after_wait(engine, boundary)
             _progress(name, '点击按钮' if button_only else '发送', group, action=index, sent_at=group_sent_at)
             engine.before_send = before_dispatch
             if button_only:
@@ -302,10 +337,41 @@ async def _execute_group_actions(engine, state, name, group, cfg, lo, hi, today=
             elif method in ('image_text', 'image_only'):
                 action['with_image'] = True
                 action['sent_text'] = pick(configured.get('message')) if method == 'image_text' else None
-                await engine.send_image(pick(configured.get('image')), action['sent_text'])
+                picked_image = pick(configured.get('image'))
+                for slow_try in range(2):
+                    try:
+                        await engine.send_image(picked_image, action['sent_text'])
+                        break
+                    except ChatRestrictedError as slow_err:
+                        rest = getattr(slow_err, 'restriction', None)
+                        wait_s = rest.get('wait_seconds') if isinstance(rest, dict) and rest.get('kind') == 'slow_mode' else None
+                        if slow_try == 0 and getattr(slow_err, 'sent', None) is False and not dispatch_prepared and isinstance(wait_s, (int, float)) and 0 < wait_s <= 30:
+                            sleep_s = float(wait_s) + 1.0
+                            log.info('[%s] %s 遇到短慢速模式冷却（%s 秒），等待后发送（未发送）', name, group.get('title') or group['chat'], int(wait_s))
+                            _progress(name, f'慢速冷却等待 {int(round(sleep_s))} 秒', group, action=index, sent_at=group_sent_at)
+                            await _wait_until(time.monotonic() + sleep_s)
+                            await _refresh_boundary_after_wait(engine, boundary)
+                            _progress(name, '发送', group, action=index, sent_at=group_sent_at)
+                            continue
+                        raise
             else:
                 action['sent_text'] = pick(configured.get('message')) or '签到'
-                await engine.send_text(action['sent_text'])
+                for slow_try in range(2):
+                    try:
+                        await engine.send_text(action['sent_text'])
+                        break
+                    except ChatRestrictedError as slow_err:
+                        rest = getattr(slow_err, 'restriction', None)
+                        wait_s = rest.get('wait_seconds') if isinstance(rest, dict) and rest.get('kind') == 'slow_mode' else None
+                        if slow_try == 0 and getattr(slow_err, 'sent', None) is False and not dispatch_prepared and isinstance(wait_s, (int, float)) and 0 < wait_s <= 30:
+                            sleep_s = float(wait_s) + 1.0
+                            log.info('[%s] %s 遇到短慢速模式冷却（%s 秒），等待后发送（未发送）', name, group.get('title') or group['chat'], int(wait_s))
+                            _progress(name, f'慢速冷却等待 {int(round(sleep_s))} 秒', group, action=index, sent_at=group_sent_at)
+                            await _wait_until(time.monotonic() + sleep_s)
+                            await _refresh_boundary_after_wait(engine, boundary)
+                            _progress(name, '发送', group, action=index, sent_at=group_sent_at)
+                            continue
+                        raise
             action['sent'] = True
             if getattr(engine, '_last_send_confirmed_by_reply', False):
                 action['confirmed_by_reply'] = True
@@ -642,7 +708,7 @@ async def _launch_with_lock_retry(engine, name, *, attempts=3, on_wait=None):
 
 
 async def _web_account_worker(account, cfg, state, today, lo, hi, wait_seconds, chats, recheck=False):
-    from web_engine import AccountFrozenError, WebEngine
+    from web_engine import AccountFrozenError, LoginRequiredError, WebEngine
     name = account['name']
     members = account.get('groups', [])
     blocked = set() if (chats is not None or recheck) else _blocked_systems(members, state, name, today)
@@ -657,6 +723,8 @@ async def _web_account_worker(account, cfg, state, today, lo, hi, wait_seconds, 
     launch_sem = _LAUNCH_SEM.get()
     worker_sem = _WORKER_SEM.get()
     engine_closed = False
+    rebuilds = 0
+    max_rebuilds = 2
 
     async def _close_once():
         nonlocal engine_closed
@@ -668,13 +736,19 @@ async def _web_account_worker(account, cfg, state, today, lo, hi, wait_seconds, 
         except Exception:
             log.exception('[%s] 关闭浏览器失败', name)
 
-    async def _run_body():
+    async def _boot_engine(*, recreate=False):
+        nonlocal engine, engine_closed, rebuilds
+        if recreate:
+            rebuilds += 1
+            await _close_once()
+            engine = WebEngine(account, cfg)
+            engine_closed = False
         if is_real_web_engine(engine, cfg) and hasattr(engine, 'preflight_network'):
             _progress(name, '检测网络代理')
             await engine.preflight_network()
         if launch_sem is not None:
             async with launch_sem:
-                _progress(name, '启动浏览器')
+                _progress(name, '重建浏览器会话' if recreate else '启动浏览器')
                 await _launch_with_lock_retry(
                     engine,
                     name,
@@ -682,7 +756,7 @@ async def _web_account_worker(account, cfg, state, today, lo, hi, wait_seconds, 
                     on_wait=lambda i, total: _progress(name, f'等待账号会话锁释放（{i}/{total}）'),
                 )
         else:
-            _progress(name, '启动浏览器')
+            _progress(name, '重建浏览器会话' if recreate else '启动浏览器')
             await _launch_with_lock_retry(
                 engine,
                 name,
@@ -691,25 +765,60 @@ async def _web_account_worker(account, cfg, state, today, lo, hi, wait_seconds, 
             )
         _progress(name, '校验登录状态')
         await engine.ensure_login()
+
+    async def _ensure_alive_before_group():
+        if rebuilds < max_rebuilds and hasattr(engine, 'is_page_alive') and not engine.is_page_alive():
+            if is_real_web_engine(engine, cfg) or getattr(engine, 'page', None) is not None:
+                log.warning('[%s] 检测到浏览器页面已关闭或崩溃，自动重建会话继续后续群（%s/%s）', name, rebuilds + 1, max_rebuilds)
+                await _boot_engine(recreate=True)
+
+    async def _run_body():
+        await _boot_engine(recreate=False)
         if recheck:
+            abort_error = None
             for group in selected:
+                _clear_engine_peer_state(engine)
                 previous = state.get('_last', {}).get(name, {}).get(str(group['chat']), {})
                 if state.get(name, {}).get(str(group['chat'])) == today and previous.get('confirm') == 'success':
                     results[str(group['chat'])] = (group, previous)
                     continue
                 if not recheck_eligible(previous, today):
                     prev_actions = previous.get('actions') or []
-                    result = _result(group, prev_actions, engine, cfg=cfg)
+                    result = _result(group, prev_actions, None, cfg=cfg)
                     result.update(error='旧结果缺少可靠发送边界，无法安全补查；请先在 Telegram 核对', stage='recheck_failed')
                     results[result['chat']] = (group, result)
                     continue
                 _progress(name, '仅补查反馈', group)
                 try:
-                    result = await _recheck(engine, group, {'actions': previous['actions']}, cfg)
+                    await _ensure_alive_before_group()
+                    try:
+                        result = await _recheck(engine, group, {'actions': previous['actions']}, cfg)
+                    except (AccountFrozenError, LoginRequiredError):
+                        raise
+                    except Exception as first_err:
+                        if _is_browser_crash_error(first_err) and rebuilds < max_rebuilds:
+                            log.warning('[%s] %s 只读补查遇到浏览器异常，重建会话后重试一次：%s', name, group.get('title') or group['chat'], first_err)
+                            await _boot_engine(recreate=True)
+                            _progress(name, '仅补查反馈', group)
+                            result = await _recheck(engine, group, {'actions': previous['actions']}, cfg)
+                        else:
+                            raise
                     if previous.get('draft_warning') and not result.get('draft_warning'):
                         result['draft_warning'] = previous['draft_warning']
                 except asyncio.CancelledError:
                     raise
+                except (AccountFrozenError, LoginRequiredError) as error:
+                    abort_error = error
+                    result = _result(group, copy.deepcopy(previous['actions']), cfg=cfg)
+                    for field in ('expected_peer', 'actual_peer', 'draft_warning'):
+                        if previous.get(field) and not result.get(field):
+                            result[field] = previous[field]
+                    recheck_err = f'补查未完成：{error}'
+                    if previous.get('error'):
+                        result['error'] = previous['error']
+                        result.update(recheck_error=recheck_err, stage='recheck_failed')
+                    else:
+                        result.update(error=recheck_err, recheck_error=recheck_err, stage='recheck_failed')
                 except Exception as error:
                     result = _result(group, copy.deepcopy(previous['actions']), cfg=cfg)
                     for field in ('expected_peer', 'actual_peer', 'draft_warning'):
@@ -723,12 +832,27 @@ async def _web_account_worker(account, cfg, state, today, lo, hi, wait_seconds, 
                         result.update(error=recheck_err, recheck_error=recheck_err, stage='recheck_failed')
                 results[result['chat']] = (group, result)
                 _store(state, name, group, result, today)
+                if abort_error is not None:
+                    log.error('[%s] 补查阶段检测到账号冻结或登录失效，终止该账号后续补查：%s', name, abort_error)
+                    break
                 if result['confirm'] == 'success' and group.get('share_group'):
                     all_members = [g for g in members if g.get('share_group') == group['share_group']]
                     shared = share_result_to_members(state, name, today, group['share_group'], all_members, result['chat'])
                     for chat, shared_result in shared.items():
                         if chat in results:
                             results[chat] = (results[chat][0], shared_result)
+            if abort_error is not None:
+                for group in selected:
+                    chat_id = str(group['chat'])
+                    if chat_id in results:
+                        continue
+                    previous = state.get('_last', {}).get(name, {}).get(chat_id, {})
+                    if isinstance(previous, dict) and previous.get('date') == today and previous.get('actions'):
+                        preserved = copy.deepcopy(previous)
+                        preserved['recheck_error'] = f'补查未完成：{abort_error}'
+                        preserved['stage'] = 'recheck_failed'
+                        results[chat_id] = (group, preserved)
+                        record_last(state, name, chat_id, preserved, today=today, cfg=cfg)
         else:
             solo, chains = [], {}
             for group in selected:
@@ -742,12 +866,36 @@ async def _web_account_worker(account, cfg, state, today, lo, hi, wait_seconds, 
             try:
                 for system, groups in work:
                     for group in groups:
+                        _clear_engine_peer_state(engine)
+                        chat_id = str(group['chat'])
                         try:
-                            _, actions, _, _ = await _send_group_actions(engine, state, name, group, cfg, lo, hi, today=today)
+                            await _ensure_alive_before_group()
+                            try:
+                                _, actions, _, _ = await _send_group_actions(engine, state, name, group, cfg, lo, hi, today=today)
+                            except (AccountFrozenError, LoginRequiredError):
+                                raise
+                            except Exception as first_err:
+                                cur_rec = state.get('_last', {}).get(name, {}).get(chat_id, {})
+                                has_checkpoint = isinstance(cur_rec, dict) and cur_rec.get('date') == today and cur_rec.get('stage') == 'awaiting_confirmation'
+                                safe_unsent = (
+                                    _is_browser_crash_error(first_err)
+                                    and getattr(first_err, 'sent', None) is not True
+                                    and getattr(first_err, 'uncertain', None) is not True
+                                    and not getattr(engine, '_dispatch_attempted', False)
+                                    and not has_checkpoint
+                                    and rebuilds < max_rebuilds
+                                )
+                                if safe_unsent:
+                                    log.warning('[%s] %s 在未发送阶段遭遇浏览器异常，重建会话后重试一次：%s', name, group.get('title') or chat_id, first_err)
+                                    await _boot_engine(recreate=True)
+                                    _clear_engine_peer_state(engine)
+                                    _, actions, _, _ = await _send_group_actions(engine, state, name, group, cfg, lo, hi, today=today)
+                                else:
+                                    raise
                             result = _result(group, actions, engine, cfg=cfg)
                         except asyncio.CancelledError:
                             raise
-                        except AccountFrozenError as error:
+                        except (AccountFrozenError, LoginRequiredError) as error:
                             result = _result(group, [], engine, error, cfg=cfg)
                             frozen_error = error
                         except Exception as error:
@@ -756,7 +904,7 @@ async def _web_account_worker(account, cfg, state, today, lo, hi, wait_seconds, 
                         needs_check = result['confirm'] == 'unconfirmed' and cfg.get('reply_second_pass') and recheck_eligible(result)
                         _store(state, name, group, result, today, history=not needs_check)
                         if frozen_error is not None:
-                            log.error('[%s] 检测到账号已被冻结，立即终止该账号后续会话：%s', name, frozen_error)
+                            log.error('[%s] 检测到账号不可用（冻结或登录失效），立即终止该账号后续会话：%s', name, frozen_error)
                             break
                         if needs_check:
                             pending.append((group, result))
@@ -780,6 +928,7 @@ async def _web_account_worker(account, cfg, state, today, lo, hi, wait_seconds, 
                             results[skipped['chat']] = (group, skipped)
                             _store(state, name, group, skipped, today)
                 for p_idx, (group, result) in enumerate(pending):
+                    _clear_engine_peer_state(engine)
                     chat_id = str(group['chat'])
                     latest_prev = state.get('_last', {}).get(name, {}).get(chat_id, {})
                     if state.get(name, {}).get(chat_id) == today and latest_prev.get('confirm') == 'success':
@@ -788,6 +937,7 @@ async def _web_account_worker(account, cfg, state, today, lo, hi, wait_seconds, 
                         continue
                     _progress(name, '补查反馈', group)
                     try:
+                        await _ensure_alive_before_group()
                         updated = await _recheck(engine, group, result, cfg)
                         if result.get('draft_warning') and not updated.get('draft_warning'):
                             updated['draft_warning'] = result['draft_warning']
@@ -843,7 +993,7 @@ async def _web_account_worker(account, cfg, state, today, lo, hi, wait_seconds, 
                         results[chat_id] = (group, preserved)
                         record_last(state, name, chat_id, preserved, today=today, cfg=cfg)
                         continue
-                result = _result(group, [], engine, error, cfg=cfg)
+                result = _result(group, [], None, error, cfg=cfg)
                 results[result['chat']] = (group, result)
                 _store(state, name, group, result, today)
     finally:
@@ -1015,6 +1165,10 @@ async def _probe_account(account, cfg, chats=None):
                     if not chat_res.get('ok'):
                         break
             result['chats'].append(chat_res)
+            err_txt = str(chat_res.get('error') or '')
+            if err_txt and any(kw in err_txt for kw in ('账号已被冻结', '账号登录已失效')):
+                result['error'] = err_txt
+                break
 
     try:
         if worker_sem is not None:

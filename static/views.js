@@ -124,7 +124,7 @@ export function historyView(state){
   <div class="actions"><button class="primary" type="submit">筛选</button>${Object.values(f).some(Boolean)?button('history-reset','清空筛选'):''}</div>
  </form><div class="history-quick-dates"><span class="muted">快捷范围：</span>${button('history-range','今天',{kind:'small ghost',extra:'data-days="1"'})}${button('history-range','近 7 天',{kind:'small ghost',extra:'data-days="7"'})}${button('history-range','近 30 天',{kind:'small ghost',extra:'data-days="30"'})}</div>${totals}</section>
  <section class="task-surface history-surface" aria-label="执行记录列表">
-  ${entries?`<div class="history-grid history-column-head" aria-hidden="true"><span>时间</span><span>账号</span><span>会话</span><span>结果</span><span>反馈摘要</span><span></span></div>${entries}`:empty(data?'没有匹配的执行记录':'正在读取记录…',data?'可清空筛选或调整日期范围。':'')}
+  ${entries?`<div class="history-grid history-column-head" aria-hidden="true"><span>时间</span><span>账号</span><span>会话</span><span>结果</span><span>反馈摘要</span><span></span></div>${entries}`:state.historyError?`<div class="empty-state"><h3>读取执行记录失败</h3><p>${esc(state.historyError)}</p><div class="empty-actions">${button('reload-history','重新加载',{primary:true,iconName:'refresh'})}</div></div>`:empty(data?'没有匹配的执行记录':'正在读取记录…',data?'可清空筛选或调整日期范围。':'')}
  </section>
  ${data?.total?`<div class="pagination history-pagination"><span>第 ${state.historyPage} / ${lastPage} 页</span><div class="actions">${button('history-prev','上一页',{disabled:state.historyPage<=1})}${button('history-next','下一页',{disabled:state.historyPage>=lastPage})}</div></div>`:''}`;
 }
@@ -132,7 +132,10 @@ export function historyView(state){
 export function statsView(state){
  const data=state.stats;
  const head=heading('签到统计','按执行记录统计，包含手动重签次数。');
- if(!data)return head+empty('正在读取统计数据…');
+ if(!data){
+  if(state.statsError)return head+`<section class="panel"><div class="empty-state"><h3>读取统计数据失败</h3><p>${esc(state.statsError)}</p><div class="empty-actions">${button('reload-stats','重新加载',{primary:true,iconName:'refresh'})}</div></div></section>`;
+  return head+empty('正在读取统计数据…');
+ }
  const t=data.total||{},sum=(t['成功']||0)+(t['未确认']||0)+(t['失败']||0);
  const perDay=[...(data.per_day||[])].sort((a,b)=>b.date.localeCompare(a.date));
  const perAcc=data.per_acc||[];
@@ -150,7 +153,10 @@ export function statsView(state){
 export function logsBodyHtml(state){
  const hasFilter=Boolean(state.logLevel||state.logQuery);
  const raw=state.logs;
- if(raw===null)return empty('正在读取日志…');
+ if(raw===null){
+  if(state.logsError)return `<div class="panel"><div class="empty-state"><h3>读取运行日志失败</h3><p>${esc(state.logsError)}</p><div class="empty-actions">${button('refresh-logs','重新加载',{primary:true,iconName:'refresh'})}</div></div></div>`;
+  return empty('正在读取日志…');
+ }
  if(!raw.trim())return `<div class="panel">${empty(hasFilter?'没有匹配的日志记录':'暂无运行日志',hasFilter?'请尝试放宽日志级别或清空搜索关键词。':'执行签到或启动后台任务后日志会显示在这里。')}</div>`;
  let lastCls='';
  const rawLines=raw.replace(/\r?\n$/,'').split(/\r?\n/);

@@ -175,11 +175,13 @@ async def main():
     expect_403_console = False
     auto_409_once = False
     expect_409_console = False
+    logs_fail_once = False
+    expect_500_console = False
     log_calls = 0
     messager_get_queries = []
 
     async def intercept(route):
-        nonlocal checkin_fail_once, status_403_once, expect_403_console, auto_409_once, expect_409_console, log_calls
+        nonlocal checkin_fail_once, status_403_once, expect_403_console, auto_409_once, expect_409_console, logs_fail_once, expect_500_console, log_calls
         req = route.request
         url = urlparse(req.url)
         tok = req.headers.get('x-token', '')
@@ -315,6 +317,10 @@ async def main():
             return await route.fulfill(json=qr_state)
         if url.path == '/api/logs':
             log_calls += 1
+            if logs_fail_once:
+                logs_fail_once = False
+                expect_500_console = True
+                return await route.fulfill(status=500, json={'ok': False, 'error': '模拟日志暂不可用'})
             return await route.fulfill(json={'ok': True, 'text': f'2026-12-15 09:00:0{log_calls} INFO 示例运行日志正常 #{log_calls}\n'})
         raise AssertionError('Unexpected GET: ' + url.path)
 
@@ -326,7 +332,7 @@ async def main():
         page = await browser.new_page(viewport={'width': 390, 'height': 844})
         page.on('pageerror', lambda e: errors.append('pageerror: ' + str(e)))
         def on_console(m):
-            nonlocal expect_403_console, expect_409_console
+            nonlocal expect_403_console, expect_409_console, expect_500_console
             if m.type != 'error':
                 return
             if expect_403_console and '403 (Forbidden)' in m.text:
@@ -334,6 +340,9 @@ async def main():
                 return
             if expect_409_console and '409 (Conflict)' in m.text:
                 expect_409_console = False
+                return
+            if expect_500_console and '500 (Internal Server Error)' in m.text:
+                expect_500_console = False
                 return
             errors.append('console: ' + m.text)
 
@@ -1060,6 +1069,16 @@ async def main():
         assert '工作台已锁定' in await page.locator('#m-main').inner_text()
         assert await page.locator('.m-row-card').count() == 0
         await page.evaluate("() => { const d = document.querySelector('#token-dialog'); if (d?.open) d.close(); }")
+
+        # v1.16.0: 移动端日志拉取失败展示错误重试提示，重新刷新可恢复
+        await page.locator('#tab-system').click()
+        await page.locator('#m-log-output').wait_for(state='visible')
+        await page.evaluate("() => { const el = document.querySelector('#m-log-output'); if (el) el.textContent = ''; }")
+        logs_fail_once = True
+        await page.locator('[data-action="refresh-logs"]').click()
+        await page.locator('.toast.error').filter(has_text='模拟日志暂不可用').wait_for(state='visible')
+        await page.locator('[data-action="refresh-logs"]').click()
+        await page.locator('#m-log-output').filter(has_text='示例运行日志正常').wait_for(state='visible')
 
         assert not errors, errors
         await browser.close()

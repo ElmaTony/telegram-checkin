@@ -292,8 +292,12 @@ def _reason(result, cfg):
     error = str(result.get('error') or ' '.join(str(a.get('error') or '') for a in actions))
     if any(word in error for word in ('代理', 'VPN', 'Proxy', '无法连接 Telegram')):
         cause = '网络或代理尚未打通，请先检查 VPN/代理后再运行。'
+    elif any(word in error for word in ('冻结', 'frozen', 'USER_DEACTIVATED')):
+        cause = '账号已被冻结或停用，请先核对账号状态，勿继续运行。'
     elif any(word in error for word in ('未登录', '登录失效', '扫码', '未能登录')):
         cause = '登录未就绪，请重新扫码。'
+    elif any(word in error for word in ('慢速模式', 'slow_mode', 'slow mode')):
+        cause = '群聊处于慢速模式冷却中，请稍后重试。'
     elif any(word in error for word in ('禁言', '被禁', '发言权限')):
         cause = '发言受限，请检查群内权限。'
     elif '按钮' in error:

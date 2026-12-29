@@ -1418,6 +1418,30 @@ async def main():
         await page.locator('#modal').wait_for(state='hidden')
         messager_data['tasks'] = [t for t in messager_data['tasks'] if t.get('id') != 'preset-all-ended-1145']
 
+        # v1.16.0: 1) 预约弹窗前端拦截每日定时签到 ±30 分钟冲突且绝不提前保存草稿；2) 启动弹窗切换 #messager-save-before-start 保留焦点
+        await page.locator('#messager-presets .messager-preset-card').first.locator('[data-action="load-messager-preset"]').click()
+        orig_tot_116 = int(await page.locator('#messager-total').input_value() or '10')
+        await page.locator('#messager-total').fill(str(orig_tot_116 + 7))
+        await page.locator('#messager-presets .messager-preset-card').first.locator('[data-action="messager-preset-reserve"]').click()
+        await page.locator('#reserve-start-time').fill('08:45')
+        await page.locator('#reserve-end-time').fill('09:15')
+        tasks_posts_before = len([p for p in posts if p['path'] == '/api/messager/tasks'])
+        res_posts_before = len([p for p in posts if p['path'] == '/api/messager/reserve'])
+        await page.locator('#messager-reserve-form button[type="submit"]').click()
+        await page.locator('#reserve-error').filter(has_text='至少间隔 30 分钟').wait_for(state='visible')
+        assert len([p for p in posts if p['path'] == '/api/messager/tasks']) == tasks_posts_before
+        assert len([p for p in posts if p['path'] == '/api/messager/reserve']) == res_posts_before
+        await page.locator('#modal [data-action="close-modal"]').first.click()
+        await page.locator('#modal').wait_for(state='hidden')
+
+        await page.locator('#messager-presets .messager-preset-card').first.locator('[data-action="run-messager-preset"]').click()
+        await page.locator('#messager-save-before-start').wait_for(state='visible')
+        await page.locator('#messager-save-before-start').focus()
+        await page.locator('#messager-save-before-start').uncheck()
+        assert await page.evaluate("document.activeElement?.id === 'messager-save-before-start'")
+        await page.locator('#modal [data-action="close-modal"]').first.click()
+        await page.locator('#modal').wait_for(state='hidden')
+
         await browser.close()
 
     assert not errors, errors

@@ -2,7 +2,7 @@ import {
  api,notify,copy,esc,icon,button,flatten,keyOf,option,field,empty,
  statusInfo,badge,resultHint,sendLabel,sendUncertain,methodLabel,conversationLabels,conversationKind,
  formatTime,isRunnableTodo,isSystemBlocked,getSavedToken,saveToken,consumeHashToken,clearSavedToken,syncLockButton,
- clearAuthImageCache,proxyCheckResultHtml,
+ setUnauthorizedHandler,clearAuthImageCache,proxyCheckResultHtml,
 } from './core.js';
 import {
  extractMessagerRuns,isMessagerSlotActive,messagerRuntimeCardHtml,patchMessagerCountdowns,
@@ -52,6 +52,7 @@ const state={
  netChecking:false,
  logsText:'',
  logsLoaded:false,
+ logsError:'',
  logLevel:'',
  logLoading:false,
  accountFilter:'',
@@ -154,6 +155,7 @@ function lockMobileWorkspace(msg){
  state.automationDirty=false;
  state.logsText='';
  state.logsLoaded=false;
+ state.logsError='';
  state.adjustDrafts={};
  state.lastRenderSig='';
  state.lastStructSig='';
@@ -832,7 +834,7 @@ function systemView(){
     ${button('refresh-logs',state.logLoading?'加载中':'刷新',{kind:'small ghost',iconName:'refresh',disabled:state.logLoading})}
    </div>
   </div>
-  <pre id="m-log-output" class="m-log-box">${esc(state.logsText||(state.logsLoaded?'暂无匹配的日志记录':'正在加载或点击刷新获取日志…'))}</pre>
+  <pre id="m-log-output" class="m-log-box">${esc(state.logsText||(state.logsError?`日志加载失败：${state.logsError}（请点击右上角「刷新」重试）`:state.logsLoaded?'暂无匹配的日志记录':'正在加载或点击刷新获取日志…'))}</pre>
  </section>`;
 
  const desktopCard=`<section class="m-card">
@@ -895,6 +897,8 @@ function renderMessagerRuntimeOnly(){
  const rtHtml=renderMessagerRuntimeHtml();
  const syncMobileSlotMeta=(curBox,freshBox)=>{
   if(!curBox||!freshBox)return;
+  const curBadge=curBox.querySelector('.messager-runtime-head .status-badge'),freshBadge=freshBox.querySelector('.messager-runtime-head .status-badge');
+  if(curBadge&&freshBadge&&curBadge.outerHTML!==freshBadge.outerHTML)curBadge.replaceWith(freshBadge.cloneNode(true));
   const curNum=curBox.querySelector('.messager-progress-num'),freshNum=freshBox.querySelector('.messager-progress-num');
   if(curNum&&freshNum&&curNum.textContent!==freshNum.textContent)curNum.textContent=freshNum.textContent;
   const curPh=curBox.querySelector('.messager-phase-line'),freshPh=freshBox.querySelector('.messager-phase-line');
@@ -906,6 +910,8 @@ function renderMessagerRuntimeOnly(){
    if(curFill.className!==freshFill.className)curFill.className=freshFill.className;
    if(curFill.style.width!==freshFill.style.width)curFill.style.width=freshFill.style.width;
   }
+  const curActs=curBox.querySelector(':scope > .m-row-actions'),freshActs=freshBox.querySelector(':scope > .m-row-actions');
+  if(curActs&&freshActs&&curActs.innerHTML!==freshActs.innerHTML)curActs.innerHTML=freshActs.innerHTML;
  };
  const hasSingleSlotDom=!box.querySelector('.messager-runtime-slot')&&Boolean(box.querySelector('.messager-adjust-box'));
  if(protectedAccounts.size>0&&runs.length===1&&hasSingleSlotDom){
@@ -1358,6 +1364,7 @@ async function loadLogs(silent=false){
   const lines=String(res?.text||'').trim().split(/\r?\n/).filter(Boolean);
   state.logsText=lines.slice(-120).join('\n');
   state.logsLoaded=true;
+  state.logsError='';
   const box=main?.querySelector('#m-log-output');
   if(box){
    const prevTop=box.scrollTop;
@@ -1367,7 +1374,14 @@ async function loadLogs(silent=false){
    else box.scrollTop=prevTop;
   }
  }catch(err){
-  if(seq===logReqSeq&&!silent)notify(err.message,true);
+  if(seq===logReqSeq){
+   state.logsError=err?.message||'请求失败';
+   if(!state.logsText){
+    const box=main?.querySelector('#m-log-output');
+    if(box)box.textContent=`日志加载失败：${state.logsError}（请点击右上角「刷新」重试）`;
+   }
+   if(!silent)notify(err.message,true);
+  }
  }finally{
   if(seq===logReqSeq){
    state.logLoading=false;
@@ -2334,7 +2348,7 @@ function hasDirtyProtectedSheetForm(){
  return Boolean(sheetFormDirty&&sheet?.querySelector('#m-preset-edit-form, #m-qr-pwd-form, #m-reserve-form, #messager-auth-import-form'));
 }
 function flushDeferredMobileRender(){
- if(isPointerDown)return;
+ if(isPointerDown||main?.querySelector('form[data-submitting="1"]'))return;
  if(pendingBannerRender&&!hasSelectionIn(bannerEl))renderBanner();
  if(!pendingDeferredRender||isUserEditingInMain()||hasSelectionIn(main))return;
  pendingDeferredRender=false;
@@ -3018,6 +3032,7 @@ if(tokDlgEl)tokDlgEl.addEventListener('close',()=>{
  if(!getSavedToken()&&state.authBlockedMsg)renderBanner();
 });
 initTheme(()=>syncLiquidGlassLenses(true));
+setUnauthorizedHandler(msg=>lockMobileWorkspace(msg));
 handleMobileHash();
 initLiquidGlass({lensSpecs:MOBILE_LENS_SPECS,highlightSelector:MOBILE_HIGHLIGHT_SELECTOR,pressSelector:MOBILE_PRESS_SELECTOR});
 await refreshAll(true);

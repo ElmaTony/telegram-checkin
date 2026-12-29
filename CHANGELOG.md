@@ -1,5 +1,20 @@
 # 更新记录
 
+## 1.16.0 — 2026-12-29
+
+- **签到核心稳定性增强与引擎/执行器缺陷修复**（`web_engine.py`、`core/runner.py`、`core/notifications.py`）：
+  - **跨群状态零污染与页签探活**：`WebEngine.open_chat()` 入口及 `core/runner.py` `_clear_engine_peer_state()` 统一归零 `_dispatch_attempted`、`_expected_peer` 与 `_last_actual_peer`，彻底消除跨群切换、不可补查分支及外层异常兜底误沿用前一群目标身份与发送标记的问题；新增 `is_page_alive()` 探活辅助。
+  - **严格零发送前自愈与完整性校验**：`_navigate()` 页面 `reload()` 后自动纠偏 `/a/`、`/z/` 路由漂移、检测真实登录退回快速抛出 `LoginRequiredError`，并为普通群与话题群统一恢复 `location.hash = target_ref`；`send_text()` 在零发送阶段通过独立 `_read_composer_dom_text()` 核验输入完整性，不完整时清浮层重填一次，仍异常则清空残留并安全中止，杜绝发送残缺口令；`click_button()` / `click_existing_button()` 点击前主动清理瞬态菜单遮挡。
+  - **短慢速自适应等待与浏览器崩溃重建**：`_assert_pre_send_unrestricted()` 在限制异常附带结构化 `restriction` 元数据；`core/runner.py` 对严格零发送前遭遇的短慢速冷却（`1–30s`）自动等待冷却并重校准时间边界后补发 1 次（超过 30 秒快速失败）；每账号新增至多 2 次浏览器崩溃自愈重建预算（仅作用于每群开始前页签失效、零发送前未发崩溃及只读补查模式，严守绝不对已发或状态不明群重发红线）；补齐批跑、补查与只读体检的掉线/冻结熔断，以及 `core/notifications.py` 对账号冻结与慢速模式的可读摘要。
+- **桌面端 `/` 与移动端 `/m` 全链路交互缺陷修复**（`static/core.js`、`static/views.js`、`static/app.js`、`static/mobile.js`、`static/liquid-glass.js`）：
+  - **全局 401 锁屏闭环**：`core.js` 新增 `setUnauthorizedHandler()`，统一覆盖 `api()`、`download()`、`uploadFile()`、语料上传与 `hydrateAuthImages()` 全部 401 路径；桌面端 `render()` 增加 `state.authBlockedMsg && !state.status` 总守卫并在只读页加载 `catch` 中排除 401，根治首屏、切页或表单提交 401 后锁屏界面被重绘冲掉的问题。
+  - **桌面端导航、弹窗与表单健壮性**：修复 `navigate()` 在 `history`/`stats`/`logs` 首次加载失败被强制回滚弹回上一页的问题，改为留在目标页展示清晰报错与「重新加载」按钮；修复群聊启动弹窗勾选 `#messager-save-before-start` 失焦；为桌面端预约表单前置补齐每日定时签到 ±30 分钟避让预检（先校验再保存预设）；完善发言按钮 `inFlightActions` 与活跃账号解锁判定、`flushDeferredUiUpdates()` 避开提交中表单防吞提交，以及配置/定时保存 409 `revision_conflict` 重载提示。
+  - **移动端 `/m` 与拖拽透镜修复**：修复移动端单槽编辑保护期 `syncMobileSlotMeta()` 漏同步状态徽章与操作栏、`flushDeferredMobileRender()` 避开提交中表单及日志页加载失败报错兜底；修复 `liquid-glass.js` 水透镜横向拖拽释放触发 `hoverBtn.click()` 与原生 `click` 冲突的问题（300ms 捕获抑制器 + 合成点击放行）。
+- **Apple Liquid Glass 光学视觉与交互动效精修**（`static/design-tokens.css`、`static/app.css`、`static/mobile.css`）：
+  - 深化日/夜双主题 L0 冰川极光光场与午夜靛蓝底色（`#060a16`），升级 `.lg-lens` 顶部反光冠与滑行/拖拽动态亮棱，优化暗色滑动开关轨道对比度；为 `.status-badge` / `.tag` 注入 Flow 通透微光胶囊质感，升级 `.toast` 悬浮玻璃圆角与发光语义条；增强桌面侧栏激活微发光、KPI 图标悬停微放大、运行态行冰蓝流光光棱与悬浮批量条，为移动端 `.m-kpi` 增补柔和语义角晕微光并升级底部 `#m-tabbar` 悬浮玻璃岛层次感。
+- **防回归测试与公开截图更新**（`tests/test_audit_fixes.py`、`tests/browser_ui.py`、`tests/browser_messager.py`、`tests/browser_mobile.py`、`docs/assets/`）：
+  - 新增 `V1160StabilityAndInteractionTests`（3 组后端/引擎回归用例）及双端浏览器端到端防回归断言；全部 **516 项单元测试 + 52 项离线自检 + 7 套 GUI 浏览器验证** 100% 通过且零 JS 错误；更新 3 张经高清目视审阅的匿名公开截图与 SHA-256 清单。
+
 ## 1.15.0 — 2026-12-29
 
 - **后端控制面、升级迁移与维护工具深度修复**（`gui.py`、`core/messager.py`、`core/updater.py`、`core/migration.py`、`deploy/install-cloud.sh`、`tools/maintenance.py`、`tools/verify_gui.py`、`tools/fetch_builds.py`、`tools/publish_release.py`）：

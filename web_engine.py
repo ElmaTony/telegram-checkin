@@ -1338,6 +1338,9 @@ class WebEngine:
     async def open_chat(self, chat_ref, title=None, topic=None, folder=None, topic_id=None, require_composer=True):
         await self._disarm_popup_capture()
         await self._disarm_in_capture()
+        self._dispatch_attempted = False
+        self._expected_peer = None
+        self._last_actual_peer = None
         await self._assert_media_clear()
         ref = str(chat_ref).strip().lstrip("#")
         self._mids_chat = ref
@@ -1359,6 +1362,19 @@ class WebEngine:
             await self.assert_destination()
         except asyncio.TimeoutError as error:
             raise RuntimeError(f"打开 {title or ref} 超过 {open_budget} 秒；未发送，请检查会话是否仍可访问") from error
+
+    def is_page_alive(self):
+        """Return True if the Playwright page handle exists and has not been closed/crashed."""
+        page = getattr(self, 'page', None)
+        if page is None:
+            return False
+        is_closed = getattr(page, 'is_closed', None)
+        if callable(is_closed):
+            try:
+                return not bool(is_closed())
+            except Exception:
+                return False
+        return True
 
     _SEND_RESTRICTION_JS = r"""({peer=null, sinceTs=null, checkPopups=false} = {}) => {
         const clean = v => String(v || '').replace(/[\u200b-\u200f\uFEFF\uFE0E\uFE0F\uE000-\uF8FF]/g, '').replace(/\s+/g, ' ').trim();
@@ -1687,11 +1703,43 @@ class WebEngine:
             if still_syncing and await ready(6.0):
                 return
         await self.page.reload(wait_until="domcontentloaded", timeout=12000)
+        # 重载后若漂移至 Web A/Z，立即强制切回 Web K
+        try:
+            cur_url = str(getattr(self.page, 'url', '') or '')
+            if re.search(r'web\.telegram\.org/(?:a|z)(?:/|$)', cur_url, re.IGNORECASE):
+                await self.page.evaluate("() => { try { localStorage.setItem('kz_version', 'K'); } catch (_) {} }")
+                await self._goto_telegram(BASE_URL, timeout=15000)
+        except Exception:
+            pass
+        # 若账号已被踢出显示真实登录表单且本地无凭证，立即快速熔断避免继续盲找
+        if hasattr(self.page, 'evaluate'):
+            try:
+                auth_st = await self._page_auth_state()
+                if (
+                    isinstance(auth_st, dict)
+                    and auth_st.get('has_real_auth_form')
+                    and not auth_st.get('has_user_auth')
+                    and not auth_st.get('has_chat_ui')
+                ):
+                    try:
+                        self.marker().unlink(missing_ok=True)
+                    except OSError:
+                        pass
+                    self._login_verified = False
+                    raise LoginRequiredError('账号登录已失效（页面退回登录页），请重新扫码登录；本次未发送')
+            except LoginRequiredError:
+                raise
+            except Exception:
+                pass
         if topic:
             peer_cache = self._topic_ids.get(target_ref, {})
             direct_tid = self._configured_topic_id or peer_cache.get(str(topic).strip()) or peer_cache.get(clean_title(topic))
             if direct_tid:
                 await self.page.evaluate("h => { location.hash = h; }", f"{target_ref}?thread={direct_tid}")
+            elif target_ref and not target_ref.startswith('@'):
+                await self.page.evaluate("h => { location.hash = h; }", target_ref)
+        elif target_ref and not target_ref.startswith('@'):
+            await self.page.evaluate("h => { location.hash = h; }", target_ref)
         if await ready(8):
             return
         if title and self._expected_peer and await self._open_by_search(str(title), int(self._expected_peer), **({'allow_topic_pane': True} if topic else {})) and await ready(4 if topic else 3):
@@ -2314,7 +2362,21 @@ class WebEngine:
             err = RuntimeError(reason)
         err.sent = False
         err.uncertain = False
+        err.restriction = dict(restriction)
         raise err
+
+    async def _read_composer_dom_text(self, composer):
+        """Read typed text directly from the composer DOM node (independent of mocked _composer_text)."""
+        if composer is None or not hasattr(composer, 'evaluate'):
+            return None
+        try:
+            raw = await composer.evaluate(r"""el => {
+                const text = (typeof el.innerText === 'string' ? el.innerText : (el.textContent || ''));
+                return text.replace(/\r\n?/g, '\n').replace(/[\u200b-\u200f\uFEFF]/g, '').trim();
+            }""")
+            return str(raw or '')
+        except Exception:
+            return None
 
     async def send_text(self, text):
         self._dispatch_attempted = False
@@ -2333,6 +2395,27 @@ class WebEngine:
             if index:
                 await self.page.keyboard.press("Shift+Enter")
             await self.page.keyboard.type(line, delay=random_delay(30, 80))
+        # 严格 0 发送阶段核对输入完整性，避免失焦或遮罩导致残缺口令被发出
+        expected_norm = _normalize_msg_text(norm_text)
+        typed_dom = await self._read_composer_dom_text(composer)
+        if typed_dom is not None and _normalize_msg_text(typed_dom) != expected_norm:
+            log.warning('[%s] 输入框内容与预期不一致，清理浮层并重填一次', self.name)
+            await self._dismiss_transient_overlays()
+            composer = await self._focus_composer(composer)
+            if hasattr(composer, 'press'):
+                await composer.press('ControlOrMeta+a')
+                await composer.press('Backspace')
+            for index, line in enumerate(norm_text.split("\n")):
+                if index:
+                    await self.page.keyboard.press("Shift+Enter")
+                await self.page.keyboard.type(line, delay=random_delay(20, 45))
+            typed_dom = await self._read_composer_dom_text(composer)
+            if typed_dom is not None and _normalize_msg_text(typed_dom) != expected_norm:
+                await self._clear_unsent_automation_text(composer)
+                err_incomplete = RuntimeError("输入框写入内容不完整（可能焦点丢失或被浮层遮挡），已中止发送，本次未发送")
+                err_incomplete.sent = False
+                err_incomplete.uncertain = False
+                raise err_incomplete
         await self.assert_destination(require_composer=True)
         if self.before_send:
             await self.before_send()
@@ -2795,6 +2878,7 @@ class WebEngine:
                                 pass
                             if meta.get("ts") and 0 <= time.time() - float(meta["ts"]) < 0.4:
                                 await asyncio.sleep(min(0.18, max(0, deadline - time.monotonic())))
+                            await self._dismiss_transient_overlays()
                             await self.assert_destination()
                             await self._arm_popup_capture()
                             clicked_now = False
@@ -2979,6 +3063,7 @@ class WebEngine:
                 await button.evaluate("el => el.scrollIntoView({block: 'nearest'})")
             except Exception:
                 pass
+            await self._dismiss_transient_overlays()
             if self.before_send:
                 await self.before_send()
             await self._arm_popup_capture()

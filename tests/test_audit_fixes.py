@@ -3402,5 +3402,240 @@ class AuditV1130FixesAndPerfTests(unittest.TestCase):
             self.assertEqual(maint_mod.candidates(root=Path(tmp)), [])
 
 
+class V1160StabilityAndInteractionTests(unittest.TestCase):
+    def test_v1160_navigate_reload_hash_recovery_and_login_required_fast_fail(self):
+        from types import SimpleNamespace
+        from unittest.mock import AsyncMock
+        import web_engine
+
+        # 1) 非话题普通群在 reload() 后自动恢复 location.hash = target_ref
+        with tempfile.TemporaryDirectory() as tmp:
+            with patch.object(web_engine, 'PROFILES_DIR', Path(tmp)):
+                eng = web_engine.WebEngine({'name': 'ReloadHash'}, {})
+                eng._expected_peer = '-100501'
+                hashes = []
+                reloaded = [False]
+
+                async def _eval(script, arg=None):
+                    if 'location.hash' in str(script) and arg is not None:
+                        hashes.append(str(arg))
+                    return False
+
+                async def _reload(**kw):
+                    reloaded[0] = True
+
+                async def _wait_opened(ref, timeout=6):
+                    return reloaded[0] and '-100501' in hashes[-1:]
+
+                eng.page = SimpleNamespace(url='https://web.telegram.org/k/', evaluate=AsyncMock(side_effect=_eval), reload=AsyncMock(side_effect=_reload))
+                eng._opened_peer = AsyncMock(return_value='-999')
+                eng._close_topic_panel = AsyncMock(return_value=None)
+                eng._open_visible_chat = AsyncMock(return_value=False)
+                eng._scroll_find = AsyncMock(return_value=None)
+                eng._wait_opened = AsyncMock(side_effect=_wait_opened)
+                eng._first = AsyncMock(return_value=object())
+                eng.assert_destination = AsyncMock(return_value='-100501')
+                eng._page_auth_state = AsyncMock(return_value={'has_user_auth': True, 'has_chat_ui': True, 'has_real_auth_form': False})
+
+                asyncio.run(eng._navigate('-100501', 'DemoGroup', None, None, require_composer=True))
+                self.assertTrue(reloaded[0])
+                self.assertEqual(hashes[-1], '-100501')
+
+                # 2) 重载后页面退回真实登录表单且本地无凭证时，立即抛 LoginRequiredError 并清理 .loggedin
+                eng2 = web_engine.WebEngine({'name': 'KickedOut'}, {})
+                eng2.profile.mkdir(parents=True, exist_ok=True)
+                eng2.marker().write_text('ok', encoding='utf-8')
+                eng2._expected_peer = '-100502'
+                eng2.page = SimpleNamespace(url='https://web.telegram.org/k/', evaluate=AsyncMock(return_value=False), reload=AsyncMock(return_value=None))
+                eng2._opened_peer = AsyncMock(return_value=None)
+                eng2._close_topic_panel = AsyncMock(return_value=None)
+                eng2._open_visible_chat = AsyncMock(return_value=False)
+                eng2._scroll_find = AsyncMock(return_value=None)
+                eng2._wait_opened = AsyncMock(return_value=False)
+                eng2._page_auth_state = AsyncMock(return_value={'has_user_auth': False, 'has_chat_ui': False, 'has_real_auth_form': True})
+
+                with self.assertRaises(web_engine.LoginRequiredError):
+                    asyncio.run(eng2._navigate('-100502', 'DemoGroup2', None, None, require_composer=True))
+                self.assertFalse(eng2.marker().exists())
+
+    def test_v1160_send_text_verifies_typed_integrity_and_blocks_partial_command(self):
+        from types import SimpleNamespace
+        from unittest.mock import AsyncMock
+        import web_engine
+
+        # 模拟打字丢字导致输入框文本两次均不完整 -> 严禁调用 before_send 或发送按钮，且标记 sent=False
+        eng = web_engine.WebEngine({'name': 'IntegrityAcc'}, {})
+        comp = SimpleNamespace(
+            focus=AsyncMock(),
+            press=AsyncMock(),
+            evaluate=AsyncMock(side_effect=['签', '签']),
+        )
+        eng.page = SimpleNamespace(keyboard=SimpleNamespace(press=AsyncMock(), type=AsyncMock()), url='https://web.telegram.org/k/')
+        eng._assert_media_clear = AsyncMock(return_value=None)
+        eng.assert_destination = AsyncMock(return_value='-1001')
+        eng._composer_text = AsyncMock(return_value='')
+        eng._assert_pre_send_unrestricted = AsyncMock(return_value=None)
+        eng._focus_composer = AsyncMock(return_value=comp)
+        eng._last_out_mid = AsyncMock(return_value=10)
+        eng._dismiss_transient_overlays = AsyncMock(return_value=None)
+        eng._clear_unsent_automation_text = AsyncMock(return_value=None)
+        before_send_mock = AsyncMock()
+        eng.before_send = before_send_mock
+        eng._click_send_button = AsyncMock(return_value='clicked')
+
+        with self.assertRaisesRegex(RuntimeError, '内容不完整') as ctx:
+            asyncio.run(eng.send_text('每日签到口令'))
+        self.assertIs(getattr(ctx.exception, 'sent', None), False)
+        self.assertIs(getattr(ctx.exception, 'uncertain', None), False)
+        before_send_mock.assert_not_awaited()
+        eng._click_send_button.assert_not_awaited()
+        eng._clear_unsent_automation_text.assert_awaited_once()
+
+    def test_v1160_runner_slow_mode_wait_browser_crash_rebuild_and_peer_isolation(self):
+        from contextlib import asynccontextmanager
+        from unittest.mock import AsyncMock
+        import web_engine
+
+        # 1) 短慢速模式冷却 (<=30s) 在 0 发送前自动等待后成功发送；长冷却 (>30s) 快速失败
+        class SlowModeEngine:
+            def __init__(self, wait_s):
+                self.wait_s = wait_s
+                self.send_calls = 0
+                self.last_sent_mids = set()
+                self.last_replied = []
+                self.last_evidence = []
+                self.last_allowed_mids = []
+                self.last_draft_warning = None
+                self._expected_peer = '-101'
+                self._last_actual_peer = '-101'
+                self._next_send_at = 0.0
+                self.send_started_monotonic = None
+                self.send_started_at = '12:00:00'
+                self.before_send = None
+
+            async def opened_chat_info(self): return {'pid': '-101', 'title': 'SlowGroup'}
+            async def snapshot_incoming(self, *a, **kw): return {'peer': '-101', 'cutoff': 1.0, 'seen': []}
+            async def send_text(self, text):
+                self.send_calls += 1
+                if self.send_calls == 1:
+                    err = web_engine.ChatRestrictedError(f'群聊当前处于慢速模式冷却中（00:{self.wait_s:02d}）')
+                    err.sent = False
+                    err.uncertain = False
+                    err.restriction = {'kind': 'slow_mode', 'wait_seconds': self.wait_s}
+                    raise err
+                if self.before_send:
+                    await self.before_send()
+                self.last_sent_mids.add('701')
+                self.send_started_monotonic = time.monotonic()
+
+            async def watch_new_incoming(self, *a, **kw):
+                self.last_replied = ['签到成功']
+                self.last_allowed_mids = ['701']
+                return ['签到成功']
+
+        short_eng = SlowModeEngine(wait_s=5)
+        with patch.object(runner, '_wait_until', AsyncMock()) as wait_mock, patch.object(runner, 'record_last'), patch.object(runner, 'record_title'):
+            _, acts_ok, _, _ = asyncio.run(runner._execute_group_actions(short_eng, {}, 'Acc', {'chat': '-101', 'title': 'SlowGroup', 'message': '签到'}, {}, 0, 0, today='2026-12-29'))
+        self.assertEqual(short_eng.send_calls, 2)
+        self.assertEqual(acts_ok[0]['confirm'], 'success')
+        wait_mock.assert_awaited()
+
+        long_eng = SlowModeEngine(wait_s=120)
+        with patch.object(runner, '_wait_until', AsyncMock()) as wait_mock2, patch.object(runner, 'record_last'), patch.object(runner, 'record_title'):
+            _, acts_fail, _, _ = asyncio.run(runner._execute_group_actions(long_eng, {}, 'Acc', {'chat': '-101', 'title': 'SlowGroup', 'message': '签到'}, {}, 0, 0, today='2026-12-29'))
+        self.assertEqual(long_eng.send_calls, 1)
+        self.assertEqual(acts_fail[0]['confirm'], 'failed')
+        wait_mock2.assert_not_awaited()
+
+        # 2) 单账号多群批跑：第 2 群 0 发送前遭遇浏览器关闭异常自动重建并完成后续群；同时前一群 peer 绝不污染后续群
+        created_instances = []
+
+        class CrashRecoverEngine:
+            def __init__(self, account, cfg):
+                self.idx = len(created_instances)
+                created_instances.append(self)
+                self.page = object()
+                self.last_sent_mids = set()
+                self.last_replied = []
+                self.last_evidence = []
+                self.last_allowed_mids = []
+                self.last_draft_warning = None
+                self._expected_peer = None
+                self._last_actual_peer = None
+                self._dispatch_attempted = False
+                self._next_send_at = 0.0
+                self.send_started_monotonic = None
+                self.send_started_at = '12:00:00'
+                self.before_send = None
+                self.closed = False
+
+            def is_page_alive(self): return not self.closed
+            async def launch(self): pass
+            async def ensure_login(self): pass
+            async def close(self): self.closed = True
+            async def open_chat(self, chat_ref, *a, **kw):
+                self._expected_peer = str(chat_ref)
+                self._last_actual_peer = str(chat_ref)
+                if self.idx == 0 and str(chat_ref) == '-202':
+                    self.closed = True
+                    raise RuntimeError('Target page, context or browser has been closed')
+            async def assert_destination(self, *a, **kw): return self._expected_peer
+            async def opened_chat_info(self): return {'pid': self._expected_peer, 'title': f'G{self._expected_peer}'}
+            @asynccontextmanager
+            async def preserve_draft(self): yield
+            async def snapshot_incoming(self, *a, **kw): return {'peer': self._expected_peer, 'cutoff': 1.0, 'seen': []}
+            async def send_text(self, text):
+                self._dispatch_attempted = True
+                if self.before_send:
+                    await self.before_send()
+                self.last_sent_mids.add(f'mid-{self._expected_peer}')
+            async def watch_new_incoming(self, *a, **kw):
+                self.last_replied = ['签到成功']
+                self.last_allowed_mids = sorted(self.last_sent_mids)
+                return ['签到成功']
+
+        st = {}
+        acc = {'name': 'CrashAcc', 'groups': [
+            {'chat': '-201', 'title': 'G1', 'message': '签到'},
+            {'chat': '-202', 'title': 'G2', 'message': '签到'},
+            {'chat': '-203', 'title': 'G3', 'message': '签到'},
+        ]}
+        with patch.object(web_engine, 'WebEngine', CrashRecoverEngine), \
+             patch.object(runner, 'record_last', side_effect=lambda s, a, c, r, **kw: s.setdefault('_last', {}).setdefault(a, {}).__setitem__(c, r)), \
+             patch.object(runner, 'record_title'), \
+             patch.object(runner, 'append_history'):
+            retries = asyncio.run(runner._web_account_worker(acc, {}, st, '2026-12-29', 0, 0, 1, None, recheck=False))
+        self.assertEqual(retries, {})
+        self.assertEqual(len(created_instances), 2)
+        for cid in ('-201', '-202', '-203'):
+            self.assertEqual(st['_last']['CrashAcc'][cid]['confirm'], 'success')
+
+        # 3) LoginRequiredError 在批跑中及时熔断后续群，且后续未执行群 expected_peer 为 None 不受污染
+        class KickMidwayEngine(CrashRecoverEngine):
+            async def open_chat(self, chat_ref, *a, **kw):
+                if str(chat_ref) == '-301':
+                    self._expected_peer = '-301'
+                    self._last_actual_peer = '-301'
+                    raise web_engine.LoginRequiredError('账号登录已失效，请重新扫码')
+                raise AssertionError('熔断后不应再尝试打开后续群')
+
+        st_kick = {}
+        acc_kick = {'name': 'KickAcc', 'groups': [
+            {'chat': '-301', 'title': 'K1', 'message': '签到'},
+            {'chat': '-302', 'title': 'K2', 'message': '签到'},
+        ]}
+        with patch.object(web_engine, 'WebEngine', KickMidwayEngine), \
+             patch.object(runner, 'record_last', side_effect=lambda s, a, c, r, **kw: s.setdefault('_last', {}).setdefault(a, {}).__setitem__(c, r)), \
+             patch.object(runner, 'record_title'), \
+             patch.object(runner, 'append_history'):
+            asyncio.run(runner._web_account_worker(acc_kick, {}, st_kick, '2026-12-29', 0, 0, 1, None, recheck=False))
+        self.assertEqual(st_kick['_last']['KickAcc']['-302']['expected_peer'], None)
+        self.assertIn('登录已失效', st_kick['_last']['KickAcc']['-302']['error'])
+
+        # 4) notifications._reason 清晰映射冻结与慢速模式
+        self.assertIn('冻结', notifications._reason({'confirm': 'failed', 'sent': False, 'error': '账号已被冻结'}, {}))
+        self.assertIn('慢速模式', notifications._reason({'confirm': 'failed', 'sent': False, 'error': '群聊处于慢速模式冷却中'}, {}))
+
+
 if __name__ == '__main__':
     unittest.main()

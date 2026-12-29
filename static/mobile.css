@@ -287,9 +287,24 @@ button.icon-only,
   font-variant-numeric: tabular-nums;
   color: var(--text);
 }
-.m-kpi.is-ok { box-shadow: var(--glass-rim), var(--shadow-xs), inset 0 -2px 0 color-mix(in srgb, var(--ok) 40%, transparent), 0 4px 16px -4px color-mix(in srgb, var(--ok) 14%, transparent); }
-.m-kpi.is-warn { box-shadow: var(--glass-rim), var(--shadow-xs), inset 0 -2px 0 color-mix(in srgb, var(--warn) 44%, transparent), 0 4px 16px -4px color-mix(in srgb, var(--warn) 14%, transparent); }
-.m-kpi.is-bad { box-shadow: var(--glass-rim), var(--shadow-xs), inset 0 -2px 0 color-mix(in srgb, var(--bad) 42%, transparent), 0 4px 16px -4px color-mix(in srgb, var(--bad) 14%, transparent); }
+.m-kpi.is-ok {
+  background-image:
+    radial-gradient(120px circle at 92% 14%, color-mix(in srgb, var(--ok) 15%, transparent), transparent 68%),
+    var(--glass-specular-bg), var(--glass-sheen);
+  box-shadow: var(--glass-rim), var(--shadow-xs), inset 0 -2px 0 color-mix(in srgb, var(--ok) 44%, transparent), 0 6px 18px -4px color-mix(in srgb, var(--ok) 18%, transparent);
+}
+.m-kpi.is-warn {
+  background-image:
+    radial-gradient(120px circle at 92% 14%, color-mix(in srgb, var(--warn) 16%, transparent), transparent 68%),
+    var(--glass-specular-bg), var(--glass-sheen);
+  box-shadow: var(--glass-rim), var(--shadow-xs), inset 0 -2px 0 color-mix(in srgb, var(--warn) 46%, transparent), 0 6px 18px -4px color-mix(in srgb, var(--warn) 18%, transparent);
+}
+.m-kpi.is-bad {
+  background-image:
+    radial-gradient(120px circle at 92% 14%, color-mix(in srgb, var(--bad) 15%, transparent), transparent 68%),
+    var(--glass-specular-bg), var(--glass-sheen);
+  box-shadow: var(--glass-rim), var(--shadow-xs), inset 0 -2px 0 color-mix(in srgb, var(--bad) 44%, transparent), 0 6px 18px -4px color-mix(in srgb, var(--bad) 18%, transparent);
+}
 .m-kpi.is-ok .m-kpi-val { color: var(--ok); }
 .m-kpi.is-warn .m-kpi-val { color: var(--warn); }
 .m-kpi.is-bad .m-kpi-val { color: var(--bad); }
@@ -466,10 +481,10 @@ body.m-body textarea {
   padding: 5px;
   border: 1px solid var(--glass-border-strong);
   border-radius: 28px;
-  background: var(--glass-sheen), color-mix(in srgb, var(--raised) 86%, var(--glass) 14%);
+  background: var(--glass-sheen), color-mix(in srgb, var(--raised) 84%, var(--glass) 16%);
   backdrop-filter: blur(var(--glass-blur)) saturate(var(--glass-sat));
   -webkit-backdrop-filter: blur(var(--glass-blur)) saturate(var(--glass-sat));
-  box-shadow: var(--glass-rim), var(--shadow-lg), inset 0 1.75px 0 var(--tabbar-lip), 0 0 30px color-mix(in srgb, var(--accent) 12%, transparent);
+  box-shadow: var(--glass-rim), var(--shadow-lg), inset 0 1.75px 0 var(--tabbar-lip), 0 10px 32px -6px color-mix(in srgb, var(--accent) 18%, transparent);
   touch-action: pan-y;
 }
 html.lg-refract-ready .m-tabbar {
@@ -521,7 +536,8 @@ html.lg-refract-ready .m-tabbar {
   font-weight: 660;
 }
 .m-tabbar button[aria-current="page"] .icon {
-  transform: scale(1.08);
+  transform: scale(1.09);
+  filter: drop-shadow(0 0 7px color-mix(in srgb, var(--accent) 40%, transparent));
 }
 
 /* 底部液态玻璃抽屉 Bottom Sheet（响应 visualViewport 软键盘弹出） */

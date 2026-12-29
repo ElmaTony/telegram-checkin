@@ -8,18 +8,20 @@
   color-scheme: light;
 
   /* 空间画布与玻璃材质四级层次：canvas(L0) → paper(L1 轻透壳层) → glass/panel(L2 Hold) → raised/lens(L3 Travel) */
-  --canvas: #dce9fc;
-  --paper: linear-gradient(162deg, rgba(250, 253, 255, 0.78) 0%, rgba(241, 248, 255, 0.66) 54%, rgba(245, 249, 255, 0.74) 100%);
-  --glass: rgba(255, 255, 255, 0.66);
-  --panel: rgba(255, 255, 255, 0.72);
+  --canvas: #d8e7fd;
+  --paper: linear-gradient(162deg, rgba(251, 253, 255, 0.76) 0%, rgba(239, 247, 255, 0.64) 54%, rgba(244, 248, 255, 0.72) 100%);
+  --glass: rgba(255, 255, 255, 0.64);
+  --panel: rgba(255, 255, 255, 0.70);
   --panel-solid: #ffffff;
   --rail: rgba(242, 248, 255, 0.56);
-  --soft: rgba(226, 238, 254, 0.52);
-  --soft-hover: rgba(210, 229, 254, 0.76);
+  --soft: rgba(224, 237, 254, 0.52);
+  --soft-hover: rgba(208, 228, 254, 0.78);
   --raised: rgba(255, 255, 255, 0.88);
   --seg-active: rgba(255, 255, 255, 0.98);
-  --lens-bg: linear-gradient(148deg, rgba(255, 255, 255, 0.98) 0%, rgba(226, 241, 255, 0.86) 44%, rgba(238, 234, 255, 0.80) 74%, rgba(255, 255, 255, 0.96) 100%);
-  --lens-active-text: #0055ba;
+  --lens-bg:
+    radial-gradient(120% 76% at 50% -18%, rgba(255, 255, 255, 1) 0%, rgba(255, 255, 255, 0.34) 52%, transparent 74%),
+    linear-gradient(148deg, rgba(255, 255, 255, 0.98) 0%, rgba(222, 239, 255, 0.88) 44%, rgba(236, 232, 255, 0.82) 74%, rgba(255, 255, 255, 0.96) 100%);
+  --lens-active-text: #0052b4;
 
   /* 双主题自适应微高光语义变量（根治暗色主题硬编码浅白边） */
   --surface-lip: rgba(255, 255, 255, 0.92);
@@ -153,10 +155,10 @@
   --forum-fill: rgba(109, 40, 217, 0.11);
 
   /* 弥散氛围与多层柔影（Apple 冰川极光通透光场） */
-  --ambient-1: rgba(56, 152, 255, 0.38);
-  --ambient-2: rgba(108, 202, 255, 0.34);
-  --ambient-3: rgba(154, 124, 255, 0.30);
-  --ambient-4: rgba(255, 192, 168, 0.24);
+  --ambient-1: rgba(46, 146, 255, 0.44);
+  --ambient-2: rgba(92, 198, 255, 0.38);
+  --ambient-3: rgba(146, 114, 255, 0.34);
+  --ambient-4: rgba(255, 182, 156, 0.28);
 
   --shadow-xs: 0 1px 2.5px rgba(10, 32, 74, 0.06);
   --shadow-sm: 0 8px 24px rgba(0, 56, 132, 0.08), 0 2px 5px rgba(15, 23, 42, 0.05);
@@ -195,18 +197,20 @@
 :root[data-theme="dark"] {
   color-scheme: dark;
 
-  --canvas: #070b18;
-  --paper: linear-gradient(162deg, rgba(16, 23, 40, 0.78) 0%, rgba(12, 18, 34, 0.70) 56%, rgba(15, 22, 38, 0.76) 100%);
-  --glass: rgba(22, 31, 52, 0.64);
-  --panel: rgba(24, 34, 56, 0.66);
-  --panel-solid: #171d2c;
-  --rail: rgba(14, 19, 32, 0.60);
-  --soft: rgba(36, 48, 76, 0.52);
-  --soft-hover: rgba(54, 68, 104, 0.70);
-  --raised: rgba(22, 31, 52, 0.90);
+  --canvas: #060a16;
+  --paper: linear-gradient(162deg, rgba(16, 24, 43, 0.76) 0%, rgba(11, 17, 33, 0.68) 56%, rgba(15, 22, 40, 0.74) 100%);
+  --glass: rgba(22, 32, 54, 0.62);
+  --panel: rgba(24, 35, 59, 0.64);
+  --panel-solid: #161c2b;
+  --rail: rgba(13, 18, 32, 0.58);
+  --soft: rgba(36, 49, 78, 0.52);
+  --soft-hover: rgba(54, 70, 108, 0.72);
+  --raised: rgba(21, 31, 54, 0.90);
   --seg-active: rgba(82, 98, 136, 0.86);
-  --lens-bg: linear-gradient(150deg, rgba(255, 255, 255, 0.26) 0%, rgba(86, 178, 255, 0.26) 44%, rgba(156, 128, 255, 0.20) 74%, rgba(255, 255, 255, 0.20) 100%);
-  --lens-active-text: #f6faff;
+  --lens-bg:
+    radial-gradient(120% 76% at 50% -18%, rgba(255, 255, 255, 0.34) 0%, rgba(120, 196, 255, 0.14) 52%, transparent 74%),
+    linear-gradient(150deg, rgba(255, 255, 255, 0.28) 0%, rgba(82, 178, 255, 0.28) 44%, rgba(156, 128, 255, 0.22) 74%, rgba(255, 255, 255, 0.20) 100%);
+  --lens-active-text: #f7fbff;
 
   --surface-lip: rgba(255, 255, 255, 0.22);
   --surface-lip-soft: rgba(255, 255, 255, 0.12);
@@ -335,18 +339,20 @@
 @media (prefers-color-scheme: dark) {
   :root:not([data-theme="light"]) {
     color-scheme: dark;
-    --canvas: #070b18;
-    --paper: linear-gradient(162deg, rgba(16, 23, 40, 0.78) 0%, rgba(12, 18, 34, 0.70) 56%, rgba(15, 22, 38, 0.76) 100%);
-    --glass: rgba(22, 31, 52, 0.64);
-    --panel: rgba(24, 34, 56, 0.66);
-    --panel-solid: #171d2c;
-    --rail: rgba(14, 19, 32, 0.60);
-    --soft: rgba(36, 48, 76, 0.52);
-    --soft-hover: rgba(54, 68, 104, 0.70);
-    --raised: rgba(22, 31, 52, 0.90);
+    --canvas: #060a16;
+    --paper: linear-gradient(162deg, rgba(16, 24, 43, 0.76) 0%, rgba(11, 17, 33, 0.68) 56%, rgba(15, 22, 40, 0.74) 100%);
+    --glass: rgba(22, 32, 54, 0.62);
+    --panel: rgba(24, 35, 59, 0.64);
+    --panel-solid: #161c2b;
+    --rail: rgba(13, 18, 32, 0.58);
+    --soft: rgba(36, 49, 78, 0.52);
+    --soft-hover: rgba(54, 70, 108, 0.72);
+    --raised: rgba(21, 31, 54, 0.90);
     --seg-active: rgba(82, 98, 136, 0.86);
-    --lens-bg: linear-gradient(150deg, rgba(255, 255, 255, 0.26) 0%, rgba(86, 178, 255, 0.26) 44%, rgba(156, 128, 255, 0.20) 74%, rgba(255, 255, 255, 0.20) 100%);
-    --lens-active-text: #f6faff;
+    --lens-bg:
+      radial-gradient(120% 76% at 50% -18%, rgba(255, 255, 255, 0.34) 0%, rgba(120, 196, 255, 0.14) 52%, transparent 74%),
+      linear-gradient(150deg, rgba(255, 255, 255, 0.28) 0%, rgba(82, 178, 255, 0.28) 44%, rgba(156, 128, 255, 0.22) 74%, rgba(255, 255, 255, 0.20) 100%);
+    --lens-active-text: #f7fbff;
     --surface-lip: rgba(255, 255, 255, 0.22);
     --surface-lip-soft: rgba(255, 255, 255, 0.12);
     --input-inset-bottom: rgba(255, 255, 255, 0.10);
@@ -603,11 +609,11 @@ pre {
 .lg-lens::after {
   content: "";
   position: absolute;
-  inset: 1px 7% auto 7%;
-  height: 48%;
+  inset: 1px 6% auto 6%;
+  height: 50%;
   border-radius: inherit;
-  background: linear-gradient(180deg, rgba(255, 255, 255, 0.84) 0%, rgba(255, 255, 255, 0.16) 55%, transparent 100%);
-  opacity: var(--lens-sheen-opacity, 0.78);
+  background: linear-gradient(180deg, rgba(255, 255, 255, 0.90) 0%, rgba(255, 255, 255, 0.22) 52%, transparent 100%);
+  opacity: var(--lens-sheen-opacity, 0.84);
   pointer-events: none;
 }
 html.lg-refract-ready .lg-lens {
@@ -615,12 +621,16 @@ html.lg-refract-ready .lg-lens {
   -webkit-backdrop-filter: url(#lg-refract-pill) blur(var(--glass-blur-sm)) saturate(var(--glass-sat));
 }
 .lg-lens.is-traveling {
-  filter: brightness(calc(1.04 + var(--lg-travel, 0.3) * 0.08));
-  box-shadow: var(--lens-shadow), 0 0 calc(18px + var(--lg-travel, 0.3) * 18px) color-mix(in srgb, var(--accent) 32%, transparent);
+  filter: brightness(calc(1.04 + var(--lg-travel, 0.3) * 0.09)) saturate(calc(1.04 + var(--lg-travel, 0.3) * 0.14));
+  box-shadow: var(--lens-shadow), 0 0 calc(20px + var(--lg-travel, 0.3) * 20px) color-mix(in srgb, var(--accent) 34%, transparent);
+}
+.lg-lens.is-traveling::before,
+.lg-lens.is-dragging::before {
+  opacity: 1;
 }
 .lg-lens.is-dragging {
-  filter: brightness(1.09) saturate(1.16);
-  box-shadow: var(--lens-shadow), 0 12px 30px color-mix(in srgb, var(--accent) 34%, transparent);
+  filter: brightness(1.10) saturate(1.18);
+  box-shadow: var(--lens-shadow), 0 12px 32px color-mix(in srgb, var(--accent) 36%, transparent);
 }
 .lg-lens.is-pressed {
   filter: brightness(1.07) saturate(1.12);
@@ -1133,39 +1143,56 @@ h1, h2, h3, .eyebrow, .small-note, .surface-title > h2, .surface-title > .small-
   display: inline-flex;
   align-items: center;
   gap: 4px;
-  padding: 1.5px 8.5px;
+  padding: 1.5px 9px;
   border: 1px solid color-mix(in srgb, var(--line) 85%, transparent);
   border-radius: var(--r-pill);
-  background: color-mix(in srgb, var(--soft) 80%, transparent);
-  box-shadow: inset 0 1px 0 var(--badge-lip);
+  background-color: color-mix(in srgb, var(--soft) 80%, transparent);
+  background-image: linear-gradient(180deg, color-mix(in srgb, var(--surface-lip) 36%, transparent) 0%, transparent 62%);
+  box-shadow: inset 0 1px 0 var(--badge-lip), 0 1px 2px rgba(15, 23, 42, 0.04);
   color: var(--muted);
   font-size: 11px;
-  font-weight: 600;
+  font-weight: 610;
   line-height: 1.55;
   white-space: nowrap;
 }
-.status-badge.success { background: var(--ok-fill); color: var(--ok); border-color: color-mix(in srgb, var(--ok) 28%, transparent); }
-.status-badge.unconfirmed { background: var(--warn-fill); color: var(--warn); border-color: color-mix(in srgb, var(--warn) 30%, transparent); }
-.status-badge.failed { background: var(--bad-fill); color: var(--bad); border-color: color-mix(in srgb, var(--bad) 28%, transparent); }
+.status-badge.success {
+  background-color: var(--ok-fill);
+  color: var(--ok);
+  border-color: color-mix(in srgb, var(--ok) 32%, transparent);
+  box-shadow: inset 0 1px 0 var(--badge-lip), 0 2px 8px -2px color-mix(in srgb, var(--ok) 22%, transparent);
+}
+.status-badge.unconfirmed {
+  background-color: var(--warn-fill);
+  color: var(--warn);
+  border-color: color-mix(in srgb, var(--warn) 34%, transparent);
+  box-shadow: inset 0 1px 0 var(--badge-lip), 0 2px 8px -2px color-mix(in srgb, var(--warn) 24%, transparent);
+}
+.status-badge.failed {
+  background-color: var(--bad-fill);
+  color: var(--bad);
+  border-color: color-mix(in srgb, var(--bad) 32%, transparent);
+  box-shadow: inset 0 1px 0 var(--badge-lip), 0 2px 8px -2px color-mix(in srgb, var(--bad) 22%, transparent);
+}
 .status-badge.legacy,
-.status-badge.disabled { background: var(--soft); color: var(--muted); border-color: var(--line); }
+.status-badge.disabled { background-color: var(--soft); color: var(--muted); border-color: var(--line); }
 
 .tag {
   display: inline-flex;
   align-items: center;
-  padding: 1.5px 8px;
-  border: 1px solid color-mix(in srgb, var(--accent-line) 72%, transparent);
-  border-radius: 6.5px;
-  background: color-mix(in srgb, var(--accent-fill) 82%, transparent);
-  box-shadow: inset 0 1px 0 var(--badge-lip);
+  padding: 1.5px 8.5px;
+  border: 1px solid color-mix(in srgb, var(--accent-line) 74%, transparent);
+  border-radius: 7px;
+  background-color: color-mix(in srgb, var(--accent-fill) 82%, transparent);
+  background-image: linear-gradient(180deg, color-mix(in srgb, var(--surface-lip) 32%, transparent) 0%, transparent 64%);
+  box-shadow: inset 0 1px 0 var(--badge-lip), 0 1px 2px rgba(15, 23, 42, 0.04);
   color: var(--accent-text);
   font-size: 11px;
   font-weight: 600;
   line-height: 1.5;
 }
-.tag.tag-selected { background: var(--accent-fill); color: var(--accent-text); border-color: var(--accent); }
-.tag.tag-checkin { background: var(--ok-fill); color: var(--ok); border-color: color-mix(in srgb, var(--ok) 40%, transparent); }
-.tag-muted { background: var(--soft); color: var(--muted); border-color: var(--line); }
+.tag.tag-selected { background-color: var(--accent-fill); color: var(--accent-text); border-color: var(--accent); }
+.tag.tag-checkin { background-color: var(--ok-fill); color: var(--ok); border-color: color-mix(in srgb, var(--ok) 40%, transparent); }
+.tag-muted { background-color: var(--soft); color: var(--muted); border-color: var(--line); }
 
 .panel {
   position: relative;
@@ -1308,24 +1335,24 @@ h1, h2, h3, .eyebrow, .small-note, .surface-title > h2, .surface-title > .small-
 .notifications:popover-open { display: flex; }
 .toast {
   position: relative;
-  padding: 11px 16px 11px 18px;
+  padding: 11px 16px 11px 19px;
   border: 1px solid var(--glass-border-strong);
-  border-radius: var(--r-lg);
-  background: var(--raised);
+  border-radius: var(--r-xl);
+  background: var(--glass-sheen), color-mix(in srgb, var(--raised) 88%, var(--glass) 12%);
   backdrop-filter: blur(var(--glass-blur-sm)) saturate(var(--glass-sat));
   -webkit-backdrop-filter: blur(var(--glass-blur-sm)) saturate(var(--glass-sat));
   color: var(--text);
-  box-shadow: var(--glass-rim), var(--shadow-lg);
+  box-shadow: var(--glass-rim), var(--shadow-lg), 0 0 24px -6px color-mix(in srgb, var(--accent) 18%, transparent);
   font-size: 13px;
   font-weight: 560;
   overflow: hidden;
   overflow-wrap: anywhere;
 }
-.toast::before { content: ""; position: absolute; inset: 0 auto 0 0; width: 3px; background: var(--accent); }
+.toast::before { content: ""; position: absolute; inset: 8px auto 8px 6px; width: 3.5px; border-radius: var(--r-pill); background: var(--accent); box-shadow: 0 0 8px color-mix(in srgb, var(--accent) 44%, transparent); }
 .toast.error { color: var(--bad); }
-.toast.error::before { background: var(--bad); }
+.toast.error::before { background: var(--bad); box-shadow: 0 0 8px color-mix(in srgb, var(--bad) 44%, transparent); }
 .toast.warn { color: var(--warn); }
-.toast.warn::before { background: var(--warn); }
+.toast.warn::before { background: var(--warn); box-shadow: 0 0 8px color-mix(in srgb, var(--warn) 44%, transparent); }
 .file-import { display: none; }
 
 @keyframes dialog-glass-in {
@@ -2179,13 +2206,25 @@ html.lg-refract-ready .picker-popover {
   min-height: 22px;
   margin: 0;
   padding: 0;
-  border: 1px solid color-mix(in srgb, var(--line-strong) 82%, var(--glass-border));
+  border: 1px solid color-mix(in srgb, var(--line-strong) 84%, var(--glass-border-strong));
   border-radius: var(--r-pill);
-  background-color: color-mix(in srgb, var(--soft-hover) 86%, rgba(15, 23, 42, 0.10));
+  background-color: color-mix(in srgb, var(--soft-hover) 86%, rgba(15, 23, 42, 0.12));
   background-image: none;
-  box-shadow: inset 0 1.5px 3.5px rgba(15, 23, 42, 0.16), inset 0 -1px 0 rgba(255, 255, 255, 0.45);
+  box-shadow: inset 0 1.5px 3.5px var(--input-inset-top), inset 0 -1px 0 var(--input-inset-bottom);
   transition: background-color 0.22s ease, border-color 0.22s ease, box-shadow 0.22s ease;
   cursor: pointer;
+}
+:root[data-theme="dark"] .switch-toggle input[type="checkbox"],
+:root[data-theme="dark"] .m-switch-row input[type="checkbox"] {
+  background-color: rgba(44, 58, 92, 0.78);
+  border-color: rgba(255, 255, 255, 0.24);
+}
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]) .switch-toggle input[type="checkbox"],
+  :root:not([data-theme="light"]) .m-switch-row input[type="checkbox"] {
+    background-color: rgba(44, 58, 92, 0.78);
+    border-color: rgba(255, 255, 255, 0.24);
+  }
 }
 .switch-toggle input[type="checkbox"]:active:not(:disabled),
 .m-switch-row input[type="checkbox"]:active:not(:disabled) {

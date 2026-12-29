@@ -119,10 +119,13 @@ export function consumeHashToken(){
  }catch{}
  return decoded;
 }
+let _unauthorizedHandler=null;
+export function setUnauthorizedHandler(fn){_unauthorizedHandler=typeof fn==='function'?fn:null;}
 export function syncLockButton(){const btn=document.querySelector('#logout-token-btn');if(btn)btn.hidden=!getSavedToken();}
 export function handleUnauthorized(sentToken=''){
  if(String(sentToken||'')!==getSavedToken())return;
  clearSavedToken();
+ if(_unauthorizedHandler){try{_unauthorizedHandler('访问令牌已失效或尚未验证，请输入有效访问令牌后继续使用');}catch{}}
  const errBox=document.querySelector('#token-error');if(errBox){errBox.hidden=true;errBox.textContent='';}
  const dialog=document.querySelector('#token-dialog');if(dialog&&!dialog.open)dialog.showModal();
 }
