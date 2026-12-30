@@ -570,8 +570,9 @@ class WebEngine:
                         pass
                 try:
                     await page.goto(BASE_URL, wait_until="domcontentloaded", timeout=15000)
-                except Exception:
-                    pass
+                except Exception as err:
+                    log.warning('[%s] 自动切回 Web K 失败：%s', self.name, err)
+                    return False
                 return True
         return False
 
@@ -629,6 +630,14 @@ class WebEngine:
                         ):
                             await asyncio.sleep(0.3)
                             continue
+                        if auth_after is not None and auth_after.get('has_user_auth') and not auth_after.get('has_real_chat_content'):
+                            try:
+                                await self.page.wait_for_function(
+                                    "() => !!document.querySelector('.chatlist-chat[data-peer-id], .bubbles .bubble[data-mid]')",
+                                    timeout=5000,
+                                )
+                            except Exception:
+                                pass
                 if self.profile.exists():
                     try:
                         self.marker().write_text("ok", encoding="utf-8")
@@ -1705,10 +1714,7 @@ class WebEngine:
         await self.page.reload(wait_until="domcontentloaded", timeout=12000)
         # 重载后若漂移至 Web A/Z，立即强制切回 Web K
         try:
-            cur_url = str(getattr(self.page, 'url', '') or '')
-            if re.search(r'web\.telegram\.org/(?:a|z)(?:/|$)', cur_url, re.IGNORECASE):
-                await self.page.evaluate("() => { try { localStorage.setItem('kz_version', 'K'); } catch (_) {} }")
-                await self._goto_telegram(BASE_URL, timeout=15000)
+            await self.ensure_web_k()
         except Exception:
             pass
         # 若账号已被踢出显示真实登录表单且本地无凭证，立即快速熔断避免继续盲找
@@ -2129,7 +2135,44 @@ class WebEngine:
         except Exception:
             return None
 
-    async def _track_sent_mid(self, pre_mid):
+    _CONN_STATE_JS = r"""() => {
+        if (typeof navigator !== 'undefined' && navigator.onLine === false) return {ready: false, reason: 'offline'};
+        const nodes = document.querySelectorAll('.sidebar-header, .chat-info, .connection-status, .topbar');
+        for (const n of nodes) {
+            if (!n || (typeof n.checkVisibility === 'function' && !n.checkVisibility())) continue;
+            const txt = (n.innerText || '').trim();
+            if (!txt) continue;
+            if (/\b(?:Waiting for network|Connecting|Reconnecting)\b|等待网络|正在连接|重新连接/i.test(txt)) {
+                return {ready: false, reason: txt.slice(0, 60)};
+            }
+        }
+        return {ready: true};
+    }"""
+
+    async def _wait_connection_ready(self, timeout=10.0):
+        """发送前短暂确认 Telegram 网页未处于断网/重连状态，避免卡死在临时发送气泡。"""
+        if not self.page or not hasattr(self.page, 'evaluate'):
+            return
+        deadline = time.monotonic() + max(0.0, float(timeout or 0.0))
+        logged_wait = False
+        while True:
+            try:
+                st = await self.page.evaluate(self._CONN_STATE_JS)
+            except Exception:
+                return
+            if not isinstance(st, dict) or st.get('ready') is not False:
+                if logged_wait:
+                    log.info('[%s] Telegram 网络连接已恢复，继续执行发送', self.name)
+                return
+            if time.monotonic() >= deadline:
+                log.warning('[%s] 等待 Telegram 网络重连超时（%s），仍尝试继续当前操作', self.name, st.get('reason') or 'connecting')
+                return
+            if not logged_wait:
+                log.info('[%s] 检测到 Telegram 正在重连/同步（%s），短暂等待就绪后再发送', self.name, st.get('reason') or 'connecting')
+                logged_wait = True
+            await asyncio.sleep(0.35)
+
+    async def _track_sent_mid(self, pre_mid, timeout=15.0):
         """发送完成后登记这条消息的 data-mid 到 last_sent_mids。
 
         之后凡是气泡上 data-reply-to-mid 命中的 is-in 消息，都是
@@ -2138,7 +2181,7 @@ class WebEngine:
         bot 随后删除我的消息也不影响：mid 在发出的瞬间就登记好了。
         """
         boundary = self._capture_by_chat.get(self._mids_chat, {})
-        deadline = time.monotonic() + 12
+        deadline = time.monotonic() + max(3.0, float(timeout or 15.0))
         existing = set(self.last_sent_mids)
         observed_ids = set()
         confirmed_aliases = set()
@@ -2417,6 +2460,7 @@ class WebEngine:
                 err_incomplete.uncertain = False
                 raise err_incomplete
         await self.assert_destination(require_composer=True)
+        await self._wait_connection_ready()
         if self.before_send:
             await self.before_send()
 
@@ -2502,7 +2546,7 @@ class WebEngine:
 
         enter_pressed = False
         try:
-            if cur_text and cur_text != norm_text.strip() and hasattr(composer, 'press'):
+            if cur_text and _normalize_msg_text(cur_text) != _normalize_msg_text(norm_text) and hasattr(composer, 'press'):
                 await self._focus_composer(composer)
                 await composer.press('ControlOrMeta+a')
                 await composer.press('Backspace')
@@ -2533,7 +2577,7 @@ class WebEngine:
                 return
         if not await self._has_new_outgoing_since(pre_mid, capture_since):
             cur_after_enter = (await self._composer_text()).strip()
-            if cur_after_enter == norm_text.strip():
+            if _normalize_msg_text(cur_after_enter) == _normalize_msg_text(norm_text):
                 retry_btn = await self._click_send_button(on_dispatch=_mark_dispatched)
                 if retry_btn in ('clicked', 'uncertain'):
                     self._start_send_clock(capture_since)
@@ -2705,6 +2749,7 @@ class WebEngine:
                 await el.dispose()
 
         await self.assert_destination(require_composer=True)
+        await self._wait_connection_ready()
         await self._arm_popup_capture()
         # 4) 点预览层的发送按钮（Enter 在预览层不保证触发）
         btn = await self._media_control(preview,['.simple-message-input-confirm','.btn-send'],'发送按钮')
@@ -2721,11 +2766,11 @@ class WebEngine:
 
         # 5) 验证预览层消失 = 已发出
         try:
-            await preview.wait_for_element_state('hidden',timeout=4000)
+            await preview.wait_for_element_state('hidden',timeout=6000)
         except Exception as error:
             await self._raise_if_unsent_restricted(pre_mid, capture_since)
             raise RuntimeError('图片发送结果待核对，请先核对消息，不要直接重发') from error
-        await self._track_sent_mid(pre_mid)
+        await self._track_sent_mid(pre_mid, timeout=25.0)
 
     _ARM_POPUP_CAPTURE_JS = r"""() => {
         const clean = v => String(v || '').replace(/[\u200b-\u200f\uFEFF\uFE0E\uFE0F\uE000-\uF8FF]/g, '').trim();
@@ -3064,10 +3109,12 @@ class WebEngine:
             except Exception:
                 pass
             await self._dismiss_transient_overlays()
+            await self._wait_connection_ready()
             if self.before_send:
                 await self.before_send()
             await self._arm_popup_capture()
             capture_since = time.time()
+            self._dispatch_attempted = True
             try:
                 await button.click(timeout=2000)
             except Exception as original:

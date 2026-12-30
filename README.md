@@ -11,7 +11,7 @@
   <p>无需申请 <code>api_id</code> / <code>api_hash</code>，扫码一次持久保持登录，支持桌面端、手机端 <code>/m</code> 遥控及低配 Windows / Linux 云服务器 7×24 无人值守运行。</p>
 
   <p>
-    <a href="#下载与校验"><strong>下载 v1.16.0</strong></a> ·
+    <a href="#下载与校验"><strong>下载 v1.16.1</strong></a> ·
     <a href="#架构总览">架构总览</a> ·
     <a href="#核心功能手册">核心功能</a> ·
     <a href="#界面预览">界面预览</a> ·
@@ -133,12 +133,12 @@ flowchart LR
 
 ## 下载与校验
 
-当前稳定版本：**v1.16.0**。独立发行包提供 **Windows x64** 版本（内置完整 Python 运行环境，解压即用，首次启动前按命令下载 Chromium 内核即可）；Linux / macOS 用户请下载完整发行源码包或通过源码方式运行。
+当前稳定版本：**v1.16.1**。独立发行包提供 **Windows x64** 版本（内置完整 Python 运行环境，解压即用，首次启动前按命令下载 Chromium 内核即可）；Linux / macOS 用户请下载完整发行源码包或通过源码方式运行。
 
 | 平台与架构 | 发行包 | SHA-256 校验 |
 | --- | --- | --- |
-| **Windows x64 独立发行包** | [`telegram-checkin-v1.16.0-windows-x64.zip`](https://github.com/ElmaTony/telegram-checkin/releases/download/v1.16.0/telegram-checkin-v1.16.0-windows-x64.zip) | [`.sha256`](https://github.com/ElmaTony/telegram-checkin/releases/download/v1.16.0/telegram-checkin-v1.16.0-windows-x64.zip.sha256) |
-| **完整发行源码包（全平台）** | [`telegram-checkin-v1.16.0.zip`](https://github.com/ElmaTony/telegram-checkin/releases/download/v1.16.0/telegram-checkin-v1.16.0.zip) | [`.sha256`](https://github.com/ElmaTony/telegram-checkin/releases/download/v1.16.0/telegram-checkin-v1.16.0.zip.sha256) |
+| **Windows x64 独立发行包** | [`telegram-checkin-v1.16.1-windows-x64.zip`](https://github.com/ElmaTony/telegram-checkin/releases/download/v1.16.1/telegram-checkin-v1.16.1-windows-x64.zip) | [`.sha256`](https://github.com/ElmaTony/telegram-checkin/releases/download/v1.16.1/telegram-checkin-v1.16.1-windows-x64.zip.sha256) |
+| **完整发行源码包（全平台）** | [`telegram-checkin-v1.16.1.zip`](https://github.com/ElmaTony/telegram-checkin/releases/download/v1.16.1/telegram-checkin-v1.16.1.zip) | [`.sha256`](https://github.com/ElmaTony/telegram-checkin/releases/download/v1.16.1/telegram-checkin-v1.16.1.zip.sha256) |
 
 [最新发行页](https://github.com/ElmaTony/telegram-checkin/releases/latest) · [全部历史版本](https://github.com/ElmaTony/telegram-checkin/releases)
 
@@ -147,13 +147,13 @@ flowchart LR
 
 ```powershell
 # Windows (PowerShell)
-Get-FileHash .\telegram-checkin-v1.16.0-windows-x64.zip -Algorithm SHA256
+Get-FileHash .\telegram-checkin-v1.16.1-windows-x64.zip -Algorithm SHA256
 ```
 
 ```bash
 # Linux / macOS（校验完整源码包）
-sha256sum -c telegram-checkin-v1.16.0.zip.sha256
-# 或 macOS：shasum -a 256 -c telegram-checkin-v1.16.0.zip.sha256
+sha256sum -c telegram-checkin-v1.16.1.zip.sha256
+# 或 macOS：shasum -a 256 -c telegram-checkin-v1.16.1.zip.sha256
 ```
 
 </details>

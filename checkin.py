@@ -43,7 +43,7 @@ from core.log import setup_logging
 from core.logic import (click_steps, collect_recheck_targets, collect_unsent_retry_targets,
                         group_actions, infer_method, judge_replies, merge_action_results)
 from core.paths import configure_browser_path, visible_browser_available
-from core.runner import clean_title, run_probe_round, run_web_round
+from core.runner import ACTIVITY, _UI_LOCK, clean_title, run_probe_round, run_web_round
 from core.state import load_state
 from core.timeutil import now as local_now
 from core import scheduler, notifications, messager, updater
@@ -375,7 +375,14 @@ async def maybe_auto_retry_unsent(run_round_fn, cfg, retry_map, *, today, accoun
     total_chats = sum(len(v) for v in targets.values())
     log.info('[瞬时故障补试] 本轮有 %d 个账号共 %d 个未发送瞬时失败会话，将在 %d 秒后安全补跑一次', len(targets), total_chats, delay)
     if delay > 0:
-        await sleep_fn(delay)
+        with _UI_LOCK:
+            ACTIVITY['act'] = f'等待瞬时故障补试（{delay}s）'
+        try:
+            await sleep_fn(delay)
+        finally:
+            with _UI_LOCK:
+                if ACTIVITY.get('act', '').startswith('等待瞬时故障补试'):
+                    ACTIVITY['act'] = ''
     state = load_state()
     targets = collect_unsent_retry_targets(cfg, state, today, only=only, accounts=accounts)
     if not targets:
@@ -423,7 +430,14 @@ async def maybe_auto_recheck(run_round_fn, cfg, retry_map, *, today, accounts=No
     delay = max(0, min(300, int(45 if raw_delay is None else raw_delay)))
     log.info('[自动补查] 本轮有 %d 个账号存在未确认会话，将在 %d 秒后执行只读补查（不重发消息）', len(targets), delay)
     if delay > 0:
-        await sleep_fn(delay)
+        with _UI_LOCK:
+            ACTIVITY['act'] = f'等待自动只读补查（{delay}s）'
+        try:
+            await sleep_fn(delay)
+        finally:
+            with _UI_LOCK:
+                if ACTIVITY.get('act', '').startswith('等待自动只读补查'):
+                    ACTIVITY['act'] = ''
     state = load_state()
     targets = collect_recheck_targets(cfg, state, today, only=only, accounts=accounts)
     if not targets:

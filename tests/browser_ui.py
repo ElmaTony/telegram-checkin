@@ -522,36 +522,48 @@ async def main():
   assert not await save_btn.is_disabled()
   status.pop('update_status',None)
 
-  # v1.14.5: 已停用账号的「账号签到」按钮在刷新与轮询后保持禁用，不被 syncExecutionButtons 误解锁
+  # v1.14.5 & v1.16.1: 无草稿修改时点击「重新载入」直接刷新最新配置（不误弹放弃草稿确认框），且已停用账号的「账号签到」保持禁用
   cfg['accounts'][0]['enabled']=False
   status['accounts'][0]['enabled']=False
   await page.get_by_role('button',name='签到工作台',exact=True).click()
   await page.get_by_role('button',name='账号与规则',exact=True).click()
   await page.get_by_role('button',name='重新载入',exact=True).click()
-  await page.get_by_role('button',name='放弃草稿并载入',exact=True).click()
-  await page.locator('#modal').wait_for(state='hidden')
+  assert not await page.locator('#modal').is_visible()
+  await page.locator('.toast').filter(has_text='已重新载入最新配置').wait_for(state='visible')
   async with page.expect_response('**/api/status'):pass
   acc_run_btn=page.locator('[data-action="run-account"][data-account="主账号"]')
   assert await acc_run_btn.is_disabled()
+  # 有未保存草稿修改时点击「重新载入」仍弹出放弃确认框
+  await page.locator('[data-global="reply_wait_seconds"]').fill('9')
+  await page.get_by_role('button',name='重新载入',exact=True).click()
+  await page.get_by_role('button',name='放弃草稿并载入',exact=True).click()
+  await page.locator('#modal').wait_for(state='hidden')
   cfg['accounts'][0]['enabled']=True
   status['accounts'][0]['enabled']=True
 
-  # v1.15.0: 1) 点击顶部「已完成」KPI 卡片筛选后，列表排除已停用且带今日成功记录的群，与 KPI 计数 1:1 对齐
+  # v1.15.0 & v1.16.1: 1) 点击顶部「已完成」KPI 卡片筛选 + 整行点击任务表切换右侧详情检查器
   await page.get_by_role('button',name='签到工作台',exact=True).click()
   await page.locator('#metric-success').click()
   succ_rows=await page.locator('tbody tr[data-row-key]').count()
   assert await page.locator('tr[data-row-key=\'["主账号","-909"]\']').count()==0
   assert succ_rows==2,succ_rows
   await page.locator('#metric-success').click()
+  row_cnt=await page.locator('tbody tr[data-row-key]').count()
+  if row_cnt>=2:
+   target_tr=page.locator('tbody tr[data-row-key]').nth(1)
+   target_key=await target_tr.get_attribute('data-row-key')
+   await target_tr.locator('.result-cell').click()
+   assert await page.locator('.inspector').get_attribute('data-inspected-key')==target_key
 
-  # 2) Liquid Glass 2.0 SVG 光学滤镜使用 feComposite[operator="arithmetic"] 且移除旧 feBlend / #lg-refract-btn
+  # 2) Liquid Glass 2.1 SVG 光学滤镜（pill / rim / bar）使用 feComposite[operator="arithmetic"] 且移除旧 feBlend
   lg_info=await page.evaluate('''() => ({
    pillArith: document.querySelectorAll('#lg-refract-pill feComposite[operator="arithmetic"]').length,
    rimArith: document.querySelectorAll('#lg-refract-rim feComposite[operator="arithmetic"]').length,
+   barArith: document.querySelectorAll('#lg-refract-bar feComposite[operator="arithmetic"]').length,
    blendCount: document.querySelectorAll('#lg-optical-defs feBlend').length,
    oldBtnFilter: Boolean(document.querySelector('#lg-refract-btn')),
   })''')
-  assert lg_info['pillArith']==2 and lg_info['rimArith']==2 and lg_info['blendCount']==0 and not lg_info['oldBtnFilter'],lg_info
+  assert lg_info['pillArith']==2 and lg_info['rimArith']==2 and lg_info['barArith']==2 and lg_info['blendCount']==0 and not lg_info['oldBtnFilter'],lg_info
 
   # 3) 退出令牌立即清敏并渲染「工作台已锁定」空态，关闭弹窗后点导航在免令牌环境下自动恢复
   await page.evaluate("() => { localStorage.setItem('checkin_gui_token','demo-tok'); const b=document.querySelector('#logout-token-btn'); if(b)b.hidden=false; }")

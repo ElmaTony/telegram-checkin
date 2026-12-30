@@ -2314,8 +2314,10 @@ async function handleAction(el){
  if(act==='cancel-update'){
   const res=await api('/api/update/cancel',{},{allowSoftFail:true});
   await refreshAll(true);
-  const benign=['no_active_update','not_running'].includes(String(res?.code||''));
-  notify(res.message||res.error||'已请求取消更新',res.ok===false&&!benign);
+  const reason=String(res?.reason||res?.code||'');
+  const benign=['no_active_update','not_running'].includes(reason);
+  const msg=res.message||res.error||(benign?'当前没有进行中的更新下载':'已请求取消更新');
+  notify(msg,res.ok===false&&!benign);
   return;
  }
  if(act==='restart-service'){
@@ -2396,7 +2398,15 @@ document.addEventListener('click',ev=>{
  }
  sheetBackdropDown=false;
  const btn=ev.target.closest('button');
- if(!btn||btn.disabled)return;
+ if(!btn){
+  const chatCard=ev.target.closest?.('.m-row-card[data-chat-key]');
+  if(chatCard&&!ev.target.closest?.('a, input, select, textarea, label, button')&&!hasSelectionIn(chatCard)){
+   const row=rowByKey(chatCard.dataset.chatKey||'');
+   if(row)openChatSheet(row);
+  }
+  return;
+ }
+ if(btn.disabled)return;
  if(btn.dataset.tab){
   switchTab(btn.dataset.tab).catch(e=>notify(e.message,true));
   return;
@@ -2547,7 +2557,7 @@ document.addEventListener('change',ev=>{
  if(el.id==='m-account-filter'){state.accountFilter=el.value;el.blur();render({force:true});return;}
  if(el.id==='m-log-level'){state.logLevel=el.value;el.blur();loadLogs(false).catch(()=>{});return;}
  if(el.id==='m-edit-stop-enabled'){const b=sheet?.querySelector('#m-edit-stop-body');if(b)b.hidden=!el.checked;const inp=sheet?.querySelector('#m-edit-stop-time');if(inp)inp.disabled=!el.checked;return;}
- if(el.id==='m-edit-mpm-enabled'){const b=sheet?.querySelector('#m-edit-mpm-body');if(b)b.hidden=!el.checked;const inp=sheet?.querySelector('#m-edit-mpm-value');if(inp){inp.disabled=!el.checked;if(el.checked&&(!Number.isInteger(Number(inp.value))||Number(inp.value)<MESSAGER_MIN_MAX_PER_MINUTE))inp.value='2';}return;}
+ if(el.id==='m-edit-mpm-enabled'){const b=sheet?.querySelector('#m-edit-mpm-body');if(b)b.hidden=!el.checked;const inp=sheet?.querySelector('#m-edit-mpm-value');if(inp){inp.disabled=!el.checked;if(el.checked&&(!Number.isInteger(Number(inp.value))||Number(inp.value)<MESSAGER_MIN_MAX_PER_MINUTE))inp.value='5';}return;}
  if(el.id==='m-edit-del-enabled'){const b=sheet?.querySelector('#m-edit-del-body');if(b)b.hidden=!el.checked;const inp=sheet?.querySelector('#m-edit-del-seconds');if(inp)inp.disabled=!el.checked;return;}
  if(el.closest('#m-reserve-form')&&el.name==='schedule_mode'){
   const w=sheet?.querySelector('#m-reserve-weekdays');
@@ -2650,8 +2660,11 @@ document.addEventListener('submit',ev=>{
    if(!Number.isInteger(batchVal)||batchVal<1||batchVal>MESSAGER_MAX_BATCH)return showErr(`每批连续条数须为 1–${MESSAGER_MAX_BATCH} 之间的整数`);
    if(!Number.isInteger(iMin)||iMin<MESSAGER_MIN_INTERVAL||iMin>MESSAGER_MAX_INTERVAL)return showErr(`句间最短时间须为 ${MESSAGER_MIN_INTERVAL}–${MESSAGER_MAX_INTERVAL} 之间的整数`);
    if(!Number.isInteger(iMax)||iMax<iMin||iMax>MESSAGER_MAX_INTERVAL)return showErr('句间最长时间须为大于等于最短时间的整数');
-   if(!Number.isInteger(rMin)||rMin<MESSAGER_REST_MIN_FLOOR||rMin>MESSAGER_MAX_REST_SECONDS)return showErr(`批间最短休息须为 ${MESSAGER_REST_MIN_FLOOR}–${MESSAGER_MAX_REST_SECONDS} 之间的整数`);
-   if(!Number.isInteger(rMax)||rMax<rMin||rMax>MESSAGER_MAX_REST_SECONDS)return showErr('批间最长休息须为大于等于最短休息的整数');
+   const needRest=batchVal>1&&batchVal<totVal;
+   if(needRest){
+    if(!Number.isInteger(rMin)||rMin<MESSAGER_REST_MIN_FLOOR||rMin>MESSAGER_MAX_REST_SECONDS)return showErr(`批间最短休息须为 ${MESSAGER_REST_MIN_FLOOR}–${MESSAGER_MAX_REST_SECONDS} 之间的整数`);
+    if(!Number.isInteger(rMax)||rMax<rMin||rMax>MESSAGER_MAX_REST_SECONDS)return showErr('批间最长休息须为大于等于最短休息的整数');
+   }
    if(list[idx].windows_enabled&&Array.isArray(list[idx].windows)&&list[idx].windows.length){
     const winSum=list[idx].windows.reduce((acc,w)=>acc+Math.max(0,Number(w?.count)||0),0);
     if(totVal<winSum)return showErr(`总发送条数（${totVal}）不能小于各时间段配额之和（${winSum}）`);
@@ -2673,8 +2686,8 @@ document.addEventListener('submit',ev=>{
     batch_size:batchVal,
     interval_min_seconds:iMin,
     interval_max_seconds:iMax,
-    rest_min_seconds:rMin,
-    rest_max_seconds:rMax,
+    rest_min_seconds:needRest?rMin:(Number.isInteger(rMin)&&rMin>=MESSAGER_REST_MIN_FLOOR&&rMin<=MESSAGER_MAX_REST_SECONDS?rMin:(list[idx].rest_min_seconds||MESSAGER_DEFAULT_REST_MIN)),
+    rest_max_seconds:needRest?rMax:(Number.isInteger(rMax)&&rMax>=MESSAGER_REST_MIN_FLOOR&&rMax<=MESSAGER_MAX_REST_SECONDS?rMax:(list[idx].rest_max_seconds||MESSAGER_DEFAULT_REST_MAX)),
     max_per_minute_enabled:mpmOn,
     max_per_minute:mpmOn?mpmVal:0,
     stop_time_enabled:stopOn,

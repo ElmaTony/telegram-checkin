@@ -425,7 +425,7 @@ def collect_unsent_retry_targets(cfg, state, today, *, only=None, accounts=None)
         if not isinstance(account, dict):
             continue
         acc_name = account.get("name") or ""
-        if not acc_name or account.get("enabled") is False:
+        if not acc_name or (not only and account.get("enabled") is False):
             continue
         if only and acc_name != only:
             continue
@@ -477,7 +477,7 @@ def collect_recheck_targets(cfg, state, today, *, only=None, accounts=None):
         if not isinstance(account, dict):
             continue
         acc_name = account.get("name") or ""
-        if not acc_name or account.get("enabled") is False:
+        if not acc_name or (not only and account.get("enabled") is False):
             continue
         if only and acc_name != only:
             continue

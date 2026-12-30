@@ -1936,7 +1936,10 @@ function cloneGroupRule(src,{clearTarget=false}={}){
 function openEditor(index,options={}){
  const account=state.draft.accounts[state.accountIndex];
  const baseGroup=options.groupTemplate?copy(options.groupTemplate):(index<0?{chat:'',method:'text',message:'签到',reply_mode:state.draft.reply_mode||'reply_only'}:account.groups[index]);
- state.editor={index,group:copy(baseGroup),actions:[],advancedOpen:Boolean(options.advancedOpen),topicsRemotePending:false,lastError:''};
+ const gCopy=copy(baseGroup);
+ const hasReplyWait=gCopy.reply_wait_seconds!==undefined&&gCopy.reply_wait_seconds!==null&&gCopy.reply_wait_seconds!=='';
+ const hasAdv=Boolean(gCopy.share_group||gCopy.primary||gCopy.folder||hasReplyWait||(gCopy.reply_mode&&gCopy.reply_mode!==(state.draft.reply_mode||'reply_only'))||gCopy.success_keywords?.length||gCopy.fail_keywords?.length);
+ state.editor={index,group:gCopy,actions:[],advancedOpen:Boolean(options.advancedOpen||hasAdv),topicsRemotePending:false,lastError:''};
  state.editor.actions=actionsOf(state.editor.group);
  drawEditor();
 }
@@ -3360,8 +3363,8 @@ async function onAction(el){
   }
   await refreshStatus().catch(()=>{});
   if(state.page==='automation')syncAutomationRuntime();else banner();
-  const ignoreNoOp=['no_active_update','not_running'].includes(res.reason);
-  notify(res.message||res.error||'已请求取消更新下载',res.ok===false&&!ignoreNoOp);
+  const ignoreNoOp=['no_active_update','not_running'].includes(String(res.reason||res.code||''));
+  notify(res.message||res.error||(ignoreNoOp?'当前没有进行中的更新下载':'已请求取消更新下载'),res.ok===false&&!ignoreNoOp);
   return;
  }
  if(el.dataset.action==='reopen-token-dialog'){
@@ -3715,7 +3718,10 @@ async function onAction(el){
   selectAccount(accountIndex);await navigate('accounts');openEditor(groupIndex,{advancedOpen:true});
  }
  if(action==='save-config')await saveConfig();
- if(action==='discard-config')showModal(`<h2>重新载入已保存的配置？</h2><p class="muted">当前尚未保存的草稿修改将被放弃。</p><div class="dialog-actions">${button('close-modal','保留草稿')}${button('confirm-discard','放弃草稿并载入')}</div>`,'重新载入配置');
+ if(action==='discard-config'){
+  if(!state.dirty){state.groupQuery='';await loadConfig(true);render();notify('已重新载入最新配置');return;}
+  showModal(`<h2>重新载入已保存的配置？</h2><p class="muted">当前尚未保存的草稿修改将被放弃。</p><div class="dialog-actions">${button('close-modal','保留草稿')}${button('confirm-discard','放弃草稿并载入')}</div>`,'重新载入配置');
+ }
  if(action==='confirm-discard'){state.groupQuery='';await loadConfig(true);closeModal();render();notify('已重新载入保存的配置');}
  if(action==='add-account')showModal(`<form id="account-form"><h2>添加账号</h2><p class="muted">只需一个名称，不需要 API 凭据。保存后扫码登录。</p><label class="field">账号名称<input name="name" required placeholder="例如：备用账号"></label><div class="dialog-actions">${button('close-modal','取消')}<button type="submit" class="primary">添加到草稿</button></div></form>`,'添加账号');
  if(action==='move-account-up'||action==='move-account-down'){
@@ -3734,12 +3740,14 @@ async function onAction(el){
  if(action==='switch-window-login'){
   const acc=el.dataset.account||state.qrLogin?.account||'';
   stopQrPoll();state.qrLogin=null;closeModal();
+  notify('正在释放无头登录会话并切换桌面浏览器窗口…');
   await api('/api/cancel',{}).catch(()=>{});
-  for(let i=0;i<15;i++){
+  for(let i=0;i<30;i++){
    await refreshStatus().catch(()=>{});
    if(!state.status?.busy)break;
    await new Promise(r=>setTimeout(r,350));
   }
+  if(state.status?.busy)throw new Error('无头登录会话尚未完全关闭，请稍等片刻后重试');
   await api('/api/web_login',{account:acc,mode:'window'});
   await refreshStatus();
   notify('已切换为独立浏览器窗口扫码，登录完成后自动关闭');
@@ -4075,7 +4083,16 @@ document.addEventListener('click',event=>{
  if(event.target.id==='messager-stop-time'&&!event.target.disabled&&state.openPicker!=='messager-stop'){openPickerDom('messager-stop',false);return;}
  const winSpecFocus=parseMessagerWinPicker(event.target.id);
  if(winSpecFocus&&!event.target.disabled&&state.openPicker!==event.target.id){openPickerDom(event.target.id,false);return;}
- const el=event.target.closest('button');if(!el||el.disabled)return;
+ const el=event.target.closest('button');
+ if(!el){
+  const taskTr=event.target.closest?.('.task-table tbody tr[data-row-key]');
+  if(taskTr&&!event.target.closest?.('input, a, label, select, textarea, summary, button')&&!hasSelectionIn(taskTr)){
+   selectOverviewRow(taskTr.dataset.rowKey);
+   if(matchMedia('(max-width:1100px)').matches)main.querySelector('.inspector')?.scrollIntoView({behavior:'smooth',block:'start'});
+  }
+  return;
+ }
+ if(el.disabled)return;
  if(el.dataset.page){
   if(event.ctrlKey||event.metaKey){window.open('#'+el.dataset.page,'_blank');return;}
   navigate(el.dataset.page).catch(e=>notify(e.message,true));return;
@@ -4157,6 +4174,9 @@ document.addEventListener('keydown',event=>{
   return;
  }
  const el=event.target;
+ if(event.key==='Enter'&&!event.isComposing&&el?.dataset?.editor==='chat'&&state.editor){
+  state.editor._enterSubmitAt=Date.now();
+ }
  if(event.key==='Escape'&&el?.matches?.('input[data-control="search"],input[data-control="group-search"],input[data-control="chooser-search"],input[data-control="tz-search"]')){
   if(el.value){
    event.preventDefault();
@@ -4619,8 +4639,14 @@ document.addEventListener('change',event=>{
   const nextBtn=lastPointerDownEl?.closest?.('button');
   const nextClickAct=nextBtn?.dataset?.action||'';
   const skipAutoTopic=['messager-open-chooser','messager-probe-target','messager-load-topics','close-modal','save-messager-preset','messager-save-new-preset','start-messager','new-messager-draft','messager-open-reserve','load-messager-preset'].includes(nextClickAct)||nextBtn?.type==='submit';
-  if(!skipAutoTopic&&/^-?\d+$/.test(v)&&state.messagerDraft.account)loadMessagerTopics().catch(e=>notify(e.message,true));
-  else renderMessagerTopicsOnly();
+  const liveAcc=(state.status?.accounts||[]).find(a=>a.name===state.messagerDraft.account);
+  const loggedIn=!liveAcc||liveAcc.status==='上次已登录';
+  const isRemoteGroup=v.startsWith('-');
+  if(!skipAutoTopic&&/^-?\d+$/.test(v)&&state.messagerDraft.account&&!(isRemoteGroup&&(!loggedIn||state.status?.busy))){
+   loadMessagerTopics().catch(e=>notify(e.message,true));
+  }else{
+   renderMessagerTopicsOnly();
+  }
  }
  if(el.hasAttribute('data-messager-quick')&&state.messagerDraft){
   const [chatVal,tidVal]=String(el.value||'').split('::');
@@ -4700,7 +4726,8 @@ document.addEventListener('change',event=>{
   const v=el.value.trim().replace(/^#/,'');
   const nextBtn=lastPointerDownEl?.closest?.('button');
   const nextClickAct=nextBtn?.dataset?.action||'';
-  const skipAutoTopic=['close-modal','open-chooser','load-topics'].includes(nextClickAct)||nextBtn?.type==='submit';
+  const viaEnter=Boolean(state.editor&&Date.now()-(state.editor._enterSubmitAt||0)<450);
+  const skipAutoTopic=viaEnter||['close-modal','open-chooser','load-topics'].includes(nextClickAct)||nextBtn?.type==='submit';
   const curAcc=state.draft?.accounts?.[state.accountIndex];
   const origName=curAcc?state.origins.get(curAcc):'';
   const accSaved=Boolean(origName&&origName===curAcc?.name);

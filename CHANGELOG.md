@@ -1,5 +1,20 @@
 # 更新记录
 
+## 1.16.1 — 2026-12-31
+
+- **签到核心缺陷修复与稳定性增强**（`web_engine.py`、`core/logic.py`、`core/runner.py`、`checkin.py`）：
+  - **修复重载切回 Web K 失效与漂移判定**：修复 `WebEngine._navigate()` 页面 `reload()` 后漂移到 `/a/`、`/z/` 时调用不存在的 `_goto_telegram()` 导致切回被静默吞掉的缺陷，统一改为调用 `ensure_web_k()`；加固 `ensure_web_k()` 在 `page.goto()` 失败时返回 `False` 并记录告警，防止提前锁死纠偏标志。
+  - **增强网络重连感知、上传确认与冷启动就绪**：新增 `_wait_connection_ready()` 在文字发送、图片上传与按钮点击前轻量检测 `navigator.onLine` 与 Telegram 重连/同步态并短暂等待就绪；将 `_track_sent_mid()` 升级为可配置确认窗口（文字 15 秒、图片上传 25 秒、预览隐藏等待 6 秒），大幅降低高延迟代理或大图上传的假未确认率；`is_logged_in()` 在持有本地凭证但聊天列表尚未同步时宽容续等列表落地，减少首轮导航被迫整页重载。
+  - **防重发与单账号/二次补查闭环**：`click_existing_button()` 在触发点击前同步置位 `_dispatch_attempted = True`；`send_text()` 对比输入框残留统一使用 `_normalize_msg_text()`；修复 `collect_recheck_targets()` 与 `collect_unsent_retry_targets()` 忽略显式指定单账号（`only`）已停用账号的问题；为 `core/runner.py` 同轮二次补查（`pending`）补齐浏览器崩溃自动重建只读重查能力；为 `checkin.py` 自动补试与自动补查冷却等待同步更新 `ACTIVITY` 实时阶段提示。
+- **桌面端 `/` 与移动端 `/m` 全页面交互链路修复**（`static/app.js`、`static/mobile.js`、`static/app.css`、`static/mobile.css`）：
+  - **桌面端工作台与表单体验**：修复规则编辑器 `chat` 输入框按回车提交被失焦话题扫描抢跑拦截的问题；初始化规则编辑器 `advancedOpen` 时同步纳入已有高级字段，杜绝清空字段重绘后意外折叠；群聊发言页手输群 ID 失焦增加已登录与忙碌预检，避免未就绪盲扫弹错；无未保存修改时点击「重新载入」直接重载最新配置，不再误弹放弃草稿确认框；支持工作台任务表整行点击直接切换右侧会话详情；延长无头扫码切桌面窗口扫码的释放等待预算并给出进度提示；统一取消更新 `not_running` 文案。
+  - **移动端 `/m` 交互闭环**：修复签到页 `.m-row-card[data-chat-key]` 点击空白/标题区域按压有物理回弹却不打开详情抽屉的缺陷，点击卡片主体即直达会话详情；修复移动端取消更新错误读取 `res.code` 而非 `res.reason` 导致未识别无活跃下载分支的问题；方案快捷编辑单批任务免校验批间休息并将每分钟上限默认值统一为 5。
+- **Apple Liquid Glass 2.1 光学材质与动效精修**（`static/liquid-glass.js`、`static/design-tokens.css`、`static/app.css`、`static/mobile.css`）：
+  - 新增吸顶导航栏专属轻量折射滤镜 `#lg-refract-bar`，与 `#lg-refract-pill` / `#lg-refract-rim` 构成三档物理厚度真玻璃色散体系；优化阻尼弹簧参数并在水透镜滑行与拖拽瞬间动态偏转菲涅尔折射角 `--lg-angle`。
+  - 为桌面顶栏补齐指针动态镜面高光，升级卡片顶部弧面镜面反光（Specular Crown）、双端多光源光标反射、时间/时区弹窗展开微动效、任务表整行悬停与选中折射槽，以及移动端卡片可点击态与悬浮玻璃底栏立体阴影。
+- **回归测试与验证**（`tests/test_browser_engine.py`、`tests/browser_ui.py`、`tests/browser_mobile.py`）：
+  - 新增 6 项后端/引擎稳定性单测与双端浏览器交互防回归断言；全部 **522 项单元测试 + 52 项离线自检 + 7 套双端 GUI 浏览器回归测试** 100% 通过且零 JS 错误。
+
 ## 1.16.0 — 2026-12-29
 
 - **签到核心稳定性增强与引擎/执行器缺陷修复**（`web_engine.py`、`core/runner.py`、`core/notifications.py`）：

@@ -52,8 +52,8 @@ let activeLensSpecs = DEFAULT_LENS_SPECS;
 let activeHighlightSelector = DEFAULT_HIGHLIGHT_SELECTOR;
 let activePressSelector = DEFAULT_PRESS_SELECTOR;
 
-const SPRING_OMEGA = 20;
-const SPRING_ZETA = 0.68;
+const SPRING_OMEGA = 22;
+const SPRING_ZETA = 0.72;
 
 const lensStates = new Map();
 let initialized = false;
@@ -186,7 +186,8 @@ function installOpticalSvgDefs(){
  }
  const pillUrl=buildDisplacementDataUrl(224,64,30,20);
  const rimUrl=buildDisplacementDataUrl(256,96,26,18);
- if(!pillUrl||!rimUrl)return;
+ const barUrl=buildDisplacementDataUrl(256,64,22,14);
+ if(!pillUrl||!rimUrl||!barUrl)return;
 
  const ns='http://www.w3.org/2000/svg';
  const svg=document.createElementNS(ns,'svg');
@@ -196,9 +197,9 @@ function installOpticalSvgDefs(){
  svg.innerHTML=`<defs>
   <filter id="lg-refract-pill" x="-6%" y="-6%" width="112%" height="112%" color-interpolation-filters="sRGB">
    <feImage href="${pillUrl}" x="0" y="0" width="100%" height="100%" preserveAspectRatio="none" result="map"/>
-   <feDisplacementMap in="SourceGraphic" in2="map" scale="3.6" xChannelSelector="R" yChannelSelector="G" result="dispR"/>
-   <feDisplacementMap in="SourceGraphic" in2="map" scale="5.0" xChannelSelector="R" yChannelSelector="G" result="dispG"/>
-   <feDisplacementMap in="SourceGraphic" in2="map" scale="6.5" xChannelSelector="R" yChannelSelector="G" result="dispB"/>
+   <feDisplacementMap in="SourceGraphic" in2="map" scale="4.0" xChannelSelector="R" yChannelSelector="G" result="dispR"/>
+   <feDisplacementMap in="SourceGraphic" in2="map" scale="5.6" xChannelSelector="R" yChannelSelector="G" result="dispG"/>
+   <feDisplacementMap in="SourceGraphic" in2="map" scale="7.2" xChannelSelector="R" yChannelSelector="G" result="dispB"/>
    <feColorMatrix in="dispR" type="matrix" values="1 0 0 0 0  0 0 0 0 0  0 0 0 0 0  0 0 0 0 1" result="rOnly"/>
    <feColorMatrix in="dispG" type="matrix" values="0 0 0 0 0  0 1 0 0 0  0 0 0 0 0  0 0 0 0 1" result="gOnly"/>
    <feColorMatrix in="dispB" type="matrix" values="0 0 0 0 0  0 0 0 0 0  0 0 1 0 0  0 0 0 0 1" result="bOnly"/>
@@ -208,15 +209,27 @@ function installOpticalSvgDefs(){
   </filter>
   <filter id="lg-refract-rim" x="-4%" y="-4%" width="108%" height="108%" color-interpolation-filters="sRGB">
    <feImage href="${rimUrl}" x="0" y="0" width="100%" height="100%" preserveAspectRatio="none" result="rimMap"/>
-   <feDisplacementMap in="SourceGraphic" in2="rimMap" scale="2.6" xChannelSelector="R" yChannelSelector="G" result="rimR"/>
-   <feDisplacementMap in="SourceGraphic" in2="rimMap" scale="3.5" xChannelSelector="R" yChannelSelector="G" result="rimG"/>
-   <feDisplacementMap in="SourceGraphic" in2="rimMap" scale="4.4" xChannelSelector="R" yChannelSelector="G" result="rimB"/>
+   <feDisplacementMap in="SourceGraphic" in2="rimMap" scale="2.8" xChannelSelector="R" yChannelSelector="G" result="rimR"/>
+   <feDisplacementMap in="SourceGraphic" in2="rimMap" scale="3.9" xChannelSelector="R" yChannelSelector="G" result="rimG"/>
+   <feDisplacementMap in="SourceGraphic" in2="rimMap" scale="5.0" xChannelSelector="R" yChannelSelector="G" result="rimB"/>
    <feColorMatrix in="rimR" type="matrix" values="1 0 0 0 0  0 0 0 0 0  0 0 0 0 0  0 0 0 0 1" result="rr"/>
    <feColorMatrix in="rimG" type="matrix" values="0 0 0 0 0  0 1 0 0 0  0 0 0 0 0  0 0 0 0 1" result="rg"/>
    <feColorMatrix in="rimB" type="matrix" values="0 0 0 0 0  0 0 0 0 0  0 0 1 0 0  0 0 0 0 1" result="rb"/>
    <feComposite in="rr" in2="rg" operator="arithmetic" k1="0" k2="1" k3="1" k4="0" result="rrg"/>
    <feComposite in="rrg" in2="rb" operator="arithmetic" k1="0" k2="1" k3="1" k4="0" result="rrgb"/>
    <feComposite in="rrgb" in2="SourceAlpha" operator="in"/>
+  </filter>
+  <filter id="lg-refract-bar" x="-3%" y="-3%" width="106%" height="106%" color-interpolation-filters="sRGB">
+   <feImage href="${barUrl}" x="0" y="0" width="100%" height="100%" preserveAspectRatio="none" result="barMap"/>
+   <feDisplacementMap in="SourceGraphic" in2="barMap" scale="1.8" xChannelSelector="R" yChannelSelector="G" result="barR"/>
+   <feDisplacementMap in="SourceGraphic" in2="barMap" scale="2.5" xChannelSelector="R" yChannelSelector="G" result="barG"/>
+   <feDisplacementMap in="SourceGraphic" in2="barMap" scale="3.2" xChannelSelector="R" yChannelSelector="G" result="barB"/>
+   <feColorMatrix in="barR" type="matrix" values="1 0 0 0 0  0 0 0 0 0  0 0 0 0 0  0 0 0 0 1" result="br"/>
+   <feColorMatrix in="barG" type="matrix" values="0 0 0 0 0  0 1 0 0 0  0 0 0 0 0  0 0 0 0 1" result="bg"/>
+   <feColorMatrix in="barB" type="matrix" values="0 0 0 0 0  0 0 0 0 0  0 0 1 0 0  0 0 0 0 1" result="bb"/>
+   <feComposite in="br" in2="bg" operator="arithmetic" k1="0" k2="1" k3="1" k4="0" result="brg"/>
+   <feComposite in="brg" in2="bb" operator="arithmetic" k1="0" k2="1" k3="1" k4="0" result="brgb"/>
+   <feComposite in="brgb" in2="SourceAlpha" operator="in"/>
   </filter>
  </defs>`;
  document.body.appendChild(svg);
@@ -240,28 +253,33 @@ function applyLensTransform(st){
  st.el.style.width=`${st.w.toFixed(2)}px`;
  st.el.style.height=`${st.h.toFixed(2)}px`;
  if(st.dragging){
-  const stretch=Math.min(0.065,Math.abs(st.vx)/1400);
-  const sx=1.038+stretch;
-  const sy=1.055-stretch*0.42;
+  const stretch=Math.min(0.072,Math.abs(st.vx)/1300);
+  const sx=1.042+stretch;
+  const sy=1.058-stretch*0.44;
+  const dirShift=Math.max(-22,Math.min(22,st.vx/40));
   st.el.classList.add('is-dragging');
   st.el.classList.remove('is-traveling');
-  st.el.style.setProperty('--lg-travel','0.85');
+  st.el.style.setProperty('--lg-travel','0.88');
+  st.el.style.setProperty('--lg-angle',`${(134+dirShift).toFixed(1)}deg`);
   st.el.style.transform=`translate3d(${st.x.toFixed(2)}px, ${st.y.toFixed(2)}px, 0) scale(${sx.toFixed(4)}, ${sy.toFixed(4)})`;
  }else if(st.animating){
   const speed=Math.hypot(st.vx,st.vy);
-  const travelGlow=Math.min(1,speed/820);
-  const ax=Math.min(0.068,Math.abs(st.vx)/1350);
-  const ay=Math.min(0.068,Math.abs(st.vy)/1350);
+  const travelGlow=Math.min(1,speed/780);
+  const ax=Math.min(0.072,Math.abs(st.vx)/1300);
+  const ay=Math.min(0.072,Math.abs(st.vy)/1300);
   const sx=1+ax-ay*0.52;
   const sy=1+ay-ax*0.52;
+  const dirShift=Math.max(-28,Math.min(28,(st.vx+st.vy)/38));
   st.el.classList.remove('is-dragging');
   st.el.classList.add('is-traveling');
   st.el.style.setProperty('--lg-travel',travelGlow.toFixed(3));
+  st.el.style.setProperty('--lg-angle',`${(134+dirShift).toFixed(1)}deg`);
   st.el.style.transform=`translate3d(${st.x.toFixed(2)}px, ${st.y.toFixed(2)}px, 0) scale(${sx.toFixed(4)}, ${sy.toFixed(4)})`;
  }else{
   st.el.classList.remove('is-traveling','is-dragging');
   st.el.style.removeProperty('--lg-travel');
-  const swell=st.el.classList.contains('is-pressed')?' scale(1.03, 1.045)':'';
+  st.el.style.removeProperty('--lg-angle');
+  const swell=st.el.classList.contains('is-pressed')?' scale(1.032, 1.048)':'';
   st.el.style.transform=`translate3d(${st.x.toFixed(2)}px, ${st.y.toFixed(2)}px, 0)${swell}`;
  }
  st.el.style.opacity='1';

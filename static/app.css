@@ -218,7 +218,8 @@
   border-top-left-radius: var(--r-2xl);
   border-top-right-radius: var(--r-2xl);
   background:
-    radial-gradient(88% 72% at 50% -36%, rgba(255, 255, 255, 0.66) 0%, rgba(255, 255, 255, 0.14) 55%, transparent 78%),
+    var(--glass-specular-bg),
+    radial-gradient(88% 72% at 50% -36%, rgba(255, 255, 255, 0.72) 0%, rgba(255, 255, 255, 0.16) 55%, transparent 78%),
     var(--glass-sheen),
     color-mix(in srgb, var(--glass) 82%, var(--panel-solid) 18%);
   backdrop-filter: blur(var(--glass-blur)) saturate(var(--glass-sat));
@@ -228,7 +229,8 @@
 }
 :root[data-theme="dark"] .topbar {
   background:
-    radial-gradient(88% 72% at 50% -36%, rgba(132, 198, 255, 0.14) 0%, transparent 72%),
+    var(--glass-specular-bg),
+    radial-gradient(88% 72% at 50% -36%, rgba(132, 198, 255, 0.16) 0%, transparent 72%),
     var(--glass-sheen),
     color-mix(in srgb, var(--glass) 82%, var(--panel-solid) 18%);
   box-shadow: var(--glass-rim), inset 0 1px 0 rgba(255, 255, 255, 0.24), 0 8px 24px rgba(0, 0, 0, 0.32);
@@ -236,7 +238,8 @@
 @media (prefers-color-scheme: dark) {
   :root:not([data-theme="light"]) .topbar {
     background:
-      radial-gradient(88% 72% at 50% -36%, rgba(132, 198, 255, 0.14) 0%, transparent 72%),
+      var(--glass-specular-bg),
+      radial-gradient(88% 72% at 50% -36%, rgba(132, 198, 255, 0.16) 0%, transparent 72%),
       var(--glass-sheen),
       color-mix(in srgb, var(--glass) 82%, var(--panel-solid) 18%);
     box-shadow: var(--glass-rim), inset 0 1px 0 rgba(255, 255, 255, 0.24), 0 8px 24px rgba(0, 0, 0, 0.32);
@@ -1011,10 +1014,13 @@ button.filter-chip:hover:not(:disabled) { background: var(--accent-fill); border
 .overview-page .task-table th:last-child { width: 204px; text-align: right; }
 .task-table tr:last-child td { border-bottom: 0; }
 .task-table tbody tr { transition: background-color 0.15s ease, box-shadow 0.16s ease; }
-.task-table tbody tr:hover { background: color-mix(in srgb, var(--soft) 66%, transparent); }
+.task-table tbody tr[data-row-key] { cursor: pointer; }
+.task-table tbody tr:hover {
+  background: linear-gradient(90deg, color-mix(in srgb, var(--soft) 72%, transparent) 0%, color-mix(in srgb, var(--soft) 46%, transparent) 100%);
+}
 .task-table tbody tr.selected {
-  background: linear-gradient(90deg, color-mix(in srgb, var(--accent-fill) 86%, transparent) 0%, color-mix(in srgb, var(--accent-fill) 42%, transparent) 64%, transparent 100%);
-  box-shadow: inset 3px 0 0 var(--accent), inset 0 1px 0 var(--badge-lip);
+  background: linear-gradient(90deg, color-mix(in srgb, var(--accent-fill) 90%, transparent) 0%, color-mix(in srgb, var(--accent-fill) 44%, transparent) 64%, transparent 100%);
+  box-shadow: inset 3px 0 0 var(--accent), inset 0 1px 0 var(--badge-lip), inset 0 -1px 0 color-mix(in srgb, var(--accent-line) 46%, transparent);
 }
 .task-table tr.is-running {
   background: linear-gradient(90deg, color-mix(in srgb, var(--accent-fill) 78%, transparent) 0%, color-mix(in srgb, var(--accent-fill) 24%, transparent) 58%, transparent 100%);
@@ -1145,11 +1151,13 @@ button.filter-chip:hover:not(:disabled) { background: var(--accent-fill); border
   border: 1px solid var(--glass-border-strong);
   border-radius: var(--r-xl);
   background-color: var(--panel);
-  background-image: var(--glass-specular-bg), var(--glass-sheen);
+  background-image:
+    var(--glass-specular-bg),
+    var(--glass-sheen);
   backdrop-filter: blur(var(--glass-blur-sm)) saturate(var(--glass-sat));
   -webkit-backdrop-filter: blur(var(--glass-blur-sm)) saturate(var(--glass-sat));
   overflow-wrap: anywhere;
-  box-shadow: var(--glass-rim), var(--shadow-sm), inset 0 0 0 0.5px var(--surface-lip-soft);
+  box-shadow: var(--glass-rim), var(--shadow-md), inset 0 1.5px 0 var(--surface-lip), inset 0 0 0 0.5px var(--surface-lip-soft);
   transition: border-color 0.22s ease, box-shadow 0.22s ease;
   scroll-margin-top: 12px;
 }

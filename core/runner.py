@@ -938,7 +938,17 @@ async def _web_account_worker(account, cfg, state, today, lo, hi, wait_seconds, 
                     _progress(name, '补查反馈', group)
                     try:
                         await _ensure_alive_before_group()
-                        updated = await _recheck(engine, group, result, cfg)
+                        try:
+                            updated = await _recheck(engine, group, result, cfg)
+                        except (asyncio.CancelledError, AccountFrozenError, LoginRequiredError):
+                            raise
+                        except Exception as first_err:
+                            if not (_is_browser_crash_error(first_err) and rebuilds < max_rebuilds):
+                                raise
+                            log.warning('[%s] 同轮二次补查 %s 时浏览器异常断开，重建会话后只读重查：%s', name, group.get('title') or chat_id, first_err)
+                            await _boot_engine(recreate=True)
+                            _progress(name, '补查反馈', group)
+                            updated = await _recheck(engine, group, result, cfg)
                         if result.get('draft_warning') and not updated.get('draft_warning'):
                             updated['draft_warning'] = result['draft_warning']
                         results[updated['chat']] = (group, updated)

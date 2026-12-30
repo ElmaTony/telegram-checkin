@@ -11,7 +11,7 @@
   <p>No <code>api_id</code> or <code>api_hash</code> required. Sign in once via QR code and run 24/7 unattended across desktop, mobile <code>/m</code> remote control, and low-spec Windows &amp; Linux cloud servers.</p>
 
   <p>
-    <a href="#download--verification"><strong>Download v1.16.0</strong></a> ·
+    <a href="#download--verification"><strong>Download v1.16.1</strong></a> ·
     <a href="#architecture-overview">Architecture</a> ·
     <a href="#feature-reference">Features</a> ·
     <a href="#screenshots">Screenshots</a> ·
@@ -133,12 +133,12 @@ Before acting in any chat, the engine backs up the existing draft (including mul
 
 ## Download & Verification
 
-Current stable release: **v1.16.0**. Prebuilt standalone packages are provided for **Windows x64** (bundling the complete Python runtime—only Chromium is installed on first setup). Linux and macOS users can run directly from the release source archive or `git clone`.
+Current stable release: **v1.16.1**. Prebuilt standalone packages are provided for **Windows x64** (bundling the complete Python runtime—only Chromium is installed on first setup). Linux and macOS users can run directly from the release source archive or `git clone`.
 
 | Platform & Architecture | Archive | SHA-256 |
 | --- | --- | --- |
-| **Windows x64 Standalone** | [`telegram-checkin-v1.16.0-windows-x64.zip`](https://github.com/ElmaTony/telegram-checkin/releases/download/v1.16.0/telegram-checkin-v1.16.0-windows-x64.zip) | [`.sha256`](https://github.com/ElmaTony/telegram-checkin/releases/download/v1.16.0/telegram-checkin-v1.16.0-windows-x64.zip.sha256) |
-| **Release Source Archive (All Platforms)** | [`telegram-checkin-v1.16.0.zip`](https://github.com/ElmaTony/telegram-checkin/releases/download/v1.16.0/telegram-checkin-v1.16.0.zip) | [`.sha256`](https://github.com/ElmaTony/telegram-checkin/releases/download/v1.16.0/telegram-checkin-v1.16.0.zip.sha256) |
+| **Windows x64 Standalone** | [`telegram-checkin-v1.16.1-windows-x64.zip`](https://github.com/ElmaTony/telegram-checkin/releases/download/v1.16.1/telegram-checkin-v1.16.1-windows-x64.zip) | [`.sha256`](https://github.com/ElmaTony/telegram-checkin/releases/download/v1.16.1/telegram-checkin-v1.16.1-windows-x64.zip.sha256) |
+| **Release Source Archive (All Platforms)** | [`telegram-checkin-v1.16.1.zip`](https://github.com/ElmaTony/telegram-checkin/releases/download/v1.16.1/telegram-checkin-v1.16.1.zip) | [`.sha256`](https://github.com/ElmaTony/telegram-checkin/releases/download/v1.16.1/telegram-checkin-v1.16.1.zip.sha256) |
 
 [Latest Release](https://github.com/ElmaTony/telegram-checkin/releases/latest) · [All Releases](https://github.com/ElmaTony/telegram-checkin/releases)
 
@@ -147,13 +147,13 @@ Current stable release: **v1.16.0**. Prebuilt standalone packages are provided f
 
 ```powershell
 # Windows (PowerShell)
-Get-FileHash .\telegram-checkin-v1.16.0-windows-x64.zip -Algorithm SHA256
+Get-FileHash .\telegram-checkin-v1.16.1-windows-x64.zip -Algorithm SHA256
 ```
 
 ```bash
 # Linux / macOS (verify source archive)
-sha256sum -c telegram-checkin-v1.16.0.zip.sha256
-# macOS: shasum -a 256 -c telegram-checkin-v1.16.0.zip.sha256
+sha256sum -c telegram-checkin-v1.16.1.zip.sha256
+# macOS: shasum -a 256 -c telegram-checkin-v1.16.1.zip.sha256
 ```
 
 </details>

@@ -3054,5 +3054,202 @@ class v171EngineAndRunnerRegressionTests(unittest.IsolatedAsyncioTestCase):
         err.uncertain = True
         return err
 
+    async def test_ensure_web_k_failure_and_navigate_reload_recovery(self):
+        eng = WebEngine({'name': 'Acc'}, {})
+        fake_page = SimpleNamespace(
+            url='https://web.telegram.org/a/#-1001',
+            evaluate=AsyncMock(return_value=None),
+            goto=AsyncMock(side_effect=RuntimeError('net::ERR_TIMED_OUT')),
+        )
+        eng.page = fake_page
+        # goto 失败时不应返回 True 提前锁定 corrected_web_version
+        self.assertFalse(await eng.ensure_web_k())
+        fake_page.goto = AsyncMock(return_value=None)
+        self.assertTrue(await eng.ensure_web_k())
+        fake_page.goto.assert_awaited_once()
+
+    async def test_wait_connection_ready_waits_until_reconnected(self):
+        eng = WebEngine({'name': 'Acc'}, {})
+        states = iter([
+            {'ready': False, 'reason': 'Waiting for network'},
+            {'ready': False, 'reason': 'Connecting...'},
+            {'ready': True},
+        ])
+        eng.page = SimpleNamespace(evaluate=AsyncMock(side_effect=lambda *a, **kw: next(states)))
+        with patch('web_engine.asyncio.sleep', new=AsyncMock()) as sleep_mock:
+            await eng._wait_connection_ready(timeout=5.0)
+        self.assertEqual(sleep_mock.await_count, 2)
+
+    async def test_click_existing_button_sets_dispatch_attempted_before_click(self):
+        eng = WebEngine({'name': 'Acc'}, {})
+        eng._expected_peer = '999'
+        eng._mids_chat = '999'
+        eng._capture_by_chat['999'] = {'peer': '999', 'seen': set()}
+        seen_dispatched = []
+
+        async def _fake_click(**kw):
+            seen_dispatched.append(eng._dispatch_attempted)
+
+        btn_el = SimpleNamespace(
+            evaluate=AsyncMock(return_value='501'),
+            click=AsyncMock(side_effect=_fake_click),
+            dispose=AsyncMock(),
+        )
+        handle = SimpleNamespace(as_element=lambda: btn_el, dispose=AsyncMock())
+        loc = SimpleNamespace(count=AsyncMock(return_value=0))
+        eng.page = SimpleNamespace(
+            wait_for_function=AsyncMock(return_value=handle),
+            locator=lambda _sel: loc,
+            evaluate=AsyncMock(return_value={'items': [], 'ready': True}),
+        )
+        eng.assert_destination = AsyncMock()
+        eng._dismiss_transient_overlays = AsyncMock()
+        eng._arm_popup_capture = AsyncMock()
+        eng._wait_connection_ready = AsyncMock()
+
+        eng._dispatch_attempted = False
+        origin = await eng.click_existing_button('签到', None)
+        self.assertEqual(origin, '501')
+        self.assertEqual(seen_dispatched, [True])
+        self.assertTrue(eng._dispatch_attempted)
+
+    async def test_collect_targets_allows_explicit_only_disabled_account(self):
+        import core.logic as logic
+        today = '2026-12-31'
+        cfg = {
+            'accounts': [
+                {'name': 'DisabledAcc', 'enabled': False, 'groups': [{'chat': '-1001', 'title': 'G1'}]},
+                {'name': 'EnabledAcc', 'enabled': True, 'groups': [{'chat': '-1002', 'title': 'G2'}]},
+            ]
+        }
+        state = {
+            '_last': {
+                'DisabledAcc': {
+                    '-1001': {
+                        'date': today,
+                        'confirm': 'unconfirmed',
+                        'sent': True,
+                        'actions': [{'sent': True, 'sent_mids': ['11'], 'boundary': {'peer': '-1001', 'cutoff': 100.0}}],
+                    }
+                },
+                'EnabledAcc': {
+                    '-1002': {
+                        'date': today,
+                        'confirm': 'failed',
+                        'sent': False,
+                        'error': 'Timeout 15000ms exceeded',
+                    }
+                },
+            }
+        }
+        self.assertEqual(logic.collect_recheck_targets(cfg, state, today), {})
+        self.assertEqual(logic.collect_recheck_targets(cfg, state, today, only='DisabledAcc'), {'DisabledAcc': ['-1001']})
+
+        state['_last']['DisabledAcc']['-1001'] = {
+            'date': today,
+            'confirm': 'failed',
+            'sent': False,
+            'error': 'Timeout 15000ms exceeded',
+        }
+        self.assertEqual(logic.collect_unsent_retry_targets(cfg, state, today), {'EnabledAcc': ['-1002']})
+        self.assertEqual(logic.collect_unsent_retry_targets(cfg, state, today, only='DisabledAcc'), {'DisabledAcc': ['-1001']})
+
+    async def test_auto_retry_and_recheck_update_activity_during_wait(self):
+        import checkin
+        observed_acts = []
+
+        async def _fake_sleep(_sec):
+            observed_acts.append(checkin.ACTIVITY.get('act'))
+
+        async def _fake_round(cfg, st_obj, *, today=None, **kw):
+            return {}
+
+        cfg = {'schedule': {'auto_retry_failed': True, 'auto_retry_delay_seconds': 5, 'auto_recheck': True, 'auto_recheck_delay_seconds': 7}}
+        with patch.object(checkin, 'load_state', return_value={}), \
+             patch.object(checkin, 'collect_unsent_retry_targets', return_value={'Acc': ['-1001']}), \
+             patch.object(checkin, 'collect_recheck_targets', return_value={'Acc': ['-1001']}):
+            await checkin.maybe_auto_retry_unsent(_fake_round, cfg, {'Acc': ['-1001']}, today='2026-12-31', sleep_fn=_fake_sleep)
+            await checkin.maybe_auto_recheck(_fake_round, cfg, {'Acc': ['-1001']}, today='2026-12-31', sleep_fn=_fake_sleep)
+
+        self.assertEqual(observed_acts, ['等待瞬时故障补试（5s）', '等待自动只读补查（7s）'])
+        self.assertEqual(checkin.ACTIVITY.get('act'), '')
+
+    async def test_runner_second_pass_recheck_recovers_after_browser_crash(self):
+        import os
+        import web_engine
+        import core.runner as runner
+        today = '2026-12-31'
+        cfg = {
+            'reply_second_pass': True,
+            'group_delay_seconds': [0, 0],
+            'accounts': [{'name': 'Acc', 'groups': [{'chat': '-1001', 'title': 'G1', 'method': 'text', 'message': '签到'}]}],
+        }
+        state = {}
+        recheck_calls = []
+        boot_count = []
+
+        class _FakeEng:
+            def __init__(self, account, cfg_obj):
+                self.name = account['name']
+                self.cfg = cfg_obj
+                self.is_page_alive = lambda: True
+                self._self_peer = '12345'
+                self.last_replied = []
+                self.last_evidence = []
+                self.last_allowed_mids = []
+                self.last_sent_mids = set()
+                self._last_button_mid = None
+                self._last_button_initial_text = None
+                self._last_button_initial_buttons = None
+                self._next_send_at = 0.0
+                self.send_started_monotonic = None
+                self.send_started_at = None
+
+            async def launch(self):
+                boot_count.append(1)
+                return self
+
+            async def ensure_login(self):
+                return True
+
+            async def close(self):
+                return None
+
+        async def _fake_send(eng, st, acc_name, grp, cfg_obj, delay_min, delay_max, today=None, **kw):
+            return grp['title'], [{
+                'method': 'text',
+                'ok': True,
+                'sent': True,
+                'confirm': 'unconfirmed',
+                'sent_mids': ['88'],
+                'boundary': {'peer': '-1001', 'cutoff': 100.0},
+            }], None, None
+
+        async def _fake_recheck(eng, grp, res, cfg_obj):
+            recheck_calls.append(len(recheck_calls) + 1)
+            if len(recheck_calls) == 1:
+                raise RuntimeError('Target page, context or browser has been closed')
+            updated = dict(res)
+            updated['confirm'] = 'success'
+            updated['replies'] = ['签到成功']
+            return updated
+
+        with patch.object(web_engine, 'WebEngine', _FakeEng), \
+             patch.object(runner, '_send_group_actions', side_effect=_fake_send), \
+             patch.object(runner, '_recheck', side_effect=_fake_recheck), \
+             patch.object(runner, 'load_state', return_value={}), \
+             patch.object(runner, 'record_last') as mock_rec, \
+             patch.object(runner, 'append_history'), \
+             patch.object(runner, 'BASE_DIR', Path(tempfile.gettempdir()) / f'tc-runner-test-{os.getpid()}'):
+            def _rec_side(st_obj, acc_name, chat_id, res, **kw):
+                st_obj.setdefault('_last', {}).setdefault(acc_name, {})[str(chat_id)] = dict(res)
+            mock_rec.side_effect = _rec_side
+            retry_map = await runner.run_web_round(cfg, state, today=today, lock_held=True)
+
+        self.assertEqual(recheck_calls, [1, 2])
+        self.assertEqual(len(boot_count), 2)
+        self.assertEqual(retry_map, {})
+        self.assertEqual(state['_last']['Acc']['-1001']['confirm'], 'success')
+
 
 if __name__=='__main__': unittest.main()

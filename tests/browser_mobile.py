@@ -1024,15 +1024,16 @@ async def main():
         await page.wait_for_function("() => !document.querySelector('#m-refresh-btn')?.disabled", timeout=3000)
         status['update_status'] = {'current_version': '1.14.4', 'progress': {}}
 
-        # v1.15.0: 1) Liquid Glass 2.0 SVG 光学滤镜使用 feComposite[operator="arithmetic"] 且移除 feBlend
+        # v1.15.0 & v1.16.1: 1) Liquid Glass 2.1 SVG 光学滤镜（pill / rim / bar）使用 feComposite[operator="arithmetic"] 且移除 feBlend
         m_lg = await page.evaluate('''() => ({
             pillArith: document.querySelectorAll('#lg-refract-pill feComposite[operator="arithmetic"]').length,
             rimArith: document.querySelectorAll('#lg-refract-rim feComposite[operator="arithmetic"]').length,
+            barArith: document.querySelectorAll('#lg-refract-bar feComposite[operator="arithmetic"]').length,
             blendCount: document.querySelectorAll('#lg-optical-defs feBlend').length,
         })''')
-        assert m_lg['pillArith'] == 2 and m_lg['rimArith'] == 2 and m_lg['blendCount'] == 0, m_lg
+        assert m_lg['pillArith'] == 2 and m_lg['rimArith'] == 2 and m_lg['barArith'] == 2 and m_lg['blendCount'] == 0, m_lg
 
-        # 2) 同系统阻断行在详情抽屉与点击确认抽屉均提示同系统防重发风险
+        # 2) 同系统阻断行：直接点击卡片主体即打开详情抽屉，且详情抽屉与确认抽屉均提示同系统防重发风险
         status['accounts'][0]['groups'][0]['share_group'] = '同系统测试'
         status['accounts'][0]['groups'].append({
             'chat': '-100103', 'name': '同系统副群', 'method': 'text', 'methods': ['text'],
@@ -1041,7 +1042,7 @@ async def main():
         await page.locator('#tab-checkin').click()
         async with page.expect_response('**/api/status'):
             await page.locator('#m-refresh-btn').click()
-        await page.locator('.m-row-card', has_text='同系统副群').locator('[data-action="inspect-chat"]').click()
+        await page.locator('.m-row-card', has_text='同系统副群').locator('.m-row-title').click()
         await page.locator('#sheet').filter(has_text='同系统其他会话今日已有发送或待核对记录').wait_for(state='visible')
         await page.locator('#sheet [data-action="run-chat-confirm-prompt"]').click()
         await page.locator('#sheet').filter(has_text='触发同系统重复签到').wait_for(state='visible')
