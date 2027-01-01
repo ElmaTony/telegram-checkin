@@ -1,6 +1,6 @@
 import {api,download,uploadFile,hydrateAuthImages,clearAuthImageCache,notify,copy,esc,icon,button,pages,flatten,keyOf,option,range,words,normalizeValue,actionsOf,lines,formatTime,isRunnableTodo,getSavedToken,clearSavedToken,saveToken,consumeHashToken,syncLockButton,handleUnauthorized,setUnauthorizedHandler,proxyCheckResultHtml} from './core.js';
 import {inspector,accountsView,groupEditor,topicEditor,imagePreviewStripHtml,historyView,statsView,logsView,logsBodyHtml} from './views.js';
-import {automationView,updateLiveCardHtml,scheduleConflictHtml,parseTimeParts,renderTimezoneList,tzOffset,timePopoverHtml,timezonePopoverHtml,findCheckinScheduleConflict,windowCheckinGapMinutes} from './automation.js';
+import {automationView,cloudDiagnoseHtml,updateLiveCardHtml,scheduleConflictHtml,parseTimeParts,renderTimezoneList,tzOffset,timePopoverHtml,timezonePopoverHtml,findCheckinScheduleConflict,windowCheckinGapMinutes} from './automation.js';
 import {messagerView,createMessagerDraft,evaluateMessagerRisk,parseMessagerMessages,cleanMessagerMessages,extractMessagerRuns,findMessagerRunForAccount,isMessagerSlotActive,hasAvailableLocalCorpus,messagerPrecheckHtml,messagerTopicsFieldHtml,messagerRuntimeCardHtml,patchMessagerCountdowns,messagerReservationsBarHtml,messagerPresetsHtml,messagerTargetProbeHtml,messagerWindowsListHtml,messagerWindowsSummaryText,messagerAuthBarHtml,messagerAuthModalHtml,messagerAccountAuthInfo,nextWindowSuggestion,resolveCheckinSchedule,suggestMessagerName,generateMessagerCorpus,splitCoherentText,inspectWindowStatusForNow,isMessagerDraftDirty,normalizeSchemeReservation,normalizeWeekdays,formatWeekdaysLabel,estimateMessagerCompletion,formatDuration,messagerAdjustSlotKey,buildMessagerAdjustDraft,validateMessagerAdjustDraft,normalizeHhmmInput,WEEKDAY_OPTIONS,MESSAGER_DEFAULT_DELETE_AFTER,MESSAGER_MAX_WINDOWS,MESSAGER_MAX_TOTAL,MESSAGER_MAX_POOL,MESSAGER_MAX_CORPUS_FILE_LINES,MESSAGER_MAX_MSG_LEN,MESSAGER_MIN_MAX_PER_MINUTE,MESSAGER_MAX_PER_MINUTE,MESSAGER_CHECKIN_BUFFER_MINUTES} from './messager.js';
 import {workbench,syncLinkedMessagerDom} from './workbench.js';
 import {initLiquidGlass,syncLiquidGlassLenses} from './liquid-glass.js';
@@ -26,6 +26,10 @@ let pendingOverviewRender=false;
 let pendingBannerUpdate=false;
 let pendingLogsRender=false;
 let pendingMessagerPresetsRender=false;
+let pendingMessagerRuntimeRender=false;
+let pendingMessagerResRender=false;
+let pendingMessagerPrecheckRender=false;
+let enablingRemoteAccess=false;
 let qrPollTimer=null;
 let qrPollInFlight=0;
 let qrPollFailCount=0;
@@ -82,7 +86,7 @@ function syncOverviewMessager(){
  const mActive=Boolean(mSummary.active);
  const busy=Boolean(state.status.busy);
  const {zone,nowMs}=messagerClockContext();
- return syncLinkedMessagerDom(main,linkedMessager,mSummary,mActive,queuedIds,busy,zone,nowMs,hasSelectionIn);
+ return syncLinkedMessagerDom(main,linkedMessager,mSummary,mActive,queuedIds,busy,zone,nowMs,hasSelectionIn,el=>activeActionLocks.has(el));
 }
 
 function isEditingFormInMain(){
@@ -97,7 +101,7 @@ function lockWorkspaceDom(msg){
  if(chooser.open)chooser.close();
  state.status=null;state.cfg=null;state.draft=null;state.messager=null;state.messagerDraft=null;state.history=null;state.stats=null;state.logs=null;state.automation=null;state.automationDraft=null;state.updateStatus=null;
  state.dirty=false;state.automationDirty=false;state.checkedOverview.clear();state.checkedGroups.clear();
- pendingOverviewRender=false;pendingMessagerRender=false;pendingLogsRender=false;pendingMessagerPresetsRender=false;
+ pendingOverviewRender=false;pendingMessagerRender=false;pendingLogsRender=false;pendingMessagerPresetsRender=false;pendingMessagerRuntimeRender=false;pendingMessagerResRender=false;pendingMessagerPrecheckRender=false;
  state.authBlockedMsg=msg;
  document.querySelector('#connection').textContent='等待访问令牌验证';
  document.querySelector('.connection-dot')?.classList.add('offline');
@@ -151,6 +155,39 @@ function flushDeferredUiUpdates(){
    }
   }else{
    pendingMessagerPresetsRender=false;
+  }
+ }
+ if(pendingMessagerRuntimeRender){
+  if(state.page==='messager'&&state.messager){
+   const card=main.querySelector('#messager-runtime-card');
+   if(!card||!hasSelectionIn(card)){
+    pendingMessagerRuntimeRender=false;
+    renderMessagerRuntimeCard();
+   }
+  }else{
+   pendingMessagerRuntimeRender=false;
+  }
+ }
+ if(pendingMessagerResRender){
+  if(state.page==='messager'&&state.messager){
+   const bar=main.querySelector('#messager-reservations-bar');
+   if(!bar||(!hasSelectionIn(bar)&&!bar.contains(document.activeElement))){
+    pendingMessagerResRender=false;
+    renderMessagerReservationsBar();
+   }
+  }else{
+   pendingMessagerResRender=false;
+  }
+ }
+ if(pendingMessagerPrecheckRender){
+  if(state.page==='messager'&&state.messagerDraft){
+   const box=main.querySelector('#messager-precheck');
+   if(!box||(!hasSelectionIn(box)&&!box.contains(document.activeElement))){
+    pendingMessagerPrecheckRender=false;
+    syncMessagerPrecheck();
+   }
+  }else{
+   pendingMessagerPrecheckRender=false;
   }
  }
  if(pendingOverviewRender){
@@ -363,10 +400,20 @@ function isDraftAccountActive(){
 }
 function messagerRunsSig(live,payload){
  const runs=extractMessagerRuns(payload,live);
+ const meta={
+  tasks:(Array.isArray(live?.tasks_summary)?live.tasks_summary:[]).map(t=>[t.id||'',t.name||'',t.today_sent||0,t.total_count||0,Boolean(t.join_checkin),t.stop_time||'',t.max_per_minute||0,t.batch_size||0,t.interval_min_seconds||0,t.interval_max_seconds||0,t.rest_min_seconds||0,t.rest_max_seconds||0,Boolean(t.delete_after_enabled),t.delete_after_seconds||0,t.corpus_file||'',Boolean(t.windows_enabled),t.reservation||null]),
+  res:(Array.isArray(live?.upcoming_reservations)?live.upcoming_reservations:[]).map(r=>[r.task_id||'',r.window_id||'',r.active_now?1:0,r.start_time||'',r.end_time||'',r.schedule_mode||'',r.weekday_label||'']),
+  auth:live?.auth_sig||'',
+  corpus:live?.corpus_sig||'',
+ };
  if(runs.length){
-  return JSON.stringify({n:runs.length,rows:runs.map(r=>[r.account,r.run_id,r.status,String(r.phase||''),String(r.stop_reason||''),String(r.risk_error||''),Boolean(r.cleanup_mode),Boolean(r.sending_finished),Number(r.sent_count||0),Number(r.total_count||0),Number(r.deleted_count||0),Number(r.pending_delete_count||0),Boolean(r.pause_requested),Number(r.queued_count||0),String(r.corpus_file||''),Number(r.batch_size||0),Number(r.interval_min_seconds||0),Number(r.interval_max_seconds||0),Number(r.rest_min_seconds||0),Number(r.rest_max_seconds||0),Number(r.max_per_minute??r.task?.max_per_minute??0),Boolean(r.delete_after_enabled),Number(r.delete_after_seconds||0),Boolean(r.show_browser),String(r.stop_time||r.hard_stop_time||''),Boolean(r.recoverable_failure),Number(r.auto_retry_count||0),String(r.next_auto_retry_at||''),Number(r.logs?.length||0),String(r.logs?.[r.logs.length-1]?.message||'')])});
+  return JSON.stringify({n:runs.length,rows:runs.map(r=>{
+   const logs=Array.isArray(r.logs)?r.logs:[];
+   const tail=logs.length?logs[logs.length-1]:null;
+   return [r.account,r.run_id,r.status,String(r.phase||''),String(r.stop_reason||''),String(r.risk_error||''),Boolean(r.cleanup_mode),Boolean(r.sending_finished),Number(r.sent_count||0),Number(r.total_count||0),Number(r.deleted_count||0),Number(r.pending_delete_count||0),Boolean(r.pause_requested),Number(r.queued_count||0),String(r.corpus_file||''),Number(r.batch_size||0),Number(r.interval_min_seconds||0),Number(r.interval_max_seconds||0),Number(r.rest_min_seconds||0),Number(r.rest_max_seconds||0),Number(r.max_per_minute??r.task?.max_per_minute??0),Boolean(r.delete_after_enabled),Number(r.delete_after_seconds||0),Boolean(r.show_browser),String(r.stop_time||r.hard_stop_time||''),Boolean(r.recoverable_failure),Number(r.auto_retry_count||0),String(r.next_auto_retry_at||''),logs.length,tail?[tail.time||'',tail.index??'',Boolean(tail.ok),tail.delete_status||'',tail.text||'']:null];
+  }),meta});
  }
- return JSON.stringify({n:0,idle:[live?.run_id||'',live?.status||'idle',String(live?.phase||''),String(live?.stop_reason||''),String(live?.risk_error||''),Boolean(live?.cleanup_mode),Number(live?.sent_count||0),Number(live?.deleted_count||0),Number(live?.pending_delete_count||0),Number(live?.queued_count||0),String(live?.corpus_file||''),Number(live?.max_per_minute||0),String(live?.stop_time||live?.hard_stop_time||''),Boolean(live?.recoverable_failure),Number(live?.auto_retry_count||0),String(live?.next_auto_retry_at||'')]});
+ return JSON.stringify({n:0,idle:[live?.run_id||'',live?.status||'idle',String(live?.phase||''),String(live?.stop_reason||''),String(live?.risk_error||''),Boolean(live?.cleanup_mode),Number(live?.sent_count||0),Number(live?.deleted_count||0),Number(live?.pending_delete_count||0),Number(live?.queued_count||0),String(live?.corpus_file||''),Number(live?.max_per_minute||0),String(live?.stop_time||live?.hard_stop_time||''),Boolean(live?.recoverable_failure),Number(live?.auto_retry_count||0),String(live?.next_auto_retry_at||'')],meta});
 }
 
 function syncNavigationDom(){
@@ -689,6 +736,7 @@ async function refreshStatus(){
   }
   const changed=overviewStructuralSig(data)!==overviewStructuralSig(state.status);
   const previous=state.status?.job;
+  const previousMessagerActive=Boolean(state.status?.messager?.active);
   state.status=data;
   state.authBlockedMsg='';
   syncLockButton();
@@ -744,7 +792,7 @@ async function refreshStatus(){
   syncAccountsRuntime();
   if(state.page==='automation')syncAutomationRuntime();
   if(state.page==='messager')syncMessagerRuntime();
-  if(state.page==='logs'&&state.logAutoFollow&&(data.busy||data.messager?.active||data.update_status?.progress?.in_progress||['queued','running','cancelling'].includes(previous?.status)))loadLogs({fromPoll:true}).catch(()=>{});
+  if(state.page==='logs'&&state.logAutoFollow&&(data.busy||data.messager?.active||previousMessagerActive||data.update_status?.progress?.in_progress||['queued','running','cancelling'].includes(previous?.status)))loadLogs({fromPoll:true}).catch(()=>{});
   if(state.page==='overview'&&!composing){
    const ae=document.activeElement;
    const selectFocused=Boolean(ae&&main.contains(ae)&&ae.tagName==='SELECT');
@@ -955,9 +1003,9 @@ function renderMessagerWindowsOnly(){
 }
 function renderMessagerAuthBarOnly(){
  const bar=main.querySelector('#messager-auth-bar');
+ const authBusy=Boolean(state.status?.busy||state.status?.scanning);
  if(bar&&state.messager){
-  const busy=Boolean(state.status?.busy&&!state.status?.scanning);
-  const html=messagerAuthBarHtml(state.messager,state.messagerDraft?.account||'',{busy,syncing:Boolean(state.messagerAuthSyncing),detectingAcc:state.messagerAuthDetecting||''});
+  const html=messagerAuthBarHtml(state.messager,state.messagerDraft?.account||'',{busy:authBusy,syncing:Boolean(state.messagerAuthSyncing),detectingAcc:state.messagerAuthDetecting||''});
   bar.hidden=!html;
   bar.innerHTML=html;
  }
@@ -974,8 +1022,7 @@ function renderMessagerAuthBarOnly(){
   }
  }
  if(modal.open&&state.messagerAuthOpen&&state.messager){
-  const busy=Boolean(state.status?.busy&&!state.status?.scanning);
-  const modalHtml=messagerAuthModalHtml(state.messager,{closeAction:'close-modal',busy,syncing:Boolean(state.messagerAuthSyncing),detectingAcc:state.messagerAuthDetecting||'',error:state.messagerAuthErr||''});
+  const modalHtml=messagerAuthModalHtml(state.messager,{closeAction:'close-modal',busy:authBusy,syncing:Boolean(state.messagerAuthSyncing),detectingAcc:state.messagerAuthDetecting||'',error:state.messagerAuthErr||''});
   if(modalHtml!==state._lastAuthModalHtml){
    const prevInp=modal.querySelector('#messager-auth-tokens-input');
    const savedDraft=prevInp?.value||'';
@@ -1049,7 +1096,8 @@ function syncMessagerAdjustBoxDom(box,draft,runtime){
 function renderMessagerRuntimeCard(){
  const card=main.querySelector('#messager-runtime-card');
  if(!card||!state.messager)return;
- if(isPointerDown||hasSelectionIn(card))return;
+ if(isPointerDown||hasSelectionIn(card)){pendingMessagerRuntimeRender=true;return;}
+ pendingMessagerRuntimeRender=false;
  const live=state.status?.messager;
  const runs=extractMessagerRuns(state.messager,live);
  const validAdjustKeys=new Set(runs.filter(r=>r?.status==='paused'&&!r?.cleanup_mode).map(r=>messagerAdjustSlotKey(r)));
@@ -1190,9 +1238,17 @@ function syncMessagerPrecheck(){
  const cfg=state.cfg||state.draft;
  const liveNowMs=messagerClockContext().nowMs;
  const box=main.querySelector('#messager-precheck');
- if(box&&!isPointerDown&&!hasSelectionIn(box)){
+ if(box){
   const nextPreHtml=messagerPrecheckHtml(state.messagerDraft,visibleOk,state.messager,cfg,state.status,liveNowMs);
-  if(nextPreHtml!==box.innerHTML)box.innerHTML=nextPreHtml;
+  if(box.dataset.lastHtml!==nextPreHtml){
+   if(isPointerDown||hasSelectionIn(box)||box.contains(document.activeElement)){
+    pendingMessagerPrecheckRender=true;
+   }else{
+    pendingMessagerPrecheckRender=false;
+    box.dataset.lastHtml=nextPreHtml;
+    box.innerHTML=nextPreHtml;
+   }
+  }
  }
  const risk=evaluateMessagerRisk(state.messagerDraft,state.messager,cfg,state.status,liveNowMs);
  const countEl=main.querySelector('#messager-corpus-count'),uniqEl=main.querySelector('#messager-corpus-unique');
@@ -1209,7 +1265,7 @@ function syncMessagerPrecheck(){
  const saveNewBtn=main.querySelector('[data-action="messager-save-new-preset"]');
  if(saveNewBtn)saveNewBtn.disabled=busy||msgActive||risk.hasViolations;
  const probeBtn=main.querySelector('[data-action="messager-probe-target"]');
- if(probeBtn)probeBtn.disabled=msgActive||busy||Boolean(state.messagerProbe?.loading)||!state.messagerDraft.account||!String(state.messagerDraft.chat||'').trim();
+ if(probeBtn)probeBtn.disabled=msgActive||Boolean(state.status?.busy||state.status?.scanning)||Boolean(state.messagerProbe?.loading)||!state.messagerDraft.account||!String(state.messagerDraft.chat||'').trim();
  const restDisabled=msgActive||!risk.needRest;
  const rMin=main.querySelector('#messager-rest-min'),rMax=main.querySelector('#messager-rest-max');
  if(rMin)rMin.disabled=restDisabled;
@@ -1240,14 +1296,19 @@ function renderMessagerTopicsOnly(){
 function renderMessagerReservationsBar(){
  const bar=main.querySelector('#messager-reservations-bar');
  if(!bar||!state.messager)return;
- if(isPointerDown||hasSelectionIn(bar))return;
+ if(isPointerDown||hasSelectionIn(bar)){pendingMessagerResRender=true;return;}
  const live=state.status?.messager;
  const busy=isMessagerBlockedByJob();
  const list=Array.isArray(live?.upcoming_reservations)?live.upcoming_reservations:(Array.isArray(state.messager.upcoming_reservations)?state.messager.upcoming_reservations:[]);
  const {zone,nowMs}=messagerClockContext();
  const html=messagerReservationsBarHtml(list,busy,{zone,nowMs});
  bar.hidden=!html;
- if(html!==bar.innerHTML)bar.innerHTML=html;
+ if(bar.dataset.lastHtml!==html){
+  if(bar.contains(document.activeElement)){pendingMessagerResRender=true;return;}
+  pendingMessagerResRender=false;
+  bar.dataset.lastHtml=html;
+  bar.innerHTML=html;
+ }
 }
 function syncMessagerRuntime(){
  if(state.page!=='messager'||!state.messager)return;
@@ -1568,6 +1629,7 @@ async function loadHistory(){
   if(seq!==reqSeq.history)return;
   state.historyError='';
   state.history=data;
+  if(Number.isInteger(Number(data?.page))&&Number(data.page)>=1)state.historyPage=Number(data.page);
   if(state.page==='history')render();
  }catch(err){
   if(seq===reqSeq.history&&!state.authBlockedMsg&&err?.status!==401){
@@ -1629,7 +1691,7 @@ async function loadLogs({fromPoll=false}={}){
   }
   render();
   if(state.logAutoFollow)scrollLogsBottom();
-  else{const nb=main.querySelector('.log-output');if(nb)nb.scrollTop=fromPoll?prevScroll:0;}
+  else{const nb=main.querySelector('.log-output');if(nb)nb.scrollTop=prevScroll;}
  }
 }
 function closePickerDom(){
@@ -1939,7 +2001,8 @@ function openEditor(index,options={}){
  const gCopy=copy(baseGroup);
  const hasReplyWait=gCopy.reply_wait_seconds!==undefined&&gCopy.reply_wait_seconds!==null&&gCopy.reply_wait_seconds!=='';
  const hasAdv=Boolean(gCopy.share_group||gCopy.primary||gCopy.folder||hasReplyWait||(gCopy.reply_mode&&gCopy.reply_mode!==(state.draft.reply_mode||'reply_only'))||gCopy.success_keywords?.length||gCopy.fail_keywords?.length);
- state.editor={index,group:gCopy,actions:[],advancedOpen:Boolean(options.advancedOpen||hasAdv),topicsRemotePending:false,lastError:''};
+ const origChat=String(gCopy.chat||'').trim().replace(/^#/,'');
+ state.editor={index,group:gCopy,actions:[],advancedOpen:Boolean(options.advancedOpen||hasAdv),topicsRemotePending:false,lastError:'',origTarget:{chat:origChat,is_forum:gCopy.is_forum,topic:gCopy.topic,topic_id:gCopy.topic_id}};
  state.editor.actions=actionsOf(state.editor.group);
  drawEditor();
 }
@@ -3221,7 +3284,7 @@ async function onAction(el){
   if(isMessagerBlockedByJob(item.account||''))throw new Error('当前正在执行签到或扫描任务，请等待结束');
   const summaryItem=(state.status?.messager?.tasks_summary||[]).find(x=>x.id===item.id);
   const sentToday=Number((state.messager?.today_task_counts||{})[item.id]??summaryItem?.today_sent??0);
-  const editingDirty=Boolean(state.messagerDraft?.id===item.id&&isMessagerDraftDirty(state.messagerDraft,state.messager?.tasks||[]));
+  const editingDirty=Boolean(state.page==='messager'&&state.messagerDraft?.id===item.id&&isMessagerDraftDirty(state.messagerDraft,state.messager?.tasks||[]));
   const clockCtx=messagerClockContext();
   if(editingDirty){
    const dRisk=evaluateMessagerRisk(state.messagerDraft,state.messager,state.cfg||state.draft,state.status,clockCtx.nowMs);
@@ -3432,7 +3495,7 @@ async function onAction(el){
  if(el.dataset.action==='cloud-diagnose'){
   state.cloudDiagnosing=true;
   if(!isEditingFormInMain())render();
-  else{el.disabled=true;el.textContent='正在诊断…';}
+  else{el.disabled=true;el.innerHTML=`${icon('shield')}正在自检…`;}
   try{
    const res=await api('/api/cloud/diagnose',{},{allowSoftFail:true,timeoutMs:90000});
    state.cloudDiagnose=res;
@@ -3441,7 +3504,11 @@ async function onAction(el){
    state.cloudDiagnosing=false;
    if(state.page==='automation'){
     if(!isEditingFormInMain())render();
-    else if(el.isConnected){el.disabled=Boolean(state.status?.busy);el.innerHTML=`${icon('shield')}运行环境自检`;}
+    else{
+     const diagHost=main.querySelector('#cloud-diagnose-result');
+     if(diagHost)diagHost.innerHTML=cloudDiagnoseHtml(state);
+     if(el.isConnected){el.disabled=Boolean(state.status?.busy);el.innerHTML=`${icon('shield')}环境与网络自检`;}
+    }
    }
   }
   return;
@@ -3508,7 +3575,7 @@ async function onAction(el){
  if(el.dataset.action==='export-cloud-bundle'){
   state.exportingCloud=true;
   if(!isEditingFormInMain())render();
-  else{el.disabled=true;el.textContent='正在打包导出…';}
+  else{el.disabled=true;el.innerHTML=`${icon('download')}正在导出…`;}
   try{
    const ver=state.updateStatus?.current_version||state.status?.version||'latest';
    const incMsg=state.cloudExportIncludeMessager?'1':'0';
@@ -3522,7 +3589,7 @@ async function onAction(el){
    state.exportingCloud=false;
    if(state.page==='automation'){
     if(!isEditingFormInMain())render();
-    else if(el.isConnected){el.disabled=Boolean(state.status?.busy);el.innerHTML=`${icon('download')}导出云端迁移包（.zip）`;}
+    else if(el.isConnected){el.disabled=Boolean(state.status?.busy);el.innerHTML=`${icon('download')}导出云端迁移数据包`;}
    }
   }
   return;
@@ -4397,10 +4464,20 @@ document.addEventListener('input',event=>{
   if(key==='share_group'){const box=modal.querySelector('[data-editor="primary"]');if(box){const has=!!el.value.trim();box.disabled=!has;if(!has){box.checked=false;delete state.editor.group.primary;}}}
   if(key==='topic')delete state.editor.group.topic_id;
   if(key==='chat'){
+   const normChat=String(el.value||'').trim().replace(/^#/,'');
+   const orig=state.editor.origTarget;
    const wasLoading=Boolean(state.editor.topicsLoading);
-   const hadTopicUI=Boolean(state.editor.group.is_forum||state.editor.topics||state.editor.topicsError||wasLoading);
-   delete state.editor.group.topic;delete state.editor.group.topic_id;delete state.editor.group.is_forum;state.editor.topics=null;state.editor.topicsError='';state.editor.topicRequest=null;state.editor.topicsLoading=false;state.editor.topicsRemotePending=false;state.editor.chatChanged=hadTopicUI;
-   if(wasLoading){const tf=modal.querySelector('.topic-field');if(tf)tf.outerHTML=topicEditor(state.editor);}
+   if(orig&&orig.chat&&normChat===orig.chat){
+    if(orig.is_forum!==undefined)state.editor.group.is_forum=orig.is_forum;else delete state.editor.group.is_forum;
+    if(orig.topic!==undefined)state.editor.group.topic=orig.topic;else delete state.editor.group.topic;
+    if(orig.topic_id!==undefined)state.editor.group.topic_id=orig.topic_id;else delete state.editor.group.topic_id;
+    state.editor.topics=null;state.editor.topicsError='';state.editor.topicRequest=null;state.editor.topicsLoading=false;state.editor.topicsRemotePending=false;state.editor.chatChanged=false;
+    const tf=modal.querySelector('.topic-field');if(tf)tf.outerHTML=topicEditor(state.editor);
+   }else{
+    const hadTopicUI=Boolean(state.editor.group.is_forum||state.editor.group.topic||state.editor.topics||state.editor.topicsError||wasLoading);
+    delete state.editor.group.topic;delete state.editor.group.topic_id;delete state.editor.group.is_forum;state.editor.topics=null;state.editor.topicsError='';state.editor.topicRequest=null;state.editor.topicsLoading=false;state.editor.topicsRemotePending=false;state.editor.chatChanged=hadTopicUI;
+    if(hadTopicUI){const tf=modal.querySelector('.topic-field');if(tf)tf.outerHTML=topicEditor(state.editor);}
+   }
   }
  }
  if(el.dataset.actionField){
@@ -4441,8 +4518,8 @@ document.addEventListener('input',event=>{
     const mpmInp=main.querySelector('#messager-max-per-minute');
     if(mpmInp)mpmInp.disabled=!el.checked;
     if(el.checked&&(!Number.isInteger(Number(state.messagerDraft.max_per_minute))||Number(state.messagerDraft.max_per_minute)<MESSAGER_MIN_MAX_PER_MINUTE)){
-     state.messagerDraft.max_per_minute=2;
-     if(mpmInp)mpmInp.value='2';
+     state.messagerDraft.max_per_minute=5;
+     if(mpmInp)mpmInp.value='5';
     }
     syncMessagerPrecheck();
     return;
@@ -4658,7 +4735,9 @@ document.addEventListener('change',event=>{
   Object.assign(state.messagerDraft,{chat:String(g.chat),title:g.title||'',folder:g.folder||'',is_forum:Boolean(g.is_forum||g.topic),topic:g.topic||'',topic_id:g.topic_id||''});
   resetMessagerTransientContext();
   render();
-  if(String(g.chat).startsWith('-')&&((state.messagerDraft.is_forum&&!state.messagerDraft.topic_id)||(g.is_forum===undefined&&!g.topic))){
+  const liveAcc=(state.status?.accounts||[]).find(a=>a.name===state.messagerDraft.account);
+  const loggedIn=!liveAcc||liveAcc.status==='上次已登录';
+  if(String(g.chat).startsWith('-')&&loggedIn&&!state.status?.busy&&((state.messagerDraft.is_forum&&!state.messagerDraft.topic_id)||(g.is_forum===undefined&&!g.topic))){
    loadMessagerTopics(false).catch(e=>notify(e.message,true));
   }
   return;
@@ -5062,6 +5141,8 @@ document.addEventListener('submit',event=>{
    const token=String(fd.get('token')||'').trim();
    const errEl=form.querySelector('#remote-access-err');
    if(errEl){errEl.hidden=true;errEl.textContent='';}
+   enablingRemoteAccess=true;
+   clearTimeout(pollTimer);
    try{
     const res=await api('/api/remote-access',{enable_remote:true,host,token,generate_token:true,restart:true});
     if(res.revision){
@@ -5076,10 +5157,12 @@ document.addEventListener('submit',event=>{
     const effectiveTok=String(res.generated_token||token||'').trim();
     if(effectiveTok){
      saveToken(effectiveTok,true);
+     state.authBlockedMsg='';
      const tokDlg=document.querySelector('#token-dialog');
      if(tokDlg?.open)tokDlg.close();
     }
-    const portChanged=Boolean(res.gui_port&&location.port&&Number(res.gui_port)!==Number(location.port));
+    const curPort=location.port?Number(location.port):(location.protocol==='https:'?443:80);
+    const portChanged=Boolean(res.gui_port&&Number(res.gui_port)!==curPort);
     if(res.restarting&&!portChanged){
      state.reconnectingForRemoteAccess=true;
      state.reconnectingStartErr='';
@@ -5117,6 +5200,9 @@ document.addEventListener('submit',event=>{
    }catch(err){
     if(errEl){errEl.textContent=err.message;errEl.hidden=false;}
     else notify(err.message,true);
+   }finally{
+    enablingRemoteAccess=false;
+    if(!state.reconnectingForRemoteAccess)schedulePoll();
    }
    return;
   }
@@ -5164,7 +5250,7 @@ main.addEventListener('toggle',event=>{if(event.target.matches('.global-settings
 window.addEventListener('beforeunload',event=>{if(state.dirty||state.automationDirty||isMessagerDirty()){event.preventDefault();event.returnValue='';}});
 initTheme(()=>syncLiquidGlassLenses(true));
 syncLiquidGlassLenses(true);
-setUnauthorizedHandler(msg=>lockWorkspaceDom(msg));
+setUnauthorizedHandler(msg=>{if(enablingRemoteAccess)return;lockWorkspaceDom(msg);});
 consumeHashToken();
 syncLockButton();
 const initPage=location.hash.slice(1).split(/[?&]/)[0];
@@ -5204,7 +5290,7 @@ function schedulePoll(delay=(state.applyingUpdate||state.status?.update_status?.
  pollTimer=setTimeout(poll,delay);
 }
 async function poll(){
- if(document.hidden||pollInFlight)return;
+ if(document.hidden||pollInFlight||enablingRemoteAccess)return;
  if(!getSavedToken()&&(document.querySelector('#token-dialog')?.open||state.authBlockedMsg)){schedulePoll();return;}
  pollInFlight=true;
  try{

@@ -271,8 +271,9 @@ button.icon-only,
   transform: translateY(-1px);
 }
 .m-kpi[data-lg-pressed="1"],
+.m-kpi:active:not(:disabled),
 .m-row-card[data-lg-pressed="1"] {
-  transform: scale(0.982);
+  transform: scale(0.978);
 }
 .m-kpi-label {
   color: var(--muted);
@@ -491,10 +492,16 @@ body.m-body textarea {
   -webkit-backdrop-filter: blur(var(--glass-blur)) saturate(var(--glass-sat));
   box-shadow: var(--glass-rim), var(--shadow-lg), inset 0 1.75px 0 var(--tabbar-lip), 0 12px 36px -6px color-mix(in srgb, var(--accent) 22%, transparent);
   touch-action: pan-y;
+  transition: opacity 0.18s ease, transform 0.22s cubic-bezier(0.22, 1, 0.36, 1);
+}
+body.is-kb-open .m-tabbar {
+  opacity: 0;
+  pointer-events: none;
+  transform: translate(-50%, 140%);
 }
 html.lg-refract-ready .m-tabbar {
-  backdrop-filter: url(#lg-refract-rim) blur(var(--glass-blur)) saturate(var(--glass-sat));
-  -webkit-backdrop-filter: url(#lg-refract-rim) blur(var(--glass-blur)) saturate(var(--glass-sat));
+  backdrop-filter: blur(14px) url(#lg-refract-rim) saturate(215%);
+  -webkit-backdrop-filter: blur(14px) url(#lg-refract-rim) saturate(215%);
 }
 .m-tabbar .lg-lens {
   border-radius: 20px;

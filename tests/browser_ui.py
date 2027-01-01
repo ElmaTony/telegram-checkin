@@ -346,6 +346,8 @@ async def main():
   await page.get_by_role('button',name='夜间模式',exact=True).click()
   assert await page.locator('#theme-dark').get_attribute('aria-pressed')=='true'
   assert await page.locator('#theme-light').get_attribute('aria-pressed')=='false'
+  await page.evaluate('window.scrollTo(0,0);document.querySelector("#notifications").replaceChildren()')
+  await page.wait_for_timeout(80)
   await page.screenshot(path=str(OUT/'overview-dark.png'),full_page=True)
   await page.get_by_role('button',name='日间模式',exact=True).click()
   await page.reload();await page.get_by_role('heading',name='今天的签到').wait_for()
@@ -574,6 +576,41 @@ async def main():
   await page.evaluate("() => { const d=document.querySelector('#token-dialog'); if(d?.open)d.close(); }")
   await page.get_by_role('button',name='账号与规则',exact=True).click()
   await page.get_by_role('textbox',name='账号名称',exact=True).wait_for(state='visible')
+
+  # v1.17.0: 1) Liquid Glass 拖拽后紧接点击相邻筛选按钮不被吞掉；2) .metric-card 按下不套用方框阴影；3) 规则编辑器改 chat 后还原保留原话题
+  await page.get_by_role('button',name='签到工作台',exact=True).click()
+  all_btn=page.locator('.task-surface > .filters button[data-filter="all"]')
+  att_btn=page.locator('.task-surface > .filters button[data-filter="attention"]')
+  fail_btn=page.locator('.task-surface > .filters button[data-filter="failed"]')
+  b_all=await all_btn.bounding_box()
+  b_att=await att_btn.bounding_box()
+  assert b_all and b_att
+  await page.mouse.move(b_all['x']+b_all['width']/2,b_all['y']+b_all['height']/2)
+  await page.mouse.down()
+  await page.mouse.move(b_att['x']+b_att['width']/2,b_att['y']+b_att['height']/2,steps=6)
+  await page.mouse.up()
+  assert await att_btn.get_attribute('aria-pressed')=='true'
+  await fail_btn.click()
+  assert await fail_btn.get_attribute('aria-pressed')=='true'
+  await all_btn.click()
+  metric_press_shadow=await page.evaluate('''() => {
+   const m = document.querySelector('#metric-success');
+   if (!m) return '';
+   m.setAttribute('data-lg-pressed', '1');
+   const sh = getComputedStyle(m).boxShadow;
+   m.removeAttribute('data-lg-pressed');
+   return sh;
+  }''')
+  assert 'rgba(12, 38, 86' not in metric_press_shadow, metric_press_shadow
+  await page.get_by_role('button',name='账号与规则',exact=True).click()
+  await page.locator('[data-action="edit-group"][data-index="0"]').click()
+  orig_chat_val=await page.locator('[data-editor="chat"]').input_value()
+  orig_topic_val=await page.get_by_role('textbox',name='论坛话题',exact=True).input_value()
+  await page.locator('[data-editor="chat"]').fill('-999111')
+  await page.locator('[data-editor="chat"]').fill(orig_chat_val)
+  assert await page.get_by_role('textbox',name='论坛话题',exact=True).input_value()==orig_topic_val
+  await page.locator('#modal [data-action="close-modal"]').first.click()
+  await page.locator('#modal').wait_for(state='hidden')
 
   # v1.16.0: 首屏 401 锁屏不被冲掉、历史首次失败展示「重新加载」重试按钮、非轮询动作 401 立即锁屏清敏
   page2=await browser.new_page(viewport={'width':1440,'height':900})

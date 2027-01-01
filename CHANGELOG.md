@@ -1,5 +1,24 @@
 # 更新记录
 
+## 1.17.0 — 2027-01-01
+
+- **签到核心稳定性与防重发红线全面加固**（`web_engine.py`、`core/runner.py`、`core/state.py`、`core/scheduler.py`、`core/notifications.py`、`checkin.py`、`gui.py`）：
+  - **严守防重发兜底红线**：`WebEngine.send_text()` 新增外层异常兜底，凡 `_dispatch_attempted` 已置位后遭遇 `TargetClosedError` 等未标注意外异常，一律包装为 `uncertain=True` 抛出；`core/runner.py` `_execute_group_actions()` 同步增补双保险，凡发前检查点已落盘或派发已尝试且非明确未发送（`sent is not False`）的未知异常强制记为 `unconfirmed` 待核对，彻底杜绝异常断连触发二次重发。
+  - **发前离线阻断、导航自愈与冻结熔断**：`_wait_connection_ready()` 支持 `raise_on_offline=True`，文字发送与按钮点击前检测到断网超时直接按零发送失败退出，安全交由自动补试接管；`_navigate()` 同步等待就绪后优先重推 `location.hash` 并为 `page.reload()` 超时补充 `page.goto()` 回退；`_track_sent_mid()` 确认超时前优先检测账号冻结/禁言/限流弹窗避免将受限误标待核对；`send_text()` 全部等待轮询补齐 `_has_new_outgoing_since()`；`_execute_group_actions()` 捕获 `AccountFrozenError` / `LoginRequiredError` 保留 `partial_actions` 上抛，同账号立即熔断剩余会话并跳过 `pending` 二次补查（不覆写既有原错误，`record_last()` 保留 `detail` 回退）。
+  - **调度全链路锁协调与防重复推送**：`gui.py` 与 `checkin.py` 定时调度将 `round.lock` 覆盖延续至自动补试与自动补查全程并感知更新锁；修复手动触发签到联动发言误传定时标记导致按 `stop_time` 拒发；`DailyScheduler` 连续异常休眠退避上限收敛至 30 秒防错过 60 秒触发窗；`core/notifications.py` 拦截已发出 POST 后的 `read timed out` / `IncompleteRead` / `RemoteDisconnected` 避免微信重复推送。
+- **群聊发言、授权锁、历史检索与云端迁移缺陷修复**（`core/messager.py`、`core/messager_auth.py`、`core/messager_schedule.py`、`core/migration.py`、`core/diagnostics.py`、`app.py`、`gui.py`）：
+  - **修复同进程锁自死锁与待删无限拉起风暴**：`MessagerAuthService` 实现 `_auth_file_lock()` 同进程重入复用且 `_persist_revocation_state_locked()` 按需加锁，根治 `import_tokens()` 持锁期间阻塞 5 秒的高危缺陷；`_normalize_pending_deletes()` 持久化 `deferred_attempts`，`_apply_delete_outcome()` 升级真正指数退避（15s→21600s）并为后台遗留清理设置重试上限，撤回循环实时礼让签到锁。
+  - **发言调度、原子回滚与互斥闭环**：`MessagerService` 接入更新锁互斥，`apply_account_changes()` 写盘失败原子回滚 `messager.json` 与运行态，开机中断续发移至成功抢占 `messager-scheduler.lock` 回调后执行；`_send_batch()` 派发区未标注异常强制标 `uncertain=True` 防续发重发；`adjust_paused()` 移除死代码并全面校验后续窗口容量；`checkin_buffer_wait_seconds()` 在当日签到为 `failed`/`interrupted` 终态时即时解除 30 分钟保护期；修复 `_build_corpus_sig()` 行数读取与 `resolve_task_stop_dt()` 边界对齐。
+  - **历史反解筛选、配置互斥与迁移体检**：`gui.py` 读取历史 CSV 时反解防注入前导 `'`（保留落盘安全并修复 `@`/`-` 开头账号与群名筛选失配）并对 `/api/history` 页码做越界收敛；全量配置保存统一使用 `config.lock` 互斥且 `/api/remote-access` 支持 `revision` 校验；`core/migration.py` 与 `core/diagnostics.py` 同步适配巡检 `auto_update.proxy` 死回环、合并 `gui_host` 前校验令牌并清理覆盖导入后的孤儿发言方案；`app.py` 锁扫描跳过 `messager-corpus.lock`。
+- **桌面端 `/` 与移动端 `/m` 全页面交互链路系统修复**（`static/app.js`、`static/mobile.js`、`static/workbench.js`、`static/automation.js`、`static/messager.js`）：
+  - **移动端 `/m` 关键崩溃与体验修复**：补齐 `mobile.js` 缺失的 `MESSAGER_DEFAULT_REST_MIN` / `MESSAGER_DEFAULT_REST_MAX` 导入（修复单批方案快捷编辑保存 `ReferenceError`），实时联动批间休息启用与校验并统一每分钟上限默认值 `5`；修复总览页 `upcoming_reservations` 回退路径；补齐发言运行时/预约区指针与选区延迟重绘保护、首屏 403/断网重试卡片、切回系统 Tab 自动刷新日志、扫码抽屉拦截 `cancel` 防 Android 返回键误掐断，以及软键盘弹出自动收起底部悬浮导航栏。
+  - **桌面端 `/` 表单、轮询与并发锁闭环**：规则编辑器修改 `chat` 再还原自动恢复原论坛话题与 `topic_id`；`messagerRunsSig()` 补齐日志字段与摘要签名；补全发言运行时/预约/预检区延迟补绘与焦点保护；授权栏与检查按钮统一对齐 `busy || scanning`；工作台跨页启动预设不再被群聊页草稿阻断；开启远程监听提交期间暂停轮询防 401 误锁屏并兼容默认端口；云端自检改为局部刷新并统一按钮文案；日志关闭自动跟随后刷新保留原滚动位置；切换账号自动清理无关共用系统筛选。
+- **Apple Liquid Glass 2.2 光学质感升维与物理交互修复**（`static/liquid-glass.js`、`static/design-tokens.css`、`static/app.css`、`static/mobile.css`）：
+  - **修复物理交互缺陷**：修复水透镜拖拽释放后残留 300ms 点击抑制误吞紧接点击与右键误按压问题；升级支持全轨道任意非禁用按钮自由拖拽、动态 `maxX`、横向溢出自动让位原生滚动及多行折行 2D 欧氏距离匹配；补全非标准按钮按压态排除彻底消除 KPI 卡片/导航/筛选按钮按下爆出方框阴影的缺陷；移除 `.metric-card::before` 覆层改为背景层高光根治悬停数字发雾。
+  - **重构真实光学折射与层次**：置换图边缘 1px 强制保持中性灰安全边消除边缘暗边；修正 `.lg-lens`、`.picker-popover` 与 `.m-tabbar` 为「先轻磨砂后折射再提亮」光学管线，显著增强液态玻璃边缘弯折与色散通透感；收敛全宽顶栏、大弹窗与 Toast 的拉伸置换为高纯通透多层磨砂 + 顶部镜面高光冠与双色菲涅尔棱边，深化日/夜双主题空间层次与文字清晰度。
+- **防回归测试与公开截图同步**（`tests/test_audit_fixes.py`、`tests/browser_ui.py`、`tests/browser_mobile.py`、`docs/assets/`）：
+  - 新增 `V1170StabilityAndInteractionTests`（4 组后端/引擎防重发与稳定性单测）及双端浏览器交互/Liquid Glass 防回归断言；全部 **526 项单元测试 + 52 项离线自检 + 7 套双端 GUI 浏览器回归验证** 100% 通过且零 JS 错误；同步刷新 3 张经目视复核的匿名公开截图与 SHA-256 清单。
+
 ## 1.16.1 — 2026-12-31
 
 - **签到核心缺陷修复与稳定性增强**（`web_engine.py`、`core/logic.py`、`core/runner.py`、`checkin.py`）：

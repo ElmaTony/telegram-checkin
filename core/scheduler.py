@@ -182,7 +182,7 @@ class DailyScheduler:
                 self.error = str(error)
             while True:
                 await self.tick()
-                wait_sec = 10 if self._consec_errors <= 1 else (30 if self._consec_errors == 2 else 60)
+                wait_sec = 10 if self._consec_errors <= 1 else (20 if self._consec_errors == 2 else 30)
                 await asyncio.sleep(wait_sec)
         finally:
             self.active = False

@@ -144,6 +144,13 @@ def _cloud_readiness_snapshot(cfg, resources):
     if is_loop and not _port_listening(host, port):
         safe_proxy = _redact_proxy_url(proxy_raw)
         advisories.append(f'当前配置了本地回环代理 ({safe_proxy}) 但端口 {port} 未监听，可执行 --adapt-cloud 或在全局设置中清空代理以恢复自动探测')
+    au_cfg = cfg_dict.get('auto_update')
+    if isinstance(au_cfg, dict):
+        au_proxy_raw = str(au_cfg.get('proxy') or '').strip()
+        au_loop, au_host, au_port = _is_loopback_proxy(au_proxy_raw)
+        if au_loop and not _port_listening(au_host, au_port):
+            safe_au_proxy = _redact_proxy_url(au_proxy_raw)
+            advisories.append(f'自动更新配置了本地回环代理 ({safe_au_proxy}) 但端口 {au_port} 未监听，可执行 --adapt-cloud 清理')
     mem_total = resources.get('memory_total_mb')
     swap_total = resources.get('swap_total_mb')
     if isinstance(mem_total, int) and mem_total <= 2600 and max_conc > 2:

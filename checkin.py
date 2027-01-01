@@ -353,15 +353,19 @@ def _merge_unresolved_retry_map(cfg, fresh_state, today, prev_retry_map, sub_ret
     return merged_retry
 
 
-def _round_accepts_today(fn):
+def _round_accepts_kw(fn, kw_name):
     try:
         sig = inspect.signature(fn)
     except (TypeError, ValueError):
         return False
-    return 'today' in sig.parameters or any(p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values())
+    return kw_name in sig.parameters or any(p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values())
 
 
-async def maybe_auto_retry_unsent(run_round_fn, cfg, retry_map, *, today, accounts=None, only=None, sleep_fn=asyncio.sleep):
+def _round_accepts_today(fn):
+    return _round_accepts_kw(fn, 'today')
+
+
+async def maybe_auto_retry_unsent(run_round_fn, cfg, retry_map, *, today, accounts=None, only=None, sleep_fn=asyncio.sleep, lock_held=False):
     """每日定时签到后若存在确凿未发出（sent=False）且属于瞬时超时/网络抖动的失败项，冷却后安全自动补试一轮。"""
     schedule = cfg.get('schedule') if isinstance(cfg.get('schedule'), dict) else {}
     if not retry_map or not bool(schedule.get('auto_retry_failed', True)):
@@ -388,7 +392,11 @@ async def maybe_auto_retry_unsent(run_round_fn, cfg, retry_map, *, today, accoun
     if not targets:
         return state, retry_map
     try:
-        extra_kw = {'today': today} if _round_accepts_today(run_round_fn) else {}
+        extra_kw = {}
+        if _round_accepts_today(run_round_fn):
+            extra_kw['today'] = today
+        if lock_held and _round_accepts_kw(run_round_fn, 'lock_held'):
+            extra_kw['lock_held'] = True
         sub_retry = await run_round_fn(
             cfg,
             state,
@@ -417,7 +425,7 @@ async def maybe_auto_retry_unsent(run_round_fn, cfg, retry_map, *, today, accoun
         return load_state(), retry_map
 
 
-async def maybe_auto_recheck(run_round_fn, cfg, retry_map, *, today, accounts=None, only=None, sleep_fn=asyncio.sleep):
+async def maybe_auto_recheck(run_round_fn, cfg, retry_map, *, today, accounts=None, only=None, sleep_fn=asyncio.sleep, lock_held=False):
     """每日定时签到后如仍存在未确认且可安全补查的会话，延迟执行一次只读补查（不重发）。"""
     schedule = cfg.get('schedule') if isinstance(cfg.get('schedule'), dict) else {}
     if not retry_map or not bool(schedule.get('auto_recheck', True)):
@@ -443,7 +451,11 @@ async def maybe_auto_recheck(run_round_fn, cfg, retry_map, *, today, accounts=No
     if not targets:
         return state, retry_map
     try:
-        extra_kw = {'today': today} if _round_accepts_today(run_round_fn) else {}
+        extra_kw = {}
+        if _round_accepts_today(run_round_fn):
+            extra_kw['today'] = today
+        if lock_held and _round_accepts_kw(run_round_fn, 'lock_held'):
+            extra_kw['lock_held'] = True
         next_retry = await run_round_fn(
             cfg,
             state,
@@ -523,20 +535,23 @@ async def scheduled_main():
         except (Exception, SystemExit):
             return False
 
-    try:
-        boot_cfg = read_config()
-    except (Exception, SystemExit):
-        boot_cfg = {}
-    boot_sch = boot_cfg.get('schedule') if isinstance(boot_cfg.get('schedule'), dict) else {}
-    msg_svc.resume_boot_interrupted(
-        boot_cfg,
-        asyncio.get_running_loop(),
-        visible_ok=_sched_visible_ok(),
-        show_browser=False if boot_sch.get('headless', True) else None,
-    )
+    def _on_messager_sched_acquired(eff_loop):
+        try:
+            boot_cfg = read_config()
+        except (Exception, SystemExit):
+            boot_cfg = {}
+        boot_sch = boot_cfg.get('schedule') if isinstance(boot_cfg.get('schedule'), dict) else {}
+        msg_svc.resume_boot_interrupted(
+            boot_cfg,
+            eff_loop,
+            visible_ok=_sched_visible_ok(),
+            show_browser=False if boot_sch.get('headless', True) else None,
+        )
 
     async def submit(cfg, current):
         nonlocal checkin_busy
+        if updater.is_updater_locked() or updater.get_update_progress().get('in_progress'):
+            return False
         job_id = uuid.uuid4().hex
         schedule = cfg.get('schedule') if isinstance(cfg.get('schedule'), dict) else {}
         selected = schedule.get('accounts', [])
@@ -548,6 +563,9 @@ async def scheduled_main():
             try:
                 reserve = FileLock(scheduler.BASE_DIR / 'data' / 'locks' / 'round.lock').acquire()
             except RuntimeError:
+                return False
+            if updater.is_updater_locked() or updater.get_update_progress().get('in_progress'):
+                reserve.release()
                 return False
             state = None
             status, error = 'completed', ''
@@ -563,16 +581,16 @@ async def scheduled_main():
                     retry_map = await run_web_round(
                         cfg, state, accounts=selected, today=round_date, lock_held=True
                     )
+                    if retry_map:
+                        state, retry_map = await maybe_auto_retry_unsent(
+                            run_web_round, cfg, retry_map, today=round_date, accounts=selected, lock_held=True
+                        )
+                    if retry_map:
+                        state, _ = await maybe_auto_recheck(
+                            run_web_round, cfg, retry_map, today=round_date, accounts=selected, lock_held=True
+                        )
                 finally:
                     reserve.release()
-                if retry_map:
-                    state, retry_map = await maybe_auto_retry_unsent(
-                        run_web_round, cfg, retry_map, today=round_date, accounts=selected
-                    )
-                if retry_map:
-                    state, _ = await maybe_auto_recheck(
-                        run_web_round, cfg, retry_map, today=round_date, accounts=selected
-                    )
             except asyncio.CancelledError:
                 status = 'cancelled'
                 try:
@@ -652,7 +670,7 @@ async def scheduled_main():
 
     log.info('每日定时服务已启动；按配置时间执行，Ctrl+C 停止')
     sched_task = asyncio.create_task(scheduler.DailyScheduler(read_config, submit).run())
-    msg_task = asyncio.create_task(msg_svc.run_scheduler(visible_ok_fn=_sched_visible_ok))
+    msg_task = asyncio.create_task(msg_svc.run_scheduler(visible_ok_fn=_sched_visible_ok, on_acquired=_on_messager_sched_acquired))
     upd_task = asyncio.create_task(upd_svc.run())
     try:
         results = await asyncio.gather(sched_task, msg_task, upd_task, return_exceptions=True)

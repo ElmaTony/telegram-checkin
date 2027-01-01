@@ -12,7 +12,8 @@ import {
  resolveCheckinSchedule,
  messagerAuthBarHtml,messagerAuthModalHtml,messagerAccountAuthInfo,messagerAuthStatusMeta,
  MESSAGER_MIN_INTERVAL,MESSAGER_MAX_INTERVAL,MESSAGER_MAX_TOTAL,MESSAGER_MAX_BATCH,
- MESSAGER_REST_MIN_FLOOR,MESSAGER_MAX_REST_SECONDS,MESSAGER_MIN_DELETE_AFTER,
+ MESSAGER_REST_MIN_FLOOR,MESSAGER_MAX_REST_SECONDS,MESSAGER_DEFAULT_REST_MIN,MESSAGER_DEFAULT_REST_MAX,
+ MESSAGER_MIN_DELETE_AFTER,
  MESSAGER_MAX_DELETE_AFTER,MESSAGER_DEFAULT_DELETE_AFTER,MESSAGER_CHECKIN_BUFFER_MINUTES,
  MESSAGER_MIN_MAX_PER_MINUTE,MESSAGER_MAX_PER_MINUTE,
 } from './messager.js';
@@ -190,7 +191,7 @@ function messagerAuthAccountName(m=state.messager,s=state.status){
 function renderMessagerReservationsOnly(){
  const box=main?.querySelector('#m-messager-reservations');
  if(!box)return;
- if(isPointerDown||hasSelectionIn(box))return;
+ if(isPointerDown||hasSelectionIn(box)){pendingDeferredRender=true;return;}
  const s=state.status||{},m=state.messager||{};
  const live=s.messager;
  const upcoming=Array.isArray(m.upcoming_reservations)?m.upcoming_reservations:(Array.isArray(live?.upcoming_reservations)?live.upcoming_reservations:[]);
@@ -198,7 +199,11 @@ function renderMessagerReservationsOnly(){
  const nowMs=(liveServerSeconds(s)||Date.now()/1000)*1000;
  const html=messagerReservationsBarHtml(upcoming,Boolean(s.busy&&!s.scanning),{zone,nowMs});
  box.hidden=!html;
- if(box.innerHTML!==html)box.innerHTML=html;
+ if(box.dataset.lastHtml!==html){
+  if(box.contains(document.activeElement)){pendingDeferredRender=true;return;}
+  box.dataset.lastHtml=html;
+  box.innerHTML=html;
+ }
 }
 
 function renderMessagerAuthUi(){
@@ -855,6 +860,13 @@ function render({force=false}={}){
   syncLiquidGlassLenses(false);
   return;
  }
+ if(!state.status&&(state.accessDeniedMsg||pollFailCount>0)){
+  const title=state.accessDeniedMsg?'访问来源受限':'服务暂未连接';
+  const desc=state.accessDeniedMsg||'无法连接到签到服务，请确认控制台已运行且网络通畅后重试。';
+  main.innerHTML=`<section class="m-card">${empty(title,desc)}<div class="actions" style="justify-content:center">${button('refresh','立即重试',{primary:true,iconName:'refresh'})}</div></section>`;
+  syncLiquidGlassLenses(false);
+  return;
+ }
  if(!force&&isUserEditingInMain())return;
  const prevLogBox=state.tab==='system'?main.querySelector('#m-log-output'):null;
  const prevLogScrollTop=prevLogBox?prevLogBox.scrollTop:0;
@@ -879,7 +891,7 @@ function renderMessagerRuntimeOnly(){
  if(state.tab!=='messager'||!main)return;
  const box=main.querySelector('#m-messager-runtime');
  if(!box)return;
- if(isPointerDown||hasSelectionIn(box))return;
+ if(isPointerDown||hasSelectionIn(box)){pendingDeferredRender=true;return;}
  const runs=extractMessagerRuns(state.messager,state.status?.messager);
  pruneMobileAdjustDrafts(runs);
  const ae=document.activeElement;
@@ -1303,7 +1315,10 @@ async function refreshAll(silent=false){
   if(err?.status===403||/403|拒绝跨站|非回环/.test(errText)){
    state.accessDeniedMsg=errText;
    renderBanner();
+   if(!state.status)render({force:true});
    if(!silent||state.last403Toast!==errText){state.last403Toast=errText;notify(errText,true);}
+  }else if(!state.status&&pollFailCount===1){
+   render({force:true});
   }
   setConnectionUi(false,reconnecting?'服务重启中 · 自动重连…':`重连中（第 ${pollFailCount} 次）`);
   if(reconnecting)renderBanner();
@@ -1339,7 +1354,7 @@ async function ensureTabData(tab,{force=false}={}){
    };
    syncMobileAutomationDirty();
   }).catch(()=>{})];
-  if(force||!state.logsLoaded)tasks.push(loadLogs(true));
+  tasks.push(loadLogs(true));
   await Promise.allSettled(tasks);
  }else if(tab==='messager'){
   const d=await fetchMessagerLatest().catch(()=>null);
@@ -1578,20 +1593,23 @@ function openPresetEditSheet(task){
  const winReadonlyHtml=wins.length
   ?`<div class="evidence-block span-full"><div class="eyebrow">已配置子时段（只读 · 共 ${wins.length} 段，配额合计 ${winSum} 条）</div><p class="small-note">${esc(wins.map(w=>`${w.start_time}–${w.end_time}（${Number(w.count||0)}条${Number(w.min_count||0)>0?`·≥${Number(w.min_count)}条`:''}）`).join('，'))}</p><p class="small-note">计划总条数须 ≥ ${winSum} 条；如需增删子时段请到桌面端编辑。</p></div>`
   :'';
+ const initTotal=Number(task.total_count||30);
+ const initBatch=Number(task.batch_size||10);
+ const initNeedRest=initBatch>1&&initBatch<initTotal;
  showSheet(`<form id="m-preset-edit-form" data-preset-id="${esc(task.id)}">
   <div class="dialog-heading"><h2>快捷编辑 · ${esc(task.name||task.title||task.chat)}</h2>${button('close-sheet','关闭',{kind:'small ghost',iconName:'close'})}</div>
   <div class="fields">
    <label class="field span-full"><span>方案名称</span><input name="name" maxlength="80" value="${esc(task.name||task.title||task.chat)}" required></label>
-   <label class="field"><span>计划总条数（1–${maxTotal}）</span><input name="total_count" type="number" min="1" max="${maxTotal}" value="${Number(task.total_count||30)}" required></label>
-   <label class="field"><span>每批连续条数（1–${MESSAGER_MAX_BATCH}）</span><input name="batch_size" type="number" min="1" max="${MESSAGER_MAX_BATCH}" value="${Number(task.batch_size||10)}" required></label>
+   <label class="field"><span>计划总条数（1–${maxTotal}）</span><input id="m-edit-total" name="total_count" type="number" min="1" max="${maxTotal}" value="${initTotal}" required></label>
+   <label class="field"><span>每批连续条数（1–${MESSAGER_MAX_BATCH}）</span><input id="m-edit-batch" name="batch_size" type="number" min="1" max="${MESSAGER_MAX_BATCH}" value="${initBatch}" required></label>
    <label class="field"><span>句间最短（秒 ≥${MESSAGER_MIN_INTERVAL}）</span><input name="interval_min_seconds" type="number" min="${MESSAGER_MIN_INTERVAL}" max="${MESSAGER_MAX_INTERVAL}" value="${Number(task.interval_min_seconds||5)}" required></label>
    <label class="field"><span>句间最长（秒）</span><input name="interval_max_seconds" type="number" min="${MESSAGER_MIN_INTERVAL}" max="${MESSAGER_MAX_INTERVAL}" value="${Number(task.interval_max_seconds||15)}" required></label>
-   <label class="field"><span>批间最短休息（秒）</span><input name="rest_min_seconds" type="number" min="${MESSAGER_REST_MIN_FLOOR}" max="${MESSAGER_MAX_REST_SECONDS}" value="${Number(task.rest_min_seconds||300)}" required></label>
-   <label class="field"><span>批间最长休息（秒）</span><input name="rest_max_seconds" type="number" min="${MESSAGER_REST_MIN_FLOOR}" max="${MESSAGER_MAX_REST_SECONDS}" value="${Number(task.rest_max_seconds||600)}" required></label>
+   <label class="field"><span>批间最短休息（秒）</span><input id="m-edit-rest-min" name="rest_min_seconds" type="number" min="${MESSAGER_REST_MIN_FLOOR}" max="${MESSAGER_MAX_REST_SECONDS}" value="${Number(task.rest_min_seconds||MESSAGER_DEFAULT_REST_MIN)}" ${initNeedRest?'required':'disabled'}></label>
+   <label class="field"><span>批间最长休息（秒）</span><input id="m-edit-rest-max" name="rest_max_seconds" type="number" min="${MESSAGER_REST_MIN_FLOOR}" max="${MESSAGER_MAX_REST_SECONDS}" value="${Number(task.rest_max_seconds||MESSAGER_DEFAULT_REST_MAX)}" ${initNeedRest?'required':'disabled'}></label>
    <div class="span-full messager-rate-limit-box">
     <label class="check-label"><input id="m-edit-mpm-enabled" name="max_per_minute_enabled" type="checkbox" ${hasMpm?'checked':''}>启用每分钟（60 秒）发送数量上限（暂停恢复/重开均严守）</label>
     <div id="m-edit-mpm-body" class="messager-rate-limit-body" ${hasMpm?'':'hidden'}>
-     <label class="field"><span>每分钟最多发送（${MESSAGER_MIN_MAX_PER_MINUTE}–${MESSAGER_MAX_PER_MINUTE} 条/60秒）</span><input id="m-edit-mpm-value" name="max_per_minute" type="number" min="${MESSAGER_MIN_MAX_PER_MINUTE}" max="${MESSAGER_MAX_PER_MINUTE}" value="${hasMpm?mpmVal:2}" ${hasMpm?'':'disabled'}></label>
+     <label class="field"><span>每分钟最多发送（${MESSAGER_MIN_MAX_PER_MINUTE}–${MESSAGER_MAX_PER_MINUTE} 条/60秒）</span><input id="m-edit-mpm-value" name="max_per_minute" type="number" min="${MESSAGER_MIN_MAX_PER_MINUTE}" max="${MESSAGER_MAX_PER_MINUTE}" value="${hasMpm?mpmVal:5}" ${hasMpm?'':'disabled'}></label>
     </div>
    </div>
    <div class="span-full messager-stop-box">
@@ -2484,6 +2502,14 @@ document.addEventListener('input',ev=>{
   sheetFormDirty=true;
   const eb=sheet?.querySelector('#m-preset-edit-err');
   if(eb){eb.hidden=true;eb.textContent='';}
+  if(el.name==='total_count'||el.name==='batch_size'){
+   const tot=Number(sheet?.querySelector('#m-edit-total')?.value);
+   const bat=Number(sheet?.querySelector('#m-edit-batch')?.value);
+   const needR=Number.isInteger(tot)&&Number.isInteger(bat)&&bat>1&&bat<tot;
+   const rMinInp=sheet?.querySelector('#m-edit-rest-min'),rMaxInp=sheet?.querySelector('#m-edit-rest-max');
+   if(rMinInp){rMinInp.disabled=!needR;rMinInp.required=needR;}
+   if(rMaxInp){rMaxInp.disabled=!needR;rMaxInp.required=needR;}
+  }
  }
  if(el.closest('#m-qr-pwd-form')){
   sheetFormDirty=Boolean(String(el.value||'').length);
@@ -2520,6 +2546,14 @@ document.addEventListener('change',ev=>{
   sheetFormDirty=true;
   const eb=sheet?.querySelector('#m-preset-edit-err');
   if(eb){eb.hidden=true;eb.textContent='';}
+  if(el.name==='total_count'||el.name==='batch_size'){
+   const tot=Number(sheet?.querySelector('#m-edit-total')?.value);
+   const bat=Number(sheet?.querySelector('#m-edit-batch')?.value);
+   const needR=Number.isInteger(tot)&&Number.isInteger(bat)&&bat>1&&bat<tot;
+   const rMinInp=sheet?.querySelector('#m-edit-rest-min'),rMaxInp=sheet?.querySelector('#m-edit-rest-max');
+   if(rMinInp){rMinInp.disabled=!needR;rMinInp.required=needR;}
+   if(rMaxInp){rMaxInp.disabled=!needR;rMaxInp.required=needR;}
+  }
  }
  if(el.closest('#m-qr-pwd-form')){
   sheetFormDirty=Boolean(String(el.value||'').length);
@@ -2654,8 +2688,10 @@ document.addEventListener('submit',ev=>{
    const batchVal=Number(fd.get('batch_size'));
    const iMin=Number(fd.get('interval_min_seconds'));
    const iMax=Number(fd.get('interval_max_seconds'));
-   const rMin=Number(fd.get('rest_min_seconds'));
-   const rMax=Number(fd.get('rest_max_seconds'));
+   const rawRMin=String(fd.get('rest_min_seconds')??'').trim();
+   const rawRMax=String(fd.get('rest_max_seconds')??'').trim();
+   const rMin=rawRMin===''?NaN:Number(rawRMin);
+   const rMax=rawRMax===''?NaN:Number(rawRMax);
    if(!Number.isInteger(totVal)||totVal<1||totVal>maxTotal)return showErr(`计划总条数须为 1–${maxTotal} 之间的整数`);
    if(!Number.isInteger(batchVal)||batchVal<1||batchVal>MESSAGER_MAX_BATCH)return showErr(`每批连续条数须为 1–${MESSAGER_MAX_BATCH} 之间的整数`);
    if(!Number.isInteger(iMin)||iMin<MESSAGER_MIN_INTERVAL||iMin>MESSAGER_MAX_INTERVAL)return showErr(`句间最短时间须为 ${MESSAGER_MIN_INTERVAL}–${MESSAGER_MAX_INTERVAL} 之间的整数`);
@@ -2665,6 +2701,11 @@ document.addEventListener('submit',ev=>{
     if(!Number.isInteger(rMin)||rMin<MESSAGER_REST_MIN_FLOOR||rMin>MESSAGER_MAX_REST_SECONDS)return showErr(`批间最短休息须为 ${MESSAGER_REST_MIN_FLOOR}–${MESSAGER_MAX_REST_SECONDS} 之间的整数`);
     if(!Number.isInteger(rMax)||rMax<rMin||rMax>MESSAGER_MAX_REST_SECONDS)return showErr('批间最长休息须为大于等于最短休息的整数');
    }
+   const origRMin=Number.isInteger(Number(list[idx].rest_min_seconds))&&Number(list[idx].rest_min_seconds)>=MESSAGER_REST_MIN_FLOOR&&Number(list[idx].rest_min_seconds)<=MESSAGER_MAX_REST_SECONDS?Number(list[idx].rest_min_seconds):MESSAGER_DEFAULT_REST_MIN;
+   const origRMax=Number.isInteger(Number(list[idx].rest_max_seconds))&&Number(list[idx].rest_max_seconds)>=origRMin&&Number(list[idx].rest_max_seconds)<=MESSAGER_MAX_REST_SECONDS?Number(list[idx].rest_max_seconds):Math.max(origRMin,MESSAGER_DEFAULT_REST_MAX);
+   const validOptionalRest=Number.isInteger(rMin)&&Number.isInteger(rMax)&&rMin>=MESSAGER_REST_MIN_FLOOR&&rMin<=MESSAGER_MAX_REST_SECONDS&&rMax>=rMin&&rMax<=MESSAGER_MAX_REST_SECONDS;
+   const effRMin=needRest?rMin:(validOptionalRest?rMin:origRMin);
+   const effRMax=needRest?rMax:(validOptionalRest?rMax:origRMax);
    if(list[idx].windows_enabled&&Array.isArray(list[idx].windows)&&list[idx].windows.length){
     const winSum=list[idx].windows.reduce((acc,w)=>acc+Math.max(0,Number(w?.count)||0),0);
     if(totVal<winSum)return showErr(`总发送条数（${totVal}）不能小于各时间段配额之和（${winSum}）`);
@@ -2686,8 +2727,8 @@ document.addEventListener('submit',ev=>{
     batch_size:batchVal,
     interval_min_seconds:iMin,
     interval_max_seconds:iMax,
-    rest_min_seconds:needRest?rMin:(Number.isInteger(rMin)&&rMin>=MESSAGER_REST_MIN_FLOOR&&rMin<=MESSAGER_MAX_REST_SECONDS?rMin:(list[idx].rest_min_seconds||MESSAGER_DEFAULT_REST_MIN)),
-    rest_max_seconds:needRest?rMax:(Number.isInteger(rMax)&&rMax>=MESSAGER_REST_MIN_FLOOR&&rMax<=MESSAGER_MAX_REST_SECONDS?rMax:(list[idx].rest_max_seconds||MESSAGER_DEFAULT_REST_MAX)),
+    rest_min_seconds:effRMin,
+    rest_max_seconds:effRMax,
     max_per_minute_enabled:mpmOn,
     max_per_minute:mpmOn?mpmVal:0,
     stop_time_enabled:stopOn,
@@ -2913,6 +2954,11 @@ if(main)main.addEventListener('focusout',ev=>{
 });
 
 if(sheet)sheet.addEventListener('cancel',ev=>{
+ if(isQrSessionActive(state.qrLogin)){
+  ev.preventDefault();
+  notify('扫码登录正在进行中，如需终止请点击「取消扫码」按钮');
+  return;
+ }
  if(hasDirtyProtectedSheetForm()){
   ev.preventDefault();
   notify('表单存在未保存输入，请使用「取消」或「关闭」按钮关闭');
@@ -2950,9 +2996,16 @@ if(window.visualViewport){
   const offsetBottom=Math.max(0,Math.round(window.innerHeight-vv.height-vv.offsetTop));
   document.documentElement.style.setProperty('--vv-height',`${h}px`);
   document.documentElement.style.setProperty('--vv-offset-bottom',`${offsetBottom}px`);
+  const ae=document.activeElement;
+  const textEditing=Boolean(ae&&main?.contains(ae)&&!ae.closest('dialog')&&(ae.tagName==='TEXTAREA'||(ae.tagName==='INPUT'&&!['checkbox','radio','button','submit','reset','range','color'].includes(String(ae.type||'text').toLowerCase()))));
+  const screenH=Number(window.screen?.height||0);
+  const shrunk=offsetBottom>120||(screenH>0&&vv.height<screenH*0.68);
+  document.body.classList.toggle('is-kb-open',Boolean(textEditing&&shrunk));
  };
  window.visualViewport.addEventListener('resize',syncVisualViewport,{passive:true});
  window.visualViewport.addEventListener('scroll',syncVisualViewport,{passive:true});
+ document.addEventListener('focusin',()=>setTimeout(syncVisualViewport,40),true);
+ document.addEventListener('focusout',()=>setTimeout(syncVisualViewport,60),true);
  syncVisualViewport();
 }
 

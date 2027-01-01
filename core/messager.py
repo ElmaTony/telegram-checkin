@@ -1139,6 +1139,7 @@ def _normalize_pending_deletes(raw_list):
             'topic_id': str(item.get('topic_id') or ''),
             'index': _safe_int(item.get('index'), 0),
             'attempts': max(0, _safe_int(item.get('attempts'), 0)),
+            'deferred_attempts': max(0, _safe_int(item.get('deferred_attempts'), 0)),
             'last_attempt_ts': float(item.get('last_attempt_ts') or 0.0) if isinstance(item.get('last_attempt_ts'), (int, float)) else 0.0,
         })
     return out
@@ -1350,6 +1351,7 @@ class MessagerService:
         is_checkin_busy,
         *,
         is_account_busy=None,
+        is_updating=None,
         base_dir=None,
         engine_factory=None,
         sleep_fn=asyncio.sleep,
@@ -1362,6 +1364,7 @@ class MessagerService:
         self._read_cfg = read_cfg
         self._raw_is_checkin_busy = is_checkin_busy
         self._raw_is_account_busy = is_account_busy
+        self._raw_is_updating = is_updating
         self._checkin_yield_depth = 0
         self._is_checkin_busy = lambda: bool(self._checkin_yield_depth > 0 or self._raw_is_checkin_busy())
         self._is_account_busy = (lambda acc: bool(self._raw_is_account_busy(acc))) if callable(is_account_busy) else (lambda _acc: False)
@@ -2447,11 +2450,30 @@ class MessagerService:
         except Exception:
             return ''
 
+    def _is_updating_now(self):
+        if callable(self._raw_is_updating):
+            try:
+                if self._raw_is_updating():
+                    return True
+            except Exception:
+                pass
+        try:
+            lock_file = _root_dir(self._base_dir) / 'data' / 'locks' / 'updater.lock'
+            if lock_file.exists():
+                probe = FileLock(lock_file)
+                if probe.try_acquire():
+                    probe.release()
+                else:
+                    return True
+        except Exception:
+            pass
+        return False
+
     def _build_corpus_sig(self):
         try:
             files = list_corpus_files(self._base_dir)
             return '|'.join(
-                f"{f.get('id','')}:{f.get('updated_at','')}:{f.get('count',0)}:{f.get('name','')}"
+                f"{f.get('id','')}:{f.get('updated_at','')}:{f.get('line_count', f.get('count', 0))}:{f.get('name','')}"
                 for f in files
             )
         except Exception:
@@ -3020,143 +3042,159 @@ class MessagerService:
                 'queues': copy.deepcopy(self._pending_queues),
                 'ctxs': dict(self._ctxs),
             }
-            tasks = load_tasks(base_dir=self._base_dir)
-            new_tasks = []
-            tasks_changed = False
-            for task in tasks:
-                acc = task.get('account')
-                if acc in removed_set:
-                    tasks_changed = True
-                    continue
-                if acc in renames_map:
-                    task['account'] = renames_map[acc]
-                    tasks_changed = True
-                new_tasks.append(task)
-            if tasks_changed:
-                save_tasks_file(new_tasks, base_dir=self._base_dir)
-            keep_ids = {t.get('id') for t in new_tasks if isinstance(t, dict) and t.get('id')}
-
-            new_queues = {}
-            for acc, q in self._pending_queues.items():
-                if acc in removed_set:
-                    continue
-                mapped = renames_map.get(acc, acc)
-                for item in q:
-                    if isinstance(item[0], dict):
-                        item[0]['account'] = mapped
-                new_queues.setdefault(mapped, []).extend(q)
-            self._pending_queues = new_queues
-
-            new_ctxs = {}
-            for acc, ctx in self._ctxs.items():
-                if acc in removed_set:
-                    continue
-                new_ctxs[renames_map.get(acc, acc)] = ctx
-            self._ctxs = new_ctxs
-
-            state_changed = False
-            runs_dict = self._state.get('runs')
-            if isinstance(runs_dict, dict):
-                new_runs = {}
-                for acc, slot in runs_dict.items():
+            try:
+                tasks = load_tasks(base_dir=self._base_dir)
+                new_tasks = []
+                tasks_changed = False
+                for task in tasks:
+                    acc = task.get('account')
                     if acc in removed_set:
-                        self._mark_dismissed_run_id_locked(slot)
-                        state_changed = True
+                        tasks_changed = True
+                        continue
+                    if acc in renames_map:
+                        task['account'] = renames_map[acc]
+                        tasks_changed = True
+                    new_tasks.append(task)
+                if tasks_changed:
+                    save_tasks_file(new_tasks, base_dir=self._base_dir)
+                keep_ids = {t.get('id') for t in new_tasks if isinstance(t, dict) and t.get('id')}
+
+                new_queues = {}
+                for acc, q in self._pending_queues.items():
+                    if acc in removed_set:
                         continue
                     mapped = renames_map.get(acc, acc)
-                    if mapped != acc:
-                        state_changed = True
-                    if isinstance(slot, dict):
-                        slot['account'] = mapped
-                        if isinstance(slot.get('task'), dict):
-                            slot['task']['account'] = mapped
-                    new_runs[mapped] = slot
-                if state_changed:
-                    self._state['runs'] = new_runs
+                    for item in q:
+                        if isinstance(item[0], dict):
+                            item[0]['account'] = mapped
+                    new_queues.setdefault(mapped, []).extend(q)
+                self._pending_queues = new_queues
 
-            if self._primary_account in removed_set:
-                self._primary_account = ''
-                self._state['primary_account'] = ''
-                state_changed = True
-            elif self._primary_account in renames_map:
-                self._primary_account = renames_map[self._primary_account]
-                self._state['primary_account'] = self._primary_account
-                state_changed = True
+                new_ctxs = {}
+                for acc, ctx in self._ctxs.items():
+                    if acc in removed_set:
+                        continue
+                    new_ctxs[renames_map.get(acc, acc)] = ctx
+                self._ctxs = new_ctxs
 
-            state_task = self._state.get('task')
-            if isinstance(state_task, dict):
-                st_acc = state_task.get('account')
-                if st_acc in removed_set:
-                    self._state['task'] = None
-                    state_changed = True
-                elif st_acc in renames_map:
-                    state_task['account'] = renames_map[st_acc]
-                    state_changed = True
-
-            if self._remap_account_in_bucket(self._state.get('last_sent_by_account'), renames_map, removed_set):
-                state_changed = True
-            if self._remap_account_in_bucket(self._state.get('last_sent_by_target'), renames_map, removed_set, sep='::'):
-                state_changed = True
-            if self._remap_account_in_bucket(self._state.get('recent_send_timestamps'), renames_map, removed_set, sep='::'):
-                state_changed = True
-            daily_map = self._state.get('daily_counts')
-            if isinstance(daily_map, dict):
-                for bucket in daily_map.values():
-                    if self._remap_account_in_bucket(bucket, renames_map, removed_set, sep='::'):
-                        state_changed = True
-
-            if removed_set:
-                runs_map = self._state.get('daily_runs')
-                if isinstance(runs_map, dict):
-                    for key in [k for k in runs_map if k.split('::', 1)[0] not in keep_ids]:
-                        runs_map.pop(key, None)
-                        state_changed = True
-                task_daily = self._state.get('task_daily_counts')
-                if isinstance(task_daily, dict):
-                    for bucket in task_daily.values():
-                        if isinstance(bucket, dict):
-                            for tid in [k for k in bucket if k not in keep_ids]:
-                                bucket.pop(tid, None)
-                                state_changed = True
-                cursors_map = self._state.get('task_cursors')
-                if isinstance(cursors_map, dict):
-                    for tid in [k for k in cursors_map if k not in keep_ids]:
-                        cursors_map.pop(tid, None)
-                        state_changed = True
-
-            recent_map = self._state.get('recent_sent_texts')
-            if isinstance(recent_map, dict):
-                if self._remap_account_in_bucket(recent_map, renames_map, removed_set, sep='::'):
-                    state_changed = True
-                if removed_set:
-                    for key in [k for k in recent_map if '::' not in k and k not in keep_ids]:
-                        recent_map.pop(key, None)
-                        state_changed = True
-
-            pending = self._state.get('pending_deletes')
-            if isinstance(pending, list):
-                new_pending = []
-                p_changed = False
-                for item in pending:
-                    if isinstance(item, dict):
-                        acc = item.get('account')
+                state_changed = False
+                runs_dict = self._state.get('runs')
+                if isinstance(runs_dict, dict):
+                    new_runs = {}
+                    for acc, slot in runs_dict.items():
                         if acc in removed_set:
-                            self._mark_deleted_pd_sig_locked(item)
-                            p_changed = True
+                            self._mark_dismissed_run_id_locked(slot)
+                            state_changed = True
                             continue
-                        if acc in renames_map:
-                            item['account'] = renames_map[acc]
-                            p_changed = True
-                    new_pending.append(item)
-                if p_changed:
-                    self._state['pending_deletes'] = new_pending
+                        mapped = renames_map.get(acc, acc)
+                        if mapped != acc:
+                            state_changed = True
+                        if isinstance(slot, dict):
+                            slot['account'] = mapped
+                            if isinstance(slot.get('task'), dict):
+                                slot['task']['account'] = mapped
+                        new_runs[mapped] = slot
+                    if state_changed:
+                        self._state['runs'] = new_runs
+
+                if self._primary_account in removed_set:
+                    self._primary_account = ''
+                    self._state['primary_account'] = ''
+                    state_changed = True
+                elif self._primary_account in renames_map:
+                    self._primary_account = renames_map[self._primary_account]
+                    self._state['primary_account'] = self._primary_account
                     state_changed = True
 
-            if state_changed:
-                self._sync_primary_state_locked()
-                self._save_state()
-            self._auth.invalidate_uid_cache()
-            return snapshot
+                state_task = self._state.get('task')
+                if isinstance(state_task, dict):
+                    st_acc = state_task.get('account')
+                    if st_acc in removed_set:
+                        self._state['task'] = None
+                        state_changed = True
+                    elif st_acc in renames_map:
+                        state_task['account'] = renames_map[st_acc]
+                        state_changed = True
+
+                if self._remap_account_in_bucket(self._state.get('last_sent_by_account'), renames_map, removed_set):
+                    state_changed = True
+                if self._remap_account_in_bucket(self._state.get('last_sent_by_target'), renames_map, removed_set, sep='::'):
+                    state_changed = True
+                if self._remap_account_in_bucket(self._state.get('recent_send_timestamps'), renames_map, removed_set, sep='::'):
+                    state_changed = True
+                daily_map = self._state.get('daily_counts')
+                if isinstance(daily_map, dict):
+                    for bucket in daily_map.values():
+                        if self._remap_account_in_bucket(bucket, renames_map, removed_set, sep='::'):
+                            state_changed = True
+
+                if removed_set:
+                    runs_map = self._state.get('daily_runs')
+                    if isinstance(runs_map, dict):
+                        for key in [k for k in runs_map if k.split('::', 1)[0] not in keep_ids]:
+                            runs_map.pop(key, None)
+                            state_changed = True
+                    task_daily = self._state.get('task_daily_counts')
+                    if isinstance(task_daily, dict):
+                        for bucket in task_daily.values():
+                            if isinstance(bucket, dict):
+                                for tid in [k for k in bucket if k not in keep_ids]:
+                                    bucket.pop(tid, None)
+                                    state_changed = True
+                    cursors_map = self._state.get('task_cursors')
+                    if isinstance(cursors_map, dict):
+                        for tid in [k for k in cursors_map if k not in keep_ids]:
+                            cursors_map.pop(tid, None)
+                            state_changed = True
+
+                recent_map = self._state.get('recent_sent_texts')
+                if isinstance(recent_map, dict):
+                    if self._remap_account_in_bucket(recent_map, renames_map, removed_set, sep='::'):
+                        state_changed = True
+                    if removed_set:
+                        for key in [k for k in recent_map if '::' not in k and k not in keep_ids]:
+                            recent_map.pop(key, None)
+                            state_changed = True
+
+                pending = self._state.get('pending_deletes')
+                if isinstance(pending, list):
+                    new_pending = []
+                    p_changed = False
+                    for item in pending:
+                        if isinstance(item, dict):
+                            acc = item.get('account')
+                            if acc in removed_set:
+                                self._mark_deleted_pd_sig_locked(item)
+                                p_changed = True
+                                continue
+                            if acc in renames_map:
+                                item['account'] = renames_map[acc]
+                                p_changed = True
+                        new_pending.append(item)
+                    if p_changed:
+                        self._state['pending_deletes'] = new_pending
+                        state_changed = True
+
+                if state_changed:
+                    self._sync_primary_state_locked()
+                    self._save_state()
+                self._auth.invalidate_uid_cache()
+                return snapshot
+            except BaseException:
+                # 任一步落盘失败时立即原子回滚，防止 messager.json 与 config.yaml 账号名分裂
+                try:
+                    save_tasks_file(snapshot['tasks'], base_dir=self._base_dir)
+                except Exception:
+                    log.exception('[群聊发言] 回滚 messager.json 失败')
+                self._state = copy.deepcopy(snapshot['state'])
+                self._primary_account = snapshot['primary']
+                self._pending_queues = copy.deepcopy(snapshot['queues'])
+                self._ctxs = dict(snapshot['ctxs'])
+                try:
+                    self._save_state()
+                except Exception:
+                    log.exception('[群聊发言] 回滚 messager-state.json 失败')
+                raise
 
     def rename_account(self, old_name, new_name):
         self._sync_external_state()
@@ -3497,11 +3535,15 @@ class MessagerService:
     ):
         if loop is None or not loop.is_running():
             raise RuntimeError('后台事件循环尚未就绪，请稍后重试')
+        if self._is_updating_now():
+            raise RuntimeError('系统正在执行自动更新或准备重启，请等待完成后再启动发言任务')
         self._sync_external_state()
         now_dt = local_now(cfg)
         today_str = now_dt.strftime('%Y-%m-%d')
         if scheduled_window is not None:
-            task, _ = validate_messager_task(raw_task, cfg, now_dt=now_dt, for_start=False, base_dir=self._base_dir)
+            task, _ = validate_messager_task(
+                raw_task, cfg, now_dt=now_dt, for_start=False, allow_manual_checkin_gap=True, base_dir=self._base_dir
+            )
             win_count = min(int(scheduled_window['count']), int(task['total_count']))
             win_min = max(0, _safe_int(scheduled_window.get('min_count'), 0))
             if win_min > 0 and win_count < win_min:
@@ -3889,6 +3931,8 @@ class MessagerService:
         """Resume an interrupted/stopped/failed run from its sent_count breakpoint."""
         if loop is None or not loop.is_running():
             raise RuntimeError('后台事件循环尚未就绪，请稍后重试')
+        if self._is_updating_now():
+            raise RuntimeError('系统正在执行自动更新或准备重启，请等待完成后再继续发言')
         if show_browser is not None and not isinstance(show_browser, bool):
             raise ValueError('show_browser 必须是布尔值')
         self._sync_external_state()
@@ -4726,6 +4770,8 @@ class MessagerService:
         """Check whole-scheme reservations and independent daily/once sub-windows per account in parallel."""
         if loop is None or not loop.is_running():
             return False
+        if self._is_updating_now():
+            return False
         self._sync_external_state()
         cfg = self._safe_cfg()
         if validate_config(cfg):
@@ -4853,6 +4899,9 @@ class MessagerService:
                                 queued_kw['_expires_at_ts'] = stop_dt_q.timestamp()
                         except ValueError:
                             pass
+                    if '_expires_at_ts' not in queued_kw:
+                        # 未配置 stop_time 时允许跨越短启动窗等待同号前序任务完成，仅以 6 小时作安全防陈旧上限
+                        queued_kw['_expires_at_ts'] = max(win_end.timestamp(), now_dt.timestamp()) + 6 * 3600
                     if smode == 'once':
                         queued_kw['_consume_once_scheme'] = task['id']
                     self._pending_queues.setdefault(task['account'], []).append((
@@ -5196,7 +5245,11 @@ class MessagerService:
                 and not self._is_account_active_locked(it.get('account'))
                 and float(it.get('due_ts') or 0.0) <= wall_now
                 and int(it.get('attempts') or 0) < 3
-                and (wall_now - float(it.get('last_attempt_ts') or 0.0)) >= min(300.0, 30.0 * (2 ** min(4, int(it.get('attempts') or 0))))
+                and int(it.get('deferred_attempts') or 0) < 6
+                and (wall_now - float(it.get('last_attempt_ts') or 0.0)) >= max(
+                    min(300.0, 30.0 * (2 ** min(4, int(it.get('attempts') or 0)))),
+                    min(21600.0, 30.0 * (3 ** min(6, int(it.get('deferred_attempts') or 0)))) if int(it.get('deferred_attempts') or 0) > 0 else 0.0,
+                )
             ]
         if due_orphans:
             try:
@@ -5208,7 +5261,7 @@ class MessagerService:
                 log.debug('[群聊发言] 后台自动清理遗留待删消息跳过：%s', err)
         return False
 
-    async def run_scheduler(self, loop=None, *, poll_interval=5.0, visible_ok_fn=None):
+    async def run_scheduler(self, loop=None, *, poll_interval=5.0, visible_ok_fn=None, on_acquired=None):
         """Monitor enabled daily messager windows once per day across restarts with automatic lock takeover."""
         lock = FileLock(
             _root_dir(self._base_dir) / 'data' / 'locks' / 'messager-scheduler.lock',
@@ -5223,6 +5276,11 @@ class MessagerService:
             self.scheduler_active = True
             self.scheduler_error = ''
             eff_loop = loop or asyncio.get_running_loop()
+            if callable(on_acquired):
+                try:
+                    on_acquired(eff_loop)
+                except Exception as err:
+                    log.warning('群聊定时发言启动接管回调异常：%s', err)
             while True:
                 try:
                     vis = bool(visible_ok_fn()) if visible_ok_fn is not None else False
@@ -5597,19 +5655,21 @@ class MessagerService:
                     if rem_cut > 0:
                         raise ValueError('当前分段已完成进度与剩余数量冲突，无法继续调少')
 
-                if not isinstance(segments, list) or not segments:
-                    pass
-                else:
-                    # 提前校验目标段与当前段窗口容量
-                    if delta > 0 and target_idx != cur_idx and new_segments[target_idx].get('kind') == 'window':
-                        t_win_start = new_segments[target_idx].get('window_start')
-                        t_win_end = new_segments[target_idx].get('window_end')
+                # 提前校验后续时间段窗口容量（无论增条还是收紧间隔/每分钟上限均校验）
+                if delta > 0 or new_int_min > old_int_min or new_mpm != old_mpm:
+                    for s_idx in range(cur_idx + 1, len(new_segments)):
+                        seg_chk = new_segments[s_idx]
+                        if seg_chk.get('kind') != 'window' or int(seg_chk.get('count') or 0) <= 0:
+                            continue
+                        t_win_start = seg_chk.get('window_start')
+                        t_win_end = seg_chk.get('window_end')
                         if t_win_end is not None:
                             t_eff_start = t_win_start if (t_win_start is not None and t_win_start > now_dt) else now_dt
                             t_sec = _elapsed_sec(t_win_end, t_eff_start)
                             t_cap = _max_messages_for_duration(t_sec, float(max(MIN_INTERVAL_SECONDS, new_int_min)), new_mpm)
-                            if int(new_segments[target_idx].get('count') or 0) > t_cap:
-                                raise ValueError(f'目标时间段剩余时间按当前间隔最多可发 {t_cap} 条，请调小剩余条数')
+                            if int(seg_chk.get('count') or 0) > t_cap:
+                                lbl = seg_chk.get('window_label') or '后续时间段'
+                                raise ValueError(f'目标时间段剩余时间按当前间隔最多可发 {t_cap} 条（{lbl}），请调小剩余条数或放宽限制')
                 new_cur_rem = max(0, int(new_segments[cur_idx].get('count') or 0) - cur_seg_sent)
                 has_more = any(int(s.get('count') or 0) > 0 for s in new_segments[cur_idx + 1:])
                 if ctx.get('window_end_ts') is not None:
@@ -6458,7 +6518,8 @@ class MessagerService:
                     continue
                 if status == 'deferred_retry':
                     def_attempts = int(item.get('deferred_attempts') or 0) + 1
-                    backoff = min(60, 15 * (2 ** min(def_attempts - 1, 2)))
+                    backoff_steps = (15, 30, 60, 300, 900, 3600, 21600)
+                    backoff = backoff_steps[min(def_attempts - 1, len(backoff_steps) - 1)]
                     updated = dict(item)
                     updated['deferred_attempts'] = def_attempts
                     updated['last_attempt_ts'] = self._wall_ts()
@@ -6535,6 +6596,9 @@ class MessagerService:
         deleted = 0
         handled = 0
         for idx, item in enumerate(items):
+            if self._is_checkin_busy():
+                log.info('[群聊发言] [%s] 检测到签到任务等待，暂缓剩余待删消息清理并让出浏览器', acc)
+                break
             if respect_stop:
                 with self._lock:
                     if ctx['stop_requested']:
@@ -6598,6 +6662,9 @@ class MessagerService:
             zone_token = set_timezone(run_cfg)
             try:
                 for (acc_name, chat, topic_id, topic), grp_items in groups.items():
+                    if self._is_checkin_busy():
+                        log.info('[群聊发言] 检测到签到任务等待，暂缓后续待删分组清理并让出浏览器')
+                        break
                     if respect_stop:
                         with self._lock:
                             if ctx['stop_requested']:
@@ -6696,6 +6763,8 @@ class MessagerService:
     def cleanup_pending_deletes(self, cfg, loop, *, visible_ok=True, due_only=False, idle_accounts_only=False):
         if loop is None or not loop.is_running():
             raise RuntimeError('后台事件循环尚未就绪，请稍后重试')
+        if self._is_updating_now():
+            raise RuntimeError('系统正在执行自动更新或准备重启，请等待完成后再清理待删消息')
         self._sync_external_state()
         now_dt = local_now(cfg)
         with self._lock:
@@ -7624,6 +7693,11 @@ class MessagerService:
                 if draft_warn:
                     raise RiskHaltError(f'原草稿恢复需要人工核对，已停止后续发言：{draft_warn}') from err
                 if in_dispatch_zone or getattr(err, 'uncertain', False) or getattr(err, 'sent', False):
+                    if in_dispatch_zone and getattr(err, 'sent', None) is not False and not getattr(err, 'uncertain', False):
+                        wrapped = RuntimeError(f'已触发发送后出现异常，发送状态待核对；已停止自动续发以防重发（{err}）')
+                        wrapped.sent = True if getattr(err, 'sent', None) is True else None
+                        wrapped.uncertain = True
+                        raise wrapped from err
                     raise
                 if '正在被其他进程使用' in str(err):
                     log.warning('[群聊发言] [%s] 检测到其他进程正占用账号锁，暂让出并稍后继续（已保留 %d 条）：%s', acc_name, sent_in_batch, err)

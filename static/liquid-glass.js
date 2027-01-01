@@ -36,7 +36,6 @@ const DEFAULT_HIGHLIGHT_SELECTOR = [
  '.job-banner',
  '.save-bar.is-dirty',
  '.toast',
- 'dialog[open]',
  '.m-topbar',
  '.m-banner',
  '.m-card',
@@ -126,6 +125,13 @@ function buildDisplacementDataUrl(width,height,radius,bezelPx){
    const qy=ay-innerH;
    for(let x=0;x<width;x++){
     const idx=(y*width+x)*4;
+    if(x===0||y===0||x===width-1||y===height-1){
+     data[idx]=128;
+     data[idx+1]=128;
+     data[idx+2]=128;
+     data[idx+3]=255;
+     continue;
+    }
     const px=x+0.5-halfW;
     const ax=Math.abs(px);
     const qx=ax-innerW;
@@ -197,9 +203,9 @@ function installOpticalSvgDefs(){
  svg.innerHTML=`<defs>
   <filter id="lg-refract-pill" x="-6%" y="-6%" width="112%" height="112%" color-interpolation-filters="sRGB">
    <feImage href="${pillUrl}" x="0" y="0" width="100%" height="100%" preserveAspectRatio="none" result="map"/>
-   <feDisplacementMap in="SourceGraphic" in2="map" scale="4.0" xChannelSelector="R" yChannelSelector="G" result="dispR"/>
-   <feDisplacementMap in="SourceGraphic" in2="map" scale="5.6" xChannelSelector="R" yChannelSelector="G" result="dispG"/>
-   <feDisplacementMap in="SourceGraphic" in2="map" scale="7.2" xChannelSelector="R" yChannelSelector="G" result="dispB"/>
+   <feDisplacementMap in="SourceGraphic" in2="map" scale="4.6" xChannelSelector="R" yChannelSelector="G" result="dispR"/>
+   <feDisplacementMap in="SourceGraphic" in2="map" scale="6.4" xChannelSelector="R" yChannelSelector="G" result="dispG"/>
+   <feDisplacementMap in="SourceGraphic" in2="map" scale="8.2" xChannelSelector="R" yChannelSelector="G" result="dispB"/>
    <feColorMatrix in="dispR" type="matrix" values="1 0 0 0 0  0 0 0 0 0  0 0 0 0 0  0 0 0 0 1" result="rOnly"/>
    <feColorMatrix in="dispG" type="matrix" values="0 0 0 0 0  0 1 0 0 0  0 0 0 0 0  0 0 0 0 1" result="gOnly"/>
    <feColorMatrix in="dispB" type="matrix" values="0 0 0 0 0  0 0 0 0 0  0 0 1 0 0  0 0 0 0 1" result="bOnly"/>
@@ -253,10 +259,11 @@ function applyLensTransform(st){
  st.el.style.width=`${st.w.toFixed(2)}px`;
  st.el.style.height=`${st.h.toFixed(2)}px`;
  if(st.dragging){
-  const stretch=Math.min(0.072,Math.abs(st.vx)/1300);
-  const sx=1.042+stretch;
-  const sy=1.058-stretch*0.44;
-  const dirShift=Math.max(-22,Math.min(22,st.vx/40));
+  const stretchX=Math.min(0.072,Math.abs(st.vx)/1300);
+  const stretchY=Math.min(0.068,Math.abs(st.vy)/1300);
+  const sx=1.038+stretchX-stretchY*0.36;
+  const sy=1.052+stretchY-stretchX*0.38;
+  const dirShift=Math.max(-24,Math.min(24,(st.vx+st.vy)/40));
   st.el.classList.add('is-dragging');
   st.el.classList.remove('is-traveling');
   st.el.style.setProperty('--lg-travel','0.88');
@@ -529,14 +536,15 @@ function isDraggableLensSpec(spec){
  return spec.key==='tab'||spec.key==='seg'||spec.key==='theme';
 }
 
-function findLensTargetButton(container,clientX){
+function findLensTargetButton(container,clientX,clientY){
  const buttons=[...container.querySelectorAll(':scope > button:not(:disabled)')];
  if(!buttons.length)return null;
  let best=buttons[0],bestDist=Infinity;
  for(const b of buttons){
   const r=b.getBoundingClientRect();
   const cx=r.left+r.width/2;
-  const d=Math.abs(clientX-cx);
+  const cy=r.top+r.height/2;
+  const d=Number.isFinite(clientY)?Math.hypot(clientX-cx,clientY-cy):Math.abs(clientX-cx);
   if(d<bestDist){bestDist=d;best=b;}
  }
  return best;
@@ -544,7 +552,27 @@ function findLensTargetButton(container,clientX){
 
 let suppressClickContainer=null;
 let suppressClickUntil=0;
+let suppressClickTimer=0;
 let isSyntheticLensClick=false;
+
+function armDragClickSuppression(container){
+ clearTimeout(suppressClickTimer);
+ suppressClickContainer=container;
+ suppressClickUntil=performance.now()+80;
+ suppressClickTimer=setTimeout(()=>{
+  if(suppressClickContainer===container){
+   suppressClickContainer=null;
+   suppressClickUntil=0;
+  }
+ },0);
+}
+
+function clearDragClickSuppression(){
+ clearTimeout(suppressClickTimer);
+ suppressClickTimer=0;
+ suppressClickContainer=null;
+ suppressClickUntil=0;
+}
 
 function finishLensDrag(commit){
  const ctx=dragLensCtx;
@@ -554,8 +582,8 @@ function finishLensDrag(commit){
  st.dragging=false;
  if(st.el)st.el.classList.remove('is-dragging');
  if(started){
-  suppressClickContainer=container;
-  suppressClickUntil=performance.now()+300;
+  // 仅在同一事件循环微任务内拦截本次拖拽伴随的原生 click，避免残留定时误吞下一次真实点击
+  armDragClickSuppression(container);
  }
  if(started&&commit&&hoverBtn&&hoverBtn!==originBtn&&!hoverBtn.disabled){
   // 拖拽落入新按钮时触发一次真实点击，并抑制紧随其后的浏览器原生 click 冲突
@@ -589,31 +617,45 @@ function bindGlobalPointerPhysics(){
    const dx=ev.clientX-dragLensCtx.startX;
    const dy=ev.clientY-dragLensCtx.startY;
    if(!dragLensCtx.started){
-    if(Math.abs(dy)>Math.abs(dx)*1.3&&Math.abs(dy)>10){
+    if(!dragLensCtx.multiRow&&Math.abs(dy)>Math.abs(dx)*1.3&&Math.abs(dy)>10){
      finishLensDrag(false);
      return;
     }
-    if(Math.abs(dx)>=8){
+    const moved=dragLensCtx.multiRow?Math.hypot(dx,dy):Math.abs(dx);
+    if(moved>=8){
      dragLensCtx.started=true;
      dragLensCtx.st.dragging=true;
      dragLensCtx.st.animating=false;
     }
    }
    if(dragLensCtx&&dragLensCtx.started){
-    const {container,st,minX,maxX,originLeft}=dragLensCtx;
+    const {container,st,minX,minY,maxY,lastBtn,originLeft,originTop,multiRow}=dragLensCtx;
+    const dynMaxX=Math.max(minX,lastBtn.offsetLeft+lastBtn.offsetWidth-st.w);
     const rawX=originLeft+dx;
     let clampedX=rawX;
     if(rawX<minX)clampedX=minX+(rawX-minX)*0.22;
-    else if(rawX>maxX)clampedX=maxX+(rawX-maxX)*0.22;
+    else if(rawX>dynMaxX)clampedX=dynMaxX+(rawX-dynMaxX)*0.22;
     const now=performance.now();
     const dt=Math.max(8,now-dragLensCtx.lastTs);
     st.vx=((clampedX-st.x)/dt)*1000;
     st.x=clampedX;
+    if(multiRow){
+     const dynMaxY=Math.max(minY,maxY-st.h);
+     const rawY=originTop+dy;
+     let clampedY=rawY;
+     if(rawY<minY)clampedY=minY+(rawY-minY)*0.22;
+     else if(rawY>dynMaxY)clampedY=dynMaxY+(rawY-dynMaxY)*0.22;
+     st.vy=((clampedY-st.y)/dt)*1000;
+     st.y=clampedY;
+    }else{
+     st.vy=0;
+    }
     dragLensCtx.lastTs=now;
-    const candidate=findLensTargetButton(container,ev.clientX);
+    const candidate=findLensTargetButton(container,ev.clientX,multiRow?ev.clientY:undefined);
     if(candidate){
      dragLensCtx.hoverBtn=candidate;
      st.w+=(candidate.offsetWidth-st.w)*0.24;
+     st.h+=(candidate.offsetHeight-st.h)*0.24;
     }
     applyLensTransform(st);
    }
@@ -657,6 +699,8 @@ function bindGlobalPointerPhysics(){
  window.addEventListener('resize',invalidateGlowRect,{passive:true});
 
  document.addEventListener('pointerdown',ev=>{
+  if(ev.pointerType==='mouse'&&ev.button!==0)return;
+  clearDragClickSuppression();
   const rawEl=ev.target instanceof Element?ev.target:null;
   if(!rawEl)return;
   const pressTarget=rawEl.closest('[data-action="manage-account"]')
@@ -672,8 +716,10 @@ function bindGlobalPointerPhysics(){
     const container=rawEl.closest(spec.selector);
     if(!container)continue;
     const st=lensStates.get(spec.key);
-    const activeBtn=rawEl.closest(spec.activeSelector);
-    if(activeBtn&&container.contains(activeBtn)&&st?.el&&st.visible){
+    const activeBtn=container.querySelector(spec.activeSelector);
+    const hitBtn=rawEl.closest('button:not(:disabled)');
+    const inContainerBtn=Boolean(hitBtn&&hitBtn.parentElement===container);
+    if(activeBtn&&hitBtn===activeBtn&&st?.el&&st.visible){
      if(!st.animating){
       if(activePressLens&&activePressLens!==st){
        activePressLens.el?.classList.remove('is-pressed');
@@ -683,26 +729,42 @@ function bindGlobalPointerPhysics(){
       applyLensTransform(st);
       activePressLens=st;
      }
-     if(isDraggableLensSpec(spec)&&ev.button<=0){
-      const buttons=[...container.querySelectorAll(':scope > button:not(:disabled)')];
-      if(buttons.length>=2){
-       const first=buttons[0],last=buttons[buttons.length-1];
-       dragLensCtx={
-        pointerId:ev.pointerId,
-        spec,
-        container,
-        st,
-        originBtn:activeBtn,
-        hoverBtn:activeBtn,
-        startX:ev.clientX,
-        startY:ev.clientY,
-        originLeft:st.x,
-        minX:first.offsetLeft,
-        maxX:Math.max(first.offsetLeft,last.offsetLeft+last.offsetWidth-st.w),
-        started:false,
-        lastTs:performance.now(),
-       };
+    }
+    if(inContainerBtn&&st?.el&&st.visible&&isDraggableLensSpec(spec)&&ev.button<=0){
+     // 容器发生横向滚动溢出时跳过透镜拖拽，把水平手势让给原生滚动
+     const hasHorizontalScroll=container.scrollWidth>container.clientWidth+4;
+     const buttons=[...container.querySelectorAll(':scope > button:not(:disabled)')];
+     if(!hasHorizontalScroll&&buttons.length>=2){
+      const first=buttons[0],last=buttons[buttons.length-1];
+      let minX=Infinity,minY=Infinity,maxY=0;
+      let multiRow=false;
+      for(const b of buttons){
+       if(b.offsetLeft<minX)minX=b.offsetLeft;
+       if(b.offsetTop<minY)minY=b.offsetTop;
+       const bottom=b.offsetTop+b.offsetHeight;
+       if(bottom>maxY)maxY=bottom;
+       if(Math.abs(b.offsetTop-first.offsetTop)>8)multiRow=true;
       }
+      const isFromActive=Boolean(activeBtn&&hitBtn===activeBtn);
+      dragLensCtx={
+       pointerId:ev.pointerId,
+       spec,
+       container,
+       st,
+       originBtn:activeBtn||hitBtn,
+       hoverBtn:hitBtn,
+       lastBtn:last,
+       startX:ev.clientX,
+       startY:ev.clientY,
+       originLeft:isFromActive?st.x:hitBtn.offsetLeft,
+       originTop:isFromActive?st.y:hitBtn.offsetTop,
+       minX,
+       minY,
+       maxY,
+       multiRow,
+       started:false,
+       lastTs:performance.now(),
+      };
      }
     }
     break;
@@ -733,8 +795,7 @@ function bindGlobalPointerPhysics(){
   if(!isSyntheticLensClick&&suppressClickContainer&&performance.now()<=suppressClickUntil&&ev.target instanceof Node&&suppressClickContainer.contains(ev.target)){
    ev.preventDefault();
    ev.stopImmediatePropagation();
-   suppressClickContainer=null;
-   suppressClickUntil=0;
+   clearDragClickSuppression();
   }
  },true);
 

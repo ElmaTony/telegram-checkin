@@ -216,11 +216,23 @@ def _is_account_busy_for_messager(account_name):
     return False
 
 
+def _is_updating_or_restarting_for_messager():
+    if _RESTART_STATE.get('pending') or _RESTART_STATE.get('closing'):
+        return True
+    try:
+        if updater.get_update_progress().get('in_progress'):
+            return True
+    except Exception:
+        pass
+    return False
+
+
 MESSAGER = messager.MessagerService(
     read_cfg,
     lambda: bool(BOT['busy'] and not BOT['scanning']),
     recover_on_init=False,
     is_account_busy=_is_account_busy_for_messager,
+    is_updating=_is_updating_or_restarting_for_messager,
 )
 
 
@@ -374,7 +386,11 @@ def _release(job_id, status='completed', error=''):
             _sync_account_busy_snapshot()
             if job.get('scheduled'):
                 try:
-                    scheduler.complete(job_id, status, error, read_cfg())
+                    try:
+                        sched_cfg = read_cfg()
+                    except (RuntimeError, OSError, ValueError):
+                        sched_cfg = None
+                    scheduler.complete(job_id, status, error, sched_cfg)
                 except (RuntimeError, OSError, ValueError):
                     log.exception('无法保存定时任务结束状态，请核对后再操作')
 
@@ -475,6 +491,15 @@ async def bot_loop():
                         today=round_date,
                         lock_held=lock_already_held,
                     )
+                    if mode == 'checkin' and scheduled and round_res and not BOT.get('cancel_requested') and not BOT.get('stopping'):
+                        from checkin import maybe_auto_recheck, maybe_auto_retry_unsent
+                        _, round_res = await maybe_auto_retry_unsent(
+                            run_web_round, cfg, round_res, today=round_date, accounts=scheduled_accounts, lock_held=lock_already_held
+                        )
+                        if round_res and not BOT.get('cancel_requested') and not BOT.get('stopping'):
+                            _, round_res = await maybe_auto_recheck(
+                                run_web_round, cfg, round_res, today=round_date, accounts=scheduled_accounts, lock_held=lock_already_held
+                            )
                 finally:
                     if held_round_lock is not None:
                         try:
@@ -482,15 +507,6 @@ async def bot_loop():
                         except Exception:
                             pass
                         held_round_lock = None
-                if mode == 'checkin' and scheduled and round_res and not BOT.get('cancel_requested') and not BOT.get('stopping'):
-                    from checkin import maybe_auto_recheck, maybe_auto_retry_unsent
-                    _, round_res = await maybe_auto_retry_unsent(
-                        run_web_round, cfg, round_res, today=round_date, accounts=scheduled_accounts
-                    )
-                    if round_res and not BOT.get('cancel_requested') and not BOT.get('stopping'):
-                        _, round_res = await maybe_auto_recheck(
-                            run_web_round, cfg, round_res, today=round_date, accounts=scheduled_accounts
-                        )
                 return round_res
             task = asyncio.create_task(_run_operation())
             with _lock:
@@ -520,6 +536,7 @@ async def bot_loop():
                         visible_ok=visible_browser_available(),
                         show_browser=False if (scheduled and not job_show_browser) else None,
                         triggered_by_checkin=True,
+                        scheduled_run=scheduled,
                     )
                     if enqueue_res.get('queued'):
                         log.info('[签到联动发言] 签到已完成，已自动触发 %d 个关联发言任务', enqueue_res['queued'])
@@ -972,7 +989,8 @@ def api_automation_save():
                 notifications.save_key(key)
             if (cfg.get('notifications') or {}).get('enabled') and not notifications.key_status()['configured']:
                 raise ValueError('启用微信推送前请先保存有效 SendKey')
-            save_config(cfg)
+            with FileLock(BASE_DIR / 'data' / 'locks' / 'config.lock').acquire(timeout=5.0):
+                save_config(cfg)
             _invalidate_cfg_cache()
         except BaseException:
             if key_change:
@@ -1281,7 +1299,8 @@ def api_config_save():
                     for title_chat in list(state['_titles'].keys()):
                         if title_chat not in remaining_chats:
                             state['_titles'].pop(title_chat, None)
-            save_config(cfg)
+            with FileLock(BASE_DIR / 'data' / 'locks' / 'config.lock').acquire(timeout=5.0):
+                save_config(cfg)
             _invalidate_cfg_cache()
             config_written = True
             if active_renames or removed_accounts:
@@ -1837,7 +1856,8 @@ def api_delete_account():
                         target = trash / source.name
                         source.rename(target)
                         staged.append((source, target))
-                save_config(cfg)
+                with FileLock(BASE_DIR / 'data' / 'locks' / 'config.lock').acquire(timeout=5.0):
+                    save_config(cfg)
                 _invalidate_cfg_cache()
                 config_written = True
                 save_state(state)
@@ -1892,6 +1912,13 @@ def api_judge():
     return jsonify(ok=True, confirm=confirm, hits=hits, note='仅测试话术匹配，不验证消息归属，也不发送消息')
 
 
+def _unescape_csv_cell(value):
+    s = str(value or '')
+    if len(s) >= 2 and s[0] == "'" and (s[1:].lstrip().startswith(('=', '+', '-', '@')) or s[1] in ('\t', '\r')):
+        return s[1:]
+    return s
+
+
 def _history_rows(collect_accounts=False, date_from=None, date_to=None):
     rows = []
     accounts = set()
@@ -1914,14 +1941,15 @@ def _history_rows(collect_accounts=False, date_from=None, date_to=None):
                 for row in reader:
                     if len(row) < 5:
                         continue
-                    if collect_accounts and row[1]:
-                        accounts.add(row[1])
-                    item = dict(zip(('time', 'account', 'group', 'status', 'detail'), row[:5]))
+                    clean_row = [row[0], _unescape_csv_cell(row[1]), _unescape_csv_cell(row[2]), row[3], _unescape_csv_cell(row[4])]
+                    if collect_accounts and clean_row[1]:
+                        accounts.add(clean_row[1])
+                    item = dict(zip(('time', 'account', 'group', 'status', 'detail'), clean_row))
                     if f_acc and item['account'] != f_acc:
                         continue
                     if f_status and item['status'] != f_status:
                         continue
-                    if f_q and f_q not in ' '.join(row).lower():
+                    if f_q and f_q not in ' '.join(clean_row).lower():
                         continue
                     if f_from and item['time'][:10] < f_from:
                         continue
@@ -1950,8 +1978,12 @@ def api_history():
     page = _parse_int_arg('page', 1, 1, 100000)
     limit = _parse_int_arg('limit', 100, 1, 1000)
     rows, accounts = _history_rows(collect_accounts=True)
+    total = len(rows)
+    max_page = max(1, (total + limit - 1) // limit)
+    if page > max_page:
+        page = max_page
     counts = Counter(row['status'] for row in rows)
-    return jsonify(ok=True, rows=rows[(page-1)*limit:page*limit], total=len(rows), counts=counts, accounts=accounts, page=page, limit=limit)
+    return jsonify(ok=True, rows=rows[(page-1)*limit:page*limit], total=total, counts=counts, accounts=accounts, page=page, limit=limit)
 
 
 @app.get('/api/history/download')
@@ -2710,7 +2742,8 @@ def api_cloud_import():
                     new_cfg = read_cfg()
                     if not str(new_cfg.get('gui_token') or '').strip():
                         new_cfg['gui_token'] = old_token
-                        save_config(new_cfg)
+                        with FileLock(BASE_DIR / 'data' / 'locks' / 'config.lock').acquire(timeout=5.0):
+                            save_config(new_cfg)
                         _invalidate_cfg_cache()
                         res.setdefault('adaptations', []).append('已保留当前控制台访问令牌以确保远程连接不中断')
                 except ValueError:
@@ -3348,6 +3381,8 @@ def api_remote_access():
         _refresh_login()
         busy_deferred = bool(restart and (BOT['busy'] or BOT['scanning'] or MESSAGER.active))
         cfg = read_cfg()
+        if data.get('revision') is not None:
+            _verify_revision(cfg, data.get('revision'))
         new_cfg = copy.deepcopy(cfg)
         if target_host is not None:
             new_cfg['gui_host'] = target_host
@@ -3752,13 +3787,18 @@ def run():
             boot_cfg = {}
         boot_sch = boot_cfg.get('schedule') if isinstance(boot_cfg.get('schedule'), dict) else {}
 
-        def _resume_interrupted_messager():
+        def _resume_interrupted_messager(eff_loop):
+            try:
+                cur_boot_cfg = read_cfg()
+            except (Exception, SystemExit):
+                cur_boot_cfg = boot_cfg
+            cur_sch = cur_boot_cfg.get('schedule') if isinstance(cur_boot_cfg.get('schedule'), dict) else {}
             vis_ok = visible_browser_available()
             MESSAGER.resume_boot_interrupted(
-                boot_cfg,
-                BOT['loop'],
-                visible_ok=vis_ok and not bool(boot_cfg.get('web_headless', False)),
-                show_browser=False if boot_sch.get('headless', True) else None,
+                cur_boot_cfg,
+                eff_loop,
+                visible_ok=vis_ok and not bool(cur_boot_cfg.get('web_headless', False)),
+                show_browser=False if cur_sch.get('headless', True) else None,
             )
 
         def _gui_sched_visible_ok():
@@ -3770,11 +3810,10 @@ def run():
 
         workers.extend([
             BOT['loop'].create_task(SCHEDULER.run()),
-            BOT['loop'].create_task(MESSAGER.run_scheduler(BOT['loop'], visible_ok_fn=_gui_sched_visible_ok)),
+            BOT['loop'].create_task(MESSAGER.run_scheduler(BOT['loop'], visible_ok_fn=_gui_sched_visible_ok, on_acquired=_resume_interrupted_messager)),
             BOT['loop'].create_task(auto_updater.run()),
             BOT['loop'].create_task(bot_loop()),
         ])
-        BOT['loop'].call_soon(_resume_interrupted_messager)
         BOT['loop'].run_forever()
     threading.Thread(target=background, daemon=True).start()
     log.info('控制台地址：%s（监听：%s）', url, listen_url)

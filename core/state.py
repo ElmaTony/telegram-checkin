@@ -56,7 +56,7 @@ def record_last(state, account, chat, r, *, mark_date=None, today=None, cfg=None
         for k in [k for k, v in last_acc.items() if not isinstance(v, dict) or v.get("date") != today]:
             del last_acc[k]
         error = str(r.get("error") or "")
-        detail = error or str(r.get("result_text") or "").strip() \
+        detail = error or str(r.get("result_text") or r.get("detail") or "").strip() \
             or " | ".join(r.get("replies") or [])
         last_acc[chat] = {"date": today, "time": f"{ts:%H:%M:%S}",
                           "name": str(r.get("name") or ""),

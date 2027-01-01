@@ -1709,9 +1709,20 @@ class WebEngine:
                 }""")
             except Exception:
                 still_syncing = False
-            if still_syncing and await ready(6.0):
-                return
-        await self.page.reload(wait_until="domcontentloaded", timeout=12000)
+            if still_syncing:
+                if await ready(4.0):
+                    return
+                try:
+                    await self.page.evaluate("h => { location.hash = h; }", target_ref)
+                except Exception:
+                    pass
+                if await ready(4.0):
+                    return
+        try:
+            await self.page.reload(wait_until="domcontentloaded", timeout=12000)
+        except Exception as reload_err:
+            log.warning('[%s] 页面重载超时，改用导航到首页恢复：%s', self.name, reload_err)
+            await self.page.goto(BASE_URL, wait_until="domcontentloaded", timeout=15000)
         # 重载后若漂移至 Web A/Z，立即强制切回 Web K
         try:
             await self.ensure_web_k()
@@ -2149,7 +2160,7 @@ class WebEngine:
         return {ready: true};
     }"""
 
-    async def _wait_connection_ready(self, timeout=10.0):
+    async def _wait_connection_ready(self, timeout=10.0, *, raise_on_offline=False):
         """发送前短暂确认 Telegram 网页未处于断网/重连状态，避免卡死在临时发送气泡。"""
         if not self.page or not hasattr(self.page, 'evaluate'):
             return
@@ -2165,7 +2176,13 @@ class WebEngine:
                     log.info('[%s] Telegram 网络连接已恢复，继续执行发送', self.name)
                 return
             if time.monotonic() >= deadline:
-                log.warning('[%s] 等待 Telegram 网络重连超时（%s），仍尝试继续当前操作', self.name, st.get('reason') or 'connecting')
+                reason = st.get('reason') or 'connecting'
+                if raise_on_offline and reason == 'offline':
+                    err = RuntimeError('浏览器当前处于离线状态（无网络连接），已中止发送，本次未发送')
+                    err.sent = False
+                    err.uncertain = False
+                    raise err
+                log.warning('[%s] 等待 Telegram 网络重连超时（%s），仍尝试继续当前操作', self.name, reason)
                 return
             if not logged_wait:
                 log.info('[%s] 检测到 Telegram 正在重连/同步（%s），短暂等待就绪后再发送', self.name, st.get('reason') or 'connecting')
@@ -2273,6 +2290,24 @@ class WebEngine:
                 self.last_sent_mids.add(str(mid))
                 return
             await asyncio.sleep(0.12)
+        if not observed_ids:
+            try:
+                cutoff_chk = int(boundary.get('cutoff', time.time())) - 5
+                restriction = await self.detect_send_restriction(since_ts=cutoff_chk, check_popups=True)
+            except Exception:
+                restriction = None
+            if restriction:
+                kind = restriction.get('kind')
+                reason = restriction.get('reason') or '发送受限，消息未能发出'
+                if kind == 'frozen':
+                    r_err = AccountFrozenError(reason)
+                elif kind == 'restricted':
+                    r_err = ChatRestrictedError(reason)
+                else:
+                    r_err = RuntimeError(reason)
+                r_err.sent = False
+                r_err.uncertain = False
+                raise r_err
         error = RuntimeError("仅捕获临时消息 ID，尚未确认服务器接收；请核对 Telegram，不要直接重发" if observed_ids else "未能登记新消息 ID，发送状态不明；请核对 Telegram，不要直接重发")
         error.sent = True
         error.uncertain = True
@@ -2460,7 +2495,7 @@ class WebEngine:
                 err_incomplete.uncertain = False
                 raise err_incomplete
         await self.assert_destination(require_composer=True)
-        await self._wait_connection_ready()
+        await self._wait_connection_ready(raise_on_offline=True)
         if self.before_send:
             await self.before_send()
 
@@ -2469,138 +2504,148 @@ class WebEngine:
         def _mark_dispatched():
             self._dispatch_attempted = True
 
-        capture_since = time.time()
-        btn_state = await self._click_send_button(on_dispatch=_mark_dispatched)
-        if btn_state == 'not_found' and hasattr(self.page, 'query_selector_all'):
-            for _ in range(5):
-                await asyncio.sleep(0.06)
-                btn_state = await self._click_send_button(on_dispatch=_mark_dispatched)
-                if btn_state != 'not_found':
-                    break
-        clicked_btn = btn_state == 'clicked'
-        uncertain_btn = btn_state == 'uncertain'
-        if btn_state in ('clicked', 'uncertain'):
-            self._start_send_clock(capture_since)
-            for _ in range(25):
-                await asyncio.sleep(.1)
-                if not await self._composer_text():
+        try:
+            capture_since = time.time()
+            btn_state = await self._click_send_button(on_dispatch=_mark_dispatched)
+            if btn_state == 'not_found' and hasattr(self.page, 'query_selector_all'):
+                for _ in range(5):
+                    await asyncio.sleep(0.06)
+                    btn_state = await self._click_send_button(on_dispatch=_mark_dispatched)
+                    if btn_state != 'not_found':
+                        break
+            clicked_btn = btn_state == 'clicked'
+            uncertain_btn = btn_state == 'uncertain'
+            if btn_state in ('clicked', 'uncertain'):
+                self._start_send_clock(capture_since)
+                for _ in range(25):
+                    await asyncio.sleep(.1)
+                    if not await self._composer_text() or await self._has_new_outgoing_since(pre_mid, capture_since):
+                        await self._track_sent_mid(pre_mid)
+                        return
+
+            has_new_out = await self._has_new_outgoing_since(pre_mid, capture_since)
+            if btn_state in ('clicked', 'uncertain') and has_new_out:
+                await self._track_sent_mid(pre_mid)
+                return
+            if uncertain_btn:
+                await self._raise_if_unsent_restricted(pre_mid, capture_since, composer)
+                error = RuntimeError("点击发送按钮时发生异常，发送状态待核对；请先核对 Telegram，不要重发")
+                error.sent = error.uncertain = True
+                raise error
+
+            # 如果已经成功点击了发送按钮，严禁再走键盘 Enter 二次提交，以防高负载慢网下重复发送
+            if clicked_btn:
+                await self._raise_if_unsent_restricted(pre_mid, capture_since, composer)
+                for _ in range(20):
+                    await asyncio.sleep(.1)
+                    if not await self._composer_text() or await self._has_new_outgoing_since(pre_mid, capture_since):
+                        await self._track_sent_mid(pre_mid)
+                        return
+                await self._raise_if_unsent_restricted(pre_mid, capture_since, composer)
+                error = RuntimeError("已点击发送按钮但输入框尚未清空，发送状态待核对；请先核对消息，勿直接重复发送")
+                error.sent = error.uncertain = True
+                raise error
+
+            # btn_state == 'not_found'：从未点过发送按钮时才允许键盘 Enter
+            try:
+                cur_text = (await self._composer_text()).strip()
+            except Exception:
+                cur_text = ''
+            if not cur_text and await self._has_new_outgoing_since(pre_mid, capture_since):
+                await self._track_sent_mid(pre_mid)
+                return
+            await self._raise_if_unsent_restricted(pre_mid, capture_since, composer)
+            if not cur_text:
+                dom_text = ''
+                if hasattr(composer, 'inner_text'):
+                    try:
+                        dom_text = (await composer.inner_text()).strip()
+                    except Exception:
+                        dom_text = ''
+                if not dom_text:
+                    try:
+                        await self._focus_composer(composer)
+                        for index, line in enumerate(norm_text.split("\n")):
+                            if index:
+                                await self.page.keyboard.press("Shift+Enter")
+                            await self.page.keyboard.type(line, delay=random_delay(15, 35))
+                        cur_text = (await self._composer_text()).strip()
+                        if not cur_text and hasattr(composer, 'inner_text'):
+                            dom_text = (await composer.inner_text()).strip()
+                    except Exception:
+                        cur_text = ''
+                    if not cur_text and not dom_text:
+                        err_empty = RuntimeError("输入框未能写入待发送文字，本次未发送，请检查焦点状态")
+                        err_empty.sent = False
+                        err_empty.uncertain = False
+                        raise err_empty
+
+            enter_pressed = False
+            try:
+                if cur_text and _normalize_msg_text(cur_text) != _normalize_msg_text(norm_text) and hasattr(composer, 'press'):
+                    await self._focus_composer(composer)
+                    await composer.press('ControlOrMeta+a')
+                    await composer.press('Backspace')
+                    for index, line in enumerate(norm_text.split("\n")):
+                        if index:
+                            await self.page.keyboard.press("Shift+Enter")
+                        await self.page.keyboard.type(line, delay=random_delay(15, 35))
+                elif hasattr(composer, 'focus'):
+                    await self._dismiss_transient_overlays()
+                    await composer.focus()
+                if await self._has_new_outgoing_since(pre_mid, capture_since):
                     await self._track_sent_mid(pre_mid)
                     return
+                _mark_dispatched()
+                enter_pressed = True
+                await self.page.keyboard.press("Enter")
+            except Exception as original:
+                if enter_pressed:
+                    error = RuntimeError('发送按键结果待核对，请先核对消息，不要直接重发')
+                    error.sent = error.uncertain = True
+                    raise error from original
+                raise
+            self._start_send_clock(capture_since)
+            for _ in range(20):
+                await asyncio.sleep(.1)
+                if not await self._composer_text() or await self._has_new_outgoing_since(pre_mid, capture_since):
+                    await self._track_sent_mid(pre_mid)
+                    return
+            if not await self._has_new_outgoing_since(pre_mid, capture_since):
+                cur_after_enter = (await self._composer_text()).strip()
+                if _normalize_msg_text(cur_after_enter) == _normalize_msg_text(norm_text):
+                    retry_btn = await self._click_send_button(on_dispatch=_mark_dispatched)
+                    if retry_btn in ('clicked', 'uncertain'):
+                        self._start_send_clock(capture_since)
+                        if retry_btn == 'uncertain':
+                            for _ in range(20):
+                                await asyncio.sleep(.1)
+                                if not await self._composer_text() or await self._has_new_outgoing_since(pre_mid, capture_since):
+                                    await self._track_sent_mid(pre_mid)
+                                    return
+                            await self._raise_if_unsent_restricted(pre_mid, capture_since, composer)
+                            error = RuntimeError("发送按钮状态不明，请先核对消息，不要重发")
+                            error.sent = error.uncertain = True
+                            raise error
 
-        has_new_out = await self._has_new_outgoing_since(pre_mid, capture_since)
-        if btn_state in ('clicked', 'uncertain') and has_new_out:
-            await self._track_sent_mid(pre_mid)
-            return
-        if uncertain_btn:
-            await self._raise_if_unsent_restricted(pre_mid, capture_since, composer)
-            error = RuntimeError("点击发送按钮时发生异常，发送状态待核对；请先核对 Telegram，不要重发")
-            error.sent = error.uncertain = True
-            raise error
-
-        # 如果已经成功点击了发送按钮，严禁再走键盘 Enter 二次提交，以防高负载慢网下重复发送
-        if clicked_btn:
-            await self._raise_if_unsent_restricted(pre_mid, capture_since, composer)
             for _ in range(20):
                 await asyncio.sleep(.1)
                 if not await self._composer_text() or await self._has_new_outgoing_since(pre_mid, capture_since):
                     await self._track_sent_mid(pre_mid)
                     return
             await self._raise_if_unsent_restricted(pre_mid, capture_since, composer)
-            error = RuntimeError("已点击发送按钮但输入框尚未清空，发送状态待核对；请先核对消息，勿直接重复发送")
+            error = RuntimeError("发送状态不明，输入框尚未清空；请先核对消息，勿直接重复发送")
             error.sent = error.uncertain = True
             raise error
-
-        # btn_state == 'not_found'：从未点过发送按钮时才允许键盘 Enter
-        try:
-            cur_text = (await self._composer_text()).strip()
-        except Exception:
-            cur_text = ''
-        if not cur_text and await self._has_new_outgoing_since(pre_mid, capture_since):
-            await self._track_sent_mid(pre_mid)
-            return
-        await self._raise_if_unsent_restricted(pre_mid, capture_since, composer)
-        if not cur_text:
-            dom_text = ''
-            if hasattr(composer, 'inner_text'):
-                try:
-                    dom_text = (await composer.inner_text()).strip()
-                except Exception:
-                    dom_text = ''
-            if not dom_text:
-                try:
-                    await self._focus_composer(composer)
-                    for index, line in enumerate(norm_text.split("\n")):
-                        if index:
-                            await self.page.keyboard.press("Shift+Enter")
-                        await self.page.keyboard.type(line, delay=random_delay(15, 35))
-                    cur_text = (await self._composer_text()).strip()
-                    if not cur_text and hasattr(composer, 'inner_text'):
-                        dom_text = (await composer.inner_text()).strip()
-                except Exception:
-                    cur_text = ''
-                if not cur_text and not dom_text:
-                    err_empty = RuntimeError("输入框未能写入待发送文字，本次未发送，请检查焦点状态")
-                    err_empty.sent = False
-                    err_empty.uncertain = False
-                    raise err_empty
-
-        enter_pressed = False
-        try:
-            if cur_text and _normalize_msg_text(cur_text) != _normalize_msg_text(norm_text) and hasattr(composer, 'press'):
-                await self._focus_composer(composer)
-                await composer.press('ControlOrMeta+a')
-                await composer.press('Backspace')
-                for index, line in enumerate(norm_text.split("\n")):
-                    if index:
-                        await self.page.keyboard.press("Shift+Enter")
-                    await self.page.keyboard.type(line, delay=random_delay(15, 35))
-            elif hasattr(composer, 'focus'):
-                await self._dismiss_transient_overlays()
-                await composer.focus()
-            if await self._has_new_outgoing_since(pre_mid, capture_since):
-                await self._track_sent_mid(pre_mid)
-                return
-            _mark_dispatched()
-            enter_pressed = True
-            await self.page.keyboard.press("Enter")
-        except Exception as original:
-            if enter_pressed:
-                error = RuntimeError('发送按键结果待核对，请先核对消息，不要直接重发')
-                error.sent = error.uncertain = True
-                raise error from original
+        except (AccountFrozenError, ChatRestrictedError, LoginRequiredError):
             raise
-        self._start_send_clock(capture_since)
-        for _ in range(20):
-            await asyncio.sleep(.1)
-            if not await self._composer_text():
-                await self._track_sent_mid(pre_mid)
-                return
-        if not await self._has_new_outgoing_since(pre_mid, capture_since):
-            cur_after_enter = (await self._composer_text()).strip()
-            if _normalize_msg_text(cur_after_enter) == _normalize_msg_text(norm_text):
-                retry_btn = await self._click_send_button(on_dispatch=_mark_dispatched)
-                if retry_btn in ('clicked', 'uncertain'):
-                    self._start_send_clock(capture_since)
-                    if retry_btn == 'uncertain':
-                        for _ in range(20):
-                            await asyncio.sleep(.1)
-                            if not await self._composer_text():
-                                await self._track_sent_mid(pre_mid)
-                                return
-                        await self._raise_if_unsent_restricted(pre_mid, capture_since, composer)
-                        error = RuntimeError("发送按钮状态不明，请先核对消息，不要重发")
-                        error.sent = error.uncertain = True
-                        raise error
-
-        for _ in range(20):
-            await asyncio.sleep(.1)
-            if not await self._composer_text():
-                await self._track_sent_mid(pre_mid)
-                return
-        await self._raise_if_unsent_restricted(pre_mid, capture_since, composer)
-        error = RuntimeError("发送状态不明，输入框尚未清空；请先核对消息，勿直接重复发送")
-        error.sent = error.uncertain = True
-        raise error
+        except Exception as send_err:
+            if self._dispatch_attempted and getattr(send_err, 'sent', None) is not False and not getattr(send_err, 'uncertain', False):
+                wrapped = RuntimeError(f'已触发发送后出现异常，发送状态待核对；请先核对 Telegram，勿重复发送（{send_err}）')
+                wrapped.sent = True if getattr(send_err, 'sent', None) is True else None
+                wrapped.uncertain = True
+                raise wrapped from send_err
+            raise
 
     MEDIA_PREVIEW_SELECTOR = '.popup.popup-new-media:visible, .popup.popup-send-photo:visible'
 
@@ -2925,6 +2970,7 @@ class WebEngine:
                                 await asyncio.sleep(min(0.18, max(0, deadline - time.monotonic())))
                             await self._dismiss_transient_overlays()
                             await self.assert_destination()
+                            await self._wait_connection_ready(raise_on_offline=True)
                             await self._arm_popup_capture()
                             clicked_now = False
                             try:

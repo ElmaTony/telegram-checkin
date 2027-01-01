@@ -15,7 +15,7 @@ def _collect_cli_locks(locks_dir, op_label, *, update_mode=False):
         ('scheduler.lock', '定时签到守护进程正在运行，请先停止后再执行 --update' if update_mode else f'定时签到守护进程正在运行，请先停止后再执行 {op_label}'),
         ('messager-scheduler.lock', '群聊自动发言定时守护正在运行，请先停止后再执行 --update' if update_mode else f'群聊自动发言定时守护正在运行，请先停止后再执行 {op_label}'),
     ]
-    skip_names = {name for name, _ in fixed_locks} | {'updater.lock', 'config.lock', 'messager-state.lock', 'messager-auth.lock'}
+    skip_names = {name for name, _ in fixed_locks} | {'updater.lock', 'config.lock', 'messager-state.lock', 'messager-auth.lock', 'messager-corpus.lock'}
     run_locks = []
     acc_locks = []
     if locks_dir.is_dir():

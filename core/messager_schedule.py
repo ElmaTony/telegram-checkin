@@ -351,7 +351,7 @@ def resolve_task_stop_dt(stop_hhmm, ref_dt, *, anchor_date=None, anchor_start_hh
 
     start_str = str(anchor_start_hhmm or '').strip()
     if anchor_d is not None and start_str and _HHMM_RE.fullmatch(start_str):
-        stop_d = anchor_d + timedelta(days=1) if _hhmm_to_minutes(stop_str) < _hhmm_to_minutes(start_str) else anchor_d
+        stop_d = anchor_d + timedelta(days=1) if _hhmm_to_minutes(stop_str) <= _hhmm_to_minutes(start_str) else anchor_d
         return datetime.combine(stop_d, stop_t, tzinfo=eff_tz)
 
     if isinstance(ref_dt, datetime):
@@ -829,10 +829,8 @@ def checkin_buffer_wait_seconds(cfg, now_dt=None, *, triggered_by_checkin=False,
             if delta >= 0:
                 rt = _read_schedule_runtime(base_dir=base_dir)
                 if isinstance(rt, dict) and rt.get('last_date') == target.date().isoformat():
-                    sch = (cfg.get('schedule') or {}) if isinstance(cfg, dict) else {}
-                    catch_up = bool(sch.get('catch_up', False))
                     st = rt.get('status')
-                    if st == 'completed' or (st in {'failed', 'missed', 'cancelled', 'aborted'} and not catch_up):
+                    if st in {'completed', 'failed', 'cancelled', 'interrupted'}:
                         continue
             return max(0.0, buf - delta)
     return 0.0

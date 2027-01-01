@@ -773,6 +773,7 @@ class MessagerAuthService:
         self._wall_ts = wall_ts if callable(wall_ts) else (lambda: int(time.time()))
         self._sync_enabled = bool(sync_enabled)
         self._lock = threading.RLock()
+        self._auth_lock_depth = 0
         self._sync_lock = threading.Lock()
         self._bg_sync_running = False
         self._bg_thread = None
@@ -950,14 +951,7 @@ class MessagerAuthService:
         if self._closed or not self._base_dir.is_dir():
             return
         path = self._revocation_cache_file()
-        lock_path = self._base_dir / 'data' / 'locks' / 'messager-auth.lock'
-        lock = None
-        try:
-            lock_path.parent.mkdir(parents=True, exist_ok=True)
-            lock = FileLock(lock_path).acquire(timeout=5.0) if hasattr(FileLock, 'acquire') else None
-        except Exception:
-            lock = None
-        try:
+        def _do_write():
             existing, _ = self._read_json_with_backup(path)
             doc = dict(existing) if isinstance(existing, dict) else {}
             signed_updated = False
@@ -994,12 +988,12 @@ class MessagerAuthService:
             except OSError as err:
                 log.debug('[发言授权] 写入吊销状态缓存失败：%s', err)
             self._rev_cache['sig'] = None
-        finally:
-            if lock is not None:
-                try:
-                    lock.release()
-                except Exception:
-                    pass
+
+        if self._auth_lock_depth > 0:
+            _do_write()
+        else:
+            with self._auth_file_lock(timeout=5.0):
+                _do_write()
 
     def _effective_now_locked(self, now_ts=None):
         if now_ts is not None:
@@ -1480,17 +1474,27 @@ class MessagerAuthService:
 
     @contextmanager
     def _auth_file_lock(self, timeout=5.0):
+        # 需在 self._lock 保护下调用；同进程重入直接复用外层跨进程文件锁，避免自锁 5 秒
+        if self._auth_lock_depth > 0:
+            self._auth_lock_depth += 1
+            try:
+                yield None
+            finally:
+                self._auth_lock_depth -= 1
+            return
         lock_path = self._base_dir / 'data' / 'locks' / 'messager-auth.lock'
         lock = None
         try:
             lock_path.parent.mkdir(parents=True, exist_ok=True)
-            lock = FileLock(lock_path).acquire(timeout=timeout)
+            lock = FileLock(lock_path).acquire(timeout=timeout) if hasattr(FileLock, 'acquire') else None
         except Exception as err:
             log.debug('[发言授权] 获取跨进程文件锁未完成，继续降级执行：%s', err)
             lock = None
+        self._auth_lock_depth += 1
         try:
             yield lock
         finally:
+            self._auth_lock_depth -= 1
             if lock is not None:
                 try:
                     lock.release()

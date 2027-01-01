@@ -308,6 +308,19 @@ export function updateLiveCardHtml(state,savedZone){
  return `<p class="cloud-update-summary">${esc(updSummary)}</p>${manualRestartHint}${errHtml}${progressHtml}${notesHtml}<div class="actions section-gap">${button('check-update',state.checkingUpdate?'正在检查…':'检查新版本',{kind:'small',iconName:'refresh',disabled:Boolean(busy||state.checkingUpdate||inProg)})}${primaryActionBtn}${cancelBtn}${releaseLink}</div>`;
 }
 
+export function cloudDiagnoseHtml(state){
+ const diag=state?.cloudDiagnose;
+ if(!diag)return '';
+ const cr=diag.cloud_readiness;
+ return `<div class="cloud-diagnose-box" role="status">
+  <div class="eyebrow">环境与网络自检 · ${diag.ok?'全部通过':'存在异常项'}</div>
+  <div class="cloud-diag-list">${(diag.checks||[]).map(c=>`<div class="cloud-diag-item"><span class="status-badge ${c.ok?'success':'failed'}">${c.ok?'✓ 通过':'! 异常'}</span><strong>${esc({web_resources:'网页资源',data_writable:'数据目录',timezone:'时区数据',chromium_installed:'Chromium 内核',browser_launch:'无头浏览器',playwright_driver:'浏览器驱动',telegram_network:'Telegram 连通性'}[c.name]||c.name)}</strong><span class="muted">${esc(c.detail||'')}</span></div>`).join('')}</div>
+  ${diag.resources?`<div class="cloud-diag-resources"><span>磁盘余量：${diag.resources.disk_free_gb!=null?esc(diag.resources.disk_free_gb)+' GB':'未知'}</span><span>可用内存：${diag.resources.memory_available_mb!=null?`${esc(diag.resources.memory_available_mb)} / ${esc(diag.resources.memory_total_mb)} MB`:'未探测'}</span><span>运行方式：${diag.resources.service_manager==='systemd'?'systemd 服务托管':'独立进程'}</span><span>程序目录可写：${diag.resources.app_writable?'是':'否'}</span>${cr?`<span>轻量模式：${cr.low_resource_mode?'已开启':'关闭'}</span><span>账号登录态：${Number(cr.accounts_logged_in||0)} / ${Number(cr.accounts_total||0)}${cr.staged_sessions?`（含 ${Number(cr.staged_sessions)} 个待注入离线会话）`:''}</span>`:''}</div>`:''}
+  ${Array.isArray(cr?.advisories)&&cr.advisories.length?`<div class="plan-list" style="margin-top:8px">${cr.advisories.map(tip=>`<p class="small-note">• ${esc(tip)}</p>`).join('')}</div>`:''}
+  ${(state.draft?.skip_proxy_preflight??state.cfg?.skip_proxy_preflight)?'<div class="proxy-tls-note" role="note">已开启「跳过执行前网络代理预检」：执行签到与扫码登录将跳过系统预检并直接由 Chromium 连接。</div>':''}
+ </div>`;
+}
+
 export function automationView(state){
  const data=state.automation,draft=state.automationDraft;
  if(!data||!draft)return empty('正在读取定时与通知设置…');
@@ -349,15 +362,7 @@ export function automationView(state){
  const intervalChoices=[[6,'每 6 小时'],[12,'每 12 小时'],[24,'每天检查'],[72,'每 3 天'],[168,'每周检查']];
  const curHours=Number(au.check_interval_hours||24);
  if(!intervalChoices.some(([v])=>v===curHours))intervalChoices.unshift([curHours,`每 ${curHours} 小时`]);
- const diag=state.cloudDiagnose;
- const cr=diag?.cloud_readiness;
- const diagHtml=diag?`<div class="cloud-diagnose-box" role="status">
-  <div class="eyebrow">环境与网络自检 · ${diag.ok?'全部通过':'存在异常项'}</div>
-  <div class="cloud-diag-list">${(diag.checks||[]).map(c=>`<div class="cloud-diag-item"><span class="status-badge ${c.ok?'success':'failed'}">${c.ok?'✓ 通过':'! 异常'}</span><strong>${esc({web_resources:'网页资源',data_writable:'数据目录',timezone:'时区数据',chromium_installed:'Chromium 内核',browser_launch:'无头浏览器',playwright_driver:'浏览器驱动',telegram_network:'Telegram 连通性'}[c.name]||c.name)}</strong><span class="muted">${esc(c.detail||'')}</span></div>`).join('')}</div>
-  ${diag.resources?`<div class="cloud-diag-resources"><span>磁盘余量：${diag.resources.disk_free_gb!=null?esc(diag.resources.disk_free_gb)+' GB':'未知'}</span><span>可用内存：${diag.resources.memory_available_mb!=null?`${esc(diag.resources.memory_available_mb)} / ${esc(diag.resources.memory_total_mb)} MB`:'未探测'}</span><span>运行方式：${diag.resources.service_manager==='systemd'?'systemd 服务托管':'独立进程'}</span><span>程序目录可写：${diag.resources.app_writable?'是':'否'}</span>${cr?`<span>轻量模式：${cr.low_resource_mode?'已开启':'关闭'}</span><span>账号登录态：${Number(cr.accounts_logged_in||0)} / ${Number(cr.accounts_total||0)}${cr.staged_sessions?`（含 ${Number(cr.staged_sessions)} 个待注入离线会话）`:''}</span>`:''}</div>`:''}
-  ${Array.isArray(cr?.advisories)&&cr.advisories.length?`<div class="plan-list" style="margin-top:8px">${cr.advisories.map(tip=>`<p class="small-note">• ${esc(tip)}</p>`).join('')}</div>`:''}
-  ${(state.draft?.skip_proxy_preflight??state.cfg?.skip_proxy_preflight)?'<div class="proxy-tls-note" role="note">已开启「跳过执行前网络代理预检」：执行签到与扫码登录将跳过系统预检并直接由 Chromium 连接。</div>':''}
- </div>`:'';
+ const diagHtml=cloudDiagnoseHtml(state);
  const pipelineSteps=[
   ['准点调度 / 发言避让',s.enabled?`每天 ${s.time}`:'手动触发',s.enabled],
   ['未发瞬时补试',extraSch.auto_retry_failed?'自动冷却补跑':'关闭',s.enabled&&extraSch.auto_retry_failed],
@@ -445,7 +450,7 @@ export function automationView(state){
      <label class="check-label"><input id="cloud-export-include-messager" type="checkbox" data-cloud-include-messager="1" ${state.cloudExportIncludeMessager?'checked':''}>附带发言预设与语料</label>
     </div>
     <div id="cloud-proxy-check-result">${proxyCheckResultHtml(state.cloudProxyCheckResult)}</div>
-    ${diagHtml}
+    <div id="cloud-diagnose-result">${diagHtml}</div>
    </div>
   </div>
  </section>

@@ -3637,5 +3637,287 @@ class V1160StabilityAndInteractionTests(unittest.TestCase):
         self.assertIn('慢速模式', notifications._reason({'confirm': 'failed', 'sent': False, 'error': '群聊处于慢速模式冷却中'}, {}))
 
 
+class V1170StabilityAndInteractionTests(unittest.TestCase):
+    def test_v1170_send_text_uncertain_fallback_and_runner_anti_resend(self):
+        # 1) web_engine.send_text 在 _dispatch_attempted=True 后抛出未标注异常（如 TargetClosedError）强制标 uncertain=True
+        eng = web_engine.WebEngine({'name': 'CrashSendAcc'}, {})
+
+        class FakeKeyboard:
+            async def type(self, *a, **kw): pass
+            async def press(self, *a, **kw):
+                raise RuntimeError('Target page, context or browser has been closed')
+
+        class FakeClosedPage:
+            def __init__(self):
+                self.keyboard = FakeKeyboard()
+            async def evaluate(self, *a, **kw):
+                return None
+            def locator(self, *a, **kw):
+                raise RuntimeError('Target page, context or browser has been closed')
+
+        eng.page = FakeClosedPage()
+        eng._dispatch_attempted = False
+
+        async def _trigger_uncertain():
+            comp_vals = iter(['', '签到'])
+            with patch.object(eng, '_assert_media_clear', AsyncMock()), \
+                 patch.object(eng, 'assert_destination', AsyncMock(return_value='-101')), \
+                 patch.object(eng, '_composer_text', AsyncMock(side_effect=lambda: next(comp_vals, '签到'))), \
+                 patch.object(eng, '_assert_pre_send_unrestricted', AsyncMock()), \
+                 patch.object(eng, '_focus_composer', AsyncMock(return_value=object())), \
+                 patch.object(eng, '_last_out_mid', AsyncMock(return_value=100)), \
+                 patch.object(eng, '_read_composer_dom_text', AsyncMock(return_value='签到')), \
+                 patch.object(eng, '_wait_connection_ready', AsyncMock()), \
+                 patch.object(eng, '_arm_popup_capture', AsyncMock()), \
+                 patch.object(eng, '_has_new_outgoing_since', AsyncMock(return_value=False)), \
+                 patch.object(eng, '_raise_if_unsent_restricted', AsyncMock()), \
+                 patch.object(eng, '_click_send_button', AsyncMock(return_value='not_found')):
+                await eng.send_text('签到')
+
+        with self.assertRaises(RuntimeError) as cm:
+            asyncio.run(_trigger_uncertain())
+        self.assertTrue(getattr(cm.exception, 'uncertain', False))
+
+        # 1b) 点击发送按钮触发 on_dispatch 后，后续轮询抛未标注 TargetClosedError 同样由外层兜底包装 uncertain=True
+        eng_btn = web_engine.WebEngine({'name': 'CrashBtnAcc'}, {})
+        eng_btn.page = FakeClosedPage()
+
+        async def _trigger_btn_uncertain():
+            async def _click_and_mark(on_dispatch=None):
+                if on_dispatch:
+                    on_dispatch()
+                return 'clicked'
+            with patch.object(eng_btn, '_assert_media_clear', AsyncMock()), \
+                 patch.object(eng_btn, 'assert_destination', AsyncMock(return_value='-101')), \
+                 patch.object(eng_btn, '_composer_text', AsyncMock(side_effect=['', RuntimeError('Target page, context or browser has been closed')])), \
+                 patch.object(eng_btn, '_assert_pre_send_unrestricted', AsyncMock()), \
+                 patch.object(eng_btn, '_focus_composer', AsyncMock(return_value=object())), \
+                 patch.object(eng_btn, '_last_out_mid', AsyncMock(return_value=100)), \
+                 patch.object(eng_btn, '_read_composer_dom_text', AsyncMock(return_value='签到')), \
+                 patch.object(eng_btn, '_wait_connection_ready', AsyncMock()), \
+                 patch.object(eng_btn, '_arm_popup_capture', AsyncMock()), \
+                 patch.object(eng_btn, '_click_send_button', AsyncMock(side_effect=_click_and_mark)):
+                await eng_btn.send_text('签到')
+
+        with self.assertRaises(RuntimeError) as cm_btn:
+            asyncio.run(_trigger_btn_uncertain())
+        self.assertTrue(getattr(cm_btn.exception, 'uncertain', False))
+
+        # 2) runner._execute_group_actions 在 dispatch_prepared=True 后遭遇未标 sent=False 的意外异常，绝不标 failed 或回滚当日防重发标记
+        class CrashMidSendEngine:
+            def __init__(self):
+                self.last_sent_mids = set()
+                self.last_replied = []
+                self.last_evidence = []
+                self.last_allowed_mids = []
+                self.last_draft_warning = None
+                self._expected_peer = '-101'
+                self._last_actual_peer = '-101'
+                self._dispatch_attempted = False
+                self._next_send_at = 0.0
+                self.send_started_monotonic = None
+                self.send_started_at = '09:00:00'
+                self.before_send = None
+            async def opened_chat_info(self): return {'pid': '-101', 'title': 'DemoGroup'}
+            async def assert_destination(self, *a, **kw): return '-101'
+            async def snapshot_incoming(self, *a, **kw): return {'peer': '-101', 'cutoff': 1.0, 'seen': []}
+            async def send_text(self, text):
+                if self.before_send:
+                    await self.before_send()
+                self._dispatch_attempted = True
+                raise RuntimeError('unexpected socket reset')
+            async def watch_new_incoming(self, *a, **kw):
+                raise RuntimeError('browser gone')
+
+        st = {}
+        with patch.object(runner, 'record_last', side_effect=lambda s, a, c, r, **kw: s.setdefault('_last', {}).setdefault(a, {}).__setitem__(c, r)), \
+             patch.object(runner, 'record_title'):
+            _, acts, _, _ = asyncio.run(
+                runner._execute_group_actions(CrashMidSendEngine(), st, 'Acc1', {'chat': '-101', 'title': 'DemoGroup', 'message': '签到'}, {}, 0, 0, today='2026-12-30')
+            )
+        self.assertEqual(acts[0]['confirm'], 'unconfirmed')
+        self.assertTrue(acts[0]['ok'])
+        self.assertIsNone(acts[0]['sent'])
+
+    def test_v1170_runner_frozen_mid_send_preserves_partial_and_skips_pending_recheck(self):
+        from contextlib import asynccontextmanager
+        recheck_called = []
+
+        class FrozenMidEngine:
+            def __init__(self, account, cfg):
+                self.page = object()
+                self.last_sent_mids = set()
+                self.last_replied = []
+                self.last_evidence = []
+                self.last_allowed_mids = []
+                self.last_draft_warning = None
+                self._expected_peer = None
+                self._last_actual_peer = None
+                self._dispatch_attempted = False
+                self._next_send_at = 0.0
+                self.send_started_monotonic = None
+                self.send_started_at = '09:00:00'
+                self.before_send = None
+            def is_page_alive(self): return True
+            async def launch(self): pass
+            async def ensure_login(self): pass
+            async def close(self): pass
+            async def open_chat(self, chat_ref, *a, **kw):
+                self._expected_peer = str(chat_ref)
+                self._last_actual_peer = str(chat_ref)
+            async def assert_destination(self, *a, **kw): return self._expected_peer
+            async def opened_chat_info(self): return {'pid': self._expected_peer, 'title': f'G{self._expected_peer}'}
+            @asynccontextmanager
+            async def preserve_draft(self): yield
+            async def snapshot_incoming(self, *a, **kw): return {'peer': self._expected_peer, 'cutoff': 1.0, 'seen': []}
+            async def send_text(self, text):
+                if self._expected_peer == '-402':
+                    err = web_engine.AccountFrozenError('账号已被冻结')
+                    err.sent = False
+                    raise err
+                if self.before_send:
+                    await self.before_send()
+                self.last_sent_mids.add('mid-401')
+            async def watch_new_incoming(self, *a, **kw):
+                self.last_allowed_mids = ['mid-401']
+                return []
+
+        async def _fake_recheck(*a, **kw):
+            recheck_called.append(True)
+            return {}
+
+        st = {}
+        hist = []
+        acc = {'name': 'FreezeAcc', 'groups': [
+            {'chat': '-401', 'title': 'G1', 'message': '签到'},
+            {'chat': '-402', 'title': 'G2', 'message': '签到'},
+            {'chat': '-403', 'title': 'G3', 'message': '签到'},
+        ]}
+        with patch.object(web_engine, 'WebEngine', FrozenMidEngine), \
+             patch.object(runner, '_recheck', side_effect=_fake_recheck), \
+             patch.object(runner, 'record_last', side_effect=lambda s, a, c, r, **kw: s.setdefault('_last', {}).setdefault(a, {}).__setitem__(c, r)), \
+             patch.object(runner, 'record_title'), \
+             patch.object(runner, 'append_history', side_effect=lambda n, r: hist.append((n, r.get('chat'), r.get('recheck_error')))):
+            asyncio.run(runner._web_account_worker(acc, {'reply_second_pass': True}, st, '2026-12-30', 0, 0, 1, None, recheck=False))
+
+        self.assertEqual(recheck_called, [])
+        self.assertIn('已跳过二次补查', st['_last']['FreezeAcc']['-401'].get('recheck_error') or '')
+        self.assertIn('冻结', st['_last']['FreezeAcc']['-402'].get('error') or '')
+        self.assertIn('冻结', st['_last']['FreezeAcc']['-403'].get('error') or '')
+        self.assertTrue(any(c == '-401' and err for _, c, err in hist))
+
+    def test_v1170_messager_auth_reentrant_lock_and_messager_hardening(self):
+        from core import messager, messager_auth, messager_schedule
+        from tests import auth_helpers
+
+        # 1) MessagerAuthService.import_tokens 触发 max_seen_utc 写盘时不发生同进程锁重入死锁
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            tok = auth_helpers.make_test_token(['733333333'], jti='reentrant_1')
+            svc_auth = messager_auth.MessagerAuthService(
+                base_dir=root,
+                public_keys=auth_helpers.TEST_PUBLIC_KEYS,
+                wall_ts=lambda: 1800000000,
+                sync_enabled=False,
+            )
+            t0 = time.monotonic()
+            res = svc_auth.import_tokens(tok)
+            elapsed = time.monotonic() - t0
+            self.assertEqual(res['imported_count'], 1)
+            self.assertLess(elapsed, 1.5, f'import_tokens unexpectedly blocked: {elapsed:.2f}s')
+
+        # 2) MessagerService: deferred_attempts 持久化 + 指数退避 + is_updating 互斥 + apply_account_changes 回滚
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cfg = {'accounts': [{'name': 'AccA', 'groups': [{'chat': '-101', 'title': 'G', 'message': 'hi'}]}], 'schedule': {'timezone': 'UTC'}}
+            updating = [True]
+            svc = messager.MessagerService(
+                lambda: cfg, lambda: False,
+                base_dir=root,
+                is_updating=lambda: updating[0],
+            )
+            fake_loop = type('FakeLoop', (), {'is_running': lambda self: True})()
+            self.assertFalse(svc.scheduler_tick(fake_loop))
+            updating[0] = False
+
+            norm = messager._normalize_pending_deletes([{
+                'id': 'd1', 'mid': '11', 'text': 'hi', 'account': 'AccA', 'chat': '-101',
+                'due_ts': 1000.0, 'attempts': 1, 'deferred_attempts': 3,
+            }])
+            self.assertEqual(norm[0]['deferred_attempts'], 3)
+
+            clock = [2000.0]
+            svc._wall_ts = lambda: clock[0]
+            svc._state['pending_deletes'] = [{
+                'id': 'd1', 'mid': '11', 'text': 'hi', 'account': 'AccA', 'chat': '-101',
+                'due_ts': 1000.0, 'attempts': 1, 'deferred_attempts': 0,
+            }]
+            svc._apply_delete_outcome('d1', '11', {'status': 'deferred_retry', 'reason': 'not_in_view'}, account='AccA')
+            d_cur = svc._state['pending_deletes'][0]
+            self.assertEqual(d_cur['due_ts'], 2015.0)
+            self.assertEqual(d_cur['deferred_attempts'], 1)
+            clock[0] = 2020.0
+            svc._apply_delete_outcome('d1', '11', {'status': 'deferred_retry', 'reason': 'not_in_view'}, account='AccA')
+            d_cur = svc._state['pending_deletes'][0]
+            self.assertEqual(d_cur['due_ts'], 2050.0)
+            self.assertEqual(d_cur['deferred_attempts'], 2)
+            clock[0] = 2060.0
+            svc._apply_delete_outcome('d1', '11', {'status': 'deferred_retry', 'reason': 'not_in_view'}, account='AccA')
+            d_cur = svc._state['pending_deletes'][0]
+            self.assertEqual(d_cur['due_ts'], 2120.0)
+            self.assertEqual(d_cur['deferred_attempts'], 3)
+
+            # apply_account_changes 写状态失败时完整回滚 messager.json 与内存
+            svc.save_tasks([{
+                'id': 't-rb', 'name': '回滚测试', 'account': 'AccA', 'chat': '-101',
+                'messages': ['你好呀测试'], 'total_count': 2, 'batch_size': 2,
+                'interval_min_seconds': 5, 'interval_max_seconds': 10,
+            }], cfg)
+            with patch.object(svc, '_save_state', side_effect=OSError('disk full')):
+                with self.assertRaises(OSError):
+                    svc.apply_account_changes(renames={'AccA': 'AccB'})
+            reloaded = messager.load_tasks(base_dir=root)
+            self.assertEqual(reloaded[0]['account'], 'AccA')
+
+        # 3) checkin_buffer_wait_seconds 在当日签到处于 failed / interrupted 终态时解除 30 分钟保护期
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            tz = ZoneInfo('Asia/Hong_Kong')
+            now_dt = datetime(2026, 12, 30, 9, 10, 0, tzinfo=tz)
+            cfg_buf = {'schedule': {'enabled': True, 'time': '09:00', 'timezone': 'Asia/Hong_Kong'}}
+            for st_val in ('failed', 'interrupted'):
+                (root / 'data').mkdir(parents=True, exist_ok=True)
+                (root / 'data' / 'schedule-state.json').write_text(
+                    json.dumps({'last_date': '2026-12-30', 'status': st_val}),
+                    encoding='utf-8',
+                )
+                self.assertEqual(messager_schedule.checkin_buffer_wait_seconds(cfg_buf, now_dt=now_dt, base_dir=root), 0)
+
+    def test_v1170_gui_history_csv_unescape_filter_and_page_clamp(self):
+        from core import history as history_mod
+        with tempfile.TemporaryDirectory() as tmp:
+            hist_dir = Path(tmp) / 'history'
+            with patch.object(history_mod, 'HISTORY_DIR', hist_dir), \
+                 patch.object(gui, 'HISTORY_DIR', hist_dir):
+                history_mod.append_history('@alice', {
+                    'name': '-100999',
+                    'confirm': 'success',
+                    'replies': ['签到成功'],
+                })
+                csv_files = list(hist_dir.glob('*.csv'))
+                self.assertEqual(len(csv_files), 1)
+                raw_csv = csv_files[0].read_text(encoding='utf-8')
+                self.assertIn("'@alice", raw_csv)
+                self.assertIn("'-100999", raw_csv)
+                client = gui.app.test_client()
+                resp = client.get('/api/history?account=@alice&group=-100999&page=99')
+                self.assertEqual(resp.status_code, 200)
+                data = resp.get_json()
+                self.assertEqual(data['total'], 1)
+                self.assertEqual(data['page'], 1)
+                self.assertEqual(data['rows'][0]['account'], '@alice')
+                self.assertEqual(data['rows'][0]['group'], '-100999')
+
+
 if __name__ == '__main__':
     unittest.main()

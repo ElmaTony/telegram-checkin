@@ -1109,6 +1109,15 @@ def adapt_config_for_host(cfg_path, *, target_platform=None, headless_env=None, 
         changed = True
         adaptations.append(f'检测到旧本地回环代理端口 {port} 在当前主机未监听，已清除固定配置并恢复自动代理探测')
 
+    au_cfg = raw.get('auto_update')
+    if isinstance(au_cfg, dict):
+        au_proxy = str(au_cfg.get('proxy') or '').strip()
+        au_loop, au_host, au_port = _is_loopback_proxy(au_proxy)
+        if au_loop and not _port_listening(au_host, au_port):
+            au_cfg.pop('proxy', None)
+            changed = True
+            adaptations.append(f'检测到自动更新配置的本地回环代理端口 {au_port} 在当前主机未监听，已清除固定代理恢复自动探测')
+
     if is_headless_host:
         if not raw.get('web_headless'):
             raw['web_headless'] = True
@@ -1258,6 +1267,8 @@ def import_cloud_bundle(bundle_path, *, base_dir=None, cloud_adapt=True, force_h
         except (OSError, yaml.YAMLError):
             existing_cfg = {}
     if parsed_cfg is not None and existing_cfg:
+        env_tok_now = os.environ.get('CHECKIN_GUI_TOKEN', '').strip()
+        merged_tok = str(existing_cfg.get('gui_token') or parsed_cfg.get('gui_token') or env_tok_now).strip()
         for host_key in ('gui_token', 'gui_host', 'gui_port', 'gui_public_url'):
             old_val = existing_cfg.get(host_key)
             has_old = (
@@ -1265,6 +1276,11 @@ def import_cloud_bundle(bundle_path, *, base_dir=None, cloud_adapt=True, force_h
                 or (host_key == 'gui_port' and isinstance(old_val, int) and not isinstance(old_val, bool) and 1 <= old_val <= 65535)
             )
             if has_old and parsed_cfg.get(host_key) != old_val:
+                if host_key == 'gui_host':
+                    old_host_norm = str(old_val).strip().lower().strip('[]')
+                    if old_host_norm not in ('127.0.0.1', 'localhost', '::1', '') and not merged_tok:
+                        host_adapt_notes.append('当前主机监听非回环地址但未在配置文件或环境变量检测到 gui_token，已跳过合并 gui_host 以防导入后无法启动')
+                        continue
                 parsed_cfg[host_key] = old_val
                 if host_key == 'gui_token':
                     host_adapt_notes.append('已保留当前主机的控制台访问令牌以确保远程连接不中断')
@@ -1527,6 +1543,29 @@ def import_cloud_bundle(bundle_path, *, base_dir=None, cloud_adapt=True, force_h
                 final_cfg = loaded_final
         except (OSError, yaml.YAMLError):
             pass
+
+    # 导入包包含 config.yaml 但未包含 data/messager.json 时，按新账号集清理指向已失效账号的旧发言方案
+    if parsed_cfg is not None and 'data/messager.json' not in verified_entries:
+        msg_path = root / 'data' / 'messager.json'
+        if msg_path.is_file() and not msg_path.is_symlink():
+            try:
+                valid_accs = {
+                    str(a.get('name') or '').strip()
+                    for a in (final_cfg or {}).get('accounts', [])
+                    if isinstance(a, dict) and str(a.get('name') or '').strip()
+                }
+                msg_doc = json.loads(msg_path.read_text(encoding='utf-8'))
+                if isinstance(msg_doc, dict) and isinstance(msg_doc.get('tasks'), list):
+                    old_tasks = msg_doc['tasks']
+                    kept_tasks = [t for t in old_tasks if isinstance(t, dict) and str(t.get('account') or '').strip() in valid_accs]
+                    removed_cnt = len(old_tasks) - len(kept_tasks)
+                    if removed_cnt > 0:
+                        msg_doc['tasks'] = kept_tasks
+                        atomic_write(msg_path, json.dumps(msg_doc, ensure_ascii=False, indent=2))
+                        adaptations.append(f'导入包未含发言数据，已清理目标机上 {removed_cnt} 条指向已移除账号的旧发言方案')
+            except (OSError, ValueError):
+                pass
+
     missing_images = _find_missing_bundle_images(final_cfg, verified_entries.keys(), base_dir=root)
 
     return {

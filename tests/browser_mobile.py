@@ -817,7 +817,10 @@ async def main():
             await page.locator('#m-refresh-btn').click()
         await page.locator('#m-banner').wait_for(state='hidden')
 
-        await page.locator('#tab-system').click()
+        before_tab_logs = log_calls
+        async with page.expect_response('**/api/logs**'):
+            await page.locator('#tab-system').click()
+        assert log_calls > before_tab_logs, (before_tab_logs, log_calls)
         before_logs = log_calls
         async with page.expect_response('**/api/logs**'):
             await page.locator('#m-refresh-btn').click()
@@ -1053,6 +1056,7 @@ async def main():
         # 3) 退出令牌立即清敏并渲染「工作台已锁定」空态（先拍摄亮/暗双主题实拍图供目视复核）
         await page.locator('#tab-overview').click()
         await page.set_viewport_size({'width': 390, 'height': 844})
+        await page.evaluate("() => { document.querySelector('#notifications')?.replaceChildren(); }")
         await page.locator('#theme-light').click()
         await page.wait_for_timeout(150)
         await page.screenshot(path=str(OUT / 'm-overview-light.png'))
@@ -1070,6 +1074,29 @@ async def main():
         assert '工作台已锁定' in await page.locator('#m-main').inner_text()
         assert await page.locator('.m-row-card').count() == 0
         await page.evaluate("() => { const d = document.querySelector('#token-dialog'); if (d?.open) d.close(); }")
+
+        # v1.17.0: 单批方案（缺少/反转 rest_min/max）快捷编辑自动禁用批间休息且保存零报错，切多批后实时启用
+        messager_data['tasks'].append({
+            'id': 'preset-single-batch', 'name': '单批无休息方案', 'account': '示例账号甲',
+            'chat': '-100101', 'title': '日常交流群', 'messages': ['你好呀'], 'order': 'random',
+            'total_count': 5, 'batch_size': 5, 'interval_min_seconds': 5, 'interval_max_seconds': 10,
+            'rest_min_seconds': 300, 'rest_max_seconds': 100,
+        })
+        await page.locator('#tab-messager').click()
+        await page.locator('#m-refresh-btn').click()
+        await page.locator('[data-preset-id="preset-single-batch"] [data-action="m-edit-preset"]').click()
+        await page.locator('#m-preset-edit-form').wait_for(state='visible')
+        assert await page.locator('#m-preset-edit-form input[name="rest_min_seconds"]').is_disabled()
+        assert await page.locator('#m-preset-edit-form input[name="rest_max_seconds"]').is_disabled()
+        async with page.expect_response(lambda r: urlparse(r.url).path == '/api/messager/tasks' and r.request.method == 'POST'):
+            await page.locator('#m-preset-edit-form').get_by_role('button', name='保存方案', exact=True).click()
+        await page.locator('#sheet').wait_for(state='hidden')
+        # 切为多批时批间休息输入框实时恢复可用
+        await page.locator('[data-preset-id="preset-single-batch"] [data-action="m-edit-preset"]').click()
+        await page.locator('#m-preset-edit-form input[name="total_count"]').fill('10')
+        assert not await page.locator('#m-preset-edit-form input[name="rest_min_seconds"]').is_disabled()
+        await page.locator('#sheet [data-action="close-sheet"]').first.click()
+        messager_data['tasks'] = [t for t in messager_data['tasks'] if t.get('id') != 'preset-single-batch']
 
         # v1.16.0: 移动端日志拉取失败展示错误重试提示，重新刷新可恢复
         await page.locator('#tab-system').click()

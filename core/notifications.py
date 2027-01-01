@@ -123,17 +123,28 @@ def _error_kind(error):
 
 def _is_pre_http_handshake_error(error, *, has_http_proxy=False):
     cause = getattr(error, 'reason', error)
+    if isinstance(error, http.client.IncompleteRead) or isinstance(cause, http.client.IncompleteRead):
+        return False
     if isinstance(cause, ssl.SSLError):
         return True
-    if 'tunnel connection failed' in str(cause).lower():
+    cause_low = str(cause).lower()
+    if 'tunnel connection failed' in cause_low:
         return True
-    if isinstance(cause, (TimeoutError, socket.timeout)) and 'handshake' in str(cause).lower():
+    if isinstance(cause, (TimeoutError, socket.timeout)) and 'handshake' in cause_low:
         return True
-    if has_http_proxy and isinstance(error, (urllib.error.URLError, http.client.HTTPException)) and (
-        isinstance(error, http.client.HTTPException)
-        or isinstance(cause, (TimeoutError, socket.timeout, ConnectionRefusedError, ConnectionResetError, socket.gaierror, OSError))
-    ):
-        return True
+    if 'read timed out' in cause_low or 'read operation timed out' in cause_low:
+        return False
+    if has_http_proxy:
+        if isinstance(error, http.client.RemoteDisconnected):
+            return False
+        if isinstance(error, urllib.error.URLError) and isinstance(
+            cause, (TimeoutError, socket.timeout, ConnectionRefusedError, ConnectionResetError, socket.gaierror, OSError)
+        ):
+            return True
+        if isinstance(error, (TimeoutError, socket.timeout, ConnectionRefusedError, socket.gaierror)):
+            return True
+        if isinstance(error, http.client.HTTPException) and 'proxy' in cause_low:
+            return True
     return False
 
 
@@ -173,8 +184,11 @@ def _post(key, title, description, *, short='', cfg=None):
                         cm = _open_direct_notif(req, timeout=10)
                     else:
                         raise
-                except (ValueError, ssl.SSLError, TimeoutError, socket.timeout, urllib.error.URLError, http.client.HTTPException, OSError):
-                    cm = _open_direct_notif(req, timeout=10)
+                except (ValueError, ssl.SSLError, TimeoutError, socket.timeout, urllib.error.URLError, http.client.HTTPException, OSError) as proxy_err:
+                    if isinstance(proxy_err, ValueError) or _is_pre_http_handshake_error(proxy_err, has_http_proxy=True):
+                        cm = _open_direct_notif(req, timeout=10)
+                    else:
+                        raise
             else:
                 return {'ok': False, 'error': '推送网络请求失败（代理地址格式无效），请检查代理设置'}
         if cm is None:

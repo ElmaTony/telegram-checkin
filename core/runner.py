@@ -279,6 +279,7 @@ async def _refresh_boundary_after_wait(engine, boundary):
 
 async def _execute_group_actions(engine, state, name, group, cfg, lo, hi, today=None, cancelled_holder=None):
     """Each required action has its own boundary, sent IDs, confirmation and error."""
+    import web_engine
     from web_engine import ChatRestrictedError
     today = today or f'{local_now():%Y-%m-%d}'
     info = await engine.opened_chat_info()
@@ -467,12 +468,32 @@ async def _execute_group_actions(engine, state, name, group, cfg, lo, hi, today=
             else:
                 _store(state, name, group, result, today)
             raise
+        except (web_engine.AccountFrozenError, web_engine.LoginRequiredError) as fatal_err:
+            action['error'] = str(fatal_err)
+            action['confirm'] = 'failed'
+            if getattr(fatal_err, 'sent', None) is True or action['sent']:
+                action['sent'] = True
+            elif (dispatch_prepared or getattr(engine, '_dispatch_attempted', False)) and getattr(fatal_err, 'sent', None) is not False:
+                action['sent'] = None
+                action['confirm'] = 'unconfirmed'
+                action['warning'] = f'发送过程中检测到账号异常（{fatal_err}），请先核对 Telegram'
+            actions.append(action)
+            fatal_err.partial_actions = actions
+            raise
         except Exception as error:
             action['sent'] = action['sent'] or bool(getattr(error, 'sent', False))
             if action['sent']:
                 engine._next_send_at = (getattr(engine, 'send_started_monotonic', None) or time.monotonic()) + random.uniform(lo, hi)
-            if getattr(error, 'uncertain', False):
-                action.update(ok=True, confirm='unconfirmed', warning=str(error))
+            dispatched_unknown = (
+                not action['sent']
+                and (dispatch_prepared or getattr(engine, '_dispatch_attempted', False))
+                and getattr(error, 'sent', None) is not False
+            )
+            if getattr(error, 'uncertain', False) or dispatched_unknown:
+                if not action['sent'] and getattr(error, 'sent', None) is not True:
+                    action['sent'] = None
+                warn_text = str(error) if getattr(error, 'uncertain', False) else f'发送启动后发生异常，发送状态待核对（{type(error).__name__}: {error}）；请先核对 Telegram，勿重复发送'
+                action.update(ok=True, confirm='unconfirmed', warning=warn_text)
                 if button_only:
                     if not action.get('button_mid') and getattr(engine, '_last_button_mid', None):
                         action['button_mid'] = engine._last_button_mid
@@ -708,7 +729,8 @@ async def _launch_with_lock_retry(engine, name, *, attempts=3, on_wait=None):
 
 
 async def _web_account_worker(account, cfg, state, today, lo, hi, wait_seconds, chats, recheck=False):
-    from web_engine import AccountFrozenError, LoginRequiredError, WebEngine
+    import web_engine
+    WebEngine = web_engine.WebEngine
     name = account['name']
     members = account.get('groups', [])
     blocked = set() if (chats is not None or recheck) else _blocked_systems(members, state, name, today)
@@ -793,7 +815,7 @@ async def _web_account_worker(account, cfg, state, today, lo, hi, wait_seconds, 
                     await _ensure_alive_before_group()
                     try:
                         result = await _recheck(engine, group, {'actions': previous['actions']}, cfg)
-                    except (AccountFrozenError, LoginRequiredError):
+                    except (web_engine.AccountFrozenError, web_engine.LoginRequiredError):
                         raise
                     except Exception as first_err:
                         if _is_browser_crash_error(first_err) and rebuilds < max_rebuilds:
@@ -807,29 +829,23 @@ async def _web_account_worker(account, cfg, state, today, lo, hi, wait_seconds, 
                         result['draft_warning'] = previous['draft_warning']
                 except asyncio.CancelledError:
                     raise
-                except (AccountFrozenError, LoginRequiredError) as error:
+                except (web_engine.AccountFrozenError, web_engine.LoginRequiredError) as error:
                     abort_error = error
                     result = _result(group, copy.deepcopy(previous['actions']), cfg=cfg)
                     for field in ('expected_peer', 'actual_peer', 'draft_warning'):
                         if previous.get(field) and not result.get(field):
                             result[field] = previous[field]
                     recheck_err = f'补查未完成：{error}'
-                    if previous.get('error'):
-                        result['error'] = previous['error']
-                        result.update(recheck_error=recheck_err, stage='recheck_failed')
-                    else:
-                        result.update(error=recheck_err, recheck_error=recheck_err, stage='recheck_failed')
+                    result['error'] = previous['error'] if previous.get('error') else recheck_err
+                    result.update(recheck_error=recheck_err, stage='recheck_failed')
                 except Exception as error:
                     result = _result(group, copy.deepcopy(previous['actions']), cfg=cfg)
                     for field in ('expected_peer', 'actual_peer', 'draft_warning'):
                         if previous.get(field) and not result.get(field):
                             result[field] = previous[field]
                     recheck_err = f'补查未完成：{error}'
-                    if previous.get('error'):
-                        result['error'] = previous['error']
-                        result.update(recheck_error=recheck_err, stage='recheck_failed')
-                    else:
-                        result.update(error=recheck_err, recheck_error=recheck_err, stage='recheck_failed')
+                    result['error'] = previous['error'] if previous.get('error') else recheck_err
+                    result.update(recheck_error=recheck_err, stage='recheck_failed')
                 results[result['chat']] = (group, result)
                 _store(state, name, group, result, today)
                 if abort_error is not None:
@@ -872,7 +888,7 @@ async def _web_account_worker(account, cfg, state, today, lo, hi, wait_seconds, 
                             await _ensure_alive_before_group()
                             try:
                                 _, actions, _, _ = await _send_group_actions(engine, state, name, group, cfg, lo, hi, today=today)
-                            except (AccountFrozenError, LoginRequiredError):
+                            except (web_engine.AccountFrozenError, web_engine.LoginRequiredError):
                                 raise
                             except Exception as first_err:
                                 cur_rec = state.get('_last', {}).get(name, {}).get(chat_id, {})
@@ -895,8 +911,9 @@ async def _web_account_worker(account, cfg, state, today, lo, hi, wait_seconds, 
                             result = _result(group, actions, engine, cfg=cfg)
                         except asyncio.CancelledError:
                             raise
-                        except (AccountFrozenError, LoginRequiredError) as error:
-                            result = _result(group, [], engine, error, cfg=cfg)
+                        except (web_engine.AccountFrozenError, web_engine.LoginRequiredError) as error:
+                            partial_acts = getattr(error, 'partial_actions', None) or []
+                            result = _result(group, partial_acts, engine, None if partial_acts else error, cfg=cfg)
                             frozen_error = error
                         except Exception as error:
                             result = _result(group, [], engine, error, cfg=cfg)
@@ -927,7 +944,21 @@ async def _web_account_worker(account, cfg, state, today, lo, hi, wait_seconds, 
                             skipped = _result(group, [], None, frozen_error, cfg=cfg)
                             results[skipped['chat']] = (group, skipped)
                             _store(state, name, group, skipped, today)
+                    for p_idx, (p_group, p_res) in enumerate(pending):
+                        p_res['recheck_error'] = f'已跳过二次补查（账号异常）：{frozen_error}'
+                        record_last(state, name, p_res['chat'], p_res, today=today, cfg=cfg)
+                        append_history(name, p_res)
+                        flushed_pending.add(p_idx)
+                recheck_abort_err = None
                 for p_idx, (group, result) in enumerate(pending):
+                    if frozen_error is not None:
+                        break
+                    if recheck_abort_err is not None:
+                        result['recheck_error'] = f'二次补查已中止：{recheck_abort_err}'
+                        record_last(state, name, result['chat'], result, today=today, cfg=cfg)
+                        append_history(name, result)
+                        flushed_pending.add(p_idx)
+                        continue
                     _clear_engine_peer_state(engine)
                     chat_id = str(group['chat'])
                     latest_prev = state.get('_last', {}).get(name, {}).get(chat_id, {})
@@ -940,7 +971,7 @@ async def _web_account_worker(account, cfg, state, today, lo, hi, wait_seconds, 
                         await _ensure_alive_before_group()
                         try:
                             updated = await _recheck(engine, group, result, cfg)
-                        except (asyncio.CancelledError, AccountFrozenError, LoginRequiredError):
+                        except (asyncio.CancelledError, web_engine.AccountFrozenError, web_engine.LoginRequiredError):
                             raise
                         except Exception as first_err:
                             if not (_is_browser_crash_error(first_err) and rebuilds < max_rebuilds):
@@ -963,6 +994,13 @@ async def _web_account_worker(account, cfg, state, today, lo, hi, wait_seconds, 
                         append_history(name, result)
                         flushed_pending.add(p_idx)
                         raise
+                    except (web_engine.AccountFrozenError, web_engine.LoginRequiredError) as abort_err:
+                        recheck_abort_err = abort_err
+                        log.error('[%s] 同轮二次补查检测到账号冻结或登录失效，终止剩余补查：%s', name, abort_err)
+                        result['recheck_error'] = str(abort_err)
+                        record_last(state, name, result['chat'], result, today=today, cfg=cfg)
+                        append_history(name, result)
+                        flushed_pending.add(p_idx)
                     except Exception as error:
                         result['recheck_error'] = str(error)
                         record_last(state, name, result['chat'], result, today=today, cfg=cfg)

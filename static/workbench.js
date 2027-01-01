@@ -18,20 +18,32 @@ function linkedReservationLabel(t){
  return '';
 }
 
-export function syncLinkedMessagerDom(mainEl,linked,mSummary,mActive,queuedIds,busy,zone='Asia/Hong_Kong',nowMs=Date.now(),hasSelFn=()=>false){
+export function syncLinkedMessagerDom(mainEl,linked,mSummary,mActive,queuedIds,busy,zone='Asia/Hong_Kong',nowMs=Date.now(),hasSelFn=()=>false,isLockedFn=()=>false){
  const cur=mainEl?.querySelector?.('.messager-checkin-surface');
  const tpl=document.createElement('template');
  tpl.innerHTML=linkedMessagerSection(linked,mSummary,mActive,queuedIds,busy,zone,nowMs).trim();
  const next=tpl.content.firstElementChild;
  if(!cur||!next)return false;
+ const patchAttrs=(a,b,preserveLock=false)=>{
+  for(const {name,value} of [...b.attributes]){
+   if(preserveLock&&name==='disabled')continue;
+   if(a.getAttribute(name)!==value)a.setAttribute(name,value);
+  }
+  for(const {name} of [...a.attributes]){
+   if(name==='data-lg-pressed')continue;
+   if(name==='style'&&/--lg-/.test(a.getAttribute('style')||''))continue;
+   if(preserveLock&&name==='disabled')continue;
+   if(!b.hasAttribute(name))a.removeAttribute(name);
+  }
+ };
  const patch=(a,b)=>{
   if(!a||!b)return;
   if(a.isEqualNode(b))return;
   if(a.tagName==='BUTTON'&&b.tagName==='BUTTON'){
    if(hasSelFn(a))return;
-   for(const {name,value} of [...b.attributes])if(a.getAttribute(name)!==value)a.setAttribute(name,value);
-   for(const {name} of [...a.attributes])if(!b.hasAttribute(name))a.removeAttribute(name);
-   if(a.innerHTML!==b.innerHTML)a.innerHTML=b.innerHTML;
+   const locked=Boolean(isLockedFn(a));
+   patchAttrs(a,b,locked);
+   if(!locked&&a.innerHTML!==b.innerHTML)a.innerHTML=b.innerHTML;
    return;
   }
   if(!a.querySelector('button')&&!b.querySelector('button')){
@@ -39,8 +51,7 @@ export function syncLinkedMessagerDom(mainEl,linked,mSummary,mActive,queuedIds,b
    return;
   }
   if(a.tagName===b.tagName&&a.children.length===b.children.length&&a.children.length>0){
-   for(const {name,value} of [...b.attributes])if(a.getAttribute(name)!==value)a.setAttribute(name,value);
-   for(const {name} of [...a.attributes])if(!b.hasAttribute(name))a.removeAttribute(name);
+   patchAttrs(a,b,false);
    const ac=[...a.children],bc=[...b.children];
    for(let i=0;i<ac.length;i++)patch(ac[i],bc[i]);
    return;
@@ -161,6 +172,7 @@ export function workbench(state){
  const kindOptions=Object.entries(conversationLabels).map(([key,label])=>option(key,`${label}（${count('kind',row=>conversationKind(row)===key)}）`,state.kindFilter)).join('');
  const methodOptions=Object.entries(methods).map(([key,label])=>option(key,`${label}（${count('method',row=>actionMethods(row).includes(key))}）`,state.methodFilter)).join('');
  const systemNames=[...new Set(accountRows.map(row=>row.share_group).filter(Boolean))].sort((a,b)=>a.localeCompare(b,'zh-CN'));
+ if(state.systemFilter&&state.systemFilter.startsWith('named:')&&!systemNames.includes(state.systemFilter.slice(6)))state.systemFilter='';
  const active=[['kindFilter',conversationLabels[state.kindFilter]],['methodFilter',methods[state.methodFilter]],['structureFilter',state.structureFilter==='multi'?'多步动作':state.structureFilter?'单步动作':''],['systemFilter',state.systemFilter==='shared'?'已加入系统':state.systemFilter==='independent'?'独立会话':state.systemFilter.slice(6)]].filter(([key])=>state[key]);
  const classification=field('会话类型',`<select id="catalog-kind" data-classification="kindFilter" aria-label="按会话类型筛选">${option('','全部类型',state.kindFilter)}${kindOptions}</select>`)
   +field('签到方式',`<select id="catalog-method" data-classification="methodFilter" aria-label="按签到方式筛选">${option('','全部方式',state.methodFilter)}${methodOptions}</select>`)

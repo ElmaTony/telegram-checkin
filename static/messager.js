@@ -1711,6 +1711,7 @@ export function messagerView(state){
  const pauseRequested=Boolean(!isPaused&&!isStopping&&draftRun?.pause_requested);
  const scanAcc=state.status?.scanning?(state.status?.job?.scan_account||''):'';
  const busy=Boolean((state.status?.busy&&!state.status?.scanning)||(scanAcc&&scanAcc===draft.account));
+ const globalScanBusy=Boolean(state.status?.busy||state.status?.scanning);
  const nowMs=state.status?.server_time?state.status.server_time*1000+Math.max(0,Date.now()-(state.statusReceivedAt||Date.now())):Date.now();
  const risk=evaluateMessagerRisk(draft,state.messager,state.cfg||state.draft,state.status,nowMs);
  const visibleOk=state.status?.browser?.visible_available!==false;
@@ -1729,7 +1730,7 @@ export function messagerView(state){
  const hasReservations=Boolean(reservationsHtml);
  const draftAccAttr=draft.account?`data-account="${esc(draft.account)}"`:'';
  const corpusFiles=Array.isArray(state.messager.corpus_files)?state.messager.corpus_files:[];
- const authBarHtml=messagerAuthBarHtml(state.messager,draft.account,{busy,syncing:Boolean(state.messagerAuthSyncing),detectingAcc:state.messagerAuthDetecting||''});
+ const authBarHtml=messagerAuthBarHtml(state.messager,draft.account,{busy:globalScanBusy,syncing:Boolean(state.messagerAuthSyncing),detectingAcc:state.messagerAuthDetecting||''});
  const runtimeCardHtml=hasRuntime?messagerRuntimeCardHtml(runs,zone,nowMs/1000,{adjustDrafts:state.messagerAdjustDrafts,corpusFiles,visibleOk,maxTotal:risk.maxTotal}):'';
  const hasVisibleRuntime=Boolean(runtimeCardHtml);
 
@@ -1745,7 +1746,7 @@ export function messagerView(state){
     ${field('发送账号',`<select id="messager-account" data-messager="account" aria-label="发送账号" ${cleanupBusy?'disabled':''}>${accounts.length?accounts.map(a=>{const st=statusMap.get(a.name);const aInfo=messagerAccountAuthInfo(state.messager,a.name);const authTag=aInfo.available?(aInfo.authorized?' · 已授权':aInfo.status==='not_logged_in'?' · 尚未登录':aInfo.status==='uid_unknown'?' · 待识别UID':' · 未授权'):'';return option(a.name,`${a.name}${st?` (${st})`:''}${authTag}`,draft.account);}).join(''):option('','请先在「账号与规则」添加账号','')}</select>`)}
     ${field('方案名称（可选）',`<div class="messager-name-row"><input id="messager-name" data-messager="name" value="${esc(draft.name||'')}" placeholder="例如：晚间水群方案" aria-label="方案名称" ${msgActive?'disabled':''}>${button('messager-auto-name','自动命名',{kind:'small ghost',disabled:msgActive})}</div>`)}
     ${quickGroups.length?field('快速填入已配置群聊',`<select id="messager-quick-group" data-messager-quick aria-label="快速填入已配置群聊" ${msgActive?'disabled':''}>${option('','手动输入或从会话列表选择',selectedQuick)}${quickGroups.map(g=>{const val=`${g.chat}::${g.topic_id||''}`;return option(val,`${g.title||g.chat}${g.topic?` / ${g.topic}`:''} (${g.chat})`,selectedQuick);}).join('')}</select>`,'一键复用已配置群组及论坛话题'):''}
-    <div class="field span-full"><span>目标群聊 ID 或 @用户名</span><div class="actions"><input id="messager-chat" data-messager="chat" value="${esc(draft.chat||'')}" placeholder="例如：-1001234567890" aria-label="目标群聊 ID 或 @用户名" style="flex:1 1 160px;min-width:0" ${msgActive?'disabled':''}>${button('messager-open-chooser','从会话列表选择',{disabled:msgActive||busy||!draft.account})}${button('messager-probe-target',state.messagerProbe?.loading?'正在检查…':'只读检查此群',{kind:'small',iconName:'shield',disabled:msgActive||busy||state.messagerProbe?.loading||!draft.account||!String(draft.chat||'').trim()})}</div><div id="messager-probe-result">${messagerTargetProbeHtml(state.messagerProbe)}</div></div>
+    <div class="field span-full"><span>目标群聊 ID 或 @用户名</span><div class="actions"><input id="messager-chat" data-messager="chat" value="${esc(draft.chat||'')}" placeholder="例如：-1001234567890" aria-label="目标群聊 ID 或 @用户名" style="flex:1 1 160px;min-width:0" ${msgActive?'disabled':''}>${button('messager-open-chooser','从会话列表选择',{disabled:msgActive||busy||!draft.account})}${button('messager-probe-target',state.messagerProbe?.loading?'正在检查…':'只读检查此群',{kind:'small',iconName:'shield',disabled:msgActive||globalScanBusy||state.messagerProbe?.loading||!draft.account||!String(draft.chat||'').trim()})}</div><div id="messager-probe-result">${messagerTargetProbeHtml(state.messagerProbe)}</div></div>
     ${field('群名称备注',`<input id="messager-title" data-messager="title" value="${esc(draft.title||'')}" placeholder="自动填入或自定义" aria-label="群名称备注" ${msgActive?'disabled':''}>`)}
     <div id="messager-topics-wrap" class="messager-topics-wrap">${messagerTopicsFieldHtml(draft,{loading:state.messagerTopicsLoading,error:state.messagerTopicsError,data:state.messagerTopics})}</div>
     <div class="field span-full">${(() => {
