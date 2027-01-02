@@ -11,7 +11,7 @@
   <p>无需申请 <code>api_id</code> / <code>api_hash</code>，扫码一次持久保持登录，支持桌面端、手机端 <code>/m</code> 遥控及低配 Windows / Linux 云服务器 7×24 无人值守运行。</p>
 
   <p>
-    <a href="#下载与校验"><strong>下载 v1.18.0</strong></a> ·
+    <a href="#下载与校验"><strong>下载 v1.19.0</strong></a> ·
     <a href="#架构总览">架构总览</a> ·
     <a href="#核心功能手册">核心功能</a> ·
     <a href="#界面预览">界面预览</a> ·
@@ -34,7 +34,7 @@
 
   <img src="docs/assets/workbench.png" width="880" alt="Telegram Checkin 签到工作台界面">
 
-  <p><sub>图示均为匿名示例数据 · 内置 Apple Liquid Glass 日间与夜间双主题</sub></p>
+  <p><sub>图示均为匿名示例数据 · 内置日间与夜间双主题（零动效静态高清晰界面）</sub></p>
 </div>
 
 ---
@@ -45,7 +45,7 @@ Telegram Checkin 通过 Playwright 驱动独立 Chromium 会话操作 **Telegram
 
 | 架构层次 | 核心职责与实现机制 |
 | --- | --- |
-| **双端交互控制面（`/` 与 `/m`）** | 桌面工作台 `/` 与移动端遥控界面 `/m` 共享 Apple Liquid Glass 四级光学材质与日/夜/跟随系统三段主题；支持离线 SVG 二维码接入、无头网页扫码 + 两步验证（2FA）、实时运行日志与暂停内联微调。 |
+| **双端交互控制面（`/` 与 `/m`）** | 桌面工作台 `/` 与移动端遥控界面 `/m` 共享四级静态高清晰视觉层级与日/夜/跟随系统三段主题（零动效、高对比度、低资源占用）；支持离线 SVG 二维码接入、无头网页扫码 + 两步验证（2FA）、实时运行日志与暂停内联微调。 |
 | **自动化调度与编排层** | 支持自定义 IANA 时区每日定时签到、多账号受控并发（`messager_max_concurrency`）、Server酱微信推送、自动检查/校验/原子升级，以及签到与群聊发言的跨任务锁协调。 |
 | **Web K 浏览器引擎与核验层** | 每次动作严格核对可见会话标题、Peer ID 与论坛话题 ID；基于消息 ID 与发送时间边界通过非破坏式 `MutationObserver` 精准归属反馈，内置零发送前打字完整性校验、短慢速冷却自适应、浏览器崩溃自愈重建及云端草稿无损备份恢复。 |
 | **安全边界与数据隔离层** | 采用 OS 级非阻塞文件锁防多实例冲突、原子写盘防损坏；独立包数据完全隔离于系统用户目录，非回环监听强制访问令牌，并针对自动发言内置 Ed25519 离线签名 + 异步吊销清单门禁（与签到完全解耦）。 |
@@ -107,9 +107,9 @@ flowchart LR
   - **灵活预约与截止控制**：支持单次（`once`）、每日（`daily`）与每周周几（`weekly`）整套方案启动窗预约（可选窗内随机起跑）、多子时段定量配额与最低条数条件（`min_count`），以及全链路统一的**方案级最晚停止时间（`stop_time`，支持跨零点）**。
   - **大语料库、暂停微调与防风控自愈**：支持多份大型 `.txt` 语料库管理与一键切换（单文件最高 100,000 行，手动池上限 50,000 条；公开源码零预置语料）；任务暂停时可在状态卡内联微调剩余条数、间隔、限速、停止时间、自动撤回并热切换语料；支持发送后精准核对本人 ID 与原文的定时自动撤回（`5–86400s`），自动等待慢速模式并在遇 `FROZEN` / `PEER_FLOOD` / 长时限流或禁言时即时熔断，对可恢复网络抖动与中断支持自动退避续发。
 
-### 6. 双端 Apple Liquid Glass 界面与 `/m` 手机遥控
+### 6. 双端静态高清晰界面与 `/m` 手机遥控
 
-- **共享光学设计系统**：桌面端 `/` 与移动端 `/m` 共用 Apple Liquid Glass 3.0 四级空间层次与日/夜/跟随系统三段玻璃材质令牌，搭载「先轻磨砂后折射」真实 RGB 光学折射管线（`feComposite` 无色偏通道合成 + 顶栏/粘性浮动条 `#lg-refract-bar` 折射 + 消除嵌套模糊）、单层锐利菲涅尔棱边与动态镜面追光、支持全轨道自由拖拽与底部栏越界橡皮筋反馈的水透镜、提交态按钮 Merge 流光、`Free at rest` 静止零 GPU 合成层占用及移动端软键盘自动避让，完整支持 `prefers-reduced-motion` 与无 `backdrop-filter` 降级。
+- **共享静态清晰设计系统**：桌面端 `/` 与移动端 `/m` 共用四级静态视觉层级（画布 / 壳层 / 卡片 / 浮层）与日/夜/跟随系统三段高对比度主题，全程零 CSS 动画、零过渡与零实时玻璃模糊开销；具备清晰的四级按钮梯度、醒目的导航与筛选静态选中态、日志按级别着色以及移动端大热区与软键盘自动避让。
 - **免安装手机遥控 `/m`**：桌面顶栏内置离线 SVG 二维码弹窗，支持自动过滤 TUN 虚拟网卡识别局域网地址、一键开启 `0.0.0.0` 监听并自动生成记住访问令牌（任务运行中可延迟生效）、云服务器直连探测并持久化默认公网地址（`gui_public_url`），以及 `#token=` 一次性免输接入。`/m` 覆盖总览、防误触二次确认签到与补查、远程扫码 2FA、多账号发言实时控制/微调与系统日志运维。
 
 ---
@@ -133,12 +133,12 @@ flowchart LR
 
 ## 下载与校验
 
-当前稳定版本：**v1.18.0**。独立发行包提供 **Windows x64** 版本（内置完整 Python 运行环境，解压即用，首次启动前按命令下载 Chromium 内核即可）；Linux / macOS 用户请下载完整发行源码包或通过源码方式运行。
+当前稳定版本：**v1.19.0**。独立发行包提供 **Windows x64** 版本（内置完整 Python 运行环境，解压即用，首次启动前按命令下载 Chromium 内核即可）；Linux / macOS 用户请下载完整发行源码包或通过源码方式运行。
 
 | 平台与架构 | 发行包 | SHA-256 校验 |
 | --- | --- | --- |
-| **Windows x64 独立发行包** | [`telegram-checkin-v1.18.0-windows-x64.zip`](https://github.com/ElmaTony/telegram-checkin/releases/download/v1.18.0/telegram-checkin-v1.18.0-windows-x64.zip) | [`.sha256`](https://github.com/ElmaTony/telegram-checkin/releases/download/v1.18.0/telegram-checkin-v1.18.0-windows-x64.zip.sha256) |
-| **完整发行源码包（全平台）** | [`telegram-checkin-v1.18.0.zip`](https://github.com/ElmaTony/telegram-checkin/releases/download/v1.18.0/telegram-checkin-v1.18.0.zip) | [`.sha256`](https://github.com/ElmaTony/telegram-checkin/releases/download/v1.18.0/telegram-checkin-v1.18.0.zip.sha256) |
+| **Windows x64 独立发行包** | [`telegram-checkin-v1.19.0-windows-x64.zip`](https://github.com/ElmaTony/telegram-checkin/releases/download/v1.19.0/telegram-checkin-v1.19.0-windows-x64.zip) | [`.sha256`](https://github.com/ElmaTony/telegram-checkin/releases/download/v1.19.0/telegram-checkin-v1.19.0-windows-x64.zip.sha256) |
+| **完整发行源码包（全平台）** | [`telegram-checkin-v1.19.0.zip`](https://github.com/ElmaTony/telegram-checkin/releases/download/v1.19.0/telegram-checkin-v1.19.0.zip) | [`.sha256`](https://github.com/ElmaTony/telegram-checkin/releases/download/v1.19.0/telegram-checkin-v1.19.0.zip.sha256) |
 
 [最新发行页](https://github.com/ElmaTony/telegram-checkin/releases/latest) · [全部历史版本](https://github.com/ElmaTony/telegram-checkin/releases)
 
@@ -147,13 +147,13 @@ flowchart LR
 
 ```powershell
 # Windows (PowerShell)
-Get-FileHash .\telegram-checkin-v1.18.0-windows-x64.zip -Algorithm SHA256
+Get-FileHash .\telegram-checkin-v1.19.0-windows-x64.zip -Algorithm SHA256
 ```
 
 ```bash
 # Linux / macOS（校验完整源码包）
-sha256sum -c telegram-checkin-v1.18.0.zip.sha256
-# 或 macOS：shasum -a 256 -c telegram-checkin-v1.18.0.zip.sha256
+sha256sum -c telegram-checkin-v1.19.0.zip.sha256
+# 或 macOS：shasum -a 256 -c telegram-checkin-v1.19.0.zip.sha256
 ```
 
 </details>

@@ -189,7 +189,7 @@ def _post(key, title, description, *, short='', cfg=None):
                         http_exc.close()
                     except Exception:
                         pass
-                    if http_exc.code in (407, 502, 503, 504):
+                    if http_exc.code in (407, 502, 503):
                         cm = _open_direct_notif(req, timeout=10)
                     else:
                         raise
@@ -223,7 +223,7 @@ def _post(key, title, description, *, short='', cfg=None):
                 try:
                     cm = urllib.request.urlopen(req, timeout=10, context=ssl_ctx)
                 except urllib.error.HTTPError as http_exc:
-                    if has_http_proxy and http_exc.code in (407, 502, 503, 504):
+                    if has_http_proxy and http_exc.code in (407, 502, 503):
                         try:
                             http_exc.close()
                         except Exception:

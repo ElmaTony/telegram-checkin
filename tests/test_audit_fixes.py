@@ -1873,8 +1873,15 @@ class AuditV1123FixesUnitTests(unittest.TestCase):
         self.assertIn('logsBodyHtml', app_js)
         self.assertIn('cancelEditorTopicScan', app_js)
         lg_js = (ROOT / 'static' / 'liquid-glass.js').read_text(encoding='utf-8')
-        self.assertIn('ResizeObserver', lg_js)
-        self.assertIn('nearPrevContainer', lg_js)
+        self.assertIn('export function initLiquidGlass', lg_js)
+        self.assertIn('export function syncLiquidGlassLenses', lg_js)
+        self.assertNotIn('ResizeObserver', lg_js)
+        self.assertNotIn('requestAnimationFrame', lg_js)
+        for css_name in ('design-tokens.css', 'app.css', 'mobile.css'):
+            css_text = (ROOT / 'static' / css_name).read_text(encoding='utf-8')
+            self.assertNotIn('@keyframes', css_text, css_name)
+            self.assertNotIn('backdrop-filter:', css_text, css_name)
+            self.assertNotRegex(css_text, r'(?:^|[\s;{])(?:transition|animation)\s*:', css_name)
 
 
 class AuditV1124FixesUnitTests(unittest.TestCase):

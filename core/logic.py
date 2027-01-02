@@ -386,14 +386,23 @@ _PERMANENT_FAILURE_MARKERS = (
     "slow_mode",
     "is-error",
     "发送失败标记",
+    "回复引用",
+    "已有草稿",
+    "网址按钮",
+    "无法可靠解析",
+    "不可点击按钮",
 )
 
 _ACCOUNT_FATAL_MARKERS = (
     "AccountFrozenError",
     "LoginRequiredError",
+    "账号已被冻结",
     "账号已冻结",
     "账号被冻结",
     "账号处于冻结",
+    "冻结",
+    "user_deactivated",
+    "frozen",
     "未登录",
     "需要扫码",
     "扫码登录",

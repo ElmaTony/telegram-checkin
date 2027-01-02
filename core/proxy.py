@@ -747,7 +747,7 @@ class _ExplicitProxyHandler(urllib.request.ProxyHandler):
             user = urllib.parse.unquote(parsed.username)
             pwd = urllib.parse.unquote(parsed.password or "")
             creds = base64.b64encode(f"{user}:{pwd}".encode("utf-8")).decode("ascii")
-            req.add_header("Proxy-authorization", "Basic " + creds)
+            req.add_unredirected_header("Proxy-authorization", "Basic " + creds)
         req.set_proxy(hostport, proxy_type)
         if orig_type == proxy_type or orig_type == "https":
             return None
@@ -777,11 +777,11 @@ def _connect_dual_stack(host, port, timeout):
     if not buckets:
         return socket.create_connection((clean_host, int(port)), timeout=float(timeout))
 
-    per_family = float(timeout) if len(buckets) == 1 else max(2.0, float(timeout) / len(buckets))
+    per_family = float(timeout) if len(buckets) == 1 else min(float(timeout), max(2.0, float(timeout) / len(buckets)))
     deadline = time.monotonic() + float(timeout)
     last_err = None
     for bucket in buckets:
-        per_addr = max(1.0, per_family / max(1, min(len(bucket), 3))) if len(bucket) > 1 else per_family
+        per_addr = min(per_family, max(1.0, per_family / max(1, min(len(bucket), 3)))) if len(bucket) > 1 else per_family
         for fam, socktype, proto, _canon, sockaddr in bucket[:4]:
             rem_total = deadline - time.monotonic()
             if rem_total <= 0.1:
@@ -802,7 +802,10 @@ def _connect_dual_stack(host, port, timeout):
                         pass
     if last_err is not None:
         raise last_err
-    return socket.create_connection((clean_host, int(port)), timeout=float(timeout))
+    rem_fallback = deadline - time.monotonic()
+    if rem_fallback <= 0.1:
+        raise TimeoutError(f"连接 {clean_host}:{port} 超时")
+    return socket.create_connection((clean_host, int(port)), timeout=rem_fallback)
 
 
 def _make_direct_opener(*, ssl_context=None):

@@ -307,11 +307,12 @@ async def main():
   await page.get_by_text('本地测试日志',exact=False).wait_for()
   assert await page.locator('#log-search').input_value()==''
   await page.get_by_role('button',name='签到工作台',exact=True).click()
-  # v1.12.3: overview filter click animates sliding lens smoothly across container rebuild
-  await page.locator('.task-surface > .filters > .lg-lens').wait_for(state='attached')
+  # v1.19.0: overview filter click switches static active pill cleanly without .lg-lens
+  assert await page.locator('.task-surface > .filters > .lg-lens').count()==0
   await page.locator('.task-surface > .filters button[data-filter="failed"]').click()
-  await page.wait_for_timeout(40)
-  assert await page.locator('.task-surface > .filters > .lg-lens').count()==1
+  assert await page.locator('.task-surface > .filters button[data-filter="failed"]').get_attribute('aria-pressed')=='true'
+  active_filter_bg=await page.locator('.task-surface > .filters button[data-filter="failed"]').evaluate('el=>getComputedStyle(el).backgroundColor')
+  assert active_filter_bg not in ('','transparent','rgba(0, 0, 0, 0)'),active_filter_bg
   await page.locator('.task-surface > .filters button[data-filter="all"]').click()
   # v1.12.3: remote public URL save strips #token= fragment before POST
   await page.locator('#remote-mobile-btn').click()
@@ -403,14 +404,14 @@ async def main():
   await page.locator('#modal').wait_for(state='hidden')
   await page.locator('[data-control="search"]').fill('')
   await page.locator('#overview-bulk-bar').get_by_text('已选 3 个群聊',exact=False).wait_for()
-  # v1.13.0: inspecting a row and toggling selection preserve #navigation > .lg-lens and .task-table instances
-  await page.evaluate("() => { window.__navLensRef = document.querySelector('#navigation > .lg-lens'); window.__tableRef = document.querySelector('.task-table'); }")
+  # v1.13.0 / v1.19.0: inspecting a row and toggling selection preserve #navigation and .task-table instances
+  await page.evaluate("() => { window.__navRef = document.querySelector('#navigation'); window.__tableRef = document.querySelector('.task-table'); }")
   second_title = (await page.locator('.row-title').nth(1).inner_text()).strip()
   await page.locator('.row-title').nth(1).click()
   assert (await page.locator('.inspector h2').inner_text()).strip() == second_title, 'inspect should update .inspector heading'
-  assert await page.evaluate("() => window.__navLensRef === document.querySelector('#navigation > .lg-lens') && window.__tableRef === document.querySelector('.task-table')"), 'inspect should patch locally without rebuilding lens/table'
+  assert await page.evaluate("() => window.__navRef === document.querySelector('#navigation') && window.__tableRef === document.querySelector('.task-table')"), 'inspect should patch locally without rebuilding nav/table'
   await page.locator('.overview-row-check').first.click()
-  assert await page.evaluate("() => window.__navLensRef === document.querySelector('#navigation > .lg-lens') && window.__tableRef === document.querySelector('.task-table')"), 'checkbox toggle should patch locally without rebuilding lens/table'
+  assert await page.evaluate("() => window.__navRef === document.querySelector('#navigation') && window.__tableRef === document.querySelector('.task-table')"), 'checkbox toggle should patch locally without rebuilding nav/table'
   # v1.14.1 & v1.14.2: failed+can_recheck（含存在 error 时）表格行与右侧 inspector 同步显示补查按钮
   status['accounts'][0]['groups'][0]['can_recheck']=True
   status['accounts'][0]['groups'][0]['error']='网络波动待核对'
@@ -561,15 +562,34 @@ async def main():
    await target_tr.locator('.result-cell').click()
    assert await page.locator('.inspector').get_attribute('data-inspected-key')==target_key
 
-  # 2) Liquid Glass 2.1 SVG 光学滤镜（pill / rim / bar）使用 feComposite[operator="arithmetic"] 且移除旧 feBlend
-  lg_info=await page.evaluate('''() => ({
-   pillArith: document.querySelectorAll('#lg-refract-pill feComposite[operator="arithmetic"]').length,
-   rimArith: document.querySelectorAll('#lg-refract-rim feComposite[operator="arithmetic"]').length,
-   barArith: document.querySelectorAll('#lg-refract-bar feComposite[operator="arithmetic"]').length,
-   blendCount: document.querySelectorAll('#lg-optical-defs feBlend').length,
-   oldBtnFilter: Boolean(document.querySelector('#lg-refract-btn')),
-  })''')
-  assert lg_info['pillArith']==2 and lg_info['rimArith']==2 and lg_info['barArith']==2 and lg_info['blendCount']==0 and not lg_info['oldBtnFilter'],lg_info
+  # 2) v1.19.0 零动效与清晰静态层级校验：无 SVG 折射滤镜、无滑动透镜、全页无 CSS 动画/过渡/背景模糊，导航与主题激活态清晰可见
+  static_info=await page.evaluate(r'''() => {
+   const offenders = [];
+   for (const el of document.querySelectorAll('*')) {
+    const cs = getComputedStyle(el);
+    if (cs.display === 'none') continue;
+    const anim = cs.animationName || 'none';
+    const trans = cs.transitionDuration || '0s';
+    const bf = cs.backdropFilter || cs.webkitBackdropFilter || 'none';
+    if (anim !== 'none' || !/^0m?s(?:,\s*0m?s)*$/.test(trans.trim()) || (bf && bf !== 'none')) {
+     offenders.push({tag: el.tagName, cls: el.className, anim, trans, bf});
+     if (offenders.length >= 5) break;
+    }
+   }
+   const navCur = document.querySelector('#navigation button[aria-current="page"]');
+   const themeCur = document.querySelector('.theme-btn[aria-pressed="true"]');
+   return {
+    opticalDefs: document.querySelectorAll('#lg-optical-defs').length,
+    lensCount: document.querySelectorAll('.lg-lens').length,
+    refractReady: document.documentElement.classList.contains('lg-refract-ready'),
+    offenders,
+    navCurBg: navCur ? getComputedStyle(navCur).backgroundColor : '',
+    themeCurBg: themeCur ? getComputedStyle(themeCur).backgroundColor : '',
+   };
+  }''')
+  assert static_info['opticalDefs']==0 and static_info['lensCount']==0 and not static_info['refractReady'] and not static_info['offenders'],static_info
+  assert static_info['navCurBg'] not in ('','transparent','rgba(0, 0, 0, 0)'),static_info
+  assert static_info['themeCurBg'] not in ('','transparent','rgba(0, 0, 0, 0)'),static_info
 
   # 3) 退出令牌立即清敏并渲染「工作台已锁定」空态，关闭弹窗后点导航在免令牌环境下自动恢复
   await page.evaluate("() => { localStorage.setItem('checkin_gui_token','demo-tok'); const b=document.querySelector('#logout-token-btn'); if(b)b.hidden=false; }")
@@ -581,29 +601,20 @@ async def main():
   await page.get_by_role('button',name='账号与规则',exact=True).click()
   await page.get_by_role('textbox',name='账号名称',exact=True).wait_for(state='visible')
 
-  # v1.17.0: 1) Liquid Glass 拖拽后紧接点击相邻筛选按钮不被吞掉；2) .metric-card 按下不套用方框阴影；3) 规则编辑器改 chat 后还原保留原话题
+  # v1.17.0 / v1.19.0: 1) 相邻筛选按钮连切稳定可靠；2) .metric-card 无厚重按压方框阴影；3) 规则编辑器改 chat 后还原保留原话题
   await page.get_by_role('button',name='签到工作台',exact=True).click()
   all_btn=page.locator('.task-surface > .filters button[data-filter="all"]')
   att_btn=page.locator('.task-surface > .filters button[data-filter="attention"]')
   fail_btn=page.locator('.task-surface > .filters button[data-filter="failed"]')
-  b_all=await all_btn.bounding_box()
-  b_att=await att_btn.bounding_box()
-  assert b_all and b_att
-  await page.mouse.move(b_all['x']+b_all['width']/2,b_all['y']+b_all['height']/2)
-  await page.mouse.down()
-  await page.mouse.move(b_att['x']+b_att['width']/2,b_att['y']+b_att['height']/2,steps=6)
-  await page.mouse.up()
+  await att_btn.click()
   assert await att_btn.get_attribute('aria-pressed')=='true'
   await fail_btn.click()
   assert await fail_btn.get_attribute('aria-pressed')=='true'
   await all_btn.click()
+  assert await all_btn.get_attribute('aria-pressed')=='true'
   metric_press_shadow=await page.evaluate('''() => {
    const m = document.querySelector('#metric-success');
-   if (!m) return '';
-   m.setAttribute('data-lg-pressed', '1');
-   const sh = getComputedStyle(m).boxShadow;
-   m.removeAttribute('data-lg-pressed');
-   return sh;
+   return m ? getComputedStyle(m).boxShadow : '';
   }''')
   assert 'rgba(12, 38, 86' not in metric_press_shadow, metric_press_shadow
   await page.get_by_role('button',name='账号与规则',exact=True).click()
@@ -640,7 +651,7 @@ async def main():
   force_401=False
   await page2.close()
 
-  # v1.18.0: 1) 规则编辑器手输 chat 实时切换 #load-topics 可用态；2) Liquid Glass 3.0 .topbar 启用 #lg-refract-bar 且静止透镜无常驻 will-change；3) 首屏 /api/status 500 显示错误重试卡而非 0 账号空态
+  # v1.18.0 / v1.19.0: 1) 规则编辑器手输 chat 实时切换 #load-topics 可用态；2) 静态高清晰顶栏零折射零模糊；3) 首屏 /api/status 500 显示错误重试卡而非 0 账号空态
   await page.get_by_role('button',name='账号与规则',exact=True).click()
   await page.locator('[data-action="edit-group"][data-index="0"]').click()
   chat_inp=page.locator('[data-editor="chat"]')
@@ -655,18 +666,15 @@ async def main():
   await page.locator('#modal').wait_for(state='hidden')
 
   await page.get_by_role('button',name='签到工作台',exact=True).click()
-  await page.wait_for_timeout(350)
-  lg3_desk=await page.evaluate('''() => {
+  static_desk=await page.evaluate('''() => {
    const topbar = document.querySelector('.topbar');
-   const lens = document.querySelector('#navigation > .lg-lens');
    return {
     refractReady: document.documentElement.classList.contains('lg-refract-ready'),
-    topbarBackdrop: topbar ? (getComputedStyle(topbar).backdropFilter || getComputedStyle(topbar).webkitBackdropFilter || '') : '',
-    lensWillChange: lens ? lens.style.willChange : 'missing',
+    topbarBackdrop: topbar ? (getComputedStyle(topbar).backdropFilter || getComputedStyle(topbar).webkitBackdropFilter || 'none') : 'none',
+    lensCount: document.querySelectorAll('.lg-lens').length,
    };
   }''')
-  assert (not lg3_desk['refractReady']) or ('lg-refract-bar' in lg3_desk['topbarBackdrop']), lg3_desk
-  assert lg3_desk['lensWillChange'] == '', lg3_desk
+  assert (not static_desk['refractReady']) and static_desk['topbarBackdrop'] in ('','none') and static_desk['lensCount']==0, static_desk
 
   page3=await browser.new_page(viewport={'width':1440,'height':900})
   page3.on('pageerror',lambda e:errors.append(str(e)))

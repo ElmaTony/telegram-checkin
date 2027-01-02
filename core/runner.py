@@ -269,6 +269,16 @@ def _clear_engine_peer_state(engine):
         engine._expected_peer = None
     if hasattr(engine, '_last_actual_peer'):
         engine._last_actual_peer = None
+    if hasattr(engine, '_active_mids'):
+        engine._active_mids = None
+    if hasattr(engine, '_last_button_mid'):
+        engine._last_button_mid = None
+    if hasattr(engine, '_last_button_initial_text'):
+        engine._last_button_initial_text = None
+    if hasattr(engine, '_last_button_initial_buttons'):
+        engine._last_button_initial_buttons = None
+    if hasattr(engine, '_jumped_button_slice'):
+        engine._jumped_button_slice = False
 
 
 async def _refresh_boundary_after_wait(engine, boundary):
@@ -277,9 +287,22 @@ async def _refresh_boundary_after_wait(engine, boundary):
     try:
         obs = await engine.page.evaluate(engine._IN_COLLECT_JS, {'peer': boundary['peer'], 'reset': False})
         seen_set = {str(m) for m in (boundary.get('seen') or ())}
-        seen_set.update(str(it['mid']) for it in (obs.get('items') or []) if it.get('mid') is not None)
+        items = obs.get('items') or []
+        seen_set.update(str(it['mid']) for it in items if it.get('mid') is not None)
         boundary['seen'] = sorted(seen_set)
         boundary['cutoff'] = max(float(boundary.get('cutoff') or 0.0), time.time())
+        try:
+            from web_engine import _short_mid_int
+            peer_str = str(boundary.get('peer') or '')
+            cur_max = int(boundary.get('max_mid') or 0)
+            for it in items:
+                sm = _short_mid_int(peer_str, it.get('mid'))
+                if sm > cur_max:
+                    cur_max = sm
+            if cur_max > 0:
+                boundary['max_mid'] = cur_max
+        except Exception:
+            pass
     except Exception:
         pass
 
@@ -325,6 +348,9 @@ async def _execute_group_actions(engine, state, name, group, cfg, lo, hi, today=
             nonlocal dispatch_prepared
             checkpoint()
             dispatch_prepared = True
+        clicked_button_mids = set()
+        if hasattr(engine, '_active_mids'):
+            engine._active_mids = None
         try:
             boundary = await engine.snapshot_incoming(mode)
             action['boundary'] = boundary
@@ -390,7 +416,6 @@ async def _execute_group_actions(engine, state, name, group, cfg, lo, hi, today=
             outgoing_mids = sorted(engine.last_sent_mids - before)
             action['sent_mids'] = list(outgoing_mids)
             engine._active_mids = set(outgoing_mids)
-            clicked_button_mids = set()
             if method == 'command_button':
                 checkpoint(known_sent=True)
                 _progress(name, '点击按钮', group, action=index, sent_at=group_sent_at)
@@ -548,7 +573,10 @@ async def _execute_group_actions(engine, state, name, group, cfg, lo, hi, today=
                             fallback_started = max(fallback_started, time.monotonic() - min_window)
                         watch_mids = sorted(getattr(engine, '_active_mids', set()) or action['sent_mids']) if method == 'command_button' else action['sent_mids']
                         action['replies'] = await _watch_feedback(engine, boundary, group, cfg, sent_mids=watch_mids, started_at=fallback_started, **watch_extra)
-                        action['sent_mids'] = getattr(engine, 'last_allowed_mids', action['sent_mids'])
+                        excl_mids_err = clicked_button_mids | ({str(action.get('button_mid'))} if action.get('button_mid') else set())
+                        orig_out_set = set(action['sent_mids'])
+                        allowed_after_err = [m for m in getattr(engine, 'last_allowed_mids', action['sent_mids']) if m in orig_out_set or m not in excl_mids_err]
+                        action['sent_mids'] = allowed_after_err if (orig_out_set or not excl_mids_err) else action['sent_mids']
                         action['trusted_replies'] = list(engine.last_replied)
                         action['evidence'] = list(engine.last_evidence)
                         if button_only and judge_replies(group, cfg, action['replies'], action['trusted_replies']) == 'success':
@@ -664,7 +692,7 @@ async def _recheck(engine, group, result, cfg):
                 action['sent_mids'] = sorted(set(action.get('sent_mids') or []) | set(recovered['sent_mids']))
                 action['id_recovery'] = recovered
                 has_server_mid = any('.' not in str(m) for m in action['sent_mids'])
-        if not has_server_mid and not str((action.get('boundary') or {}).get('peer', '')).isdigit():
+        if not has_server_mid and not str((action.get('boundary') or {}).get('peer', '')).isdigit() and not (action.get('clicked') and action.get('button_mid')):
             if action.get('trusted_replies'):
                 _finalize_recheck_action(action, group, cfg)
             continue
@@ -973,9 +1001,10 @@ async def _web_account_worker(account, cfg, state, today, lo, hi, wait_seconds, 
                         if result['confirm'] == 'success' and system:
                             all_members = [g for g in members if g.get('share_group') == system]
                             shared = share_result_to_members(state, name, today, system, all_members, result['chat'])
+                            selected_chats = {str(g['chat']) for g in selected}
                             for item in all_members:
                                 chat = str(item['chat'])
-                                if chat in results and chat in shared:
+                                if chat in shared and (chat in results or chat in selected_chats):
                                     results[chat] = (item, shared[chat])
                             break
                         # A sent or uncertain command must not fan out into more sends.
@@ -985,7 +1014,16 @@ async def _web_account_worker(account, cfg, state, today, lo, hi, wait_seconds, 
                         break
                 if frozen_error is not None:
                     for group in selected:
-                        if str(group['chat']) not in results:
+                        chat_id = str(group['chat'])
+                        if chat_id not in results:
+                            prev_rec = state.get('_last', {}).get(name, {}).get(chat_id, {})
+                            if state.get(name, {}).get(chat_id) == today or (
+                                isinstance(prev_rec, dict) and prev_rec.get('date') == today
+                                and (prev_rec.get('confirm') == 'success' or prev_rec.get('sent') is not False)
+                            ):
+                                if isinstance(prev_rec, dict) and prev_rec.get('date') == today:
+                                    results[chat_id] = (group, prev_rec)
+                                continue
                             skipped = _result(group, [], None, frozen_error, cfg=cfg)
                             results[skipped['chat']] = (group, skipped)
                             _store(state, name, group, skipped, today)
@@ -1032,9 +1070,12 @@ async def _web_account_worker(account, cfg, state, today, lo, hi, wait_seconds, 
                         flushed_pending.add(p_idx)
                         if updated['confirm'] == 'success' and group.get('share_group'):
                             shared = share_result_to_members(state, name, today, group['share_group'], [g for g in members if g.get('share_group') == group['share_group']], updated['chat'])
+                            selected_map = {str(g['chat']): g for g in selected}
                             for chat, shared_result in shared.items():
                                 if chat in results:
                                     results[chat] = (results[chat][0], shared_result)
+                                elif chat in selected_map:
+                                    results[chat] = (selected_map[chat], shared_result)
                     except asyncio.CancelledError:
                         append_history(name, result)
                         flushed_pending.add(p_idx)
@@ -1077,15 +1118,30 @@ async def _web_account_worker(account, cfg, state, today, lo, hi, wait_seconds, 
         for group in selected:
             chat_id = str(group['chat'])
             if chat_id not in results:
+                previous = state.get('_last', {}).get(name, {}).get(chat_id, {})
+                already_marked_today = state.get(name, {}).get(chat_id) == today
                 if recheck:
-                    previous = state.get('_last', {}).get(name, {}).get(chat_id, {})
-                    if isinstance(previous, dict) and previous.get('date') == today and previous.get('actions'):
+                    if isinstance(previous, dict) and previous.get('date') == today:
                         preserved = copy.deepcopy(previous)
                         preserved['recheck_error'] = f'补查启动失败：{error}'
                         preserved['stage'] = 'recheck_failed'
                         results[chat_id] = (group, preserved)
                         record_last(state, name, chat_id, preserved, today=today, cfg=cfg)
                         continue
+                    if already_marked_today:
+                        preserved = _result(group, [], None, error, cfg=cfg)
+                        preserved['recheck_error'] = f'补查启动失败：{error}'
+                        preserved['stage'] = 'recheck_failed'
+                        results[chat_id] = (group, preserved)
+                        record_last(state, name, chat_id, preserved, today=today, cfg=cfg)
+                        continue
+                elif already_marked_today or (
+                    isinstance(previous, dict) and previous.get('date') == today
+                    and (previous.get('confirm') == 'success' or previous.get('sent') is not False)
+                ):
+                    if isinstance(previous, dict) and previous.get('date') == today:
+                        results[chat_id] = (group, previous)
+                    continue
                 result = _result(group, [], None, error, cfg=cfg)
                 results[result['chat']] = (group, result)
                 _store(state, name, group, result, today)
@@ -1105,8 +1161,9 @@ async def run_web_round(cfg, state, only=None, chats=None, chats_by_account=None
     worker_token = None
     tasks = []
     try:
+        loaded_state = load_state()
         state.clear()
-        state.update(load_state())
+        state.update(loaded_state)
         prune_state(cfg, state)
         today = today or f'{local_now():%Y-%m-%d}'
         lo, hi = delay_range(cfg.get('group_delay_seconds'), (1, 3))

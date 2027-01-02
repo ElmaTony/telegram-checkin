@@ -1,5 +1,20 @@
 # 更新记录
 
+## 1.19.0 — 2027-01-02
+
+- **签到核心稳定性与防重发深度增强**（`web_engine.py`、`core/runner.py`、`core/logic.py`、`core/locks.py`、`core/proxy.py`、`core/notifications.py`、`checkin.py`、`gui.py`）：
+  - **输入框精准锚定与路由健壮性**：新增 `_locate_active_composer()` 按目标 `peer` 精确锚定 `.chat.active` 输入框并覆盖聚焦、草稿备份/恢复与残留清理；`send_text()` 打字前复核当前聚焦输入框所属 `data-peer-id` 防切群错发；`_read_composer_raw_text()` 返回 `False` 区分真实 DOM 读取异常与无 DOM 测试夹具，严禁读取异常触发二次补点发送按钮；`before_send()` 推迟至实际触发发送前；`@username` 解析仅在路由核验通过后写入缓存，所有 `location.hash` 跳转统一使用 `_set_hash(force=True)`；`_enter_topic()` 未配 ID 时支持滚动扫描首屏外话题；`open_chat()` 与 `_clear_engine_peer_state()` 完整重置按钮观测态；`close()` 超时主动终止残留浏览器进程；`is_logged_in()` 确认见到聊天内容后再删 `.session.applied.bak`。
+  - **超时防误判、补查与状态保护**：`_track_sent_mid()` 超时仅对 `.is-error` 发送失败气泡标 `sent=False`，其余限制提示保守置 `uncertain=True` 严防重发；私聊/群聊快速回复确认、`_CLICK_BUTTON_JS` 与 `recover_sent_mids()` 补齐 `baseline_max_mid` 时钟偏移兜底，历史抓取过滤远早于 `cutoff - 3600` 的固定旧气泡；`_normalize_draft_cmp()` 剔除零宽字符，多步草稿告警改为拼接保留；`current_user_peer()` 遇确认弹窗时改点切换钮防误关弹窗；`HeadlessQrLoginSession` 防止晚到取消覆写 `completed` 并延长 2FA 回车等待防双提交。
+  - **执行器、锁、代理、推送与控制面修复**：`core/runner.py` 刷新等待后 `boundary['max_mid']`、允许已点击 `button_mid` 在无 server mid 时继续只读补查、共用系统成功分享写入 `results`、账号冻结/异常兜底及 `recheck=True` 绝不擦除当日成功标记、`run_web_round()` 先成功载入状态再更新；`core/logic.py` 补全账号冻结熔断词与不可重试错误标记；`core/locks.py` 精准区分锁忙（`LockBusyError`）与权限/路径 IO 错误；`core/proxy.py` 改用 `add_unredirected_header` 保护代理凭据并严格遵守双栈连接上限；`core/notifications.py` 收紧代理回退状态码去除 `504`；`checkin.py --schedule` 任一子任务非预期崩溃即报错退出避免假活；`gui.py` 修复忙碌态绕过状态缓存、停用群不污染 `acc_last_error`、删号回滚清 UID 缓存、空 `scan_account` 扫描保守拦截及代理参数类型校验。
+- **桌面端 `/` 与移动端 `/m` 全页面交互链路修复**（`static/core.js`、`static/theme.js`、`static/messager.js`、`static/app.js`、`static/mobile.js`、`gui.html`、`mobile.html`）：
+  - **双端交互闭环与并发防护**：`core.js` 新增 `promoteNotificationsPopover()` 防止打开弹窗/抽屉压住 Toast；`messager.js` 预约栏按活跃账号/清理态精准禁用操作按钮并新增 1 秒无刷新倒计时补丁 `patchReservationCountdowns()`；双端保存定时配置直接复用响应不再多余二次 GET、授权导入提交期间跳过轮询重建弹窗、切页/失焦强制复位输入法 `composing`、扫码 2FA 增加 `qrDismissedPwdErr` 防旧错重弹打断输入。
+  - **移动端 `/m` 深度交互修补**：为底部抽屉引入 `sheetOpenSeq` / `closeSheetIf()` 杜绝异步回调误关新抽屉并清理冗余 `history.state`；下拉手势使用 `setPointerCapture` 且 `pointercancel` 仅复位不误关；`hashchange` 遵守活跃扫码与脏表单保护；软键盘检测移除 `window.screen.height` 回退修复分屏误判；顶栏草稿横幅过滤停用会话、概览联动按钮过滤未授权账号、确认抽屉风险按钮修复 `primary`/`danger` 类互斥、详情抽屉补全 `recheck_error` 与可信证据来源标签、活跃扫码拦截 `close-sheet` 且点击扫码即显加载/错态抽屉、发言槽位操作统一共享锁防并发冲突、`syncMobileSlotMeta()` 保护点击中按钮、账号错误拆分为独立错误条 `.m-row-error` 及系统日志按级别行着色。
+- **全面移除网页动态效果并重构四级静态清晰视觉层级**（`static/design-tokens.css`、`static/app.css`、`static/mobile.css`、`static/liquid-glass.js`）：
+  - **彻底零动效**：重写 `liquid-glass.js` 为零开销空导出兼容壳，移除全部 `@keyframes`、CSS `animation`、`transition`、`backdrop-filter`、SVG 实时折射滤镜、光标追光、悬停位移缩放与平滑滚动，实现零视觉干扰与最低 GPU/CPU 渲染开销。
+  - **视觉层级与显示优化**：重构亮/暗双主题 L0 画布 → L1 工作区壳层 → L2 卡片面板 → L3 顶栏与浮层四级清晰边界体系；全面提升暗色辅助文字与亮色语义色对比度（全部满足 WCAG AA）；确立 Primary / Default / Ghost / Danger 四级明确按钮梯度；为桌面侧栏、工作台筛选、主题切换、移动端分段筛选与底部 4-Tab 栏重绘高对比度静态激活态；修复未定义 CSS 变量、移动端横幅悬停串色、吸顶顶栏圆角漏底与小屏搜索框触发 iOS 缩放等问题。
+- **防回归测试与公开截图更新**（`tests/test_regressions.py`、`tests/test_audit_fixes.py`、`tests/browser_ui.py`、`tests/browser_catalog.py`、`tests/browser_mobile.py`、`docs/assets/`）：
+  - 新增 `V1190StabilityAndAuditTests`（6 项后端与引擎稳定性回归单测）以及双端全页零动效（`animationName === 'none'`、`transitionDuration === '0s'`、`backdropFilter === 'none'`）与静态选中态清晰度浏览器断言；全部 **537 项单元测试 + 52 项离线自检 + 7 套双端 GUI 浏览器回归验证** 100% 通过且零 JS 错误；同步更新 3 张经高清目视复核的匿名公开截图与 SHA-256 清单。
+
 ## 1.18.0 — 2027-01-02
 
 - **签到核心稳定性与防重发深度加固**（`web_engine.py`、`core/runner.py`、`core/locks.py`、`core/logic.py`、`core/proxy.py`、`core/notifications.py`、`core/timeutil.py`、`checkin.py`）：

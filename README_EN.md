@@ -11,7 +11,7 @@
   <p>No <code>api_id</code> or <code>api_hash</code> required. Sign in once via QR code and run 24/7 unattended across desktop, mobile <code>/m</code> remote control, and low-spec Windows &amp; Linux cloud servers.</p>
 
   <p>
-    <a href="#download--verification"><strong>Download v1.18.0</strong></a> ·
+    <a href="#download--verification"><strong>Download v1.19.0</strong></a> ·
     <a href="#architecture-overview">Architecture</a> ·
     <a href="#feature-reference">Features</a> ·
     <a href="#screenshots">Screenshots</a> ·
@@ -34,7 +34,7 @@
 
   <img src="docs/assets/workbench.png" width="880" alt="Telegram Checkin workbench interface">
 
-  <p><sub>All screenshots use anonymous fixture data · Built-in Apple Liquid Glass light &amp; night themes</sub></p>
+  <p><sub>All screenshots use anonymous fixture data · Built-in light &amp; night static high-clarity themes (zero motion)</sub></p>
 </div>
 
 ---
@@ -45,7 +45,7 @@ Telegram Checkin drives isolated Chromium profiles against **Telegram Web K (`we
 
 | Layer | Responsibilities & Design |
 | --- | --- |
-| **Dual-UI Control Plane (`/` & `/m`)** | Desktop workbench (`/`) and mobile remote console (`/m`) share a unified four-tier Apple Liquid Glass optical material system (Daylight / Midnight / System), offline SVG QR onboarding, headless Web QR + 2FA login, live logs, and inline paused parameter editing. |
+| **Dual-UI Control Plane (`/` & `/m`)** | Desktop workbench (`/`) and mobile remote console (`/m`) share a unified four-tier static high-clarity visual hierarchy (Daylight / Midnight / System) with zero animations or blur overhead, offline SVG QR onboarding, headless Web QR + 2FA login, live logs, and inline paused parameter editing. |
 | **Scheduling & Orchestration** | Custom IANA timezone daily check-ins, bounded multi-account concurrency (`messager_max_concurrency`), ServerChan WeChat summaries, verified atomic self-updates, and cooperative lock yielding between check-ins and group messaging. |
 | **Web K Engine & Attribution** | Verifies visible chat title, numeric peer ID, and exact forum `topic_id` before every action; attributes bot replies via message ID + timestamp boundaries using a non-destructive `MutationObserver`, with pre-send typing verification, short slow-mode cooldown recovery, unsent browser-crash self-healing, and lossless cloud draft restoration. |
 | **Security & Data Isolation** | OS-level non-blocking file locks, atomic file replacement, OS-isolated standalone data directories, mandatory token auth on non-loopback bindings, and an Ed25519 offline token + async signed revocation gate scoped exclusively to group messaging. |
@@ -107,9 +107,9 @@ Before acting in any chat, the engine backs up the existing draft (including mul
   - **Flexible Reservations & Cutoffs**: Whole-scheme reservations (`once`, `daily`, or `weekly` weekday selections with optional random start jitter), multi-window sub-tasks with minimum-count checks (`min_count`), and scheme-level **`stop_time`** cutoffs (including overnight cutoffs) enforced uniformly across manual, scheduled, and resumed runs.
   - **Large Corpora, Inline Paused Edits & Self-Healing**: Manage and hot-swap multi-file `.txt` corpora (up to 100,000 lines per file; 50,000-line manual pool; zero built-in sentences in public source); edit remaining count, pacing, rate cap, cutoff time, auto-delete (`5–86400s` verified self-message deletion), and active corpus while paused; handles slow mode automatically, halts safely on `FROZEN`/`PEER_FLOOD`/long flood waits, and retries transient interruptions with exponential backoff.
 
-### 6. Unified Apple Liquid Glass UI & Mobile Remote (`/m`)
+### 6. Unified Static High-Clarity UI & Mobile Remote (`/m`)
 
-- **Shared Optical Material System**: Desktop `/` and mobile `/m` share the Apple Liquid Glass 3.0 four-tier spatial hierarchy and light/dark/system glass tokens, featuring a blur-before-refract color-accurate RGB optical pipeline (lossless `feComposite` channel synthesis, `#lg-refract-bar` refraction on topbars & sticky floating bars, and zero nested blur/refraction stacks), single-layer crisp Fresnel rims, dynamic specular highlights, full-track drag-to-switch fluid lenses with rubber-band tab-bar feedback, Merge shimmer on async action buttons, `Free at rest` zero idle GPU layers, and soft-keyboard avoidance—with full `prefers-reduced-motion` and no-blur fallbacks.
+- **Shared Zero-Motion Design System**: Desktop `/` and mobile `/m` share a four-tier static surface hierarchy (canvas / shell / card / overlay) with WCAG AA light, dark, and system themes—completely free of CSS animations, transitions, and real-time backdrop blur overhead. Features clear four-tier button hierarchy, high-contrast static active states across navigation and filters, severity-highlighted logs, and generous mobile touch targets with soft-keyboard avoidance.
 - **Zero-Install Mobile Remote (`/m`)**: Desktop topbar includes an offline SVG QR modal with TUN-filtered LAN IP detection, one-click `0.0.0.0` binding + auto-generated `gui_token` (with deferred saving while tasks run), direct cloud public-IP probing (`gui_public_url`), and `#token=` onboarding. `/m` supports overview monitoring, resend-guarded confirmations, remote QR + 2FA login, live multi-slot messaging adjustments, and system diagnostics.
 
 ---
@@ -133,12 +133,12 @@ Before acting in any chat, the engine backs up the existing draft (including mul
 
 ## Download & Verification
 
-Current stable release: **v1.18.0**. Prebuilt standalone packages are provided for **Windows x64** (bundling the complete Python runtime—only Chromium is installed on first setup). Linux and macOS users can run directly from the release source archive or `git clone`.
+Current stable release: **v1.19.0**. Prebuilt standalone packages are provided for **Windows x64** (bundling the complete Python runtime—only Chromium is installed on first setup). Linux and macOS users can run directly from the release source archive or `git clone`.
 
 | Platform & Architecture | Archive | SHA-256 |
 | --- | --- | --- |
-| **Windows x64 Standalone** | [`telegram-checkin-v1.18.0-windows-x64.zip`](https://github.com/ElmaTony/telegram-checkin/releases/download/v1.18.0/telegram-checkin-v1.18.0-windows-x64.zip) | [`.sha256`](https://github.com/ElmaTony/telegram-checkin/releases/download/v1.18.0/telegram-checkin-v1.18.0-windows-x64.zip.sha256) |
-| **Release Source Archive (All Platforms)** | [`telegram-checkin-v1.18.0.zip`](https://github.com/ElmaTony/telegram-checkin/releases/download/v1.18.0/telegram-checkin-v1.18.0.zip) | [`.sha256`](https://github.com/ElmaTony/telegram-checkin/releases/download/v1.18.0/telegram-checkin-v1.18.0.zip.sha256) |
+| **Windows x64 Standalone** | [`telegram-checkin-v1.19.0-windows-x64.zip`](https://github.com/ElmaTony/telegram-checkin/releases/download/v1.19.0/telegram-checkin-v1.19.0-windows-x64.zip) | [`.sha256`](https://github.com/ElmaTony/telegram-checkin/releases/download/v1.19.0/telegram-checkin-v1.19.0-windows-x64.zip.sha256) |
+| **Release Source Archive (All Platforms)** | [`telegram-checkin-v1.19.0.zip`](https://github.com/ElmaTony/telegram-checkin/releases/download/v1.19.0/telegram-checkin-v1.19.0.zip) | [`.sha256`](https://github.com/ElmaTony/telegram-checkin/releases/download/v1.19.0/telegram-checkin-v1.19.0.zip.sha256) |
 
 [Latest Release](https://github.com/ElmaTony/telegram-checkin/releases/latest) · [All Releases](https://github.com/ElmaTony/telegram-checkin/releases)
 
@@ -147,13 +147,13 @@ Current stable release: **v1.18.0**. Prebuilt standalone packages are provided f
 
 ```powershell
 # Windows (PowerShell)
-Get-FileHash .\telegram-checkin-v1.18.0-windows-x64.zip -Algorithm SHA256
+Get-FileHash .\telegram-checkin-v1.19.0-windows-x64.zip -Algorithm SHA256
 ```
 
 ```bash
 # Linux / macOS (verify source archive)
-sha256sum -c telegram-checkin-v1.18.0.zip.sha256
-# macOS: shasum -a 256 -c telegram-checkin-v1.18.0.zip.sha256
+sha256sum -c telegram-checkin-v1.19.0.zip.sha256
+# macOS: shasum -a 256 -c telegram-checkin-v1.19.0.zip.sha256
 ```
 
 </details>

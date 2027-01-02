@@ -76,13 +76,18 @@ class FileLock:
         deadline = (time.monotonic() + float(timeout)) if timeout and float(timeout) > 0 else None
         while True:
             stream = None
+            locking_stage = False
             try:
                 stream = self.path.open("a+b")
+                locking_stage = True
                 if os.name == "nt":
                     handle = msvcrt.get_osfhandle(stream.fileno())
                     ov = _OVERLAPPED()
                     if not _LockFileEx(handle, _LOCKFILE_EXCLUSIVE_LOCK | _LOCKFILE_FAIL_IMMEDIATELY, 0, 1, 0, ctypes.byref(ov)):
-                        raise OSError(ctypes.get_last_error(), "lock busy")
+                        win_err = ctypes.get_last_error()
+                        err = OSError(win_err, "lock busy")
+                        err.winerror = win_err
+                        raise err
                 else:
                     import fcntl
                     fcntl.flock(stream.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -92,6 +97,18 @@ class FileLock:
                         stream.close()
                     except OSError:
                         pass
+                is_busy = False
+                if locking_stage:
+                    if os.name == "nt":
+                        win_code = getattr(error, "winerror", None)
+                        if win_code is None and error.errno in (33, 32):
+                            win_code = error.errno
+                        is_busy = win_code in (33, 32)  # ERROR_LOCK_VIOLATION / ERROR_SHARING_VIOLATION
+                    else:
+                        import errno as _errno
+                        is_busy = error.errno in (_errno.EAGAIN, _errno.EWOULDBLOCK, _errno.EACCES)
+                if not is_busy:
+                    raise
                 if deadline is not None and time.monotonic() < deadline:
                     time.sleep(min(float(poll_interval), max(0.01, deadline - time.monotonic())))
                     continue

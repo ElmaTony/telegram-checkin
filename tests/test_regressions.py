@@ -1917,4 +1917,148 @@ class V1122AuditFixTests(unittest.TestCase):
                 self.assertNotIn('-101', st.get('AccA', {}))
 
 
+class V1190StabilityAndAuditTests(unittest.TestCase):
+    def test_file_lock_distinguishes_permission_error_from_busy(self):
+        from core import locks
+        with tempfile.TemporaryDirectory(prefix='v1190-lock-') as directory:
+            lock_path = Path(directory) / 'sample.lock'
+            # 打开阶段遇到 PermissionError 不得伪装成 LockBusyError
+            with patch.object(Path, 'open', side_effect=PermissionError('access denied')):
+                with self.assertRaises(PermissionError):
+                    locks.FileLock(lock_path).acquire(timeout=0.05)
+            # Windows 共享冲突 winerror=33 仍正确抛 LockBusyError
+            if os.name == 'nt':
+                with patch.object(locks, '_LockFileEx', return_value=0), \
+                     patch.object(locks.ctypes, 'get_last_error', return_value=33):
+                    with self.assertRaises(locks.LockBusyError):
+                        locks.FileLock(lock_path).acquire(timeout=0.05)
+
+    def test_logic_fatal_and_permanent_markers_cover_frozen_and_draft(self):
+        from core import logic
+        today = '2026-12-20'
+        self.assertTrue(logic._account_has_same_day_fatal_error(
+            {'-1001': {'date': today, 'confirm': 'failed', 'error': '账号已被冻结，无法发送'}}, today
+        ))
+        self.assertTrue(logic._account_has_same_day_fatal_error(
+            {'-1001': {'date': today, 'confirm': 'failed', 'error': 'USER_DEACTIVATED_BAN'}}, today
+        ))
+        for msg in ('检测到已有草稿且无法安全备份', '缺少回复引用目标', '仅支持普通回调按钮，不支持网址按钮'):
+            self.assertFalse(logic.unsent_retry_eligible(
+                {'date': today, 'confirm': 'failed', 'sent': False, 'error': msg}, today
+            ), msg)
+
+    def test_recheck_allows_clicked_button_mid_without_server_mid(self):
+        from core import runner
+        eng = FakeEngine({'name': 'Audit'}, {})
+        grp = {'chat': '-100888', 'name': '命令按钮群', 'method': 'command_button', 'message': '/sign', 'button': '签到'}
+        prev = {
+            'date': '2026-12-20', 'confirm': 'unconfirmed', 'sent': True,
+            'sent_at': 1700000000.0,
+            'actions': [{
+                'method': 'command_button', 'button_only': False, 'confirm': 'unconfirmed',
+                'ok': True, 'clicked': True, 'button_mid': 555, 'sent': True,
+                'sent_mids': ['123.456'],
+                'replies': [], 'trusted_replies': [], 'evidence': [],
+                'boundary': {'peer': '-100888', 'cutoff': 1700000000.0},
+            }],
+        }
+        res = asyncio.run(runner._recheck(eng, grp, prev, {'reply_wait_seconds': 1}))
+        self.assertEqual(eng.watch_count, 1)
+        self.assertEqual(res['confirm'], 'success')
+
+    def test_web_engine_track_sent_mid_timeout_only_false_on_send_error(self):
+        eng = web_engine.WebEngine({'name': 'A'}, {})
+        eng._mids_chat = '-100123'
+        eng._capture_by_chat = {'-100123': {'peer': '-100123', 'seen': set(), 'cutoff': 1700000000.0, 'max_mid': 10}}
+
+        class _FakePage:
+            async def evaluate(self, script, arg=None):
+                return {'items': [], 'aliases': []}
+
+        eng.page = _FakePage()
+        with patch.object(web_engine.asyncio, 'sleep', new=AsyncMock(return_value=None)), \
+             patch.object(eng, '_last_out_mid', new=AsyncMock(return_value='10')):
+            with patch.object(eng, 'detect_send_restriction', new=AsyncMock(return_value={'kind': 'send_error', 'reason': '气泡发送失败'})):
+                with self.assertRaises(RuntimeError) as cm_err:
+                    asyncio.run(eng._track_sent_mid('10', timeout=0.02))
+                self.assertIs(getattr(cm_err.exception, 'sent', None), False)
+                self.assertIs(getattr(cm_err.exception, 'uncertain', None), False)
+
+            with patch.object(eng, 'detect_send_restriction', new=AsyncMock(return_value={'kind': 'slow_mode', 'reason': '慢速模式冷却'})):
+                with self.assertRaises(web_engine.ChatRestrictedError) as cm_slow:
+                    asyncio.run(eng._track_sent_mid('10', timeout=0.02))
+                self.assertIsNone(getattr(cm_slow.exception, 'sent', 'missing'))
+                self.assertTrue(getattr(cm_slow.exception, 'uncertain', False))
+
+    def test_web_engine_composer_read_exception_does_not_click_send_twice(self):
+        eng = web_engine.WebEngine({'name': 'A'}, {})
+        eng._expected_peer = '-100123'
+
+        class _FakePage:
+            class _KB:
+                async def press(self, _k):
+                    return None
+
+                async def type(self, _t, delay=0):
+                    return None
+
+            keyboard = _KB()
+
+            async def evaluate(self, script, arg=None):
+                return '-100123'
+
+        eng.page = _FakePage()
+        click_mock = AsyncMock(return_value='not_found')
+        with patch.object(eng, '_assert_media_clear', new=AsyncMock(return_value=None)), \
+             patch.object(eng, 'assert_destination', new=AsyncMock(return_value=None)), \
+             patch.object(eng, '_composer_text', new=AsyncMock(return_value='')), \
+             patch.object(eng, '_assert_pre_send_unrestricted', new=AsyncMock(return_value=None)), \
+             patch.object(eng, '_focus_composer', new=AsyncMock(return_value=object())), \
+             patch.object(eng, '_last_out_mid', new=AsyncMock(return_value='5')), \
+             patch.object(eng, '_read_composer_dom_text', new=AsyncMock(return_value='/sign')), \
+             patch.object(eng, '_read_composer_raw_text', new=AsyncMock(return_value=False)), \
+             patch.object(eng, '_wait_connection_ready', new=AsyncMock(return_value=None)), \
+             patch.object(eng, '_has_new_outgoing_since', new=AsyncMock(return_value=False)), \
+             patch.object(eng, '_track_sent_mid', new=AsyncMock(return_value=None)), \
+             patch.object(eng, '_click_send_button', click_mock), \
+             patch.object(web_engine.asyncio, 'sleep', new=AsyncMock(return_value=None)):
+            asyncio.run(eng.send_text('/sign'))
+        # 首次探测 not_found 走 Enter 发送；Enter 后 _read_composer_raw_text 返回 False(DOM 异常) 时不得再补点发送按钮
+        self.assertEqual(click_mock.await_count, 1)
+
+    def test_gui_disabled_group_error_excluded_and_api_guards(self):
+        with tempfile.TemporaryDirectory(prefix='v1190-gui-') as tmp:
+            root = Path(tmp)
+            (root / 'data' / 'locks').mkdir(parents=True)
+            cfg = copy.deepcopy(FIXTURE)
+            cfg['accounts'][0]['groups'].append({'chat': '-9999', 'name': '停用群', 'enabled': False, 'method': 'text', 'message': '/sign'})
+            st = {
+                '_last': {
+                    cfg['accounts'][0]['name']: {
+                        '-9999': {'date': '2026-12-20', 'confirm': 'failed', 'error': '停用群历史错误'},
+                    }
+                }
+            }
+            with patch.object(config, 'BASE_DIR', root), \
+                 patch.object(config, 'CONFIG_PATH', root / 'config.yaml'), \
+                 patch.object(gui, 'BASE_DIR', root), \
+                 patch.object(gui, 'CONFIG_PATH', root / 'config.yaml'), \
+                 patch.object(gui, 'load_state', return_value=st), \
+                 patch.dict(gui._RUNTIME_LISTEN, {'host': '127.0.0.1', 'port': 8577, 'token': '', 'dual_stack': False}):
+                config.save_config(cfg)
+                gui._invalidate_cfg_cache()
+                client = gui.app.test_client()
+                r_st = client.get('/api/status')
+                self.assertEqual(r_st.status_code, 200)
+                acc_data = r_st.get_json()['accounts'][0]
+                self.assertFalse(acc_data.get('last_error'))
+
+                r_net = client.post('/api/network/check', json={'web_proxy': ['bad']})
+                self.assertEqual(r_net.status_code, 400)
+
+                with patch.dict(gui.BOT, {'scanning': True, 'job': {'mode': 'scan', 'scan_account': ''}}):
+                    r_ms = client.post('/api/messager/start', json={'preset_id': 'x'})
+                self.assertEqual(r_ms.status_code, 409)
+
+
 if __name__=='__main__': unittest.main()

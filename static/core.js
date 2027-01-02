@@ -80,7 +80,13 @@ export function statusInfo(row){
  return {code:'pending',label:'待执行',symbol:'○'};
 }
 export const badge = row => {const s=statusInfo(row);return `<span class="status-badge ${s.code}${s.legacy?' legacy':''}"><span aria-hidden="true">${s.symbol}</span>${s.label}</span>`;};
-export function notify(message,error=false){const el=document.createElement('div');const cls=error==='warn'?' warn':(error?' error':'');el.className='toast'+cls;el.textContent=message;const host=document.querySelector('#notifications');while(host.children.length>=2)host.firstElementChild.remove();host.append(el);if(typeof host.showPopover==='function'){try{if(host.matches(':popover-open'))host.hidePopover();}catch{}try{host.showPopover();}catch{}}setTimeout(()=>{el.remove();if(!host.children.length&&typeof host.hidePopover==='function'){try{if(host.matches(':popover-open'))host.hidePopover();}catch{}}},error?8000:4000);}
+export function promoteNotificationsPopover(){
+ const host=document.querySelector('#notifications');
+ if(!host||!host.children.length||typeof host.showPopover!=='function')return;
+ try{if(host.matches(':popover-open'))host.hidePopover();}catch{}
+ try{host.showPopover();}catch{}
+}
+export function notify(message,error=false){const el=document.createElement('div');const cls=error==='warn'?' warn':(error?' error':'');el.className='toast'+cls;el.textContent=message;const host=document.querySelector('#notifications');while(host.children.length>=2)host.firstElementChild.remove();host.append(el);promoteNotificationsPopover();setTimeout(()=>{el.remove();if(!host.children.length&&typeof host.hidePopover==='function'){try{if(host.matches(':popover-open'))host.hidePopover();}catch{}}},error?8000:4000);}
 let _memToken='';
 export function getSavedToken(){
  try{const s=sessionStorage.getItem('gui_token');if(s)return s;}catch{}

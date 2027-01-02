@@ -402,7 +402,16 @@ class WebEngine:
                     try:
                         await asyncio.wait_for(browser.close(), timeout=15)
                     except Exception:
-                        pass
+                        proc = getattr(browser, "process", None)
+                        if proc is not None:
+                            try:
+                                proc.terminate()
+                            except Exception:
+                                pass
+                            try:
+                                proc.kill()
+                            except Exception:
+                                pass
             finally:
                 try:
                     if self.pw:
@@ -441,6 +450,34 @@ class WebEngine:
                         return match
             await asyncio.sleep(min(.1, max(0, deadline-time.monotonic())))
         raise RuntimeError(f"页面元素没找到（{selectors[0]} 等）")
+
+    async def _locate_active_composer(self, timeout=15000):
+        """优先锚定当前已核对 peer 对应 .chat.active 内的可见输入框，避免切群动画或叠加视图串群。"""
+        peer = str(self._expected_peer) if self._expected_peer is not None else ""
+        if peer and self.page is not None and hasattr(self.page, "locator"):
+            anchored = [
+                f'.chat.active:has(.peer-title[data-peer-id="{peer}"]) div[contenteditable="true"].input-message-input',
+                f'.chat.active div[contenteditable="true"][data-peer-id="{peer}"]',
+                f'div[contenteditable="true"][data-peer-id="{peer}"]',
+            ]
+            try:
+                has_active_shell = False
+                if hasattr(self.page, "evaluate"):
+                    has_active_shell = bool(await self.page.evaluate(
+                        "() => [...document.querySelectorAll('.chat.active')].some(c => typeof c.checkVisibility !== 'function' || c.checkVisibility())"
+                    ))
+                if has_active_shell:
+                    return await self._first(anchored, timeout=timeout)
+                # 无 .chat.active 外壳时（如简化 DOM/单测）优先尝试按 data-peer-id 匹配，否则回落 SEL_COMPOSER
+                for sel in anchored:
+                    matches = self.page.locator(sel)
+                    for idx in range(min(await matches.count(), 10)):
+                        cand = matches.nth(idx)
+                        if await cand.is_visible():
+                            return cand
+            except Exception:
+                pass
+        return await self._first(SEL_COMPOSER, timeout=timeout)
 
     # ---------- 登录 ----------
 
@@ -616,6 +653,7 @@ class WebEngine:
                     auth_seen_since = None
                     continue
             if await self._looks_logged_in_now():
+                confirmed_chat_content = True
                 if hasattr(self.page, 'wait_for_function'):
                     try:
                         await self.page.wait_for_function(
@@ -623,6 +661,7 @@ class WebEngine:
                             timeout=3000,
                         )
                     except Exception:
+                        confirmed_chat_content = False
                         auth_after = await self._page_auth_state()
                         if auth_after is not None and (
                             auth_after['has_real_auth_form']
@@ -636,17 +675,21 @@ class WebEngine:
                                     "() => !!document.querySelector('.chatlist-chat[data-peer-id], .bubbles .bubble[data-mid]')",
                                     timeout=5000,
                                 )
+                                confirmed_chat_content = True
                             except Exception:
-                                pass
+                                confirmed_chat_content = False
+                        elif auth_after is not None and auth_after.get('has_real_chat_content'):
+                            confirmed_chat_content = True
                 if self.profile.exists():
                     try:
                         self.marker().write_text("ok", encoding="utf-8")
                     except OSError:
                         pass
-                try:
-                    self._session_backup_file().unlink(missing_ok=True)
-                except OSError:
-                    pass
+                if confirmed_chat_content:
+                    try:
+                        self._session_backup_file().unlink(missing_ok=True)
+                    except OSError:
+                        pass
                 if self.profile.exists() and self._self_peer is None and hasattr(self.page, 'evaluate'):
                     try:
                         raw_ls = await self.page.evaluate(self._EXTRACT_SELF_UID_JS)
@@ -868,7 +911,7 @@ class WebEngine:
 
     async def _wait_opened(self, ref, timeout=6):
         ref = str(ref).strip().lstrip("#")
-        expected = ref if _is_int_peer(ref) else self._resolved_peers.get(ref.lower())
+        expected = ref if _is_int_peer(ref) else (self._expected_peer or self._resolved_peers.get(ref.lower()))
         if not expected:
             return False
         deadline = time.monotonic() + timeout
@@ -1269,7 +1312,8 @@ class WebEngine:
             else:
                 all_matches = list(dict.fromkeys(state.get('matches', [])))
                 saw_rows = bool(all_matches)
-                if state.get('has_pane') and (not all_matches or (configured and configured not in all_matches)):
+                # 未指定 topic_id 时也滚动扫描话题列表，防止同名话题藏在首屏之外绕过冲突拦截
+                if state.get('has_pane') and (not configured or not all_matches or configured not in all_matches):
                     empty_deadline = min(deadline, time.monotonic() + 2.5)
                     steps = 0
                     stalled_end = 0
@@ -1362,6 +1406,11 @@ class WebEngine:
         self._dispatch_attempted = False
         self._expected_peer = None
         self._last_actual_peer = None
+        self._active_mids = None
+        self._last_button_mid = None
+        self._last_button_initial_text = None
+        self._last_button_initial_buttons = None
+        self._jumped_button_slice = False
         await self._assert_media_clear()
         ref = str(chat_ref).strip().lstrip("#")
         self._mids_chat = ref
@@ -1644,7 +1693,6 @@ class WebEngine:
                         exact_user = username.lstrip('@').lower() == ref[1:].lower()
                         text = await candidate.inner_text()
                         if exact_user or ref.lower() in text.lower().split():
-                            self._resolved_peers[ref.lower()] = pid
                             self._expected_peer = pid
                             await candidate.click()
                             if await ready():
@@ -1652,13 +1700,12 @@ class WebEngine:
                                     opened_info = await self.opened_chat_info()
                                     opened_user = str(opened_info.get('username') or '').lstrip('@').lower()
                                     if opened_user != ref[1:].lower():
-                                        self._resolved_peers.pop(ref.lower(), None)
                                         self._expected_peer = None
                                         rejected_pids.add(pid)
                                         continue
+                                self._resolved_peers[ref.lower()] = pid
                                 matched = True
                                 return
-                            self._resolved_peers.pop(ref.lower(), None)
                             self._expected_peer = None
                             rejected_pids.add(pid)
                     rem = deadline - time.monotonic()
@@ -1681,7 +1728,7 @@ class WebEngine:
             peer_cache = self._topic_ids.get(target_ref, {})
             direct_tid = self._configured_topic_id or peer_cache.get(str(topic).strip()) or peer_cache.get(topic_clean)
             if direct_tid:
-                await self.page.evaluate("h => { location.hash = h; }", f"{target_ref}?thread={direct_tid}")
+                await self._set_hash(f"{target_ref}?thread={direct_tid}", force=True)
                 if await ready(7.5):
                     return
         elif str(await self._opened_peer()) == str(self._expected_peer):
@@ -1692,7 +1739,7 @@ class WebEngine:
             return
         if topic and folder and await self._open_via_folder(target_ref, folder, topic) and await ready(3):
             return
-        await self.page.evaluate("h => { location.hash = h; }", target_ref)
+        await self._set_hash(target_ref, force=True)
         if await ready(2.0 if topic else 1.2):
             return
         if folder and not topic and await self._open_via_folder(target_ref, folder, topic) and await ready(2):
@@ -1965,7 +2012,7 @@ class WebEngine:
     async def _focus_composer(self, composer=None, timeout=4000):
         """Focus the message composer safely, clearing transient overlays and avoiding 30s hang."""
         if composer is None:
-            composer = await self._first(SEL_COMPOSER, timeout=timeout)
+            composer = await self._locate_active_composer(timeout=timeout)
         await self._dismiss_transient_overlays()
         click_timeout = min(2500, max(500, int(timeout)))
         try:
@@ -2030,7 +2077,7 @@ class WebEngine:
             return
         try:
             await self.assert_destination()
-            target = composer or await self._first(SEL_COMPOSER, timeout=1000)
+            target = composer or await self._locate_active_composer(timeout=1000)
             _raw, plain, cur_non_emoji, _tot = await self._composer_residue_info(target)
             cur_norm, auto_norm = _normalize_msg_text(plain.strip()), _normalize_msg_text(auto)
             if cur_norm and not cur_non_emoji and (cur_norm == auto_norm or auto_norm.startswith(cur_norm)):
@@ -2083,7 +2130,7 @@ class WebEngine:
                 raise RuntimeError('当前输入框存在未发送的回复引用，已停止发送并保留原回复状态')
         elif hasattr(self.page, 'locator') and await self.page.locator('.chat-input .btn-send.edit:visible, .chat-input button.edit:visible').count():
             raise RuntimeError('当前输入框正处于编辑历史消息状态，已停止发送并保留原编辑内容')
-        composer = await self._first(SEL_COMPOSER)
+        composer = await self._locate_active_composer()
         text, html = await composer.inner_text(), await composer.inner_html()
         # 仅当输入框包含 img[alt] 表情图片时才克隆还原 alt，避免破坏纯文本多行换行语义
         if hasattr(composer, 'evaluate'):
@@ -2160,7 +2207,7 @@ class WebEngine:
                 raise RuntimeError('实时输入框目标与原草稿会话不一致')
             if live_topic != str(record.get('topic_id') or ''):
                 raise RuntimeError('实时输入框话题与原草稿话题不一致')
-            composer=await self._first(SEL_COMPOSER,timeout=2000)
+            composer=await self._locate_active_composer(timeout=2000)
             current, current_plain, current_non_emoji_atoms, current_atoms = await self._composer_residue_info(composer)
             orig_cmp = _normalize_draft_cmp(record['text'])
             cur_cmp = _normalize_draft_cmp(current)
@@ -2217,8 +2264,9 @@ class WebEngine:
             backup.unlink(missing_ok=True)
             log.info('[%s] 已恢复原会话草稿',self.name)
         except Exception as error:
-            self.last_draft_warning=f'原草稿恢复需核对：{error}；备份保留于 {backup}'
-            log.error('[%s] %s',self.name,self.last_draft_warning)
+            warn_msg = f'原草稿恢复需核对：{error}；备份保留于 {backup}'
+            self.last_draft_warning = '；'.join(filter(None, (self.last_draft_warning, warn_msg)))
+            log.error('[%s] %s',self.name,warn_msg)
 
     async def _last_out_mid(self):
         """当前会话里我最后一条有效发出消息的 data-mid（优先锚定 _expected_peer 的 .chat.active 且排除 .is-error）。"""
@@ -2343,7 +2391,10 @@ class WebEngine:
                     if private_chat and any(
                         not record.get('out') and not record.get('pending')
                         and str(record.get('mid', '')) not in seen
-                        and record.get('ts', 0) >= cutoff
+                        and (
+                            record.get('ts', 0) >= cutoff
+                            or (baseline_max_mid > 0 and _short_mid_int(peer, record.get('mid')) > baseline_max_mid)
+                        )
                         for record in items
                     ):
                         # Bots in private chats frequently auto-delete our command in the same
@@ -2355,7 +2406,10 @@ class WebEngine:
                         all_removed = all(bool((out_map.get(oid) or {}).get('removed')) for oid in observed_ids)
                         mod_notice = any(
                             not r.get('out') and str(r.get('mid', '')) not in seen
-                            and r.get('ts', 0) >= cutoff
+                            and (
+                                r.get('ts', 0) >= cutoff
+                                or (baseline_max_mid > 0 and _short_mid_int(peer, r.get('mid')) > baseline_max_mid)
+                            )
                             and self._MODERATION_DELETE_NOTICE_RE.search(str(r.get('t') or ''))
                             for r in items
                         )
@@ -2364,7 +2418,11 @@ class WebEngine:
                             other_in_mids = {str(x.get('mid') or '') for x in items if not x.get('out') and x.get('mid')}
                             fast_reply = []
                             for r in items:
-                                if r.get('out') or r.get('pending') or str(r.get('mid', '')) in seen or r.get('ts', 0) < cutoff:
+                                is_after = (
+                                    r.get('ts', 0) >= cutoff
+                                    or (baseline_max_mid > 0 and _short_mid_int(peer, r.get('mid')) > baseline_max_mid)
+                                )
+                                if r.get('out') or r.get('pending') or str(r.get('mid', '')) in seen or not is_after:
                                     continue
                                 if self._MODERATION_DELETE_NOTICE_RE.search(str(r.get('t') or '')):
                                     continue
@@ -2400,8 +2458,13 @@ class WebEngine:
                 else:
                     r_err = RuntimeError(reason)
                 r_err.restriction = dict(restriction)
-                r_err.sent = False
-                r_err.uncertain = False
+                # 仅当气泡明确出现 .is-error 标记才确认未发出；其余弹窗/横幅可能发后触发，保守置待核对防重发
+                if kind == 'send_error':
+                    r_err.sent = False
+                    r_err.uncertain = False
+                else:
+                    r_err.sent = None
+                    r_err.uncertain = True
                 raise r_err
         error = RuntimeError("仅捕获临时消息 ID，尚未确认服务器接收；请核对 Telegram，不要直接重发" if observed_ids else "未能登记新消息 ID，发送状态不明；请核对 Telegram，不要直接重发")
         error.sent = True
@@ -2554,14 +2617,14 @@ class WebEngine:
             return None
 
     async def _read_composer_raw_text(self, composer):
-        """Read untrimmed composer DOM text to detect whether Enter inserted a newline (Ctrl+Enter mode)."""
+        """Read untrimmed composer DOM text; returns None for mocks without evaluate, False on real DOM errors."""
         if composer is None or not hasattr(composer, 'evaluate'):
             return None
         try:
             raw = await composer.evaluate(self._EXTRACT_COMPOSER_TEXT_JS, False)
             return str(raw or '')
         except Exception:
-            return None
+            return False
 
     async def send_text(self, text):
         self._dispatch_attempted = False
@@ -2574,6 +2637,17 @@ class WebEngine:
         await self._assert_pre_send_unrestricted()
         self._automation_text = str(text)
         composer = await self._focus_composer()
+        if self._expected_peer is not None and self.page is not None and hasattr(self.page, 'evaluate'):
+            try:
+                focused_peer = await self.page.evaluate(
+                    "() => { const a = document.activeElement; return a?.getAttribute?.('data-peer-id') || a?.closest?.('[data-peer-id]')?.getAttribute?.('data-peer-id') || ''; }"
+                )
+                if focused_peer and str(focused_peer) != str(self._expected_peer):
+                    raise RuntimeError(f"当前聚焦输入框属于会话 {focused_peer}，与目标会话 {self._expected_peer} 不符；已中止发送")
+            except RuntimeError:
+                raise
+            except Exception:
+                pass
         pre_mid = await self._last_out_mid()
         norm_text = str(text).replace("\r\n", "\n").replace("\r", "\n")
         for index, line in enumerate(norm_text.split("\n")):
@@ -2603,18 +2677,27 @@ class WebEngine:
                 raise err_incomplete
         await self.assert_destination(require_composer=True)
         await self._wait_connection_ready(raise_on_offline=True)
-        if self.before_send:
-            await self.before_send()
-
         await self._arm_popup_capture()
+
+        before_send_called = False
+
+        async def _ensure_before_send():
+            nonlocal before_send_called
+            if not before_send_called and self.before_send:
+                before_send_called = True
+                await self.before_send()
 
         def _mark_dispatched():
             self._dispatch_attempted = True
 
         try:
             capture_since = time.time()
+            # 有发送按钮候选时先通过回调落盘防重发检查点再点击，避免提前锁死未发状态
+            has_send_btn_probe = bool(self.page and hasattr(self.page, 'query_selector_all'))
+            if has_send_btn_probe:
+                await _ensure_before_send()
             btn_state = await self._click_send_button(on_dispatch=_mark_dispatched)
-            if btn_state == 'not_found' and hasattr(self.page, 'query_selector_all'):
+            if btn_state == 'not_found' and has_send_btn_probe:
                 for _ in range(16):
                     await asyncio.sleep(0.06)
                     btn_state = await self._click_send_button(on_dispatch=_mark_dispatched)
@@ -2717,6 +2800,7 @@ class WebEngine:
                 if await self._has_new_outgoing_since(pre_mid, capture_since):
                     await self._track_sent_mid(pre_mid)
                     return
+                await _ensure_before_send()
                 _mark_dispatched()
                 enter_pressed = True
                 await self.page.keyboard.press("Enter")
@@ -2736,11 +2820,14 @@ class WebEngine:
                 cur_after_enter = (await self._composer_text()).strip()
                 raw_after_enter = await self._read_composer_raw_text(composer)
                 # 仅当确认 Enter 实际新增了换行（说明账号启用 Ctrl+Enter 发送，Enter 确实未触发发送）
-                # 或无 DOM 节点可读时才回退点击发送按钮；避免高负载慢响应下二次提交
+                # 或纯无 DOM mock（raw_before_enter is None）才回退点击发送按钮；DOM 读取异常（False）严禁二次提交
                 enter_inserted_newline = (
                     raw_before_enter is None
-                    or raw_after_enter is None
-                    or raw_after_enter.count('\n') > raw_before_enter.count('\n')
+                    or (
+                        isinstance(raw_before_enter, str)
+                        and isinstance(raw_after_enter, str)
+                        and raw_after_enter.count('\n') > raw_before_enter.count('\n')
+                    )
                 )
                 if enter_inserted_newline and _normalize_msg_text(cur_after_enter) == _normalize_msg_text(norm_text):
                     retry_btn = await self._click_send_button(on_dispatch=_mark_dispatched)
@@ -3005,8 +3092,14 @@ class WebEngine:
         finally:
             self._popup_capture_armed = False
 
-    _CLICK_BUTTON_JS = r"""({peer, allowed, privateChat, own, cutoff, seen, textPart, selectors}) => {
+    _CLICK_BUTTON_JS = r"""({peer, allowed, privateChat, own, cutoff, baselineMaxMid=0, seen, textPart, selectors}) => {
         const normalize = v => String(v || '').replace(/[\u200b-\u200f\uFEFF\uFE0E\uFE0F\uE000-\uF8FF]/g, '').replace(/\s+/g, ' ').trim();
+        const shortMid = (p, m) => {
+            const s = String(m || '').trim();
+            if (!/^\d+$/.test(s)) return 0;
+            const n = Number(s);
+            return (String(p || '').startsWith('-') && n >= 4294967296) ? (n - 4294967296) : n;
+        };
         const needle = normalize(textPart);
         const allowedSet = new Set(allowed.map(String));
         const seenSet = new Set(seen.map(String));
@@ -3033,7 +3126,8 @@ class WebEngine:
                 || null;
             const mentions = own ? [...new Set([...b.querySelectorAll('[data-follow], a.mention[data-peer-id], a[href^="tg://user?id="]')].map(e => e.getAttribute('data-follow') || e.getAttribute('data-peer-id') || (e.getAttribute('href') || '').replace(/^tg:\/\/user\?id=/, '')).filter(id => /^\d+$/.test(id)))] : [];
             const mentionSelf = Boolean(own && !privateChat && mentions.length === 1 && mentions[0] === String(own));
-            const related = (replyTo && allowedSet.has(String(replyTo))) || ((privateChat || mentionSelf) && stamp >= Math.floor(cutoff) - 5);
+            const newerByMid = Boolean(baselineMaxMid > 0 && shortMid(peer, mid) > baselineMaxMid);
+            const related = (replyTo && allowedSet.has(String(replyTo))) || ((privateChat || mentionSelf) && (stamp >= Math.floor(cutoff) - 5 || newerByMid));
             if (!related || (mid && seenSet.has(String(mid)))) continue;
             const btns = [...b.querySelectorAll(selectors)].filter(el =>
                 el.checkVisibility() && !el.parentElement?.closest(selectors)
@@ -3081,6 +3175,7 @@ class WebEngine:
                 "privateChat": private,
                 "own": self._self_peer,
                 "cutoff": cutoff,
+                "baselineMaxMid": int(boundary.get("max_mid") or 0),
                 "seen": sorted(str(x) for x in boundary.get("seen", ())),
                 "textPart": text_part,
                 "selectors": selectors,
@@ -3247,7 +3342,7 @@ class WebEngine:
             route = f'{peer}?message={mid}'
             if self._expected_topic_id:
                 route += f'&thread={self._expected_topic_id}'
-            await self.page.evaluate('route => { location.hash = route; }', route)
+            await self._set_hash(route, force=True)
             self._jumped_button_slice = True
         elif not peer.isdigit():
             raise ValueError("群聊的仅按钮签到需要指定消息链接或数字消息 ID")
@@ -3565,7 +3660,14 @@ class WebEngine:
                     capture.records.set(mid,record);
                     if(capture.records.size>1000)capture.records.delete(capture.records.keys().next().value);
             };
-            capture.scan = () => document.querySelectorAll(`.bubbles .bubble[data-mid][data-peer-id="${CSS.escape(String(options.peer))}"]`).forEach(capture.read);
+            capture.scan = () => {
+                const activeChats = [...document.querySelectorAll('.chat.active')].filter(c => typeof c.checkVisibility !== 'function' || c.checkVisibility());
+                const root = (options.peer && activeChats.find(c =>
+                    c.querySelector('.peer-title')?.dataset?.peerId === String(options.peer)
+                    || c.querySelector(`[data-peer-id="${CSS.escape(String(options.peer))}"]`)
+                )) || activeChats[activeChats.length - 1] || document;
+                root.querySelectorAll(`.bubbles .bubble[data-mid][data-peer-id="${CSS.escape(String(options.peer))}"]`).forEach(capture.read);
+            };
             capture.observer=new MutationObserver(mutations => {
                 // Bots can remove a command before the next poll, or even in the same DOM batch.
                 const touched = new Set();
@@ -3686,7 +3788,11 @@ class WebEngine:
             if opened:
                 try:
                     if await self.page.locator('[role="menu"]:visible').count():
-                        await self.page.keyboard.press('Escape')
+                        if await self.page.locator('.popup-confirmation:visible').count():
+                            if await toggle.count():
+                                await toggle.click(timeout=1000)
+                        else:
+                            await self.page.keyboard.press('Escape')
                 except Exception:
                     pass
         if self._self_peer is None:
@@ -3722,8 +3828,10 @@ class WebEngine:
             while True:
                 data = await self.page.evaluate(self._IN_COLLECT_JS, {'peer':known['peer'], 'reset':False})
                 aliases.extend(data.get('aliases', []))
-                stamps = [r['ts'] for r in data['items'] if r.get('ts')]
-                if stamps and min(stamps) < known['cutoff'] - 2 or time.monotonic() >= deadline:
+                # 忽略远早于本轮发送窗的固定历史气泡（例如 inspect_message_by_mid 跳转采集的旧按钮消息）
+                cutoff_ts = float(known['cutoff'])
+                stamps = [r['ts'] for r in data['items'] if r.get('ts') and r['ts'] >= cutoff_ts - 3600]
+                if stamps and min(stamps) < cutoff_ts - 2 or time.monotonic() >= deadline:
                     break
                 previous = await self.page.evaluate('''peer => {
                     const active = [...document.querySelectorAll('.chat.active')].filter(c => c.checkVisibility());
@@ -3774,9 +3882,15 @@ class WebEngine:
         await self.assert_destination()
         data = await self.page.evaluate(self._IN_COLLECT_JS, {'peer':known['peer'], 'reset':False})
         seen = {str(mid) for mid in known.get('seen', [])}
+        peer_str_r = str(known['peer'])
+        baseline_max_mid = int(known.get('max_mid') or 0)
         window = [r for r in data['items'] if not r.get('pending') and (str(r['mid']) not in seen or str(r['mid']) in known.get('versions', {}))
-                  and int(known['cutoff']) - 5 <= r.get('ts',0) <= known['cutoff'] + 30]
-        outgoing = [r for r in window if r.get('out') and sent_text is not None and r['t'] == str(sent_text).strip()]
+                  and (
+                      int(known['cutoff']) - 5 <= r.get('ts',0) <= known['cutoff'] + 30
+                      or (baseline_max_mid > 0 and _short_mid_int(peer_str_r, r.get('mid')) > baseline_max_mid and r.get('ts', 0) <= known['cutoff'] + 60)
+                  )]
+        expected_norm_text = _normalize_msg_text(sent_text) if sent_text is not None else None
+        outgoing = [r for r in window if r.get('out') and expected_norm_text is not None and _normalize_msg_text(r.get('t')) == expected_norm_text]
         if len(outgoing) == 1:
             return {'sent_mids':[str(outgoing[0]['mid'])], 'evidence':outgoing, 'source':'own_outgoing_history'}
         if len(outgoing) > 1:
@@ -4554,7 +4668,7 @@ class WebEngine:
                 route_mids = [str(mid_num - 4294967296), mid_str] if (peer_str.startswith('-') and mid_num >= 4294967296) else [mid_str]
                 for idx_r, r_mid in enumerate(route_mids):
                     route = f"{peer_str}?message={r_mid}" + (f"&thread={topic_id_str}" if topic_id_str else "")
-                    await self.page.evaluate('r => { location.hash = r; }', route)
+                    await self._set_hash(route, force=True)
                     wait_sec = 2.6 if (len(route_mids) > 1 and idx_r == 0) else (1.4 if len(route_mids) > 1 else 3.5)
                     jump_deadline = time.monotonic() + wait_sec
                     while time.monotonic() < jump_deadline:
@@ -4795,7 +4909,7 @@ def _normalize_msg_text(value):
 
 
 def _normalize_draft_cmp(value):
-    s = str(value or '').replace('\u00a0', ' ').replace('\r\n', '\n').replace('\r', '\n')
+    s = re.sub(r'[\u200b-\u200f\uFEFF]', '', str(value or '')).replace('\u00a0', ' ').replace('\r\n', '\n').replace('\r', '\n')
     return '\n'.join(re.sub(r'[ \t]+', ' ', ln).strip() for ln in s.split('\n')).strip()
 
 
@@ -5244,7 +5358,7 @@ class HeadlessQrLoginSession:
                         log.debug('[%s] 远程扫码轮询瞬态异常：%s', self.account_name, poll_err)
                 await asyncio.sleep(0.7 if (self.status == 'starting' and not self.qr_image) else 1.2)
 
-            if self._cancel_requested:
+            if self._cancel_requested and self.status != 'completed':
                 self.status = 'cancelled'
                 self.qr_image = ''
                 self.phase = '用户已取消扫码登录'
@@ -5340,7 +5454,7 @@ class HeadlessQrLoginSession:
                 await pwd_el.fill('')
                 await pwd_el.fill(pwd)
                 await self.engine.page.keyboard.press('Enter')
-                await asyncio.sleep(0.4)
+                await asyncio.sleep(1.0)
                 if not await self.engine._looks_logged_in_now():
                     submit_btn = await self._visible_first((
                         '.page-password button.btn-primary',
@@ -5350,7 +5464,11 @@ class HeadlessQrLoginSession:
                     ))
                     if submit_btn is not None:
                         try:
-                            await submit_btn.click(timeout=1000)
+                            btn_busy = await submit_btn.evaluate(
+                                "el => Boolean(el.disabled || el.getAttribute('aria-disabled') === 'true' || el.classList.contains('is-loading') || el.querySelector('.preloader, .preloader-container'))"
+                            ) if hasattr(submit_btn, 'evaluate') else False
+                            if not btn_busy:
+                                await submit_btn.click(timeout=1000)
                         except Exception:
                             pass
 

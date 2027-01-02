@@ -752,7 +752,9 @@ def api_status():
         cfg = {'accounts': []}
         cfg_read_err = str(err)
     try:
-        state = _fast_load_state(readonly=True)
+        with _lock:
+            is_busy_now = bool(BOT.get('busy'))
+        state = load_state() if is_busy_now else _fast_load_state(readonly=True)
         if not isinstance(state, dict):
             state = {}
     except Exception:
@@ -806,7 +808,7 @@ def api_status():
                         and any(word in str(item.get('t','')) for word in ('签到','打卡','积分'))
                         and judge_replies(safe_group,safe_judge_cfg,[str(item.get('t',''))])!='unconfirmed']
             g_confirm = latest.get('confirm') or ('success' if done else None)
-            if g_confirm in ('failed', 'unconfirmed'):
+            if group.get('enabled') is not False and g_confirm in ('failed', 'unconfirmed'):
                 g_err = str(latest.get('error') or latest.get('recheck_error') or latest.get('detail') or '').strip()
                 g_ts = str(latest.get('time') or '')
                 if g_err and g_ts >= acc_last_error_ts:
@@ -1885,11 +1887,15 @@ def api_delete_account():
                 for source, target in reversed(staged):
                     if target.exists():
                         target.rename(source)
-                if config_written and original_text is not None:
-                    atomic_write(CONFIG_PATH, original_text)
+                if config_written:
+                    if original_text is not None:
+                        atomic_write(CONFIG_PATH, original_text)
+                    else:
+                        CONFIG_PATH.unlink(missing_ok=True)
                     _invalidate_cfg_cache()
                     save_state(original_state)
                     _invalidate_state_cache()
+                MESSAGER.auth_service.invalidate_uid_cache(name)
                 raise
             finally:
                 # trash is an exact generated child of the verified task-owned trash root.
@@ -2233,6 +2239,8 @@ def api_messager_start():
         normalize_config(cfg)
         active_job = BOT.get('job') or {}
         scan_acc = str(active_job.get('scan_account') or '') if BOT['scanning'] else ''
+        if BOT['scanning'] and not scan_acc:
+            raise RuntimeError(_scan_conflict_message('当前账号', active_job, suffix='后再启动发言'))
         if data.get('preset_id'):
             if scan_acc:
                 pid_str = str(data.get('preset_id') or '').strip()
@@ -2827,10 +2835,14 @@ def api_network_check():
         except ValueError:
             cfg = {}
     if isinstance(data, dict):
-        if 'web_proxy' in data:
-            cfg['web_proxy'] = str(data.get('web_proxy') or '').strip()
-        if 'web_proxy_host' in data:
-            cfg['web_proxy_host'] = str(data.get('web_proxy_host') or '').strip()
+        if 'web_proxy' in data and data.get('web_proxy') is not None:
+            if not isinstance(data.get('web_proxy'), str):
+                raise ValueError('web_proxy 必须是字符串')
+            cfg['web_proxy'] = data.get('web_proxy').strip()
+        if 'web_proxy_host' in data and data.get('web_proxy_host') is not None:
+            if not isinstance(data.get('web_proxy_host'), str):
+                raise ValueError('web_proxy_host 必须是字符串')
+            cfg['web_proxy_host'] = data.get('web_proxy_host').strip()
     acc_name = str(data.get('account') or '').strip() if isinstance(data, dict) else ''
     account = next((a for a in (cfg.get('accounts') or []) if a.get('name') == acc_name), None) if acc_name else None
     include_github = bool(data.get('include_github', True)) if isinstance(data, dict) else True

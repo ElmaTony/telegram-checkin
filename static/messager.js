@@ -1579,30 +1579,50 @@ export function messagerRuntimeCardHtml(runtimeOrRuns,zone='Asia/Hong_Kong',serv
  return messagerSlotBodyHtml(runtimeOrRuns,zone,serverTime,{...slotOpts,showAccountControls:singleSlotControls});
 }
 
-export function messagerReservationsBarHtml(reservations,active=false,{zone='Asia/Hong_Kong',nowMs=Date.now()}={}){
+export function messagerReservationsBarHtml(reservations,active=false,{zone='Asia/Hong_Kong',nowMs=Date.now(),activeAccounts=null,cleanupBusy=false}={}){
  const items=(Array.isArray(reservations)?reservations:[]).filter(r=>r&&!r.expired);
  if(!items.length)return '';
+ const actAccSet=activeAccounts instanceof Set?activeAccounts:(Array.isArray(activeAccounts)?new Set(activeAccounts):null);
  const rows=items.map(r=>{
   const isScheme=(r.kind||'scheme')==='scheme'||r.window_id==='__scheme__';
   const modeLbl=r.schedule_mode==='once'?'单次预约':r.schedule_mode==='weekly'?(r.weekday_label||formatWeekdaysLabel(r.weekdays)||'每周预约'):(isScheme?'每日预约':'每日子时段');
   const modeCls=(r.schedule_mode==='once'||r.schedule_mode==='weekly')?'tag-selected':'tag-checkin';
+  const secVal=r.active_now?Math.max(0,Number(r.seconds_until_end||0)):Math.max(0,Number(r.seconds_until_start||0));
+  const targetMs=Math.round(nowMs+secVal*1000);
   const timeTip=r.active_now
-   ?(isScheme?`启动窗进行中`:`进行中 · 距结束约 ${formatDuration(Number(r.seconds_until_end||0))}`)
-   :`${r.anchor_date||''} · 距开始约 ${formatDuration(Number(r.seconds_until_start||0))}`;
+   ?(isScheme?`启动窗进行中`:`进行中 · 距结束约 ${formatDuration(secVal)}`)
+   :`${r.anchor_date||''} · 距开始约 ${formatDuration(secVal)}`;
   const etaClock=r.estimated_finish_at?formatEtaClock(r.estimated_finish_at,nowMs,zone):'';
   const etaNote=etaClock?` · 预计 ${etaClock} 完成`:'';
   const winAttr=isScheme?'':` data-win-id="${esc(r.window_id||'')}"`;
+  const itemDisabled=Boolean(active||cleanupBusy||(actAccSet&&r.account&&actAccSet.has(r.account)));
+  const cdKind=r.active_now?(isScheme?'':'end'):'start';
+  const cdAttrs=cdKind?` data-res-cd-kind="${cdKind}" data-res-target-ms="${targetMs}" data-res-anchor="${esc(r.anchor_date||'')}"`:'';
   return `<div class="messager-res-item" data-res-task="${esc(r.task_id)}" data-res-win="${esc(r.window_id||'')}">
    <div class="messager-res-main">
     <strong>${esc(r.task_name||r.target_name||r.chat)}</strong>
     <span class="tag ${modeCls}">${esc(modeLbl)}</span>
     <span class="mono messager-res-window">${esc(r.start_time)}–${esc(r.end_time)}${isScheme?' 启动':''}${isScheme&&r.stop_time?` · ${esc(r.stop_time)} 停止`:''}</span>
-    <span class="small-note">${esc(r.account)} → ${esc(r.target_name||r.chat)} · ${Number(r.count||0)} 条 · ${esc(timeTip)}${esc(etaNote)}</span>
+    <span class="small-note">${esc(r.account)} → ${esc(r.target_name||r.chat)} · ${Number(r.count||0)} 条 · <span class="messager-res-cd"${cdAttrs}>${esc(timeTip)}</span>${esc(etaNote)}</span>
    </div>
-   <div class="actions">${isScheme?button('messager-preset-reserve','调整预约',{kind:'small',disabled:active,extra:`data-id="${esc(r.task_id)}"`}):''}${button('messager-preset-cancel-reserve','取消预约',{kind:'small ghost',disabled:active,extra:`data-id="${esc(r.task_id)}"${winAttr}`})}</div>
+   <div class="actions">${isScheme?button('messager-preset-reserve','调整预约',{kind:'small',disabled:itemDisabled,extra:`data-id="${esc(r.task_id)}"`}):''}${button('messager-preset-cancel-reserve','取消预约',{kind:'small ghost',disabled:itemDisabled,extra:`data-id="${esc(r.task_id)}"${winAttr}`})}</div>
   </div>`;
  }).join('');
  return `<div class="messager-res-head"><span class="eyebrow">近期方案预约与定时子时段（${items.length}）</span><span class="small-note">整套方案按预约启动时间窗触发并完整跑完；特定子时段按各自起止时间执行与收口</span></div><div class="messager-res-list">${rows}</div>`;
+}
+
+export function patchReservationCountdowns(container,nowMs=Date.now()){
+ if(!container)return;
+ container.querySelectorAll('.messager-res-cd[data-res-cd-kind]').forEach(el=>{
+  const kind=el.dataset.resCdKind;
+  const targetMs=Number(el.dataset.resTargetMs||0);
+  if(!kind||!Number.isFinite(targetMs)||targetMs<=0)return;
+  const remSec=Math.max(0,Math.round((targetMs-nowMs)/1000));
+  const nextText=kind==='end'
+   ?`进行中 · 距结束约 ${formatDuration(remSec)}`
+   :`${el.dataset.resAnchor||''} · 距开始约 ${formatDuration(remSec)}`;
+  if(el.textContent!==nextText)el.textContent=nextText;
+ });
 }
 
 export function messagerPresetsHtml(tasks,active,currentDraftId='',todayTaskCounts={},queuedIds=null,{zone='Asia/Hong_Kong',nowMs=Date.now(),summaryMap=null,activeAccounts=null,messagerPayload=null}={}){
@@ -1750,7 +1770,7 @@ export function messagerView(state){
 
  const upcomingReservations=Array.isArray(state.messager.upcoming_reservations)?state.messager.upcoming_reservations:(Array.isArray(liveSummary?.upcoming_reservations)?liveSummary.upcoming_reservations:[]);
  const summaryMap=new Map((liveSummary?.tasks_summary||[]).map(x=>[x.id,x]));
- const reservationsHtml=messagerReservationsBarHtml(upcomingReservations,busy,{zone,nowMs});
+ const reservationsHtml=messagerReservationsBarHtml(upcomingReservations,Boolean(state.status?.busy&&!state.status?.scanning),{zone,nowMs,activeAccounts,cleanupBusy});
  const hasReservations=Boolean(reservationsHtml);
  const draftAccAttr=cleanupBusy?'data-account="__cleanup__"':(draft.account?`data-account="${esc(draft.account)}"`:'');
  const draftCanPause=Boolean(msgActive&&!cleanupBusy&&!draftRun?.sending_finished);

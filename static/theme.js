@@ -1,5 +1,5 @@
 // ==========================================================================
-// 共享主题引擎（桌面端 / 与手机端 /m 保持完全同步的主题状态与切换动画冻结）
+// 共享主题引擎（桌面端 / 与手机端 /m 保持完全同步的静态亮暗双主题）
 // ==========================================================================
 
 export function effectiveTheme(theme){
@@ -13,8 +13,6 @@ export function effectiveTheme(theme){
 
 export function applyTheme(theme){
  const root=document.documentElement;
- root.classList.add('theme-switching');
- requestAnimationFrame(()=>requestAnimationFrame(()=>root.classList.remove('theme-switching')));
  if(theme==='system'||!theme)delete root.dataset.theme;
  else root.dataset.theme=theme;
  const eff=effectiveTheme(theme);
@@ -26,9 +24,9 @@ export function applyTheme(theme){
  if(themeMetas.length){
   themeMetas.forEach(m=>{
    if(!theme||theme==='system'){
-    m.setAttribute('content',m.getAttribute('media')?.includes('dark')?'#080d1a':'#d6e6fa');
+    m.setAttribute('content',m.getAttribute('media')?.includes('dark')?'#0b101b':'#eef2f7');
    }else{
-    m.setAttribute('content',eff==='dark'?'#080d1a':'#d6e6fa');
+    m.setAttribute('content',eff==='dark'?'#0b101b':'#eef2f7');
    }
   });
  }

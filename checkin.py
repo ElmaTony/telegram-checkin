@@ -673,17 +673,34 @@ async def scheduled_main():
     sched_task = asyncio.create_task(scheduler.DailyScheduler(read_config, submit).run())
     msg_task = asyncio.create_task(msg_svc.run_scheduler(visible_ok_fn=_sched_visible_ok, on_acquired=_on_messager_sched_acquired))
     upd_task = asyncio.create_task(upd_svc.run())
+    all_tasks = (sched_task, msg_task, upd_task)
     try:
-        results = await asyncio.gather(sched_task, msg_task, upd_task, return_exceptions=True)
+        done, pending = await asyncio.wait(all_tasks, return_when=asyncio.FIRST_COMPLETED)
         if not restart_exit:
-            for item in results:
-                if isinstance(item, BaseException) and not isinstance(item, asyncio.CancelledError):
-                    raise item
+            for finished in done:
+                exc = finished.exception()
+                if exc is not None and not isinstance(exc, asyncio.CancelledError):
+                    log.error('定时守护子任务意外退出，正在中止服务以便重启恢复：%s', exc)
+                    for other in pending:
+                        other.cancel()
+                    if pending:
+                        await asyncio.gather(*pending, return_exceptions=True)
+                    raise exc
+            if pending:
+                results = await asyncio.gather(*pending, return_exceptions=True)
+                if not restart_exit:
+                    for item in results:
+                        if isinstance(item, BaseException) and not isinstance(item, asyncio.CancelledError):
+                            raise item
+        elif pending:
+            for other in pending:
+                other.cancel()
+            await asyncio.gather(*pending, return_exceptions=True)
     except BaseException:
-        for t in (sched_task, msg_task, upd_task):
+        for t in all_tasks:
             if t is not None and not t.done():
                 t.cancel()
-        await asyncio.gather(sched_task, msg_task, upd_task, return_exceptions=True)
+        await asyncio.gather(*all_tasks, return_exceptions=True)
         raise
     finally:
         if upd_svc is not None:

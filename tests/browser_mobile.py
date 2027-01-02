@@ -737,13 +737,15 @@ async def main():
         assert await page.locator('#token-input').input_value() == ''
         await page.evaluate("() => { const d = document.querySelector('#token-dialog'); if (d?.open) d.close(); }")
 
-        # System automation draft persists across background refresh & Liquid Glass optical defs installed
+        # System automation draft persists across background refresh & static active tab pill visible
         await page.locator('#tab-system').click()
         await page.locator('#m-sch-time').fill('11:25')
         async with page.expect_response('**/api/automation'):
             await page.locator('#m-refresh-btn').click()
         assert await page.locator('#m-sch-time').input_value() == '11:25'
-        assert await page.evaluate("Boolean(document.querySelector('#lg-optical-defs #lg-refract-pill') && document.querySelector('#lg-optical-defs #lg-refract-rim'))")
+        assert await page.evaluate("document.querySelectorAll('#lg-optical-defs, .lg-lens').length === 0")
+        tab_cur_bg = await page.locator('#m-tabbar button[aria-current="page"]').evaluate('el => getComputedStyle(el).backgroundColor')
+        assert tab_cur_bg not in ('', 'transparent', 'rgba(0, 0, 0, 0)'), tab_cur_bg
 
         # v1.12.1 mobile fixes: sheet stays open when API fails, quick-edit rejects non-integer interval, and time normalizes on focusout
         await page.locator('#m-sch-time').fill('9:05')
@@ -1027,14 +1029,27 @@ async def main():
         await page.wait_for_function("() => !document.querySelector('#m-refresh-btn')?.disabled", timeout=3000)
         status['update_status'] = {'current_version': '1.14.4', 'progress': {}}
 
-        # v1.15.0 & v1.16.1: 1) Liquid Glass 2.1 SVG 光学滤镜（pill / rim / bar）使用 feComposite[operator="arithmetic"] 且移除 feBlend
-        m_lg = await page.evaluate('''() => ({
-            pillArith: document.querySelectorAll('#lg-refract-pill feComposite[operator="arithmetic"]').length,
-            rimArith: document.querySelectorAll('#lg-refract-rim feComposite[operator="arithmetic"]').length,
-            barArith: document.querySelectorAll('#lg-refract-bar feComposite[operator="arithmetic"]').length,
-            blendCount: document.querySelectorAll('#lg-optical-defs feBlend').length,
-        })''')
-        assert m_lg['pillArith'] == 2 and m_lg['rimArith'] == 2 and m_lg['barArith'] == 2 and m_lg['blendCount'] == 0, m_lg
+        # v1.19.0: 1) 移动端全页零动效（无动画/无过渡/无背景模糊/无 SVG 折射与滑动透镜）
+        m_static = await page.evaluate(r'''() => {
+            const offenders = [];
+            for (const el of document.querySelectorAll('*')) {
+                const cs = getComputedStyle(el);
+                if (cs.display === 'none') continue;
+                const anim = cs.animationName || 'none';
+                const trans = cs.transitionDuration || '0s';
+                const bf = cs.backdropFilter || cs.webkitBackdropFilter || 'none';
+                if (anim !== 'none' || !/^0m?s(?:,\s*0m?s)*$/.test(trans.trim()) || (bf && bf !== 'none')) {
+                    offenders.push({tag: el.tagName, cls: el.className, anim, trans, bf});
+                    if (offenders.length >= 5) break;
+                }
+            }
+            return {
+                opticalDefs: document.querySelectorAll('#lg-optical-defs').length,
+                lensCount: document.querySelectorAll('.lg-lens').length,
+                offenders,
+            };
+        }''')
+        assert m_static['opticalDefs'] == 0 and m_static['lensCount'] == 0 and not m_static['offenders'], m_static
 
         # 2) 同系统阻断行：直接点击卡片主体即打开详情抽屉，且详情抽屉与确认抽屉均提示同系统防重发风险
         status['accounts'][0]['groups'][0]['share_group'] = '同系统测试'
@@ -1153,23 +1168,32 @@ async def main():
         status['accounts'][0]['groups'][1]['done'] = False
         status['accounts'][0]['groups'][1]['sent'] = False
 
-        # Liquid Glass 3.0 移动端光学检查：顶栏启用 #lg-refract-bar，#m-tabbar 透镜不叠加 SVG 折射，不可点击 KPI 标 is-static
+        # v1.19.0 移动端静态视觉层级与交互细节验收：无折射无模糊、选中态清晰静态高亮、风险确认按钮互斥不叠 primary+danger
+        await page.locator('#tab-checkin').click()
+        seg_cur_bg = await page.locator('.m-seg button[aria-pressed="true"]').evaluate('el => getComputedStyle(el).backgroundColor')
+        assert seg_cur_bg not in ('', 'transparent', 'rgba(0, 0, 0, 0)'), seg_cur_bg
         await page.locator('#tab-overview').click()
-        await page.wait_for_timeout(300)
-        lg3_mob = await page.evaluate('''() => {
+        static_mob = await page.evaluate('''() => {
             const tb = document.querySelector('.m-topbar');
-            const tabLens = document.querySelector('#m-tabbar > .lg-lens');
+            const tabCur = document.querySelector('#m-tabbar button[aria-current="page"]');
             const staticKpi = document.querySelector('.m-kpi.is-static');
             return {
                 refractReady: document.documentElement.classList.contains('lg-refract-ready'),
-                topbarBackdrop: tb ? (getComputedStyle(tb).backdropFilter || getComputedStyle(tb).webkitBackdropFilter || '') : '',
-                tabLensBackdrop: tabLens ? (getComputedStyle(tabLens).backdropFilter || getComputedStyle(tabLens).webkitBackdropFilter || '') : '',
+                topbarBackdrop: tb ? (getComputedStyle(tb).backdropFilter || getComputedStyle(tb).webkitBackdropFilter || 'none') : 'none',
+                tabLensCount: document.querySelectorAll('.lg-lens').length,
+                tabCurBg: tabCur ? getComputedStyle(tabCur).backgroundColor : '',
                 hasStaticKpi: Boolean(staticKpi),
             };
         }''')
-        assert (not lg3_mob['refractReady']) or ('lg-refract-bar' in lg3_mob['topbarBackdrop']), lg3_mob
-        assert 'lg-refract-pill' not in lg3_mob['tabLensBackdrop'], lg3_mob
-        assert lg3_mob['hasStaticKpi'], lg3_mob
+        assert (not static_mob['refractReady']) and static_mob['topbarBackdrop'] in ('', 'none') and static_mob['tabLensCount'] == 0, static_mob
+        assert static_mob['tabCurBg'] not in ('', 'transparent', 'rgba(0, 0, 0, 0)'), static_mob
+        assert static_mob['hasStaticKpi'], static_mob
+        # 校验风险确认按钮不混用 primary 与 danger
+        await page.locator('[data-action="run-todo"]').click()
+        await page.locator('#sheet [data-action="confirm-run-todo"]').wait_for(state='visible')
+        has_both_cls = await page.locator('#sheet [data-action="confirm-run-todo"]').evaluate("el => el.classList.contains('primary') && el.classList.contains('danger')")
+        assert not has_both_cls, 'risk confirm button must not have both primary and danger classes'
+        await page.locator('#sheet [data-action="close-sheet"]').first.click()
 
         assert not errors, errors
         await browser.close()
