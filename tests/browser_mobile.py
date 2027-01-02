@@ -1127,8 +1127,9 @@ async def main():
         }''')
         assert log_sel_info['hasCritical'] and 'font-size' not in log_sel_info['inlineStyle'], log_sel_info
         logs_fail_once = True
-        await page.locator('#m-log-level').select_option('ERROR')
-        await page.locator('.toast.error').filter(has_text='模拟日志暂不可用').wait_for(state='visible')
+        async with page.expect_response(lambda r: urlparse(r.url).path == '/api/logs' and r.status == 500):
+            await page.locator('#m-log-level').select_option('ERROR')
+        await page.locator('#m-log-output').filter(has_text='日志加载失败').wait_for(state='visible')
         assert '示例运行日志正常' not in await page.locator('#m-log-output').inner_text()
         await page.locator('#m-log-level').select_option('')
         await page.locator('#m-log-output').filter(has_text='示例运行日志正常').wait_for(state='visible')
