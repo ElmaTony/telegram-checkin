@@ -11,7 +11,7 @@
   <p>无需申请 <code>api_id</code> / <code>api_hash</code>，扫码一次持久保持登录，支持桌面端、手机端 <code>/m</code> 遥控及低配 Windows / Linux 云服务器 7×24 无人值守运行。</p>
 
   <p>
-    <a href="#下载与校验"><strong>下载 v1.17.0</strong></a> ·
+    <a href="#下载与校验"><strong>下载 v1.18.0</strong></a> ·
     <a href="#架构总览">架构总览</a> ·
     <a href="#核心功能手册">核心功能</a> ·
     <a href="#界面预览">界面预览</a> ·
@@ -109,7 +109,7 @@ flowchart LR
 
 ### 6. 双端 Apple Liquid Glass 界面与 `/m` 手机遥控
 
-- **共享光学设计系统**：桌面端 `/` 与移动端 `/m` 共用 Apple Liquid Glass 四级空间层次与日/夜/跟随系统三段玻璃材质令牌，搭载「先轻磨砂后折射」真实 RGB 光学折射管线（`feComposite` 无色偏通道合成 + 1px 中性灰安全边）、背景层合成零发雾动态镜面追光、支持全轨道自由拖拽与多行 2D 折行匹配的水透镜、阻尼弹簧微馈、移动端软键盘自动隐藏底栏与运行态流动光带，完整支持 `prefers-reduced-motion` 与无 `backdrop-filter` 降级。
+- **共享光学设计系统**：桌面端 `/` 与移动端 `/m` 共用 Apple Liquid Glass 3.0 四级空间层次与日/夜/跟随系统三段玻璃材质令牌，搭载「先轻磨砂后折射」真实 RGB 光学折射管线（`feComposite` 无色偏通道合成 + 顶栏/粘性浮动条 `#lg-refract-bar` 折射 + 消除嵌套模糊）、单层锐利菲涅尔棱边与动态镜面追光、支持全轨道自由拖拽与底部栏越界橡皮筋反馈的水透镜、提交态按钮 Merge 流光、`Free at rest` 静止零 GPU 合成层占用及移动端软键盘自动避让，完整支持 `prefers-reduced-motion` 与无 `backdrop-filter` 降级。
 - **免安装手机遥控 `/m`**：桌面顶栏内置离线 SVG 二维码弹窗，支持自动过滤 TUN 虚拟网卡识别局域网地址、一键开启 `0.0.0.0` 监听并自动生成记住访问令牌（任务运行中可延迟生效）、云服务器直连探测并持久化默认公网地址（`gui_public_url`），以及 `#token=` 一次性免输接入。`/m` 覆盖总览、防误触二次确认签到与补查、远程扫码 2FA、多账号发言实时控制/微调与系统日志运维。
 
 ---
@@ -133,12 +133,12 @@ flowchart LR
 
 ## 下载与校验
 
-当前稳定版本：**v1.17.0**。独立发行包提供 **Windows x64** 版本（内置完整 Python 运行环境，解压即用，首次启动前按命令下载 Chromium 内核即可）；Linux / macOS 用户请下载完整发行源码包或通过源码方式运行。
+当前稳定版本：**v1.18.0**。独立发行包提供 **Windows x64** 版本（内置完整 Python 运行环境，解压即用，首次启动前按命令下载 Chromium 内核即可）；Linux / macOS 用户请下载完整发行源码包或通过源码方式运行。
 
 | 平台与架构 | 发行包 | SHA-256 校验 |
 | --- | --- | --- |
-| **Windows x64 独立发行包** | [`telegram-checkin-v1.17.0-windows-x64.zip`](https://github.com/ElmaTony/telegram-checkin/releases/download/v1.17.0/telegram-checkin-v1.17.0-windows-x64.zip) | [`.sha256`](https://github.com/ElmaTony/telegram-checkin/releases/download/v1.17.0/telegram-checkin-v1.17.0-windows-x64.zip.sha256) |
-| **完整发行源码包（全平台）** | [`telegram-checkin-v1.17.0.zip`](https://github.com/ElmaTony/telegram-checkin/releases/download/v1.17.0/telegram-checkin-v1.17.0.zip) | [`.sha256`](https://github.com/ElmaTony/telegram-checkin/releases/download/v1.17.0/telegram-checkin-v1.17.0.zip.sha256) |
+| **Windows x64 独立发行包** | [`telegram-checkin-v1.18.0-windows-x64.zip`](https://github.com/ElmaTony/telegram-checkin/releases/download/v1.18.0/telegram-checkin-v1.18.0-windows-x64.zip) | [`.sha256`](https://github.com/ElmaTony/telegram-checkin/releases/download/v1.18.0/telegram-checkin-v1.18.0-windows-x64.zip.sha256) |
+| **完整发行源码包（全平台）** | [`telegram-checkin-v1.18.0.zip`](https://github.com/ElmaTony/telegram-checkin/releases/download/v1.18.0/telegram-checkin-v1.18.0.zip) | [`.sha256`](https://github.com/ElmaTony/telegram-checkin/releases/download/v1.18.0/telegram-checkin-v1.18.0.zip.sha256) |
 
 [最新发行页](https://github.com/ElmaTony/telegram-checkin/releases/latest) · [全部历史版本](https://github.com/ElmaTony/telegram-checkin/releases)
 
@@ -147,13 +147,13 @@ flowchart LR
 
 ```powershell
 # Windows (PowerShell)
-Get-FileHash .\telegram-checkin-v1.17.0-windows-x64.zip -Algorithm SHA256
+Get-FileHash .\telegram-checkin-v1.18.0-windows-x64.zip -Algorithm SHA256
 ```
 
 ```bash
 # Linux / macOS（校验完整源码包）
-sha256sum -c telegram-checkin-v1.17.0.zip.sha256
-# 或 macOS：shasum -a 256 -c telegram-checkin-v1.17.0.zip.sha256
+sha256sum -c telegram-checkin-v1.18.0.zip.sha256
+# 或 macOS：shasum -a 256 -c telegram-checkin-v1.18.0.zip.sha256
 ```
 
 </details>

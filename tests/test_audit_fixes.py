@@ -3919,5 +3919,419 @@ class V1170StabilityAndInteractionTests(unittest.TestCase):
                 self.assertEqual(data['rows'][0]['group'], '-100999')
 
 
+class V1180StabilityAndInteractionTests(unittest.TestCase):
+    def test_v1180_lock_busy_error_and_launch_retry(self):
+        # 1) LockBusyError 属于 RuntimeError 且 _launch_with_lock_retry 正确重试
+        with tempfile.TemporaryDirectory() as directory:
+            lock_path = Path(directory) / 'acc.lock'
+            holder = locks.FileLock(lock_path).acquire()
+            try:
+                with self.assertRaises(locks.LockBusyError):
+                    locks.FileLock(lock_path).acquire()
+            finally:
+                holder.release()
+
+        attempts = {'n': 0}
+
+        class FakeRetryEngine:
+            async def launch(self):
+                attempts['n'] += 1
+                if attempts['n'] == 1:
+                    raise locks.LockBusyError('锁忙')
+                if attempts['n'] == 2:
+                    raise RuntimeError('当前账号正在被其他进程使用')
+
+        with patch.object(runner.asyncio, 'sleep', AsyncMock()) as m_sleep:
+            asyncio.run(runner._launch_with_lock_retry(FakeRetryEngine(), 'AccLock', attempts=3))
+        self.assertEqual(attempts['n'], 3)
+        self.assertEqual(m_sleep.await_count, 2)
+
+    def test_v1180_web_engine_emoji_supergroup_mid_clock_drift_and_scroll(self):
+        # 1) 复合 Emoji 提取脚本包含 img[alt] 与换行处理
+        self.assertIn('img[alt]', web_engine.WebEngine._EXTRACT_COMPOSER_TEXT_JS)
+        self.assertIn("getAttribute('alt')", web_engine.WebEngine._EXTRACT_COMPOSER_TEXT_JS)
+
+        # 2) 超级群 2^32 偏移归一化与扩展匹配
+        shifted = str((1 << 32) + 4567)
+        self.assertEqual(web_engine._short_mid_int('-1001234', shifted), 4567)
+        expanded = web_engine._expand_peer_mids('-1001234', [shifted])
+        self.assertIn(shifted, expanded)
+        self.assertIn('4567', expanded)
+
+        # 3) _has_new_outgoing_since 与 watch_new_incoming 在主机时钟偏快时按 mid > max_mid 免疫时钟漂移
+        eng = web_engine.WebEngine({'name': 'ClockAcc', 'groups': []}, {})
+        eng._expected_peer = '-1001'
+        eng._mids_chat = '-1001'
+
+        class DriftPage:
+            def __init__(self):
+                self.scroll_calls = 0
+
+            def is_closed(self):
+                return False
+
+            async def evaluate(self, script, arg=None):
+                s = str(script)
+                if 'bubbles-go-down' in s:
+                    self.scroll_calls += 1
+                    return {
+                        'ready': True, 'has_jump': False, 'clickable': False, 'has_raw_button': False,
+                        'has_inner': True, 'has_loader': False, 'scrolled_down': True, 'empty_preview': False,
+                        'at_bottom': False, 'scrolled': True, 'initial_loading': False,
+                        'has_unread': False, 'stale_slice': False, 'has_unread_divider': False,
+                    }
+                return {
+                    'items': [
+                        {'mid': '105', 'ts': 1000.0, 't': '签到', 'out': True},
+                        {'mid': '106', 'ts': 1000.0, 't': '签到成功 +5', 'rm': '105', 'out': False},
+                    ],
+                    'aliases': [],
+                }
+
+        eng.page = DriftPage()
+        eng.assert_destination = AsyncMock(return_value='-1001')
+        eng._last_out_mid = AsyncMock(return_value='100')
+        eng._disarm_popup_capture = AsyncMock()
+        eng._capture_by_chat['-1001'] = {'peer': '-1001', 'seen': ['100'], 'cutoff': 2000.0, 'max_mid': 100}
+        self.assertTrue(asyncio.run(eng._has_new_outgoing_since('100', 2000.0)))
+        snap = {'peer': '-1001', 'seen': ['100'], 'cutoff': 2000.0, 'max_mid': 100}
+        got = asyncio.run(eng.watch_new_incoming(snap, seconds=0.02, sent_mids={'105'}))
+        self.assertTrue(any('签到成功' in item for item in got), got)
+
+        # 4) _scroll_chat_bottom 在活跃群持续刷屏时按 auto_scroll_hits 上限在 ~2.15s 收敛退出，不拖到 18s 超时
+        fake_clock = [100.0]
+        async def _advance_sleep(sec):
+            fake_clock[0] += float(sec or 0.08)
+        with patch.object(web_engine.time, 'monotonic', side_effect=lambda: fake_clock[0]), \
+             patch.object(web_engine.asyncio, 'sleep', side_effect=_advance_sleep):
+            asyncio.run(eng._scroll_chat_bottom())
+        self.assertLess(fake_clock[0] - 100.0, 4.0)
+        self.assertLessEqual(eng.page.scroll_calls, 40)
+
+    def test_v1180_runner_pre_send_crash_rebuild_draft_warning_and_recheck(self):
+        from contextlib import asynccontextmanager
+
+        # 1) 发前崩溃冒泡触发外层重建浏览器并成功完成，同时保留 draft_warning
+        instances = {'n': 0}
+
+        class RebuildCrashEngine:
+            def __init__(self, account, cfg):
+                instances['n'] += 1
+                self.idx = instances['n']
+                self.page = object()
+                self.last_sent_mids = set()
+                self.last_replied = []
+                self.last_evidence = []
+                self.last_allowed_mids = []
+                self.last_draft_warning = None
+                self._expected_peer = None
+                self._last_actual_peer = None
+                self._dispatch_attempted = False
+                self._next_send_at = 0.0
+                self.send_started_monotonic = None
+                self.send_started_at = '09:00:00'
+                self.before_send = None
+
+            def is_page_alive(self):
+                return True
+
+            async def launch(self): pass
+            async def ensure_login(self): pass
+            async def close(self): pass
+            async def open_chat(self, chat_ref, *a, **kw):
+                self._expected_peer = str(chat_ref)
+                self._last_actual_peer = str(chat_ref)
+            async def assert_destination(self, *a, **kw): return self._expected_peer
+            async def opened_chat_info(self): return {'pid': self._expected_peer, 'title': 'G1'}
+            @asynccontextmanager
+            async def preserve_draft(self):
+                yield
+                if self.idx == 2:
+                    self.last_draft_warning = '草稿待手动核对'
+            async def snapshot_incoming(self, *a, **kw): return {'peer': self._expected_peer, 'cutoff': 1.0, 'seen': []}
+            async def send_text(self, text):
+                if self.idx == 1:
+                    err = RuntimeError('Target page, context or browser has been closed')
+                    err.sent = False
+                    raise err
+                if self.before_send:
+                    await self.before_send()
+                self.last_sent_mids.add('mid-ok-1')
+            async def watch_new_incoming(self, *a, **kw):
+                self.last_allowed_mids = ['mid-ok-1']
+                self.last_replied = ['签到成功']
+                self.last_evidence = [{'mid': 'mid-r-1', 't': '签到成功', 'source': 'reply_to_sent'}]
+                return ['签到成功']
+
+        st = {'_last': {'RebuildAcc': {'-502': {'draft_warning': '成员原草稿待核对'}}}}
+        acc = {'name': 'RebuildAcc', 'groups': [{'chat': '-501', 'title': 'G1', 'message': '签到', 'share_group': 'SG1'}, {'chat': '-502', 'title': 'G2', 'message': '签到', 'share_group': 'SG1'}]}
+        with patch.object(web_engine, 'WebEngine', RebuildCrashEngine), \
+             patch.object(runner, 'record_last', side_effect=lambda s, a, c, r, **kw: s.setdefault('_last', {}).setdefault(a, {}).__setitem__(c, r)), \
+             patch.object(runner, 'record_title'), \
+             patch.object(runner, 'append_history'), \
+             patch.object(runner.asyncio, 'sleep', AsyncMock()):
+            asyncio.run(runner._web_account_worker(acc, {'reply_second_pass': False}, st, '2026-12-31', 0, 0, 1, None, recheck=False))
+        self.assertGreaterEqual(instances['n'], 2)
+        self.assertEqual(st['_last']['RebuildAcc']['-501']['confirm'], 'success')
+        self.assertEqual(st['_last']['RebuildAcc']['-501'].get('draft_warning'), '草稿待手动核对')
+        # 同系统共享结果同步保留被共享成员原有的 draft_warning
+        self.assertEqual(st['_last']['RebuildAcc']['-502'].get('draft_warning'), '成员原草稿待核对')
+
+        # 2) _recheck 支持 sent=None 且有 sent_mids 补查并回填 sent=True，且外层 worker 补查失败仅写 recheck_error 不覆盖已有 error
+        class RecheckOkEngine:
+            def __init__(self):
+                self.last_sent_mids = set()
+                self.last_replied = []
+                self.last_evidence = []
+                self.last_allowed_mids = []
+                self.last_draft_warning = None
+                self._expected_peer = '-601'
+                self._last_actual_peer = '-601'
+            async def open_chat(self, *a, **kw): pass
+            async def _scroll_chat_bottom(self): pass
+            async def collect_feedback_history(self, *a, **kw):
+                return {'aliases': []}
+            async def watch_new_incoming(self, *a, **kw):
+                self.last_replied = ['签到成功 +10']
+                self.last_evidence = [{'mid': '902', 't': '签到成功 +10', 'source': 'reply_to_sent'}]
+                self.last_allowed_mids = ['901']
+                return ['签到成功 +10']
+
+        prev_rec = {
+            'actions': [{
+                'method': 'text',
+                'sent': None,
+                'confirm': 'unconfirmed',
+                'sent_mids': ['901'],
+                'boundary': {'peer': '-601', 'cutoff': 100.0, 'seen': []},
+            }],
+        }
+        res_ok = asyncio.run(runner._recheck(
+            RecheckOkEngine(), {'chat': '-601', 'title': 'R1', 'message': '签到'}, prev_rec, {}
+        ))
+        self.assertEqual(res_ok['confirm'], 'success')
+        self.assertTrue(res_ok['sent'])
+
+        class RecheckFailEngine:
+            def __init__(self, *a, **kw):
+                self.last_draft_warning = None
+                self._expected_peer = None
+                self._last_actual_peer = None
+            async def launch(self): pass
+            async def ensure_login(self): pass
+            async def close(self): pass
+
+        rec_st_err = {
+            '_last': {
+                'AccR': {
+                    '-602': {
+                        'date': '2026-12-31',
+                        'confirm': 'unconfirmed',
+                        'sent': True,
+                        'error': '原始待核对原因',
+                        'actions': [{'ok': True, 'method': 'text', 'sent': True, 'confirm': 'unconfirmed', 'sent_mids': ['905'], 'boundary': {'peer': '-602', 'cutoff': 100.0, 'seen': []}}],
+                    }
+                }
+            }
+        }
+        with patch.object(web_engine, 'WebEngine', RecheckFailEngine), \
+             patch.object(runner, 'append_history'), \
+             patch.object(runner, '_recheck', AsyncMock(side_effect=RuntimeError('临时断网'))):
+            asyncio.run(runner._web_account_worker(
+                {'name': 'AccR', 'groups': [{'chat': '-602', 'title': 'R2', 'message': '签到'}]},
+                {}, rec_st_err, '2026-12-31', 0, 0, 1, ['-602'], recheck=True,
+            ))
+        res_err = rec_st_err['_last']['AccR']['-602']
+        self.assertEqual(res_err['error'], '原始待核对原因')
+        self.assertIn('临时断网', res_err.get('recheck_error') or '')
+
+        # 3) run_web_round 在 save_capture 抛异常时不覆盖签到结果
+        st_round = {}
+        with patch.object(runner, 'load_state', return_value={}), \
+             patch.object(runner, 'save_capture', side_effect=OSError('audit disk full')):
+            out = asyncio.run(runner.run_web_round({'accounts': []}, st_round, recheck=False, today='2026-12-31', lock_held=True))
+        self.assertEqual(out, {})
+
+    def test_v1180_notifications_proxy_logic_timeutil_and_gui_guards(self):
+        import ssl
+        import urllib.error
+        from core import messager_auth, proxy, timeutil
+
+        # 1) notifications._is_pre_http_handshake_error 阻断读取超时、IncompleteRead 与非握手 SSLEOFError
+        self.assertFalse(notifications._is_pre_http_handshake_error(http.client.IncompleteRead(b'part')))
+        self.assertFalse(notifications._is_pre_http_handshake_error(http.client.RemoteDisconnected('closed')))
+        self.assertFalse(notifications._is_pre_http_handshake_error(TimeoutError('The read operation timed out')))
+        self.assertFalse(notifications._is_pre_http_handshake_error(urllib.error.URLError(TimeoutError('read timed out'))))
+        self.assertFalse(notifications._is_pre_http_handshake_error(ssl.SSLEOFError('EOF occurred in violation of protocol')))
+        self.assertTrue(notifications._is_pre_http_handshake_error(urllib.error.URLError(ConnectionRefusedError('refused')), has_http_proxy=True))
+        self.assertTrue(notifications._is_pre_http_handshake_error(ssl.SSLEOFError('EOF during TLS handshake')))
+
+        # 2) proxy._is_tls_cert_verify_error 拒绝 hostname mismatch
+        self.assertFalse(proxy._is_tls_cert_verify_error(ssl.SSLCertVerificationError("Hostname mismatch, certificate is not valid for 'web.telegram.org'")))
+        self.assertFalse(proxy._is_tls_cert_verify_error(ssl.SSLCertVerificationError('IP address mismatch')))
+        self.assertTrue(proxy._is_tls_cert_verify_error(ssl.SSLCertVerificationError('self-signed certificate in certificate chain')))
+
+        # 3) logic 当日致命错误（冻结/未登录）熔断自动补试与补查
+        cfg_l = {'accounts': [{'name': 'FatalAcc', 'enabled': True, 'groups': [
+            {'chat': '-101', 'enabled': True},
+            {'chat': '-102', 'enabled': True},
+        ]}]}
+        st_l = {'_last': {'FatalAcc': {
+            '-101': {'date': '2026-12-31', 'confirm': 'failed', 'sent': False, 'error': '账号已被冻结，已熔断'},
+            '-102': {'date': '2026-12-31', 'confirm': 'unconfirmed', 'sent': True, 'error': ''},
+        }}}
+        self.assertEqual(logic.collect_unsent_retry_targets(cfg_l, st_l, '2026-12-31'), {})
+        self.assertEqual(logic.collect_recheck_targets(cfg_l, st_l, '2026-12-31'), {})
+
+        # 4) timeutil.date_for 跨午夜一致性
+        dt_hk = datetime(2026, 12, 31, 23, 59, 59, tzinfo=ZoneInfo('Asia/Hong_Kong'))
+        self.assertEqual(timeutil.date_for({'schedule': {'timezone': 'Asia/Hong_Kong'}}, dt_hk), '2026-12-31')
+
+        # 5) config 与 messager_auth 校验非合法端口
+        self.assertIsNotNone(config.validate_config({'accounts': [], 'messager_auth_revocation_url': 'https://example.com:99999/rev.json'}))
+        self.assertFalse(messager_auth._is_allowed_revocation_url('https://example.com:99999/rev.json'))
+
+        # 6) gui: /api/remote-access revision 冲突返回 409；origin 默认端口归一化；update/apply 拒绝字符串 bool
+        c = gui.app.test_client()
+        with patch.object(gui, 'read_cfg', return_value={'accounts': [], 'gui_host': '127.0.0.1', 'gui_port': 8577}), \
+             patch.object(gui, '_assert_not_restarting'), \
+             patch.object(gui, '_assert_not_updating'), \
+             patch.object(gui, 'revision', return_value='rev-current'):
+            r409 = c.post('/api/remote-access', json={'revision': 'rev-stale', 'gui_public_url': 'https://example.invalid/m'})
+            self.assertEqual(r409.status_code, 409)
+        self.assertEqual(gui._normalize_origin_netloc('example.com:80', 'http'), 'example.com')
+        self.assertEqual(gui._normalize_origin_netloc('example.com:443', 'https'), 'example.com')
+        self.assertEqual(gui._normalize_origin_netloc('example.com:8443', 'https'), 'example.com:8443')
+
+        with patch.object(gui, '_assert_not_restarting'):
+            r_bad_bool = c.post('/api/update/apply', json={'async': 'false'})
+            self.assertEqual(r_bad_bool.status_code, 400)
+
+    def test_v1180_messager_resume_pending_deletes_updater_and_migration(self):
+        from core import messager, messager_corpus, messager_schedule, migration, updater
+
+        # 1) 多时段断点续发：已结束早段不滚次日，且多时段有序
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            tz = ZoneInfo('Asia/Hong_Kong')
+            cfg = {'accounts': [{'name': 'AccM', 'groups': [{'chat': '-101', 'title': 'G', 'message': 'hi'}]}], 'schedule': {'timezone': 'Asia/Hong_Kong'}}
+            svc = messager.MessagerService(lambda: cfg, lambda: False, base_dir=root)
+            now_dt = datetime(2026, 12, 31, 14, 0, tzinfo=tz)
+            prev_task = {
+                'id': 't-mw', 'name': '双时段', 'account': 'AccM', 'chat': '-101',
+                'messages': ['一', '二'], 'windows_enabled': True, 'total_count': 10, 'batch_size': 5,
+                'interval_min_seconds': 5, 'interval_max_seconds': 10,
+                'windows': [
+                    {'id': 'w2', 'start_time': '16:00', 'end_time': '18:00', 'count': 5},
+                    {'id': 'w1', 'start_time': '09:00', 'end_time': '11:00', 'count': 5},
+                ],
+            }
+            slot = {
+                'run_id': 'r-res-1',
+                'account': 'AccM',
+                'started_at': '2026-12-31T08:50:00+08:00',
+                'sent_count': 2,
+                'total_count': 10,
+                'window_constrained': True,
+                'task': prev_task,
+                'segment_progress': [
+                    {'kind': 'window', 'count': 5, 'sent': 2, 'window': {'id': 'w1', 'start_time': '09:00', 'end_time': '11:00', 'count': 5}},
+                    {'kind': 'window', 'count': 5, 'sent': 0, 'window': {'id': 'w2', 'start_time': '16:00', 'end_time': '18:00', 'count': 5}},
+                ],
+            }
+            segs = messager._rebuild_resumable_segments(slot, prev_task, 8, now_dt, None)
+            # 14:00 时 w1(09:00-11:00) 已结束应被跳过而不是滚向次日，仅保留 w2(16:00-18:00)
+            self.assertEqual([s['window']['id'] for s in segs if s.get('kind') == 'window'], ['w2'])
+
+            # 2) _save_state 合并 pending_deletes 保留较高重试进度
+            disk_state = {
+                'runs': {},
+                'pending_deletes': [{
+                    'id': 'pd-1', 'mid': '88', 'text': 'hi', 'account': 'AccM', 'chat': '-101',
+                    'due_ts': 2000.0, 'attempts': 4, 'deferred_attempts': 2, 'last_attempt_ts': 1900.0,
+                }],
+            }
+            st_file = messager._state_file(root)
+            st_file.parent.mkdir(parents=True, exist_ok=True)
+            st_file.write_text(json.dumps(disk_state, ensure_ascii=False), encoding='utf-8')
+            svc._state['pending_deletes'] = [{
+                'id': 'pd-1', 'mid': '88', 'text': 'hi', 'account': 'AccM', 'chat': '-101',
+                'due_ts': 1500.0, 'attempts': 1, 'deferred_attempts': 0, 'last_attempt_ts': 1400.0,
+            }]
+            svc._save_state()
+            saved = json.loads(st_file.read_text(encoding='utf-8'))
+            self.assertEqual(saved['pending_deletes'][0]['attempts'], 4)
+            self.assertEqual(saved['pending_deletes'][0]['deferred_attempts'], 2)
+            self.assertEqual(saved['pending_deletes'][0]['due_ts'], 2000.0)
+
+            # 3) 整套方案预约启用时 compute_upcoming_reservations 跳过子时段独立预约
+            scheme_task = {
+                'id': 't-res', 'name': '整套预约方案', 'account': 'AccM', 'chat': '-101',
+                'windows_enabled': True,
+                'windows': [{'id': 'w1', 'start_time': '15:00', 'end_time': '16:00', 'count': 3, 'schedule_mode': 'daily', 'daily_enabled': True}],
+                'reservation': {'enabled': True, 'schedule_mode': 'daily', 'start_time': '18:00', 'end_time': '19:00', 'random_start': False},
+            }
+            upcoming = messager_schedule.compute_upcoming_reservations([scheme_task], now_dt=now_dt, cfg=cfg)
+            self.assertEqual(len(upcoming), 1)
+            self.assertEqual(upcoming[0]['kind'], 'scheme')
+
+            # 4) cleanup_pending_deletes 兼容仅有 corpus_file 的任务
+            cf_info = messager_corpus.save_corpus_txt_file('demo.txt', '语料行一\n语料行二\n'.encode('utf-8'), base_dir=root)
+            svc.save_tasks([{
+                'id': 't-cf', 'name': '纯语料方案', 'account': 'AccM', 'chat': '-101',
+                'corpus_file': cf_info['entry']['id'], 'total_count': 2, 'batch_size': 2,
+                'interval_min_seconds': 5, 'interval_max_seconds': 10,
+            }], cfg)
+            svc._state['pending_deletes'] = [{
+                'id': 'pd-cf', 'mid': '99', 'text': '语料行一', 'account': 'AccM', 'chat': '-101',
+                'task_id': 't-cf', 'due_ts': 100.0, 'attempts': 0,
+            }]
+            scheduled_coros = []
+            class FakeLoop:
+                def is_running(self): return True
+                def call_soon_threadsafe(self, fn, *args):
+                    fn(*args)
+                def create_task(self, coro):
+                    scheduled_coros.append(coro)
+                    coro.close()
+                    return object()
+            try:
+                res_cl = svc.cleanup_pending_deletes(cfg, FakeLoop())
+                self.assertTrue(isinstance(res_cl, str) and bool(res_cl))
+                self.assertEqual(len(scheduled_coros), 1)
+            finally:
+                for lk in list(getattr(svc, '_run_locks', {}).values()):
+                    try:
+                        lk.release()
+                    except Exception:
+                        pass
+
+        # 5) updater.apply_update 在 cached_repo 不匹配时强制重检
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            updater._save_update_status({
+                'latest_version': '9.9.9',
+                'update_available': True,
+                'mode': 'source',
+                'target': updater.current_target(),
+                'repo': 'other-owner/other-repo',
+                'asset_name': 'demo.zip',
+                'asset_url': 'https://example.invalid/demo.zip',
+                'sha256_url': 'https://example.invalid/demo.zip.sha256',
+            }, base_dir=root)
+            rechecked = {'called': False}
+            def _fake_check(*a, **kw):
+                rechecked['called'] = True
+                return {'current_version': '1.0.0', 'latest_version': '1.0.0', 'update_available': False, 'last_error': ''}
+            with patch.object(updater, 'check_for_updates', side_effect=_fake_check):
+                out = updater.apply_update(base_dir=root, app_dir=root, repo='demo-owner/demo-repo')
+            self.assertTrue(rechecked['called'])
+            self.assertTrue(out.get('ok'))
+            self.assertFalse(out.get('updated'))
+
+        # 6) migration: 父目录链 symlink 检查在 _prepare_export_config_and_images 中生效
+        self.assertIn('_has_symlink_in_chain', migration._prepare_export_config_and_images.__code__.co_cellvars + migration._prepare_export_config_and_images.__code__.co_varnames)
+
+
 if __name__ == '__main__':
     unittest.main()

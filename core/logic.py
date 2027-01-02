@@ -382,7 +382,41 @@ _PERMANENT_FAILURE_MARKERS = (
     "FLOOD_WAIT",
     "官方频控",
     "Too Many Requests",
+    "慢速模式",
+    "slow_mode",
+    "is-error",
+    "发送失败标记",
 )
+
+_ACCOUNT_FATAL_MARKERS = (
+    "AccountFrozenError",
+    "LoginRequiredError",
+    "账号已冻结",
+    "账号被冻结",
+    "账号处于冻结",
+    "未登录",
+    "需要扫码",
+    "扫码登录",
+    "登录已失效",
+)
+
+
+def _account_has_same_day_fatal_error(acc_last, today):
+    if not isinstance(acc_last, dict):
+        return False
+    for prev in acc_last.values():
+        if not isinstance(prev, dict) or prev.get("date") != today:
+            continue
+        if prev.get("confirm") != "failed":
+            continue
+        parts = [str(prev.get("error") or "")]
+        for act in prev.get("actions") or []:
+            if isinstance(act, dict) and act.get("error"):
+                parts.append(str(act["error"]))
+        text = " ".join(p for p in parts if p).lower()
+        if text and any(m.lower() in text for m in _ACCOUNT_FATAL_MARKERS):
+            return True
+    return False
 
 
 def unsent_retry_eligible(result, today=None):
@@ -435,6 +469,8 @@ def collect_unsent_retry_targets(cfg, state, today, *, only=None, accounts=None)
         done_acc = (state or {}).get(acc_name) or {}
         if not isinstance(acc_last, dict):
             continue
+        if _account_has_same_day_fatal_error(acc_last, today):
+            continue
         groups = [g for g in (account.get("groups") or []) if isinstance(g, dict) and g.get("enabled") is not False]
         settled_systems = set()
         for grp in groups:
@@ -485,6 +521,8 @@ def collect_recheck_targets(cfg, state, today, *, only=None, accounts=None):
             continue
         acc_last = last.get(acc_name) or {}
         if not isinstance(acc_last, dict):
+            continue
+        if _account_has_same_day_fatal_error(acc_last, today):
             continue
         eligible = []
         for group in account.get("groups") or []:

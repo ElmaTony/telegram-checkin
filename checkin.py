@@ -555,7 +555,8 @@ async def scheduled_main():
         job_id = uuid.uuid4().hex
         schedule = cfg.get('schedule') if isinstance(cfg.get('schedule'), dict) else {}
         selected = schedule.get('accounts', [])
-        round_date = f"{local_now(cfg):%Y-%m-%d}"
+        from core.timeutil import date_for
+        round_date = date_for(cfg, current) if current is not None else f"{local_now(cfg):%Y-%m-%d}"
         should_enqueue_linked = False
         async with msg_svc.yield_for_checkin(timeout=90.0):
             # Reserve the round before claiming. Another GUI/CLI round can finish first.

@@ -1,7 +1,7 @@
 // ==========================================================================
-// Apple Liquid Glass 2.0 — 真实玻璃光学折射 + 动态镜面追踪 + 阻尼弹簧水透镜
+// Apple Liquid Glass 3.0 — 真实玻璃光学折射 + 动态镜面追踪 + 阻尼弹簧水透镜
 // 交互动词：Press（按压弹性）· Travel（水透镜滑移拉伸）· Hold（通透层叠）· Merge（态变融合）
-// 原则：Free at rest（静止零 rAF 消耗）、Your DOM（零侵入既有语义与测试选择器）
+// 原则：Free at rest（静止零 rAF / 零 GPU 层占用）、Your DOM（零侵入既有语义与测试选择器）
 // ==========================================================================
 
 const DEFAULT_LENS_SPECS = [
@@ -18,7 +18,6 @@ const DEFAULT_HIGHLIGHT_SELECTOR = [
  '.metric-card',
  '.overview-summary',
  '.classification-bar',
- '.task-surface',
  '.messager-checkin-surface',
  '.messager-reservations-bar',
  '.messager-auth-bar',
@@ -30,7 +29,6 @@ const DEFAULT_HIGHLIGHT_SELECTOR = [
  '.panel',
  '.pipeline-strip',
  '.history-filters-panel',
- '.log-output',
  '.inspector',
  '.sidebar-footer',
  '.job-banner',
@@ -39,13 +37,13 @@ const DEFAULT_HIGHLIGHT_SELECTOR = [
  '.m-topbar',
  '.m-banner',
  '.m-card',
- '.m-kpi',
+ '.m-kpi:not(.is-static)',
  '.m-row-card',
  '.m-seg',
  '#m-tabbar',
 ].join(',');
 
-const DEFAULT_PRESS_SELECTOR = 'button,.metric-card,.messager-preset-card,.account-card,.m-kpi[data-action],.m-row-card[data-chat-key]';
+const DEFAULT_PRESS_SELECTOR = 'button,.metric-card,.messager-preset-card,.account-card,.m-kpi[data-action]';
 
 let activeLensSpecs = DEFAULT_LENS_SPECS;
 let activeHighlightSelector = DEFAULT_HIGHLIGHT_SELECTOR;
@@ -190,9 +188,9 @@ function installOpticalSvgDefs(){
   document.documentElement.classList.add('lg-refract-ready');
   return;
  }
- const pillUrl=buildDisplacementDataUrl(224,64,30,20);
- const rimUrl=buildDisplacementDataUrl(256,96,26,18);
- const barUrl=buildDisplacementDataUrl(256,64,22,14);
+ const pillUrl=buildDisplacementDataUrl(224,64,30,17);
+ const rimUrl=buildDisplacementDataUrl(256,96,26,15);
+ const barUrl=buildDisplacementDataUrl(256,64,22,12);
  if(!pillUrl||!rimUrl||!barUrl)return;
 
  const ns='http://www.w3.org/2000/svg';
@@ -203,9 +201,9 @@ function installOpticalSvgDefs(){
  svg.innerHTML=`<defs>
   <filter id="lg-refract-pill" x="-6%" y="-6%" width="112%" height="112%" color-interpolation-filters="sRGB">
    <feImage href="${pillUrl}" x="0" y="0" width="100%" height="100%" preserveAspectRatio="none" result="map"/>
-   <feDisplacementMap in="SourceGraphic" in2="map" scale="4.6" xChannelSelector="R" yChannelSelector="G" result="dispR"/>
-   <feDisplacementMap in="SourceGraphic" in2="map" scale="6.4" xChannelSelector="R" yChannelSelector="G" result="dispG"/>
-   <feDisplacementMap in="SourceGraphic" in2="map" scale="8.2" xChannelSelector="R" yChannelSelector="G" result="dispB"/>
+   <feDisplacementMap in="SourceGraphic" in2="map" scale="3.4" xChannelSelector="R" yChannelSelector="G" result="dispR"/>
+   <feDisplacementMap in="SourceGraphic" in2="map" scale="4.5" xChannelSelector="R" yChannelSelector="G" result="dispG"/>
+   <feDisplacementMap in="SourceGraphic" in2="map" scale="5.6" xChannelSelector="R" yChannelSelector="G" result="dispB"/>
    <feColorMatrix in="dispR" type="matrix" values="1 0 0 0 0  0 0 0 0 0  0 0 0 0 0  0 0 0 0 1" result="rOnly"/>
    <feColorMatrix in="dispG" type="matrix" values="0 0 0 0 0  0 1 0 0 0  0 0 0 0 0  0 0 0 0 1" result="gOnly"/>
    <feColorMatrix in="dispB" type="matrix" values="0 0 0 0 0  0 0 0 0 0  0 0 1 0 0  0 0 0 0 1" result="bOnly"/>
@@ -215,9 +213,9 @@ function installOpticalSvgDefs(){
   </filter>
   <filter id="lg-refract-rim" x="-4%" y="-4%" width="108%" height="108%" color-interpolation-filters="sRGB">
    <feImage href="${rimUrl}" x="0" y="0" width="100%" height="100%" preserveAspectRatio="none" result="rimMap"/>
-   <feDisplacementMap in="SourceGraphic" in2="rimMap" scale="2.8" xChannelSelector="R" yChannelSelector="G" result="rimR"/>
-   <feDisplacementMap in="SourceGraphic" in2="rimMap" scale="3.9" xChannelSelector="R" yChannelSelector="G" result="rimG"/>
-   <feDisplacementMap in="SourceGraphic" in2="rimMap" scale="5.0" xChannelSelector="R" yChannelSelector="G" result="rimB"/>
+   <feDisplacementMap in="SourceGraphic" in2="rimMap" scale="2.2" xChannelSelector="R" yChannelSelector="G" result="rimR"/>
+   <feDisplacementMap in="SourceGraphic" in2="rimMap" scale="3.0" xChannelSelector="R" yChannelSelector="G" result="rimG"/>
+   <feDisplacementMap in="SourceGraphic" in2="rimMap" scale="3.8" xChannelSelector="R" yChannelSelector="G" result="rimB"/>
    <feColorMatrix in="rimR" type="matrix" values="1 0 0 0 0  0 0 0 0 0  0 0 0 0 0  0 0 0 0 1" result="rr"/>
    <feColorMatrix in="rimG" type="matrix" values="0 0 0 0 0  0 1 0 0 0  0 0 0 0 0  0 0 0 0 1" result="rg"/>
    <feColorMatrix in="rimB" type="matrix" values="0 0 0 0 0  0 0 0 0 0  0 0 1 0 0  0 0 0 0 1" result="rb"/>
@@ -227,9 +225,9 @@ function installOpticalSvgDefs(){
   </filter>
   <filter id="lg-refract-bar" x="-3%" y="-3%" width="106%" height="106%" color-interpolation-filters="sRGB">
    <feImage href="${barUrl}" x="0" y="0" width="100%" height="100%" preserveAspectRatio="none" result="barMap"/>
-   <feDisplacementMap in="SourceGraphic" in2="barMap" scale="1.8" xChannelSelector="R" yChannelSelector="G" result="barR"/>
-   <feDisplacementMap in="SourceGraphic" in2="barMap" scale="2.5" xChannelSelector="R" yChannelSelector="G" result="barG"/>
-   <feDisplacementMap in="SourceGraphic" in2="barMap" scale="3.2" xChannelSelector="R" yChannelSelector="G" result="barB"/>
+   <feDisplacementMap in="SourceGraphic" in2="barMap" scale="1.4" xChannelSelector="R" yChannelSelector="G" result="barR"/>
+   <feDisplacementMap in="SourceGraphic" in2="barMap" scale="2.0" xChannelSelector="R" yChannelSelector="G" result="barG"/>
+   <feDisplacementMap in="SourceGraphic" in2="barMap" scale="2.6" xChannelSelector="R" yChannelSelector="G" result="barB"/>
    <feColorMatrix in="barR" type="matrix" values="1 0 0 0 0  0 0 0 0 0  0 0 0 0 0  0 0 0 0 1" result="br"/>
    <feColorMatrix in="barG" type="matrix" values="0 0 0 0 0  0 1 0 0 0  0 0 0 0 0  0 0 0 0 1" result="bg"/>
    <feColorMatrix in="barB" type="matrix" values="0 0 0 0 0  0 0 0 0 0  0 0 1 0 0  0 0 0 0 1" result="bb"/>
@@ -254,6 +252,7 @@ function applyLensTransform(st){
  if(!st.el||!st.el.isConnected)return;
  if(!st.visible||st.w<4||st.h<4||prefersReducedMotion()){
   st.el.style.opacity='0';
+  st.el.style.willChange='';
   return;
  }
  st.el.style.width=`${st.w.toFixed(2)}px`;
@@ -264,6 +263,7 @@ function applyLensTransform(st){
   const sx=1.038+stretchX-stretchY*0.36;
   const sy=1.052+stretchY-stretchX*0.38;
   const dirShift=Math.max(-24,Math.min(24,(st.vx+st.vy)/40));
+  st.el.style.willChange='transform';
   st.el.classList.add('is-dragging');
   st.el.classList.remove('is-traveling');
   st.el.style.setProperty('--lg-travel','0.88');
@@ -277,12 +277,14 @@ function applyLensTransform(st){
   const sx=1+ax-ay*0.52;
   const sy=1+ay-ax*0.52;
   const dirShift=Math.max(-28,Math.min(28,(st.vx+st.vy)/38));
+  st.el.style.willChange='transform';
   st.el.classList.remove('is-dragging');
   st.el.classList.add('is-traveling');
   st.el.style.setProperty('--lg-travel',travelGlow.toFixed(3));
   st.el.style.setProperty('--lg-angle',`${(134+dirShift).toFixed(1)}deg`);
   st.el.style.transform=`translate3d(${st.x.toFixed(2)}px, ${st.y.toFixed(2)}px, 0) scale(${sx.toFixed(4)}, ${sy.toFixed(4)})`;
  }else{
+  st.el.style.willChange='';
   st.el.classList.remove('is-traveling','is-dragging');
   st.el.style.removeProperty('--lg-travel');
   st.el.style.removeProperty('--lg-angle');
@@ -442,11 +444,10 @@ export function syncLiquidGlassLenses(immediate=false){
 
 const GLASS_SURFACE_SELECTOR=[
  '.panel',
- '.task-surface',
  '.metric-card',
  '.account-card',
  '.m-card',
- '.m-kpi',
+ '.m-kpi:not(.is-static)',
  '.m-row-card',
  '.messager-preset-card',
  '.messager-runtime-slot',
@@ -581,6 +582,10 @@ function finishLensDrag(commit){
  const {container,st,started,hoverBtn,originBtn}=ctx;
  st.dragging=false;
  if(st.el)st.el.classList.remove('is-dragging');
+ if(container){
+  container.style.removeProperty('--lg-bar-pull');
+  container.style.removeProperty('--lg-bar-stretch');
+ }
  if(started){
   // 仅在同一事件循环微任务内拦截本次拖拽伴随的原生 click，避免残留定时误吞下一次真实点击
   armDragClickSuppression(container);
@@ -633,8 +638,25 @@ function bindGlobalPointerPhysics(){
     const dynMaxX=Math.max(minX,lastBtn.offsetLeft+lastBtn.offsetWidth-st.w);
     const rawX=originLeft+dx;
     let clampedX=rawX;
-    if(rawX<minX)clampedX=minX+(rawX-minX)*0.22;
-    else if(rawX>dynMaxX)clampedX=dynMaxX+(rawX-dynMaxX)*0.22;
+    let overX=0;
+    if(rawX<minX){
+     overX=rawX-minX;
+     clampedX=minX+overX*0.22;
+    }else if(rawX>dynMaxX){
+     overX=rawX-dynMaxX;
+     clampedX=dynMaxX+overX*0.22;
+    }
+    if(dragLensCtx.spec?.key==='tab'){
+     if(overX){
+      const pull=Math.max(-6,Math.min(6,overX*0.18));
+      const stretch=1+Math.min(0.016,Math.abs(overX)/360);
+      container.style.setProperty('--lg-bar-pull',`${pull.toFixed(2)}px`);
+      container.style.setProperty('--lg-bar-stretch',stretch.toFixed(4));
+     }else{
+      container.style.removeProperty('--lg-bar-pull');
+      container.style.removeProperty('--lg-bar-stretch');
+     }
+    }
     const now=performance.now();
     const dt=Math.max(8,now-dragLensCtx.lastTs);
     st.vx=((clampedX-st.x)/dt)*1000;

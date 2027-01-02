@@ -15,6 +15,15 @@ def now(cfg=None):
     return datetime.now(ZoneInfo(timezone_name(cfg) if cfg is not None else _zone.get()))
 
 
+def date_for(cfg=None, current=None):
+    tz = ZoneInfo(timezone_name(cfg) if cfg is not None else _zone.get())
+    if current is None:
+        return datetime.now(tz).date().isoformat()
+    if getattr(current, 'tzinfo', None) is None:
+        return current.replace(tzinfo=tz).date().isoformat()
+    return current.astimezone(tz).date().isoformat()
+
+
 def set_timezone(cfg):
     return _zone.set(timezone_name(cfg))
 

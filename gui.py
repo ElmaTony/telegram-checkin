@@ -46,7 +46,7 @@ from core.runner import ACTIVITY, _UI_LOCK, _blocked_systems, run_probe_round, r
 from core import state as _state_mod
 from core.state import load_state, save_state
 from core.storage import atomic_write
-from core.timeutil import now as local_now
+from core.timeutil import date_for, now as local_now
 from core import scheduler, notifications, messager, updater, migration
 from core.messager_auth import MessagerAuthError, extract_uid_from_local_storage, write_account_uid_cache
 
@@ -396,10 +396,14 @@ def _release(job_id, status='completed', error=''):
 
 
 async def _submit_scheduled(cfg, current):
+    if updater.is_updater_locked(BASE_DIR) or updater.get_update_progress().get('in_progress'):
+        return False
     await MESSAGER.wait_until_idle_slot(timeout=90.0)
     with _lock:
         _refresh_login()
         if _RESTART_STATE.get('pending') or _RESTART_STATE.get('closing'):
+            return False
+        if updater.is_updater_locked(BASE_DIR) or updater.get_update_progress().get('in_progress'):
             return False
         if BOT['busy'] or BOT['scanning']:
             return False
@@ -419,7 +423,12 @@ async def _submit_scheduled(cfg, current):
                 _release(job_id, 'cancelled')
                 return False
             _release_trigger_round_lock()
-            TRIGGER.update(only=None, chats=None, chats_by_account=None, mode='checkin', scheduled_accounts=schedule.get('accounts', []), notify=True, run_messager=True, round_lock=round_lock)
+            claimed_date = date_for(cfg, current) if current is not None else f'{local_now(cfg):%Y-%m-%d}'
+            TRIGGER.update(
+                only=None, chats=None, chats_by_account=None, mode='checkin',
+                scheduled_accounts=schedule.get('accounts', []), notify=True, run_messager=True,
+                round_lock=round_lock, round_date=claimed_date,
+            )
             round_lock = None
             TRIGGER['event'].set()
         except BaseException:
@@ -462,6 +471,7 @@ async def bot_loop():
             scheduled = bool(BOT['job'].get('scheduled'))
             scheduled_accounts = list(TRIGGER.get('scheduled_accounts') or []) if scheduled else []
             held_round_lock = TRIGGER.pop('round_lock', None)
+            claimed_round_date = TRIGGER.pop('round_date', None) if scheduled else TRIGGER.pop('round_date', None) and None
             TRIGGER['event'].clear()
             BOT['job']['status'] = 'running'
         source = '每日定时签到' if scheduled else '手动签到'
@@ -469,7 +479,7 @@ async def bot_loop():
         round_date = None
         try:
             cfg = load_config()
-            round_date = f'{local_now(cfg):%Y-%m-%d}'
+            round_date = claimed_round_date or f'{local_now(cfg):%Y-%m-%d}'
             if scheduled:
                 scheduler.complete(job_id, 'running', cfg=cfg)
             # Manual tasks explicitly choose a visible browser; never inherit an audit's mode.
@@ -1086,6 +1096,12 @@ _MAX_IMAGE_UPLOAD_BYTES = 10 * 1024 * 1024
 
 @app.post('/api/images/upload')
 def api_images_upload():
+    with _lock:
+        _assert_not_restarting()
+        _assert_not_updating()
+        _refresh_login()
+        if BOT.get('busy') and (BOT.get('job') or {}).get('mode') == 'cloud_export':
+            raise RuntimeError('当前正在导出云端迁移包，请稍候完成后再上传图片')
     uploaded = request.files.get('file') if request.files else None
     if uploaded is None:
         raise ValueError('请选择要上传的图片文件')
@@ -2524,8 +2540,14 @@ def api_update_check():
 @app.post('/api/update/apply')
 def api_update_apply():
     data = body()
-    run_async = bool(data.get('async', False))
-    auto_restart = bool(data.get('auto_restart', True))
+    raw_async = data.get('async', False)
+    raw_auto_restart = data.get('auto_restart', True)
+    if not isinstance(raw_async, bool):
+        raise ValueError('async 参数必须是布尔值')
+    if not isinstance(raw_auto_restart, bool):
+        raise ValueError('auto_restart 参数必须是布尔值')
+    run_async = raw_async
+    auto_restart = raw_auto_restart
     with _lock:
         _assert_not_restarting()
         if updater.is_updater_locked(BASE_DIR):
@@ -2668,11 +2690,12 @@ def api_cloud_export():
             raise RuntimeError('当前有正在执行的签到或群聊发言任务，请等待完成后再导出迁移数据包')
         job_id = _reserve('cloud_export', scanning=False, show_browser=False)
         BOT['job']['status'] = 'running'
-    tmp_dir = Path(tempfile.mkdtemp(prefix='tg_cloud_exp_'))
-    bundle_path = tmp_dir / 'cloud-migration-bundle.zip'
+    tmp_dir = None
     failed = None
     cancelled = False
     try:
+        tmp_dir = Path(tempfile.mkdtemp(prefix='tg_cloud_exp_'))
+        bundle_path = tmp_dir / 'cloud-migration-bundle.zip'
         with FileLock(BASE_DIR / 'data' / 'locks' / 'round.lock'):
             with _lock:
                 if BOT.get('cancel_requested'):
@@ -2697,7 +2720,8 @@ def api_cloud_export():
         failed = err
         raise
     finally:
-        shutil.rmtree(tmp_dir, ignore_errors=True)
+        if tmp_dir is not None:
+            shutil.rmtree(tmp_dir, ignore_errors=True)
         _release(job_id, 'cancelled' if cancelled else ('failed' if failed else 'completed'), '' if cancelled else (str(failed) if failed else ''))
     ver_tag = _app_version() or 'latest'
     return Response(
@@ -3379,10 +3403,14 @@ def api_remote_access():
         _assert_not_restarting()
         _assert_not_updating()
         _refresh_login()
+        if BOT.get('busy') and (BOT.get('job') or {}).get('mode') == 'cloud_export':
+            raise RuntimeError('当前正在导出云端迁移包，请稍候完成后再修改远程访问配置')
         busy_deferred = bool(restart and (BOT['busy'] or BOT['scanning'] or MESSAGER.active))
         cfg = read_cfg()
-        if data.get('revision') is not None:
-            _verify_revision(cfg, data.get('revision'))
+        if 'revision' in data and data.get('revision') is not None:
+            if not isinstance(data.get('revision'), str):
+                raise ValueError('revision 参数必须是字符串')
+            _verify_revision(data, cfg)
         new_cfg = copy.deepcopy(cfg)
         if target_host is not None:
             new_cfg['gui_host'] = target_host
@@ -3498,24 +3526,48 @@ def _extract_host_only(raw_host):
     return text
 
 
+def _normalize_origin_netloc(raw_netloc, scheme=''):
+    text = str(raw_netloc or '').strip().lower()
+    if not text:
+        return ''
+    sch = str(scheme or '').strip().lower()
+    # 剥离与协议匹配的默认端口（HTTP :80 / HTTPS :443）
+    if text.startswith('['):
+        if ']:' in text:
+            host_part, port_part = text.rsplit(':', 1)
+            if (sch == 'http' and port_part == '80') or (sch == 'https' and port_part == '443') or (not sch and port_part in ('80', '443')):
+                return host_part
+        return text
+    if text.count(':') == 1:
+        host_part, port_part = text.split(':', 1)
+        if (sch == 'http' and port_part == '80') or (sch == 'https' and port_part == '443') or (not sch and port_part in ('80', '443')):
+            return host_part
+    return text
+
+
 def _allowed_origin_netlocs():
     allowed = set()
+    req_scheme = str(request.headers.get('X-Forwarded-Proto') or request.scheme or '').split(',')[0].strip().lower()
     req_host = str(request.host or '').strip().lower()
     if req_host:
         allowed.add(req_host)
+        allowed.add(_normalize_origin_netloc(req_host, req_scheme))
     # 仅在回环反代且已启用令牌保护时接受 X-Forwarded-Host，避免外部伪造污染白名单
     if _is_loopback_peer(request.remote_addr) and bool(_current_token()):
         fwd_host = str(request.headers.get('X-Forwarded-Host') or '').split(',')[0].strip().lower()
         if fwd_host and not any(ch in fwd_host for ch in ('/', '\\', '@', ' ', '\r', '\n')):
             allowed.add(fwd_host)
+            allowed.add(_normalize_origin_netloc(fwd_host, req_scheme))
     try:
         pub = str(read_cfg().get('gui_public_url') or '').strip()
         if pub:
             parsed_pub = urllib.parse.urlsplit(pub)
             if parsed_pub.netloc:
                 allowed.add(parsed_pub.netloc.lower())
+                allowed.add(_normalize_origin_netloc(parsed_pub.netloc, parsed_pub.scheme))
     except Exception:
         pass
+    allowed.discard('')
     return allowed
 
 
@@ -3531,10 +3583,13 @@ def _require_token():
         if origin.lower() == 'null':
             return jsonify(ok=False, error='拒绝来自隔离源的跨站请求'), 403
         try:
-            origin_netloc = urllib.parse.urlsplit(origin).netloc.strip().lower()
+            parsed_origin = urllib.parse.urlsplit(origin)
+            origin_netloc = parsed_origin.netloc.strip().lower()
+            origin_norm = _normalize_origin_netloc(origin_netloc, parsed_origin.scheme)
         except ValueError:
             return jsonify(ok=False, error='无效的 Origin 请求头'), 403
-        if not origin_netloc or origin_netloc not in _allowed_origin_netlocs():
+        allowed_origins = _allowed_origin_netlocs()
+        if not origin_netloc or (origin_netloc not in allowed_origins and origin_norm not in allowed_origins):
             return jsonify(ok=False, error='拒绝跨站请求（Origin 校验未通过）'), 403
     token = _current_token()
     if token:

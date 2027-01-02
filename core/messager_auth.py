@@ -751,7 +751,10 @@ def _is_allowed_revocation_url(url):
         return False
     try:
         parsed = urllib.parse.urlsplit(text)
+        port = parsed.port
     except ValueError:
+        return False
+    if port is not None and not 1 <= port <= 65535:
         return False
     scheme = (parsed.scheme or '').lower()
     host = (parsed.hostname or '').lower()

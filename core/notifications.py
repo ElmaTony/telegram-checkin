@@ -123,20 +123,29 @@ def _error_kind(error):
 
 def _is_pre_http_handshake_error(error, *, has_http_proxy=False):
     cause = getattr(error, 'reason', error)
-    if isinstance(error, http.client.IncompleteRead) or isinstance(cause, http.client.IncompleteRead):
+    if isinstance(error, (http.client.IncompleteRead, http.client.RemoteDisconnected)) or isinstance(
+        cause, (http.client.IncompleteRead, http.client.RemoteDisconnected)
+    ):
         return False
-    if isinstance(cause, ssl.SSLError):
-        return True
     cause_low = str(cause).lower()
+    err_low = str(error).lower()
+    # 明确属于已发送 POST 后的读取超时或服务端断连，绝不重发避免微信重复推送
+    if any(
+        sig in cause_low or sig in err_low
+        for sig in ('read timed out', 'read operation timed out', 'unexpected_eof_while_reading', 'remote end closed')
+    ):
+        return False
+    if isinstance(cause, ssl.SSLEOFError) or isinstance(error, ssl.SSLEOFError):
+        # 仅当明确包含 handshake 关键字才视为握手阶段 EOF
+        return 'handshake' in cause_low or 'handshake' in err_low
+    if isinstance(cause, ssl.SSLError) or isinstance(error, ssl.SSLError):
+        return True
     if 'tunnel connection failed' in cause_low:
         return True
     if isinstance(cause, (TimeoutError, socket.timeout)) and 'handshake' in cause_low:
         return True
-    if 'read timed out' in cause_low or 'read operation timed out' in cause_low:
-        return False
     if has_http_proxy:
-        if isinstance(error, http.client.RemoteDisconnected):
-            return False
+        # 读超时与中途断连已在前方拦截；此处仅对代理建连/隧道失败回退直连一次
         if isinstance(error, urllib.error.URLError) and isinstance(
             cause, (TimeoutError, socket.timeout, ConnectionRefusedError, ConnectionResetError, socket.gaierror, OSError)
         ):

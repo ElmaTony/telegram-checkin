@@ -1048,8 +1048,20 @@ class WebEngine:
                 state = await self.page.evaluate(self._CHAT_VIEW_JS, {'peer':ref,'title':topic_clean})
                 if state['matches']:
                     return await self._enter_topic(str(topic), timeout=5)
-            row = self.page.locator(f'.chatlist-chat[data-peer-id="{ref}"]:not(.topics-slider *):visible').first
-            await row.click(timeout=2500)
+            row_handle = await self.page.evaluate_handle(r"""peer => {
+                const rows = [...document.querySelectorAll('.chatlist-chat[data-peer-id]')];
+                return rows.find(e => e.getAttribute('data-peer-id') === peer && e.checkVisibility() && !e.closest('.topics-slider') &&
+                    (!e.closest('.tabs-tab') || e.closest('.tabs-tab').classList.contains('active'))) || null;
+            }""", ref)
+            try:
+                row_el = row_handle.as_element()
+                if row_el is not None:
+                    await row_el.click(timeout=2500)
+                else:
+                    row = self.page.locator(f'.chatlist-chat[data-peer-id="{ref}"]:not(.topics-slider *):visible').first
+                    await row.click(timeout=2500)
+            finally:
+                await row_handle.dispose()
             if topic:
                 return await self._enter_topic(str(topic), timeout=5)
             return await self._wait_opened(ref, timeout=3)
@@ -1713,7 +1725,7 @@ class WebEngine:
                 if await ready(4.0):
                     return
                 try:
-                    await self.page.evaluate("h => { location.hash = h; }", target_ref)
+                    await self._set_hash(target_ref, force=True)
                 except Exception:
                     pass
                 if await ready(4.0):
@@ -1728,6 +1740,15 @@ class WebEngine:
             await self.ensure_web_k()
         except Exception:
             pass
+        # 等待 Web K SPA 外壳就绪后再推送路由，防止初始化阶段覆盖 location.hash
+        if hasattr(self.page, 'wait_for_function'):
+            try:
+                await self.page.wait_for_function(
+                    "() => !!document.querySelector('.sidebar, .chatlist-container, #auth-pages, .chat.active')",
+                    timeout=4000,
+                )
+            except Exception:
+                pass
         # 若账号已被踢出显示真实登录表单且本地无凭证，立即快速熔断避免继续盲找
         if hasattr(self.page, 'evaluate'):
             try:
@@ -1752,11 +1773,11 @@ class WebEngine:
             peer_cache = self._topic_ids.get(target_ref, {})
             direct_tid = self._configured_topic_id or peer_cache.get(str(topic).strip()) or peer_cache.get(clean_title(topic))
             if direct_tid:
-                await self.page.evaluate("h => { location.hash = h; }", f"{target_ref}?thread={direct_tid}")
+                await self._set_hash(f"{target_ref}?thread={direct_tid}", force=True)
             elif target_ref and not target_ref.startswith('@'):
-                await self.page.evaluate("h => { location.hash = h; }", target_ref)
+                await self._set_hash(target_ref, force=True)
         elif target_ref and not target_ref.startswith('@'):
-            await self.page.evaluate("h => { location.hash = h; }", target_ref)
+            await self._set_hash(target_ref, force=True)
         if await ready(8):
             return
         if title and self._expected_peer and await self._open_by_search(str(title), int(self._expected_peer), **({'allow_topic_pane': True} if topic else {})) and await ready(4 if topic else 3):
@@ -1791,17 +1812,73 @@ class WebEngine:
         return result
 
 
+    _EXTRACT_COMPOSER_TEXT_JS = r"""(el, trimResult) => {
+        if (!el) return '';
+        const hasEmojiImg = !!(el.querySelector && el.querySelector('img[alt]'));
+        let raw = '';
+        if (!hasEmojiImg) {
+            raw = (typeof el.innerText === 'string' ? el.innerText : (el.textContent || ''));
+        } else {
+            const clone = el.cloneNode(true);
+            clone.querySelectorAll('img[alt]').forEach(img => {
+                img.replaceWith(document.createTextNode(img.getAttribute('alt') || ''));
+            });
+            clone.querySelectorAll('br').forEach(br => br.replaceWith(document.createTextNode('\n')));
+            const blocks = clone.querySelectorAll('div, p');
+            blocks.forEach((blk, idx) => {
+                if (idx > 0 || blk.previousSibling) {
+                    blk.insertAdjacentText('beforebegin', '\n');
+                }
+            });
+            raw = clone.textContent || '';
+        }
+        const cleaned = String(raw || '').replace(/\r\n?/g, '\n').replace(/[\u200b-\u200f\uFEFF]/g, '');
+        return trimResult === false ? cleaned : cleaned.trim();
+    }"""
+
+    async def _set_hash(self, target_hash, *, force=False):
+        if not self.page or not hasattr(self.page, 'evaluate') or not target_hash:
+            return
+        if force:
+            await self.page.evaluate(r"""h => {
+                const wanted = String(h || '').startsWith('#') ? String(h) : ('#' + String(h));
+                if (location.hash === wanted) {
+                    try { history.replaceState(null, '', '#'); } catch {}
+                }
+                location.hash = wanted;
+            }""", str(target_hash))
+        else:
+            await self.page.evaluate("h => { location.hash = String(h || '').startsWith('#') ? String(h) : ('#' + String(h)); }", str(target_hash))
+
     async def _composer_text(self):
         try:
-            return await self.page.evaluate(r"""() => {
+            peer = str(self._expected_peer) if self._expected_peer is not None else ''
+            return await self.page.evaluate(r"""(peer) => {
                 const chats = [...document.querySelectorAll('.chat.active')].filter(c => c.checkVisibility());
-                const root = chats[chats.length - 1] || document;
+                const root = (peer && chats.find(c =>
+                    c.querySelector('.peer-title')?.dataset?.peerId === peer ||
+                    c.querySelector('.input-message-input[data-peer-id]')?.getAttribute('data-peer-id') === peer
+                )) || chats[chats.length - 1] || document;
                 const el = [...root.querySelectorAll(
                     "div[contenteditable='true'].input-message-input, div[contenteditable='true'][data-peer-id]")].find(e=>e.checkVisibility());
                 if (!el) return '';
-                const raw = (typeof el.innerText === 'string' ? el.innerText : (el.textContent || ''));
+                const hasEmojiImg = !!(el.querySelector && el.querySelector('img[alt]'));
+                let raw = '';
+                if (!hasEmojiImg) {
+                    raw = (typeof el.innerText === 'string' ? el.innerText : (el.textContent || ''));
+                } else {
+                    const clone = el.cloneNode(true);
+                    clone.querySelectorAll('img[alt]').forEach(img => {
+                        img.replaceWith(document.createTextNode(img.getAttribute('alt') || ''));
+                    });
+                    clone.querySelectorAll('br').forEach(br => br.replaceWith(document.createTextNode('\n')));
+                    clone.querySelectorAll('div, p').forEach((blk, idx) => {
+                        if (idx > 0 || blk.previousSibling) blk.insertAdjacentText('beforebegin', '\n');
+                    });
+                    raw = clone.textContent || '';
+                }
                 return raw.replace(/\r\n?/g, '\n').replace(/[\u200b-\u200f\uFEFF]/g, '').trim();
-            }""")
+            }""", peer)
         except Exception:
             return ""
 
@@ -1933,7 +2010,11 @@ class WebEngine:
                     if (!el.querySelector('img[alt]')) return null;
                     const clone = el.cloneNode(true);
                     clone.querySelectorAll('img[alt]').forEach(img => img.replaceWith(document.createTextNode(img.getAttribute('alt') || '')));
-                    return clone.innerText || clone.textContent || '';
+                    clone.querySelectorAll('br').forEach(br => br.replaceWith(document.createTextNode('\n')));
+                    clone.querySelectorAll('div, p').forEach((blk, idx) => {
+                        if (idx > 0 || blk.previousSibling) blk.insertAdjacentText('beforebegin', '\n');
+                    });
+                    return clone.textContent || '';
                 }""")
                 if isinstance(rich_plain, str):
                     plain = rich_plain
@@ -2014,7 +2095,11 @@ class WebEngine:
                         clone.querySelectorAll('img[alt]').forEach(img => {
                             img.replaceWith(document.createTextNode(img.getAttribute('alt') || ''));
                         });
-                        return clone.innerText || '';
+                        clone.querySelectorAll('br').forEach(br => br.replaceWith(document.createTextNode('\n')));
+                        clone.querySelectorAll('div, p').forEach((blk, idx) => {
+                            if (idx > 0 || blk.previousSibling) blk.insertAdjacentText('beforebegin', '\n');
+                        });
+                        return clone.textContent || '';
                     }""")
                     if isinstance(rich_text, str) and rich_text.strip() and len(rich_text) >= len(text):
                         text = rich_text
@@ -2136,13 +2221,16 @@ class WebEngine:
             log.error('[%s] %s',self.name,self.last_draft_warning)
 
     async def _last_out_mid(self):
-        """当前会话里我最后一条有效发出消息的 data-mid（限定 .chat.active 且排除 .is-error）。"""
+        """当前会话里我最后一条有效发出消息的 data-mid（优先锚定 _expected_peer 的 .chat.active 且排除 .is-error）。"""
         try:
+            peer = str(self._expected_peer) if self._expected_peer is not None else ''
             return await self.page.evaluate(
-                "() => { const chats = [...document.querySelectorAll('.chat.active')].filter(c => c.checkVisibility());"
-                " const root = chats[chats.length - 1] || document;"
+                "(peer) => { const chats = [...document.querySelectorAll('.chat.active')].filter(c => c.checkVisibility());"
+                " const root = (peer && chats.find(c => c.querySelector('.peer-title')?.dataset?.peerId === peer)) || chats[chats.length - 1] || document;"
                 " const bs = [...root.querySelectorAll('.bubbles .bubble.is-out:not(.is-error)')].filter(b=>b.checkVisibility());"
-                " return bs.length ? bs[bs.length - 1].getAttribute('data-mid') : null; }")
+                " return bs.length ? bs[bs.length - 1].getAttribute('data-mid') : null; }",
+                peer,
+            )
         except Exception:
             return None
 
@@ -2206,6 +2294,7 @@ class WebEngine:
         peer = str(boundary.get('peer') or '')
         private_chat = peer.isdigit()
         seen = set(str(m) for m in boundary.get('seen', ()))
+        baseline_max_mid = int(boundary.get('max_mid') or 0)
         # Topic views may rebuild after Enter. Observe until an ID arrives, without
         # resending; the old three-second deadline ended while the view was loading.
         while time.monotonic() < deadline:
@@ -2216,7 +2305,10 @@ class WebEngine:
                 candidates = [record for record in items
                               if record.get('out') and str(record['mid']) not in seen
                               and str(record['mid']) not in existing
-                              and record.get('ts', 0) >= cutoff]
+                              and (
+                                  record.get('ts', 0) >= cutoff
+                                  or (baseline_max_mid > 0 and _short_mid_int(peer, record.get('mid')) > baseline_max_mid)
+                              )]
                 failed_mids = {str(record['mid']) for record in candidates if record.get('failed')}
                 if failed_mids:
                     observed_ids -= failed_mids
@@ -2226,10 +2318,12 @@ class WebEngine:
                     kind = (restriction or {}).get('kind')
                     if kind == 'frozen':
                         err = AccountFrozenError(reason)
-                    elif kind == 'restricted':
+                    elif kind in ('restricted', 'slow_mode', 'flood_or_restricted'):
                         err = ChatRestrictedError(reason)
                     else:
                         err = RuntimeError(reason)
+                    if restriction:
+                        err.restriction = dict(restriction)
                     err.sent = False
                     err.uncertain = False
                     raise err
@@ -2301,10 +2395,11 @@ class WebEngine:
                 reason = restriction.get('reason') or '发送受限，消息未能发出'
                 if kind == 'frozen':
                     r_err = AccountFrozenError(reason)
-                elif kind == 'restricted':
+                elif kind in ('restricted', 'slow_mode', 'flood_or_restricted'):
                     r_err = ChatRestrictedError(reason)
                 else:
                     r_err = RuntimeError(reason)
+                r_err.restriction = dict(restriction)
                 r_err.sent = False
                 r_err.uncertain = False
                 raise r_err
@@ -2338,6 +2433,7 @@ class WebEngine:
         seen = {str(m) for m in boundary.get('seen', ())}
         existing = set(self.last_sent_mids)
         cutoff = int(capture_since) - 5
+        baseline_max_mid = int(boundary.get('max_mid') or 0)
         try:
             observed = await self.page.evaluate(self._IN_COLLECT_JS, {'peer': peer, 'reset': False})
         except Exception:
@@ -2346,7 +2442,10 @@ class WebEngine:
             record.get('out')
             and str(record['mid']) not in seen
             and str(record['mid']) not in existing
-            and record.get('ts', 0) >= cutoff
+            and (
+                record.get('ts', 0) >= cutoff
+                or (baseline_max_mid > 0 and _short_mid_int(peer, record.get('mid')) > baseline_max_mid)
+            )
             for record in observed.get('items', [])
         )
 
@@ -2418,10 +2517,11 @@ class WebEngine:
         reason = restriction.get('reason') or '发送被限制，消息未能发出'
         if kind == 'frozen':
             err = AccountFrozenError(reason)
-        elif kind == 'restricted':
+        elif kind in ('restricted', 'slow_mode', 'flood_or_restricted'):
             err = ChatRestrictedError(reason)
         else:
             err = RuntimeError(reason)
+        err.restriction = dict(restriction)
         err.sent = False
         err.uncertain = False
         raise err
@@ -2444,14 +2544,21 @@ class WebEngine:
         raise err
 
     async def _read_composer_dom_text(self, composer):
-        """Read typed text directly from the composer DOM node (independent of mocked _composer_text)."""
+        """Read typed text directly from the composer DOM node (restoring <img alt> emoji)."""
         if composer is None or not hasattr(composer, 'evaluate'):
             return None
         try:
-            raw = await composer.evaluate(r"""el => {
-                const text = (typeof el.innerText === 'string' ? el.innerText : (el.textContent || ''));
-                return text.replace(/\r\n?/g, '\n').replace(/[\u200b-\u200f\uFEFF]/g, '').trim();
-            }""")
+            raw = await composer.evaluate(self._EXTRACT_COMPOSER_TEXT_JS, True)
+            return str(raw or '')
+        except Exception:
+            return None
+
+    async def _read_composer_raw_text(self, composer):
+        """Read untrimmed composer DOM text to detect whether Enter inserted a newline (Ctrl+Enter mode)."""
+        if composer is None or not hasattr(composer, 'evaluate'):
+            return None
+        try:
+            raw = await composer.evaluate(self._EXTRACT_COMPOSER_TEXT_JS, False)
             return str(raw or '')
         except Exception:
             return None
@@ -2508,7 +2615,7 @@ class WebEngine:
             capture_since = time.time()
             btn_state = await self._click_send_button(on_dispatch=_mark_dispatched)
             if btn_state == 'not_found' and hasattr(self.page, 'query_selector_all'):
-                for _ in range(5):
+                for _ in range(16):
                     await asyncio.sleep(0.06)
                     btn_state = await self._click_send_button(on_dispatch=_mark_dispatched)
                     if btn_state != 'not_found':
@@ -2556,12 +2663,13 @@ class WebEngine:
                 return
             await self._raise_if_unsent_restricted(pre_mid, capture_since, composer)
             if not cur_text:
-                dom_text = ''
-                if hasattr(composer, 'inner_text'):
+                dom_text = await self._read_composer_dom_text(composer)
+                if dom_text is None and hasattr(composer, 'inner_text'):
                     try:
                         dom_text = (await composer.inner_text()).strip()
                     except Exception:
                         dom_text = ''
+                dom_text = str(dom_text or '').strip()
                 if not dom_text:
                     try:
                         await self._focus_composer(composer)
@@ -2570,8 +2678,10 @@ class WebEngine:
                                 await self.page.keyboard.press("Shift+Enter")
                             await self.page.keyboard.type(line, delay=random_delay(15, 35))
                         cur_text = (await self._composer_text()).strip()
-                        if not cur_text and hasattr(composer, 'inner_text'):
-                            dom_text = (await composer.inner_text()).strip()
+                        if not cur_text:
+                            dom_text = str((await self._read_composer_dom_text(composer)) or '').strip()
+                            if not dom_text and hasattr(composer, 'inner_text'):
+                                dom_text = (await composer.inner_text()).strip()
                     except Exception:
                         cur_text = ''
                     if not cur_text and not dom_text:
@@ -2581,6 +2691,7 @@ class WebEngine:
                         raise err_empty
 
             enter_pressed = False
+            raw_before_enter = await self._read_composer_raw_text(composer)
             try:
                 if cur_text and _normalize_msg_text(cur_text) != _normalize_msg_text(norm_text) and hasattr(composer, 'press'):
                     await self._focus_composer(composer)
@@ -2590,9 +2701,19 @@ class WebEngine:
                         if index:
                             await self.page.keyboard.press("Shift+Enter")
                         await self.page.keyboard.type(line, delay=random_delay(15, 35))
+                    raw_before_enter = await self._read_composer_raw_text(composer)
                 elif hasattr(composer, 'focus'):
                     await self._dismiss_transient_overlays()
                     await composer.focus()
+                # 若输入 `/` 口令触发了命令自动补全浮层，先按 Escape 收起避免 Enter 误选其他命令
+                if hasattr(self.page, 'evaluate'):
+                    try:
+                        has_ac = await self.page.evaluate(r"""() => [...document.querySelectorAll('.autocomplete-peer-helper, .autocomplete-helper')].some(el => el.checkVisibility && el.checkVisibility())""")
+                        if has_ac and hasattr(self.page, 'keyboard'):
+                            await self.page.keyboard.press('Escape')
+                            await asyncio.sleep(0.08)
+                    except Exception:
+                        pass
                 if await self._has_new_outgoing_since(pre_mid, capture_since):
                     await self._track_sent_mid(pre_mid)
                     return
@@ -2613,7 +2734,15 @@ class WebEngine:
                     return
             if not await self._has_new_outgoing_since(pre_mid, capture_since):
                 cur_after_enter = (await self._composer_text()).strip()
-                if _normalize_msg_text(cur_after_enter) == _normalize_msg_text(norm_text):
+                raw_after_enter = await self._read_composer_raw_text(composer)
+                # 仅当确认 Enter 实际新增了换行（说明账号启用 Ctrl+Enter 发送，Enter 确实未触发发送）
+                # 或无 DOM 节点可读时才回退点击发送按钮；避免高负载慢响应下二次提交
+                enter_inserted_newline = (
+                    raw_before_enter is None
+                    or raw_after_enter is None
+                    or raw_after_enter.count('\n') > raw_before_enter.count('\n')
+                )
+                if enter_inserted_newline and _normalize_msg_text(cur_after_enter) == _normalize_msg_text(norm_text):
                     retry_btn = await self._click_send_button(on_dispatch=_mark_dispatched)
                     if retry_btn in ('clicked', 'uncertain'):
                         self._start_send_clock(capture_since)
@@ -2715,18 +2844,20 @@ class WebEngine:
             return False
 
     async def send_image(self, image_path, caption):
+        self._dispatch_attempted = False
         await self._assert_media_clear()
         self._media_preview = None
         self._media_upload_started = self._media_dispatch_attempted = False
         try:
             return await self._send_image(image_path,caption)
+        except (AccountFrozenError, ChatRestrictedError, LoginRequiredError):
+            raise
         except Exception as error:
-            if (
-                self._media_dispatch_attempted
-                and not isinstance(error, (AccountFrozenError, ChatRestrictedError))
-                and getattr(error, 'sent', None) is not False
-            ):
-                error.sent = error.uncertain = True
+            if self._media_dispatch_attempted and getattr(error, 'sent', None) is not False and not getattr(error, 'uncertain', False):
+                wrapped = RuntimeError(f'已触发图片发送后出现异常，发送状态待核对；请先核对 Telegram，勿重复发送（{error}）')
+                wrapped.sent = True if getattr(error, 'sent', None) is True else None
+                wrapped.uncertain = True
+                raise wrapped from error
             raise
         finally:
             task = asyncio.create_task(self._dismiss_media_preview())
@@ -2794,7 +2925,7 @@ class WebEngine:
                 await el.dispose()
 
         await self.assert_destination(require_composer=True)
-        await self._wait_connection_ready()
+        await self._wait_connection_ready(raise_on_offline=True)
         await self._arm_popup_capture()
         # 4) 点预览层的发送按钮（Enter 在预览层不保证触发）
         btn = await self._media_control(preview,['.simple-message-input-confirm','.btn-send'],'发送按钮')
@@ -2814,7 +2945,9 @@ class WebEngine:
             await preview.wait_for_element_state('hidden',timeout=6000)
         except Exception as error:
             await self._raise_if_unsent_restricted(pre_mid, capture_since)
-            raise RuntimeError('图片发送结果待核对，请先核对消息，不要直接重发') from error
+            err = RuntimeError('图片发送结果待核对，请先核对消息，不要直接重发')
+            err.sent = err.uncertain = True
+            raise err from error
         await self._track_sent_mid(pre_mid, timeout=25.0)
 
     _ARM_POPUP_CAPTURE_JS = r"""() => {
@@ -2891,7 +3024,13 @@ class WebEngine:
             if (peer && b.dataset.peerId && b.dataset.peerId !== peer) continue;
             const mid = b.getAttribute('data-mid');
             const stamp = Number(b.getAttribute('data-timestamp') || 0);
-            const replyTo = b.getAttribute('data-reply-to-mid');
+            const replyTo = b.getAttribute('data-reply-to-mid')
+                || b.dataset?.replyToMid
+                || b.querySelector('.reply[data-mid]')?.getAttribute('data-mid')
+                || (b.message?.reply_to?.reply_to_msg_id != null ? String(b.message.reply_to.reply_to_msg_id) : null)
+                || (b.message?.replyToMsgId != null ? String(b.message.replyToMsgId) : null)
+                || (b.message?.reply_to_mid != null ? String(b.message.reply_to_mid) : null)
+                || null;
             const mentions = own ? [...new Set([...b.querySelectorAll('[data-follow], a.mention[data-peer-id], a[href^="tg://user?id="]')].map(e => e.getAttribute('data-follow') || e.getAttribute('data-peer-id') || (e.getAttribute('href') || '').replace(/^tg:\/\/user\?id=/, '')).filter(id => /^\d+$/.test(id)))] : [];
             const mentionSelf = Boolean(own && !privateChat && mentions.length === 1 && mentions[0] === String(own));
             const related = (replyTo && allowedSet.has(String(replyTo))) || ((privateChat || mentionSelf) && stamp >= Math.floor(cutoff) - 5);
@@ -2938,7 +3077,7 @@ class WebEngine:
                     allowed = self._active_mids if self._active_mids is not None else self.last_sent_mids
             handle = await self.page.evaluate_handle(self._CLICK_BUTTON_JS, {
                 "peer": peer_str,
-                "allowed": sorted(str(x) for x in allowed),
+                "allowed": sorted(_expand_peer_mids(peer_str, allowed)),
                 "privateChat": private,
                 "own": self._self_peer,
                 "cutoff": cutoff,
@@ -3083,6 +3222,7 @@ class WebEngine:
 
     async def click_existing_button(self, label, reference, earliest=0):
         """Click one incoming message's inline button within the verified conversation."""
+        self._dispatch_attempted = False
         await self.assert_destination()
         self._automation_text = None
         self._last_button_mid = None
@@ -3155,7 +3295,7 @@ class WebEngine:
             except Exception:
                 pass
             await self._dismiss_transient_overlays()
-            await self._wait_connection_ready()
+            await self._wait_connection_ready(raise_on_offline=True)
             if self.before_send:
                 await self.before_send()
             await self._arm_popup_capture()
@@ -3311,7 +3451,7 @@ class WebEngine:
         await self.assert_destination()
         started=time.monotonic()
         deadline=started+18
-        attempts=0;last_click=0;settled=None;stuck_since=None;reclicked_row=False
+        attempts=0;last_click=0;settled=None;stuck_since=None;reclicked_row=False;auto_scroll_hits=0
         while time.monotonic()<deadline:
             current=time.monotonic()
             align=attempts>0 or (stuck_since is not None and current-stuck_since>=.4)
@@ -3344,12 +3484,20 @@ class WebEngine:
                 )
             )
             effective_jump=bool(state['has_jump'] and not stale_jump_class)
+            if state.get('ready') and not state.get('has_loader') and not effective_jump and state.get('scrolled'):
+                auto_scroll_hits += 1
             if not state['ready'] and state.get('has_loader') and not effective_jump and not self._expected_topic and not reclicked_row and (current-started)>=2.5:
                 reclicked_row=True
                 await self._open_visible_chat(str(self._expected_peer))
             settled_inner=bool(state.get('has_inner') and not state.get('has_loader') and (current-started)>=1.2)
             empty_loader_settled=bool(state.get('has_inner') and state.get('at_bottom') and (state.get('scrolled_down') or state.get('empty_preview')) and not state.get('has_unread') and (current-started)>=4.5)
-            busy_group_converged=bool(state.get('ready') and not state.get('has_loader') and attempts>=3 and (current-started)>=2.5 and not effective_jump)
+            busy_group_converged=bool(
+                state.get('ready') and not state.get('has_loader') and not effective_jump
+                and (
+                    (attempts>=3 and (current-started)>=2.5)
+                    or (auto_scroll_hits>=3 and (current-started)>=2.0)
+                )
+            )
             if (state['ready'] or settled_inner or empty_loader_settled or str(self._expected_peer).isdigit()) and not waiting_initial and not waiting_unread and not waiting_stale and not effective_jump and (not state['scrolled'] or busy_group_converged):
                 settled=settled or current
                 if current-settled>=.15:
@@ -3658,10 +3806,43 @@ class WebEngine:
             except Exception:
                 pass
         data = await self.page.evaluate(self._IN_COLLECT_JS, {"peer": str(self._expected_peer), "reset": True})
+        peer_str = str(self._expected_peer)
+        short_mids = [_short_mid_int(peer_str, it.get("mid")) for it in data.get("items", [])]
+        max_mid = max((m for m in short_mids if m > 0), default=0)
         baseline = {"seen": sorted({str(it["mid"]) for it in data.get("items", [])}), "versions": {},
-                    "cutoff": time.time(), "peer": str(self._expected_peer)}
+                    "cutoff": time.time(), "peer": peer_str, "max_mid": max_mid}
         self._capture_by_chat[self._mids_chat] = baseline
         return baseline
+
+    async def inspect_message_by_mid(self, known, target_mid):
+        """只读定位指定历史/固定消息气泡采样文本与按钮变化，绝不点击或发送。"""
+        if not isinstance(known, dict) or not known.get('peer') or not target_mid or not self.page or not hasattr(self.page, 'evaluate'):
+            return
+        peer_str = str(known['peer'])
+        wanted = _expand_peer_mids(peer_str, [target_mid])
+        data = await self.page.evaluate(self._IN_COLLECT_JS, {'peer': peer_str, 'reset': False})
+        if any(str(r.get('mid') or '') in wanted for r in data.get('items', [])):
+            return
+        short_id = _short_mid_int(peer_str, target_mid)
+        if short_id <= 0:
+            return
+        route = f"{peer_str}?message={short_id}"
+        if self._expected_topic_id:
+            route += f"&thread={self._expected_topic_id}"
+        try:
+            await self._set_hash(route, force=True)
+            deadline = time.monotonic() + 2.5
+            while time.monotonic() < deadline:
+                snap = await self.page.evaluate(self._IN_COLLECT_JS, {'peer': peer_str, 'reset': False})
+                if any(str(r.get('mid') or '') in wanted for r in snap.get('items', [])):
+                    break
+                await asyncio.sleep(0.15)
+        finally:
+            try:
+                await self.page.evaluate(self._LATEST_VIEW_JS, {'peer': peer_str, 'forceClick': True})
+                await self.page.evaluate(self._LATEST_VIEW_JS, {'peer': peer_str, 'align': True})
+            except Exception:
+                pass
 
     async def watch_new_incoming(self, known, seconds, mode="after", idle_after=2.0, sent_mids=None, started_at=None, is_complete=None, *, watch_button_mid=None, button_initial_text=None, button_initial_buttons=None, check_popup=False):
         if not isinstance(known, dict) or not known.get("peer"):
@@ -3727,10 +3908,13 @@ class WebEngine:
                     self.last_sent_mids.update(allowed)
                 items = list(data.get("items", []))
                 sent_ref = float(known.get('sent_at') or known.get('cutoff') or 0)
-                allowed_int_mids = sorted(int(str(m)) for m in allowed if str(m).isdigit() and int(str(m)) > 0)
+                peer_str_w = str(known["peer"])
+                baseline_max_mid = int(known.get('max_mid') or 0)
+                allowed_expanded = _expand_peer_mids(peer_str_w, allowed)
+                allowed_short_mids = sorted({m for m in (_short_mid_int(peer_str_w, x) for x in allowed) if m > 0})
                 if any(
                     r.get('out') and r.get('removed')
-                    and (str(r.get('mid')) in allowed or (str(r.get('mid')) not in baseline_seen and r.get('ts', 0) >= int(sent_ref) - 5))
+                    and (str(r.get('mid')) in allowed_expanded or (str(r.get('mid')) not in baseline_seen and (r.get('ts', 0) >= int(sent_ref) - 5 or (baseline_max_mid > 0 and _short_mid_int(peer_str_w, r.get('mid')) > baseline_max_mid))))
                     for r in items
                 ) or any(
                     not r.get('out')
@@ -3744,7 +3928,9 @@ class WebEngine:
                     mid = str(record["mid"])
                     if record.get("out"):
                         continue
-                    exact = str(record.get("rm")) in allowed
+                    rec_short = _short_mid_int(peer_str_w, mid)
+                    rm_val = str(record.get("rm") or "").strip()
+                    exact = bool(rm_val and rm_val in allowed_expanded)
                     edited_text = bool(button_mid_str and mid == button_mid_str and eff_init_text is not None and record.get('t', '') != eff_init_text)
                     new_btns = [lbl for lbl in (record.get('btns') or []) if lbl not in initial_btns_set] if (button_mid_str and mid == button_mid_str and initial_btns_set is not None) else []
                     edited_button = edited_text or bool(new_btns)
@@ -3756,7 +3942,14 @@ class WebEngine:
                         effective_text = record.get("t") if (edited_text or not new_btns) else " / ".join(new_btns)
                     if not effective_text:
                         continue
-                    if not exact and not edited_button and record.get("ts", 0) < int(known["cutoff"]) - 5:
+                    after_our_send = bool(allowed_short_mids and rec_short > 0 and rec_short > min(allowed_short_mids))
+                    newer_than_baseline = baseline_max_mid > 0 and rec_short > baseline_max_mid and mid not in baseline_seen
+                    clock_skew_ok = after_our_send or (
+                        not allowed_short_mids
+                        and newer_than_baseline
+                        and (str(known["peer"]).isdigit() or bool(record.get("mentions")))
+                    )
+                    if not exact and not edited_button and not clock_skew_ok and record.get("ts", 0) < int(known["cutoff"]) - 5:
                         continue
                     private = str(known["peer"]).isdigit()
                     mentioned_self = False
@@ -3771,29 +3964,31 @@ class WebEngine:
                         is_mod_notice = bool(self._MODERATION_DELETE_NOTICE_RE.search(effective_text))
                         mentions = [str(m) for m in (record.get("mentions") or []) if m]
                         other_mentioned = bool(mentions) and not mentioned_self
-                        rm_str = str(record.get("rm") or "").strip()
+                        rm_str = rm_val
                         rm_points_other = bool(rm_str and (
                             rm_str in baseline_seen
-                            or any(not other.get("out") and str(other.get("mid") or "") == rm_str for other in items)
+                            or any(not other.get("out") and str(other.get("mid") or "") in _expand_peer_mids(peer_str_w, [rm_str]) for other in items)
                         ))
-                        in_window = sent_ref <= 0 or (int(sent_ref) - 2 <= int(record.get("ts") or 0) <= int(sent_ref) + 12)
+                        in_window = sent_ref <= 0 or newer_than_baseline or (int(sent_ref) - 2 <= int(record.get("ts") or 0) <= int(sent_ref) + 12)
                         if not is_mod_notice and not other_mentioned and not rm_points_other and in_window:
                             adjacent_ok = False
-                            if allowed_int_mids and mid.isdigit():
-                                mid_int = int(mid)
-                                for smid in allowed_int_mids:
-                                    if 0 < mid_int - smid <= 3:
+                            if allowed_short_mids and rec_short > 0:
+                                for smid in allowed_short_mids:
+                                    if 0 < rec_short - smid <= 3:
                                         intervening = any(
                                             not other.get("out")
-                                            and str(other.get("mid", "")).isdigit()
-                                            and smid < int(str(other.get("mid"))) < mid_int
+                                            and _short_mid_int(peer_str_w, other.get("mid")) > smid
+                                            and _short_mid_int(peer_str_w, other.get("mid")) < rec_short
                                             and not self._MODERATION_DELETE_NOTICE_RE.search(str(other.get("t") or ""))
                                             for other in items
                                         )
                                         if not intervening:
                                             adjacent_ok = True
                                             break
-                            if adjacent_ok or bool(record.get("replyDeleted")) or (not has_server_mid and bool(_EXPLICIT_RESULT.search(effective_text))):
+                            reply_del_ok = bool(record.get("replyDeleted")) and (
+                                not allowed_short_mids or rec_short <= 0 or rec_short > min(allowed_short_mids)
+                            )
+                            if adjacent_ok or reply_del_ok or (not has_server_mid and bool(_EXPLICIT_RESULT.search(effective_text))):
                                 deleted_cmd_reply = True
                     relation = 'button_edit' if edited_button else ('reply:' + str(record.get('rm')) if exact else 'reply_deleted_sent' if deleted_cmd_reply else 'mention:' + str(record['mentions'][0]) if mentioned_self else 'private' if private else 'unrelated')
                     if not edited_button and mid in seen and (mid not in known['versions'] or known['versions'][mid] == effective_text and relations.get(mid, 'unrelated') == relation):
@@ -4565,6 +4760,36 @@ class WebEngine:
                     pass
 
 
+_SUPERGROUP_MID_OFFSET = 4294967296
+
+
+def _short_mid_int(peer, mid_val):
+    s = str(mid_val or '').strip()
+    if not s.isdigit():
+        return 0
+    n = int(s)
+    if str(peer or '').startswith('-') and n >= _SUPERGROUP_MID_OFFSET:
+        return n - _SUPERGROUP_MID_OFFSET
+    return n
+
+
+def _expand_peer_mids(peer, mids):
+    out = set()
+    is_group = str(peer or '').startswith('-')
+    for m in (mids or ()):
+        s = str(m or '').strip()
+        if not s:
+            continue
+        out.add(s)
+        if is_group and s.isdigit():
+            n = int(s)
+            if n < _SUPERGROUP_MID_OFFSET:
+                out.add(str(_SUPERGROUP_MID_OFFSET + n))
+            else:
+                out.add(str(n - _SUPERGROUP_MID_OFFSET))
+    return out
+
+
 def _normalize_msg_text(value):
     return ' '.join(re.sub(r'[\u200b-\u200f\uFEFF\uFE0E\uFE0F\uE000-\uF8FF]', '', str(value or '')).split()).strip()
 
@@ -4997,9 +5222,9 @@ class HeadlessQrLoginSession:
                     try:
                         page = getattr(self.engine, 'page', None)
                         cur_url = str(getattr(page, 'url', '') or '') if page is not None else ''
-                        if '/a/' in cur_url and '/k/' not in cur_url and web_k_fix_attempts < 3 and hasattr(self.engine, 'ensure_web_k'):
-                            web_k_fix_attempts += 1
-                            await self.engine.ensure_web_k()
+                        if ('/a/' in cur_url or '/z/' in cur_url) and '/k/' not in cur_url and web_k_fix_attempts < 3 and hasattr(self.engine, 'ensure_web_k'):
+                            if await self.engine.ensure_web_k():
+                                web_k_fix_attempts += 1
                         if await self.engine._looks_logged_in_now():
                             await self._confirm_logged_in()
                             return self.snapshot()

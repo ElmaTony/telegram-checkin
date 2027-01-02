@@ -1,5 +1,24 @@
 # 更新记录
 
+## 1.18.0 — 2027-01-02
+
+- **签到核心稳定性与防重发深度加固**（`web_engine.py`、`core/runner.py`、`core/locks.py`、`core/logic.py`、`core/proxy.py`、`core/notifications.py`、`core/timeutil.py`、`checkin.py`）：
+  - **复合 Emoji 还原、精确路由与发前防双发**：新增统一 `_EXTRACT_COMPOSER_TEXT_JS` 还原 `<img alt>` Emoji 及换行，彻底修复含 Emoji 口令必败与纯 Emoji 残留误判双发；`_composer_text()` 与 `_last_out_mid()` 优先按目标会话锚定活跃 `.chat.active`；新增 `_set_hash(force=True)` 解决同值 `location.hash` NO-OP，重载后等待 SPA 外壳就绪再强推路由，`_open_via_folder()` 过滤活跃分组标签；`send_text()` 延长发前按钮等待、Enter 前自动收起 `/` 命令补全浮层且仅确认 `Ctrl+Enter` 插入换行时回退点击按钮，严防高负载慢网下双发；`send_image()` 与 `click_existing_button()` 补齐入口 `_dispatch_attempted` 重置与断网预检；`HeadlessQrLoginSession` 同步检测 `/z/` 漂移。
+  - **超级群 ID 偏移、时钟漂移免疫与活跃群收敛**：新增 `_short_mid_int()` / `_expand_peer_mids()` 修复超级群 `2^32` 偏移导致关联回复与按钮失配，扩展 `_CLICK_BUTTON_JS` 6 源 `replyTo` 提取；`snapshot_incoming()` 采集基线 `max_mid`，使 `_has_new_outgoing_since()` 与 `watch_new_incoming()` 在客户端时钟偏快时按本轮消息 ID 锚定精准归属（同时严格拦截懒加载历史旧消息）；`_scroll_chat_bottom()` 统计 `auto_scroll_hits` 修复持续刷屏活跃群无法收敛超时；新增 `inspect_message_by_mid()` 补强固定按钮消息补查。
+  - **锁冲突重试、崩溃自愈与熔断闭环**：`core/locks.py` 新增专用 `LockBusyError` 并将打开句柄纳入重试区间，`runner._launch_with_lock_retry()` 精准识别锁忙与中文冲突提示；`_execute_group_actions()` 每步归零 `_dispatch_attempted`，零发送阶段浏览器崩溃直接冒泡触发外层 2 次会话自愈重建，派发后遇冻结/掉线严守 `unconfirmed` 防重发；完整保留 `draft_warning` 于崩溃重建及同系统共享成员；`_recheck()` 允许 `sent=None` 且含 `sent_mids` 的动作安全补查并回填 `sent=True`，补查失败保留原错误并独立记录 `recheck_error`；`run_web_round()` 隔离审计写盘异常；`logic` 补入慢速模式/发送失败标记并自动熔断当日已冻结/未登录账号的补试与补查；`timeutil.date_for()` 与调度传入 `claimed_date` 修复 23:59:59 跨午夜日期错位；`proxy` 禁止域名/IP 不匹配证书降级免验并复核 Telegram 响应体，`notifications` 进一步收紧非握手 `SSLEOFError` 防重复微信推送。
+- **后端控制面、群聊发言、升级与迁移缺陷修复**（`gui.py`、`core/messager.py`、`core/messager_schedule.py`、`core/updater.py`、`core/migration.py`、`core/config.py`、`core/messager_auth.py`、`app.py`）：
+  - **控制面并发与来源校验修复**：修复 `/api/remote-access` `_verify_revision` 参数反传高危缺陷并补齐 `revision` 类型校验；归一化 Origin `:80` / `:443` 默认端口修复反代误判 403；补全 `/api/images/upload` 并发门禁、`/api/update/apply` 严格布尔参数校验与 `/api/cloud/export` 临时目录异常释放 `BOT['busy']`；补全 `messager_auth_revocation_url` 端口范围（`1–65535`）校验。
+  - **群聊发言续发、待删合并与预约托管**：新增 `_resolve_same_round_window()` 修复多时段断点续发把当日已结束早段误滚次日与多时段乱序；`_save_state()` 跨进程合并 `pending_deletes` 保留更高重试进度与退避截止时间；整套方案预约启用时跳过子时段独立触发；`_send_batch()` 与 `_run_loop()` 5 处等待唤醒点补齐 `_sync_mutable_targets()` 及清空 `hard_stop_ts=None`；`cleanup_pending_deletes()` 兼容纯 TXT 语料方案。
+  - **升级一致性、云迁移安全与 CLI 状态**：`core/updater.py` 持久化 `repo` 并在应用/定时检查时校验 `mode/target/repo` 一致性；`core/migration.py` 逐级拦截父目录 symlink 逃逸并在合并旧主机控制台字段前通过 `validate_config` 预检；`app.py --status` 优雅捕获损坏状态文件并统计待恢复草稿数。
+- **桌面端 `/` 与移动端 `/m` 全页面交互链路系统修复**（`static/app.js`、`static/mobile.js`、`static/workbench.js`、`static/views.js`、`static/messager.js`）：
+  - **桌面端 `/` 锁屏竞态、输入法与表单闭环**：`lockWorkspaceDom()` 递增全量请求序号彻底杜绝在途慢响应覆写锁屏空态；统一 `actionLockKey()` 修复异步锁失效与停止按钮复活并挂起按钮加载流光；修复中文输入法 `composing` 期间工作台刷新丢失；新增首屏 `/api/status`/`/api/config`/`/api/messager` 错误重试卡不再误显 0 账号新手页；规则编辑器手输 `chat` 实时切换 `#load-topics` 与私聊形态；清理模式与发送完毕态隐藏无效「暂停」按钮且停止按钮绑定 `__cleanup__`；修复取消自动删除残留脏态、时间输入支持 `0930`/全角格式自动归一化、手机遥控延迟生效刷新二维码并展示新令牌复制，以及历史/统计/日志过期请求与自动跟随轮询防护。
+  - **移动端 `/m` 手势、状态同步与防重发复核**：`lockMobileWorkspace()` 全面清敏并递增全量 `ReqSeq`；底部抽屉支持系统返回键（`popstate`）与顶部下拉手势关闭；详情抽屉与列表点击「立即签到」强制按最新状态复核防重发风险；日志下拉补齐 `CRITICAL`、去除行内字号覆盖并在切级失败时清理旧级日志；扫码轮询与 2FA 提交保留账号上下文；网络/更新卡片局部刷新防表单假死；补全所有发言写操作 `messagerReqSeq` 递增、状态横幅运行/告警/错误分态、方案卡子时段摘要、按横竖屏基准判定软键盘及首屏无状态守卫。
+- **Apple Liquid Glass 3.0 光学材质与物理交互升维**（`static/design-tokens.css`、`static/liquid-glass.js`、`static/app.css`、`static/mobile.css`）：
+  - **真实玻璃通透与零嵌套光学重构**：注册 `@property --lg-active` 实现平滑镜面追光呼吸过渡；重构亮/暗 L1–L3 通透度与单层锐利菲涅尔棱线（告别厚重白框与发雾）；双端顶栏与桌面粘性保存条正式启用 `#lg-refract-bar` 折射，解除移动端卡片双重模糊与底部栏水透镜双重 SVG 折射嵌套；收敛置换贴图倒角与 RGB 色散幅度，确保文字 100% 锐利。
+  - **物理交互与性能精雕**：遵循 `Free at rest` 原则仅在透镜拖拽/弹簧滑行瞬间动态开启 `will-change: transform`，静止自动释放 GPU 合成层；为异步执行按钮注入 Merge 玻璃流光加载态，升级开关水滴按压态与移动端底栏越界拖拽橡皮筋拉伸形变；补齐 `html:has(dialog[open])` 滚动穿透锁、Toast 键盘/抽屉避让与横屏安全区适配。
+- **防回归测试与公开截图同步**（`tests/test_audit_fixes.py`、`tests/browser_ui.py`、`tests/browser_mobile.py`、`docs/assets/`）：
+  - 新增 `V1180StabilityAndInteractionTests`（5 组覆盖锁冲突、Emoji/超级群 ID/时钟漂移/刷屏收敛、崩溃重建/草稿保留/补查、通知/代理/熔断/GUI 门禁及发言续发/合并/升级/迁移）及双端浏览器交互/Liquid Glass 3.0 断言；全部 **531 项单元测试 + 52 项离线自检 + 7 套双端 GUI 浏览器回归验证** 100% 通过且零 JS 错误；同步刷新 3 张经高清目视复核的匿名公开截图与 SHA-256 清单。
+
 ## 1.17.0 — 2027-01-01
 
 - **签到核心稳定性与防重发红线全面加固**（`web_engine.py`、`core/runner.py`、`core/state.py`、`core/scheduler.py`、`core/notifications.py`、`checkin.py`、`gui.py`）：

@@ -226,6 +226,11 @@
   -webkit-backdrop-filter: blur(var(--glass-blur)) saturate(var(--glass-sat));
   box-shadow: var(--glass-rim), inset 0 1.5px 0 var(--surface-lip), 0 8px 24px rgba(0, 52, 120, 0.06);
   font-size: 13px;
+  transition: --lg-active 0.28s ease;
+}
+html.lg-refract-ready .topbar {
+  backdrop-filter: blur(18px) url(#lg-refract-bar) saturate(210%);
+  -webkit-backdrop-filter: blur(18px) url(#lg-refract-bar) saturate(210%);
 }
 :root[data-theme="dark"] .topbar {
   background:
@@ -474,6 +479,7 @@ button:not(.primary) .btn-count {
 
 .overview-summary {
   position: relative;
+  isolation: isolate;
   margin-bottom: 18px;
   border: 1px solid var(--glass-border);
   border-radius: var(--r-xl);
@@ -482,7 +488,7 @@ button:not(.primary) .btn-count {
   -webkit-backdrop-filter: blur(var(--glass-blur-sm)) saturate(var(--glass-sat));
   overflow: hidden;
   box-shadow: var(--glass-rim), var(--shadow-sm);
-  transition: border-color 0.22s ease, box-shadow 0.22s ease;
+  transition: --lg-active 0.28s ease, border-color 0.22s ease, box-shadow 0.22s ease;
 }
 .overview-summary:hover,
 .task-surface:hover,
@@ -507,7 +513,7 @@ button:not(.primary) .btn-count {
   mask-composite: exclude;
   pointer-events: none;
   z-index: 2;
-  opacity: calc(0.58 + var(--lg-active, 0) * 0.42);
+  opacity: calc(0.42 + var(--lg-active, 0) * 0.44);
   transition: opacity 0.22s ease;
 }
 .summary {
@@ -1375,9 +1381,14 @@ button.filter-chip:hover:not(:disabled) { background: var(--accent-fill); border
   position: sticky;
   bottom: 14px;
   z-index: 20;
+  isolation: isolate;
   border-color: color-mix(in srgb, var(--warn) 46%, var(--glass-border-strong));
   background: var(--glass-sheen), color-mix(in srgb, var(--raised) 88%, var(--panel) 12%);
   box-shadow: var(--glass-rim), var(--shadow-lg), inset 3px 0 0 var(--warn), 0 0 22px color-mix(in srgb, var(--warn) 12%, transparent);
+}
+html.lg-refract-ready .save-bar.is-dirty {
+  backdrop-filter: url(#lg-refract-bar) blur(var(--glass-blur-md)) saturate(var(--glass-sat-strong));
+  -webkit-backdrop-filter: url(#lg-refract-bar) blur(var(--glass-blur-md)) saturate(var(--glass-sat-strong));
 }
 .save-bar.is-dirty .save-state { color: var(--warn); font-weight: 600; }
 .advanced-editor {

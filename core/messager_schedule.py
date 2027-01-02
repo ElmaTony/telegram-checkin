@@ -678,7 +678,9 @@ def compute_upcoming_reservations(tasks, runtime_state=None, now_dt=None, cfg=No
                     'estimated_total_seconds': int((eta or {}).get('total_seconds') or 0),
                 })
 
-        sched_wins = iter_scheduled_windows(raw_t, include_once=True, include_checkin_linked=not (isinstance(res_cfg, dict) and res_cfg.get('enabled')))
+        has_scheme_res = bool(isinstance(res_cfg, dict) and res_cfg.get('enabled'))
+        # 整套方案开启预约时，子时段仅作为方案内部配额由整套方案托管，不再在非预约日独立触发
+        sched_wins = [] if has_scheme_res else iter_scheduled_windows(raw_t, include_once=True, include_checkin_linked=True)
         for win in sched_wins:
             try:
                 anchor_date, start_dt, end_dt, is_active_now = resolve_next_window_anchor(win, cur_dt)

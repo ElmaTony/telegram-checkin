@@ -14,7 +14,7 @@ from .paths import BASE_DIR, resolve_image_path
 from .proxy import is_real_web_engine
 from .config import clean_title
 from .history import append_history
-from .locks import FileLock
+from .locks import FileLock, LockBusyError
 from .logic import (click_steps, delay_range, group_actions, infer_method,
                     judge_replies, merge_action_results, pick, pick_result_reply, status_of, recheck_eligible)
 from .migration import resolve_max_concurrency
@@ -84,6 +84,7 @@ def share_result_to_members(state, name, today, system, members, winner_chat):
         result = {'name': group.get('title') or chat, 'chat': chat, 'ok': True,
                   'confirm': 'success', 'clicked': False, 'with_image': False,
                   'error': None, 'sent': bool(previous.get('sent')), 'stage': 'completed', 'source': 'shared',
+                  'draft_warning': previous.get('draft_warning') or '',
                   'shared_from': {'chat': str(winner_chat), 'name': winner_name},
                   'replies': [f'共用系统「{system}」已由「{winner_name}」完成签到', *winner.get('replies', [])],
                   'evidence': winner.get('evidence', [])}
@@ -97,7 +98,13 @@ def share_result_to_members(state, name, today, system, members, winner_chat):
 def _result(group, actions, engine=None, error=None, cfg=None):
     merged = merge_action_results(actions) if actions else {'ok': False, 'clicked': False, 'with_image': False, 'error': None}
     confirms = [action.get('confirm', 'unconfirmed') for action in actions]
+    has_uncertain_dispatch = any(
+        action.get('confirm') == 'unconfirmed' and action.get('sent') is not False
+        for action in actions
+    )
     confirm = 'failed' if error or not merged['ok'] else ('failed' if 'failed' in confirms else 'unconfirmed' if 'unconfirmed' in confirms else 'success')
+    if has_uncertain_dispatch and confirm == 'failed':
+        confirm = 'unconfirmed'
     if confirm == 'success' and any(action.get('buttons_complete') is False for action in actions):
         confirm = 'unconfirmed'
     trusted = [text for action in actions for text in action.get('trusted_replies', [])]
@@ -291,6 +298,8 @@ async def _execute_group_actions(engine, state, name, group, cfg, lo, hi, today=
     group_sent_at = None
     for index, configured in enumerate(group_actions(group), 1):
         method = configured.get('method') or infer_method(configured)
+        if hasattr(engine, '_dispatch_attempted'):
+            engine._dispatch_attempted = False
         _progress(name, '准备动作', group, action=index, sent_at=group_sent_at)
         before = set(engine.last_sent_mids)
         boundary = {}
@@ -473,14 +482,28 @@ async def _execute_group_actions(engine, state, name, group, cfg, lo, hi, today=
             action['confirm'] = 'failed'
             if getattr(fatal_err, 'sent', None) is True or action['sent']:
                 action['sent'] = True
+                action['confirm'] = 'unconfirmed'
+                action['ok'] = True
+                action['warning'] = f'消息已发出，后续检测到账号异常（{fatal_err}），请先核对 Telegram'
             elif (dispatch_prepared or getattr(engine, '_dispatch_attempted', False)) and getattr(fatal_err, 'sent', None) is not False:
                 action['sent'] = None
                 action['confirm'] = 'unconfirmed'
+                action['ok'] = True
                 action['warning'] = f'发送过程中检测到账号异常（{fatal_err}），请先核对 Telegram'
             actions.append(action)
             fatal_err.partial_actions = actions
             raise
         except Exception as error:
+            if (
+                _is_browser_crash_error(error)
+                and not actions
+                and not action['sent']
+                and not dispatch_prepared
+                and not getattr(engine, '_dispatch_attempted', False)
+                and getattr(error, 'sent', None) is not True
+                and getattr(error, 'uncertain', None) is not True
+            ):
+                raise
             action['sent'] = action['sent'] or bool(getattr(error, 'sent', False))
             if action['sent']:
                 engine._next_send_at = (getattr(engine, 'send_started_monotonic', None) or time.monotonic()) + random.uniform(lo, hi)
@@ -518,12 +541,13 @@ async def _execute_group_actions(engine, state, name, group, cfg, lo, hi, today=
                         }
                         if 'button_initial_buttons' in watch_sig:
                             watch_extra['button_initial_buttons'] = action.get('button_initial_buttons')
-                    if action.get('buttons_complete') is not False or button_only:
+                    if action.get('buttons_complete') is not False or button_only or action.get('sent') is not False:
                         fallback_started = getattr(engine, 'send_started_monotonic', None)
                         if fallback_started is not None:
                             min_window = max(0.0, _group_reply_wait(group, cfg) - 2.0)
                             fallback_started = max(fallback_started, time.monotonic() - min_window)
-                        action['replies'] = await _watch_feedback(engine, boundary, group, cfg, sent_mids=action['sent_mids'], started_at=fallback_started, **watch_extra)
+                        watch_mids = sorted(getattr(engine, '_active_mids', set()) or action['sent_mids']) if method == 'command_button' else action['sent_mids']
+                        action['replies'] = await _watch_feedback(engine, boundary, group, cfg, sent_mids=watch_mids, started_at=fallback_started, **watch_extra)
                         action['sent_mids'] = getattr(engine, 'last_allowed_mids', action['sent_mids'])
                         action['trusted_replies'] = list(engine.last_replied)
                         action['evidence'] = list(engine.last_evidence)
@@ -602,6 +626,11 @@ async def _recheck(engine, group, result, cfg):
                 continue
             boundary = action.get('boundary') or {}
             if boundary.get('peer'):
+                if action.get('button_mid') and hasattr(engine, 'inspect_message_by_mid'):
+                    try:
+                        await engine.inspect_message_by_mid(boundary, action['button_mid'])
+                    except Exception:
+                        pass
                 await engine.collect_feedback_history(boundary)
                 is_group_peer = str(boundary.get('peer', '')).startswith('-')
                 # 群聊中公共固定按钮不能作为个人 sent_mids，否则群友回复该消息会被误归属到本账号
@@ -615,7 +644,7 @@ async def _recheck(engine, group, result, cfg):
             action.setdefault('buttons_complete', False)
         if action.get('buttons_complete') is False and action.get('confirm') == 'success':
             action['confirm'] = 'unconfirmed'
-        if (action.get('confirm') != 'unconfirmed' and not reviewable_failure) or not action.get('sent'):
+        if (action.get('confirm') != 'unconfirmed' and not reviewable_failure) or (not action.get('sent') and not action.get('sent_mids')):
             continue
         history = await engine.collect_feedback_history(action['boundary'])
         ids = set(action.get('sent_mids') or [])
@@ -647,6 +676,8 @@ async def _recheck(engine, group, result, cfg):
         allowed_after = [m for m in getattr(engine, 'last_allowed_mids', outgoing_mids) if m in set(outgoing_mids) or m != str(action.get('button_mid') or '')]
         action['sent_mids'] = allowed_after if outgoing_mids else action['sent_mids']
         _merge_recheck_feedback(action, engine, replies)
+        if action.get('sent') is None and (has_server_mid or action.get('trusted_replies')):
+            action['sent'] = True
         _finalize_recheck_action(action, group, cfg)
     return _result(group, result['actions'], engine, cfg=cfg)
 
@@ -720,7 +751,15 @@ async def _launch_with_lock_retry(engine, name, *, attempts=3, on_wait=None):
             return
         except RuntimeError as err:
             msg = str(err)
-            if ('已有另一个进程' in msg or '其他进程正在使用' in msg or '被占用' in msg or '占用' in msg or 'lock' in msg.lower()) and lock_try < attempts:
+            if (
+                isinstance(err, LockBusyError)
+                or '已有另一个进程' in msg
+                or '正在被其他进程使用' in msg
+                or '其他进程正在使用' in msg
+                or '被占用' in msg
+                or '占用' in msg
+                or 'lock' in msg.lower()
+            ) and lock_try < attempts:
                 if on_wait is not None:
                     on_wait(lock_try + 1, attempts)
                 await asyncio.sleep(1.5 * (lock_try + 1))
@@ -836,7 +875,7 @@ async def _web_account_worker(account, cfg, state, today, lo, hi, wait_seconds, 
                         if previous.get(field) and not result.get(field):
                             result[field] = previous[field]
                     recheck_err = f'补查未完成：{error}'
-                    result['error'] = previous['error'] if previous.get('error') else recheck_err
+                    result['error'] = previous.get('error') or recheck_err
                     result.update(recheck_error=recheck_err, stage='recheck_failed')
                 except Exception as error:
                     result = _result(group, copy.deepcopy(previous['actions']), cfg=cfg)
@@ -844,7 +883,7 @@ async def _web_account_worker(account, cfg, state, today, lo, hi, wait_seconds, 
                         if previous.get(field) and not result.get(field):
                             result[field] = previous[field]
                     recheck_err = f'补查未完成：{error}'
-                    result['error'] = previous['error'] if previous.get('error') else recheck_err
+                    result['error'] = previous.get('error') or recheck_err
                     result.update(recheck_error=recheck_err, stage='recheck_failed')
                 results[result['chat']] = (group, result)
                 _store(state, name, group, result, today)
@@ -902,10 +941,16 @@ async def _web_account_worker(account, cfg, state, today, lo, hi, wait_seconds, 
                                     and rebuilds < max_rebuilds
                                 )
                                 if safe_unsent:
+                                    saved_draft_warn = getattr(engine, 'last_draft_warning', None) or ''
                                     log.warning('[%s] %s 在未发送阶段遭遇浏览器异常，重建会话后重试一次：%s', name, group.get('title') or chat_id, first_err)
                                     await _boot_engine(recreate=True)
                                     _clear_engine_peer_state(engine)
-                                    _, actions, _, _ = await _send_group_actions(engine, state, name, group, cfg, lo, hi, today=today)
+                                    try:
+                                        _, actions, _, _ = await _send_group_actions(engine, state, name, group, cfg, lo, hi, today=today)
+                                    finally:
+                                        if saved_draft_warn:
+                                            cur_warn = getattr(engine, 'last_draft_warning', None) or ''
+                                            engine.last_draft_warning = '；'.join(filter(None, (saved_draft_warn, cur_warn)))
                                 else:
                                     raise
                             result = _result(group, actions, engine, cfg=cfg)
@@ -1126,7 +1171,10 @@ async def run_web_round(cfg, state, only=None, chats=None, chats_by_account=None
                         pass
             with _UI_LOCK:
                 ACTIVITY['act'] = ''
-            save_capture()
+            try:
+                save_capture()
+            except Exception as cap_err:
+                log.warning('保存本轮审计快照失败（不影响签到结果）：%s', cap_err)
         finally:
             if lock is not None:
                 lock.release()

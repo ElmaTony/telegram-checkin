@@ -181,8 +181,11 @@ def validate_config(cfg):
                 return 'messager_auth_revocation_url 不能包含空白或换行符'
             try:
                 parsed_rev = urllib.parse.urlsplit(rev_url)
+                rev_port = parsed_rev.port
             except ValueError:
                 return 'messager_auth_revocation_url 格式无效'
+            if rev_port is not None and not 1 <= rev_port <= 65535:
+                return 'messager_auth_revocation_url 端口必须在 1–65535 之间'
             rev_scheme = (parsed_rev.scheme or '').lower()
             rev_host = (parsed_rev.hostname or '').lower()
             rev_allowed = bool(

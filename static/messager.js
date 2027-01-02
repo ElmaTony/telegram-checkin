@@ -218,10 +218,27 @@ const MAX_PER_MINUTE_PRESETS = [
 ];
 
 export function normalizeHhmmInput(val){
- const s=String(val||'').trim();
+ let s=String(val||'').trim();
  if(!s)return '';
+ // 兼容移动端全角数字与中文冒号
+ s=s.replace(/[０-９]/g,ch=>String.fromCharCode(ch.charCodeAt(0)-0xFEE0)).replace(/[：．.]/g,':').replace(/\s+/g,'');
  const m=s.match(/^(\d{1,2}):(\d{1,2})$/);
- if(m)return `${m[1].padStart(2,'0')}:${m[2].padStart(2,'0')}`;
+ if(m){
+  const h=Number(m[1]),min=Number(m[2]);
+  if(h>=0&&h<=23&&min>=0&&min<=59)return `${String(h).padStart(2,'0')}:${String(min).padStart(2,'0')}`;
+  return `${m[1].padStart(2,'0')}:${m[2].padStart(2,'0')}`;
+ }
+ // 兼容移动端数字九宫格键盘无冒号键（如 0930 → 09:30，930 → 09:30）
+ const d4=s.match(/^(\d{2})(\d{2})$/);
+ if(d4){
+  const h=Number(d4[1]),min=Number(d4[2]);
+  if(h>=0&&h<=23&&min>=0&&min<=59)return `${d4[1]}:${d4[2]}`;
+ }
+ const d3=s.match(/^(\d)(\d{2})$/);
+ if(d3){
+  const h=Number(d3[1]),min=Number(d3[2]);
+  if(h>=0&&h<=9&&min>=0&&min<=59)return `0${d3[1]}:${d3[2]}`;
+ }
  return s;
 }
 
@@ -448,7 +465,7 @@ function canonicalMessagerTask(src,fromDraft=false){
   rest_max_seconds:Number(src?.rest_max_seconds||MESSAGER_DEFAULT_REST_MAX),
   max_per_minute:maxPerMin,
   delete_after_enabled:Boolean(src?.delete_after_enabled),
-  delete_after_seconds:Number(src?.delete_after_seconds||MESSAGER_DEFAULT_DELETE_AFTER),
+  delete_after_seconds:src?.delete_after_enabled?Number(src?.delete_after_seconds||MESSAGER_DEFAULT_DELETE_AFTER):MESSAGER_DEFAULT_DELETE_AFTER,
   join_checkin:Boolean(src?.join_checkin),
   show_browser:src?.show_browser!==undefined?Boolean(src.show_browser):true,
  };
@@ -1544,10 +1561,14 @@ export function messagerRuntimeCardHtml(runtimeOrRuns,zone='Asia/Hong_Kong',serv
   if(!slots.length)return '';
   if(slots.length===1)return messagerSlotBodyHtml(slots[0],zone,serverTime,{...slotOpts,showAccountControls:singleSlotControls});
   const activeSlots=slots.filter(isMessagerSlotActive);
+  const pausableSlots=activeSlots.filter(r=>!r.cleanup_mode&&!r.sending_finished);
   const hasFinished=slots.some(s=>!isMessagerSlotActive(s));
-  const allPaused=activeSlots.length>0&&activeSlots.every(r=>r.status==='paused');
+  const allPaused=pausableSlots.length>0&&pausableSlots.every(r=>r.status==='paused');
+  const pauseAllCtrl=pausableSlots.length
+   ?(allPaused?button('resume-messager','全部继续',{kind:'small',primary:true,iconName:'play',extra:'data-account="__all__"'}):`${button('pause-messager','全部暂停',{kind:'small',extra:'data-account="__all__"'})}${pausableSlots.some(r=>r.status==='paused')?button('resume-messager','全部继续',{kind:'small',iconName:'play',extra:'data-account="__all__"'}):''}`)
+   :'';
   const activeBtns=activeSlots.length
-   ?`${allPaused?button('resume-messager','全部继续',{kind:'small',primary:true,iconName:'play',extra:'data-account="__all__"'}):`${button('pause-messager','全部暂停',{kind:'small',extra:'data-account="__all__"'})}${activeSlots.some(r=>r.status==='paused')?button('resume-messager','全部继续',{kind:'small',iconName:'play',extra:'data-account="__all__"'}):''}`}${button('stop-messager','全部停止',{kind:'small danger',iconName:'stop',extra:'data-account="__all__"'})}`
+   ?`${pauseAllCtrl}${button('stop-messager','全部停止',{kind:'small danger',iconName:'stop',extra:'data-account="__all__"'})}`
    :'';
   const clearFinishedBtn=hasFinished?button('dismiss-messager-run','清除已结束',{kind:'small ghost',extra:'data-account="__all__"'}):'';
   const multiCtrl=(activeBtns||clearFinishedBtn)?`<div class="actions">${activeBtns}${clearFinishedBtn}</div>`:'';
@@ -1692,7 +1713,10 @@ export function messagerWindowsListHtml(draft,openPicker,disabled,maxTotal=MESSA
 }
 
 export function messagerView(state){
- if(!state.messager||!state.messagerDraft)return empty('正在读取群聊发言配置与状态…');
+ if(!state.messager||!state.messagerDraft){
+  if(state.messagerError)return `<section class="panel"><div class="empty-state"><h3>读取群聊发言状态失败</h3><p>${esc(state.messagerError)}</p><div class="empty-actions">${button('retry-connect','重新加载',{primary:true,iconName:'refresh'})}</div></div></section>`;
+  return empty('正在读取群聊发言配置与状态…');
+ }
  const draft=state.messagerDraft;
  const accounts=(state.cfg?.accounts?.length?state.cfg.accounts:state.status?.accounts)||[];
  const statusMap=new Map((state.status?.accounts||[]).map(a=>[a.name,a.status]));
@@ -1728,13 +1752,15 @@ export function messagerView(state){
  const summaryMap=new Map((liveSummary?.tasks_summary||[]).map(x=>[x.id,x]));
  const reservationsHtml=messagerReservationsBarHtml(upcomingReservations,busy,{zone,nowMs});
  const hasReservations=Boolean(reservationsHtml);
- const draftAccAttr=draft.account?`data-account="${esc(draft.account)}"`:'';
+ const draftAccAttr=cleanupBusy?'data-account="__cleanup__"':(draft.account?`data-account="${esc(draft.account)}"`:'');
+ const draftCanPause=Boolean(msgActive&&!cleanupBusy&&!draftRun?.sending_finished);
+ const stopHeaderLabel=cleanupBusy?'停止清理任务':'停止发言任务';
  const corpusFiles=Array.isArray(state.messager.corpus_files)?state.messager.corpus_files:[];
  const authBarHtml=messagerAuthBarHtml(state.messager,draft.account,{busy:globalScanBusy,syncing:Boolean(state.messagerAuthSyncing),detectingAcc:state.messagerAuthDetecting||''});
  const runtimeCardHtml=hasRuntime?messagerRuntimeCardHtml(runs,zone,nowMs/1000,{adjustDrafts:state.messagerAdjustDrafts,corpusFiles,visibleOk,maxTotal:risk.maxTotal}):'';
  const hasVisibleRuntime=Boolean(runtimeCardHtml);
 
- return `<div class="page-heading"><div><h1>群聊定量发言</h1><p class="subtitle">支持多账号并行独立发言（同账号自动排队防冲突）；已保存方案置顶显示并默认载入，支持预约启动时段、特定子时段最低条数及预计完成时间。</p></div><div class="actions"><span id="messager-dirty-tag" class="tag" ${draftDirty?'':'hidden'}>修改未保存</span>${(draft.id||msgActive)?button('new-messager-draft','新建草稿',{disabled:cleanupBusy}):''}${draft.id&&!msgActive?button('messager-save-new-preset','另存为新方案',{disabled:msgActive||busy||risk.hasViolations}):''}${button('save-messager-preset','保存为常用预设',{disabled:msgActive||busy||risk.hasViolations})}${button('messager-open-reserve','预约发言任务',{iconName:'clock',disabled:msgActive||busy})}${msgActive?`${isPaused?button('resume-messager','继续发言',{primary:true,iconName:'play',disabled:busy,extra:draftAccAttr}):pauseRequested?`${button('pause-messager','正在暂停…',{disabled:true,extra:draftAccAttr})}${button('resume-messager','继续发言',{primary:true,iconName:'play',disabled:busy,extra:draftAccAttr})}`:button('pause-messager','暂停发言',{disabled:isStopping||busy,extra:draftAccAttr})}${button('stop-messager','停止发言任务',{kind:'danger',iconName:'stop',disabled:isStopping,extra:draftAccAttr})}`:button('start-messager','立即启动发送',{primary:true,iconName:'play',disabled:busy||!risk.ok||state.messagerTopicsLoading})}</div></div>
+ return `<div class="page-heading"><div><h1>群聊定量发言</h1><p class="subtitle">支持多账号并行独立发言（同账号自动排队防冲突）；已保存方案置顶显示并默认载入，支持预约启动时段、特定子时段最低条数及预计完成时间。</p></div><div class="actions"><span id="messager-dirty-tag" class="tag" ${draftDirty?'':'hidden'}>修改未保存</span>${(draft.id||msgActive)?button('new-messager-draft','新建草稿',{disabled:cleanupBusy}):''}${draft.id&&!msgActive?button('messager-save-new-preset','另存为新方案',{disabled:msgActive||busy||risk.hasViolations}):''}${button('save-messager-preset','保存为常用预设',{disabled:msgActive||busy||risk.hasViolations})}${button('messager-open-reserve','预约发言任务',{iconName:'clock',disabled:msgActive||busy})}${msgActive?`${draftCanPause?(isPaused?button('resume-messager','继续发言',{primary:true,iconName:'play',disabled:busy,extra:draftAccAttr}):pauseRequested?`${button('pause-messager','正在暂停…',{disabled:true,extra:draftAccAttr})}${button('resume-messager','继续发言',{primary:true,iconName:'play',disabled:busy,extra:draftAccAttr})}`:button('pause-messager','暂停发言',{disabled:isStopping||busy,extra:draftAccAttr})):''}${button('stop-messager',stopHeaderLabel,{kind:'danger',iconName:'stop',disabled:isStopping,extra:draftAccAttr})}`:button('start-messager','立即启动发送',{primary:true,iconName:'play',disabled:busy||!risk.ok||state.messagerTopicsLoading})}</div></div>
  <section id="messager-auth-bar" class="panel messager-auth-bar" ${authBarHtml?'':'hidden'}>${authBarHtml}</section>
  <section id="messager-runtime-card" class="panel messager-runtime-card" ${hasVisibleRuntime?'':'hidden'}>${runtimeCardHtml}</section>
  <section id="messager-reservations-bar" class="panel messager-reservations-bar" ${hasReservations?'':'hidden'}>${reservationsHtml}</section>

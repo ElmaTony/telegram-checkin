@@ -112,8 +112,12 @@ function linkedMessagerSection(linked,mSummary,mActive,queuedIds,busy,zone='Asia
      ?`上次中断剩余 ${remToContinue} 条可续发 · 今日已发 ${sentToday}/${total}${etaInfo}`
      :`今日已发 ${sentToday} / ${total}${rem>0?`（余 ${rem} 条）`:'（今日已达目标）'}${etaInfo}`;
   const accAttr=`data-account="${esc(t.account||'')}"${slot?.run_id?` data-run-id="${esc(slot.run_id)}"`:''}`;
+  const canPauseSlot=Boolean(isRunningThis&&!slot?.cleanup_mode&&!slot?.sending_finished);
+  const pauseActionHtml=canPauseSlot
+   ?(paused?button('resume-messager','继续',{kind:'small',primary:true,iconName:'play',disabled:stopping,extra:accAttr}):pausing?`${button('pause-messager','正在暂停',{kind:'small',disabled:true,extra:accAttr})}${button('resume-messager','继续',{kind:'small',primary:true,iconName:'play',disabled:stopping,extra:accAttr})}`:button('pause-messager','暂停',{kind:'small',disabled:stopping,extra:accAttr}))
+   :'';
   const rowActions=isRunningThis
-   ?`${paused?button('resume-messager','继续',{kind:'small',primary:true,iconName:'play',disabled:stopping,extra:accAttr}):pausing?`${button('pause-messager','正在暂停',{kind:'small',disabled:true,extra:accAttr})}${button('resume-messager','继续',{kind:'small',primary:true,iconName:'play',disabled:stopping,extra:accAttr})}`:button('pause-messager','暂停',{kind:'small',disabled:stopping,extra:accAttr})}${button('stop-messager','停止',{kind:'small danger',iconName:'stop',disabled:stopping,extra:accAttr})}${button('go-messager','查看详情',{kind:'small ghost',extra:`data-id="${esc(t.id)}"`})}`
+   ?`${pauseActionHtml}${button('stop-messager','停止',{kind:'small danger',iconName:'stop',disabled:stopping,extra:accAttr})}${button('go-messager','查看详情',{kind:'small ghost',extra:`data-id="${esc(t.id)}"`})}`
    :`${canContinueThis?button('continue-messager',`继续剩余 ${remToContinue} 条`,{kind:'small',primary:true,iconName:'play',disabled:accBusy,extra:accAttr}):''}${button('run-messager-preset',rem>0?'立即发言':'再次发言',{kind:'small',disabled:accBusy,iconName:'play',extra:`data-id="${esc(t.id)}"`})}${button('go-messager','编辑方案',{kind:'small ghost',extra:`data-id="${esc(t.id)}"`})}`;
   return `<div class="messager-linked-row" data-linked-preset-id="${esc(t.id)}">
    <div class="messager-linked-main">
@@ -127,6 +131,9 @@ function linkedMessagerSection(linked,mSummary,mActive,queuedIds,busy,zone='Asia
 }
 
 export function workbench(state){
+ if(!state.status&&state.statusError){
+  return `<div class="overview-page"><section class="panel"><div class="empty-state"><h3>无法连接工作台服务</h3><p>${esc(state.statusError)}</p><div class="empty-actions">${button('retry-connect','重新连接',{primary:true,iconName:'refresh'})}</div></div></section></div>`;
+ }
  const rows=configuredRows(state.status,state.cfg);
  const validAccNames=new Set((state.status?.accounts||[]).map(a=>a.name).filter(Boolean));
  if(state.accountFilter&&validAccNames.size&&!validAccNames.has(state.accountFilter))state.accountFilter='';

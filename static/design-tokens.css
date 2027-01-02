@@ -1,26 +1,32 @@
 /* ==========================================================================
-   Telegram Check-in Workspace — Shared Apple Liquid Glass Design System
+   Telegram Check-in Workspace — Shared Apple Liquid Glass 3.0 Design System
    唯一视觉真源：Daylight & Midnight 双主题 Token、光学折射玻璃材质、
    共用交互原子与动效曲线（桌面端 / 与手机端 /m 共同引用）。
    ========================================================================== */
+
+@property --lg-active {
+  syntax: '<number>';
+  inherits: true;
+  initial-value: 0;
+}
 
 :root {
   color-scheme: light;
 
   /* 空间画布与玻璃材质四级层次：canvas(L0) → paper(L1 轻透壳层) → glass/panel(L2 Hold) → raised/lens(L3 Travel) */
-  --canvas: #d6e6fd;
-  --paper: linear-gradient(162deg, rgba(251, 253, 255, 0.74) 0%, rgba(238, 246, 255, 0.60) 54%, rgba(244, 249, 255, 0.70) 100%);
-  --glass: rgba(255, 255, 255, 0.62);
-  --panel: rgba(255, 255, 255, 0.68);
+  --canvas: #d5e6fe;
+  --paper: linear-gradient(162deg, rgba(251, 253, 255, 0.62) 0%, rgba(238, 246, 255, 0.48) 54%, rgba(244, 249, 255, 0.58) 100%);
+  --glass: rgba(255, 255, 255, 0.56);
+  --panel: rgba(255, 255, 255, 0.60);
   --panel-solid: #ffffff;
-  --rail: rgba(242, 248, 255, 0.56);
+  --rail: rgba(242, 248, 255, 0.54);
   --soft: rgba(224, 237, 254, 0.50);
   --soft-hover: rgba(208, 228, 254, 0.76);
-  --raised: rgba(255, 255, 255, 0.88);
-  --seg-active: rgba(255, 255, 255, 0.98);
+  --raised: rgba(255, 255, 255, 0.86);
+  --seg-active: rgba(255, 255, 255, 0.96);
   --lens-bg:
-    radial-gradient(124% 78% at 50% -20%, rgba(255, 255, 255, 1) 0%, rgba(255, 255, 255, 0.42) 48%, transparent 72%),
-    linear-gradient(148deg, rgba(255, 255, 255, 0.96) 0%, rgba(224, 241, 255, 0.84) 44%, rgba(236, 232, 255, 0.78) 74%, rgba(255, 255, 255, 0.94) 100%);
+    radial-gradient(124% 78% at 50% -20%, rgba(255, 255, 255, 0.98) 0%, rgba(255, 255, 255, 0.36) 48%, transparent 72%),
+    linear-gradient(148deg, rgba(255, 255, 255, 0.92) 0%, rgba(224, 241, 255, 0.76) 44%, rgba(236, 232, 255, 0.70) 74%, rgba(255, 255, 255, 0.88) 100%);
   --lens-active-text: #0050b2;
 
   /* 双主题自适应微高光语义变量（根治暗色主题硬编码浅白边） */
@@ -108,26 +114,24 @@
     inset 0 1.5px 0 rgba(255, 255, 255, 0.98),
     inset 0 -1.25px 0 rgba(196, 36, 36, 0.20);
 
-  /* 玻璃光学与边缘高光棱线（Apple Liquid Glass 2.2 黄金光学参数：真实先磨后折 + 顶部弧面高光冠） */
-  --glass-blur: 32px;
+  /* 玻璃光学与边缘高光棱线（Apple Liquid Glass 3.0：单层清澈菲涅尔 + 顶部弧面镜面冠，去除塑料白框） */
+  --glass-blur: 28px;
   --glass-blur-sm: 20px;
-  --glass-sat: 210%;
-  --glass-border: rgba(255, 255, 255, 0.82);
-  --glass-border-strong: rgba(255, 255, 255, 0.95);
-  --glass-rim: inset 0 1.5px 0 rgba(255, 255, 255, 0.98), inset 0 -1px 0 rgba(15, 58, 128, 0.09), inset 1px 0 0 rgba(255, 255, 255, 0.82), inset -1px 0 0 rgba(132, 198, 255, 0.38);
-  --glass-fresnel: linear-gradient(var(--lg-angle, 134deg), rgba(255, 255, 255, 1) 0%, rgba(255, 255, 255, 0.34) 22%, rgba(64, 168, 255, 0.50) 50%, rgba(164, 128, 255, 0.36) 74%, rgba(255, 255, 255, 0.98) 100%);
+  --glass-sat: 205%;
+  --glass-border: rgba(255, 255, 255, 0.58);
+  --glass-border-strong: rgba(255, 255, 255, 0.82);
+  --glass-rim: inset 0 1.25px 0 rgba(255, 255, 255, 0.90), inset 0 -1px 0 rgba(15, 58, 128, 0.07);
+  --glass-fresnel: linear-gradient(var(--lg-angle, 134deg), rgba(255, 255, 255, 0.94) 0%, rgba(255, 255, 255, 0.24) 24%, rgba(64, 168, 255, 0.40) 52%, rgba(164, 128, 255, 0.28) 76%, rgba(255, 255, 255, 0.88) 100%);
   --glass-sheen:
-    radial-gradient(115% 44% at 50% -18%, rgba(255, 255, 255, 0.78) 0%, rgba(255, 255, 255, 0.18) 52%, transparent 76%),
-    linear-gradient(172deg, rgba(255, 255, 255, 0.66) 0%, rgba(255, 255, 255, 0.16) 24%, rgba(255, 255, 255, 0.01) 50%, rgba(186, 222, 255, 0.08) 100%);
-  /* 卡片动态光标反射合成于背景层（置于文字下方，0 发雾） */
+    radial-gradient(115% 44% at 50% -18%, rgba(255, 255, 255, 0.72) 0%, rgba(255, 255, 255, 0.14) 52%, transparent 76%),
+    linear-gradient(172deg, rgba(255, 255, 255, 0.58) 0%, rgba(255, 255, 255, 0.12) 24%, rgba(255, 255, 255, 0.01) 50%, rgba(186, 222, 255, 0.07) 100%);
+  /* 卡片动态光标反射合成于背景层（置于文字下方，0 发雾，配合 @property --lg-active 平滑呼吸过渡） */
   --glass-specular-bg:
-    radial-gradient(220px circle at var(--lg-x, 50%) var(--lg-y, 50%), rgba(255, 255, 255, calc(0.56 * var(--lg-active, 0))), transparent 60%),
-    radial-gradient(400px circle at var(--lg-x, 50%) var(--lg-y, 50%), rgba(82, 184, 255, calc(0.22 * var(--lg-active, 0))), transparent 66%),
-    radial-gradient(520px circle at var(--lg-x, 50%) var(--lg-y, 50%), rgba(162, 134, 255, calc(0.10 * var(--lg-active, 0))), transparent 72%);
-  --lens-shadow: 0 8px 24px rgba(0, 68, 162, 0.15), 0 2px 6px rgba(15, 23, 42, 0.06), inset 0 1.5px 0 rgba(255, 255, 255, 1), inset 0 -1.25px 0 rgba(0, 122, 255, 0.28), inset 1px 0 0 rgba(255, 255, 255, 0.90);
-  --lens-sheen-opacity: 0.94;
-  --glass-specular: radial-gradient(155px circle at var(--lg-x, 50%) var(--lg-y, 50%), rgba(255, 255, 255, 0.88), transparent 64%), radial-gradient(360px circle at var(--lg-x, 50%) var(--lg-y, 50%), rgba(164, 218, 255, 0.40), transparent 66%);
-  --glass-specular-overlay: radial-gradient(145px circle at var(--lg-x, 50%) var(--lg-y, 50%), rgba(255, 255, 255, 0.44), transparent 60%), radial-gradient(320px circle at var(--lg-x, 50%) var(--lg-y, 50%), rgba(96, 192, 255, 0.18), transparent 66%);
+    radial-gradient(220px circle at var(--lg-x, 50%) var(--lg-y, 50%), rgba(255, 255, 255, calc(0.52 * var(--lg-active, 0))), transparent 60%),
+    radial-gradient(400px circle at var(--lg-x, 50%) var(--lg-y, 50%), rgba(82, 184, 255, calc(0.20 * var(--lg-active, 0))), transparent 66%),
+    radial-gradient(520px circle at var(--lg-x, 50%) var(--lg-y, 50%), rgba(162, 134, 255, calc(0.09 * var(--lg-active, 0))), transparent 72%);
+  --lens-shadow: 0 8px 24px rgba(0, 68, 162, 0.13), 0 2px 6px rgba(15, 23, 42, 0.05), inset 0 1.5px 0 rgba(255, 255, 255, 0.96), inset 0 -1px 0 rgba(0, 122, 255, 0.22);
+  --lens-sheen-opacity: 0.88;
 
   /* 排版色系 & 发丝分隔线 (WCAG AA >= 4.5:1) */
   --text: #151821;
@@ -201,18 +205,18 @@
   color-scheme: dark;
 
   --canvas: #050914;
-  --paper: linear-gradient(162deg, rgba(15, 23, 42, 0.74) 0%, rgba(10, 16, 32, 0.66) 56%, rgba(14, 21, 39, 0.72) 100%);
-  --glass: rgba(20, 30, 52, 0.60);
-  --panel: rgba(22, 33, 56, 0.62);
+  --paper: linear-gradient(162deg, rgba(15, 23, 42, 0.66) 0%, rgba(10, 16, 32, 0.58) 56%, rgba(14, 21, 39, 0.64) 100%);
+  --glass: rgba(20, 31, 56, 0.54);
+  --panel: rgba(22, 34, 60, 0.56);
   --panel-solid: #161c2b;
-  --rail: rgba(13, 18, 32, 0.58);
-  --soft: rgba(36, 49, 78, 0.52);
-  --soft-hover: rgba(54, 70, 108, 0.72);
-  --raised: rgba(21, 31, 54, 0.90);
-  --seg-active: rgba(82, 98, 136, 0.86);
+  --rail: rgba(13, 18, 32, 0.56);
+  --soft: rgba(36, 49, 78, 0.50);
+  --soft-hover: rgba(54, 70, 108, 0.70);
+  --raised: rgba(21, 31, 54, 0.86);
+  --seg-active: rgba(82, 98, 136, 0.82);
   --lens-bg:
-    radial-gradient(120% 76% at 50% -18%, rgba(255, 255, 255, 0.34) 0%, rgba(120, 196, 255, 0.14) 52%, transparent 74%),
-    linear-gradient(150deg, rgba(255, 255, 255, 0.28) 0%, rgba(82, 178, 255, 0.28) 44%, rgba(156, 128, 255, 0.22) 74%, rgba(255, 255, 255, 0.20) 100%);
+    radial-gradient(120% 76% at 50% -18%, rgba(255, 255, 255, 0.26) 0%, rgba(120, 196, 255, 0.10) 52%, transparent 74%),
+    linear-gradient(150deg, rgba(255, 255, 255, 0.18) 0%, rgba(82, 178, 255, 0.20) 44%, rgba(156, 128, 255, 0.16) 74%, rgba(255, 255, 255, 0.14) 100%);
   --lens-active-text: #f7fbff;
 
   --surface-lip: rgba(255, 255, 255, 0.22);
@@ -231,27 +235,27 @@
   --btn-sheen-hover:
     radial-gradient(125% 82% at 50% -18%, rgba(255, 255, 255, 0.34) 0%, rgba(255, 255, 255, 0.10) 54%, transparent 74%),
     linear-gradient(180deg, rgba(255, 255, 255, 0.22) 0%, rgba(114, 190, 255, 0.14) 56%, rgba(88, 168, 255, 0.12) 100%);
-  --btn-border: rgba(255, 255, 255, 0.20);
-  --btn-border-hover: rgba(132, 202, 255, 0.46);
+  --btn-border: rgba(255, 255, 255, 0.14);
+  --btn-border-hover: rgba(132, 202, 255, 0.40);
   --btn-shadow:
-    0 3px 10px rgba(0, 0, 0, 0.38),
-    0 1px 2px rgba(0, 0, 0, 0.26),
-    inset 0 1.25px 0 rgba(255, 255, 255, 0.28),
-    inset 0 -1px 0 rgba(0, 0, 0, 0.42);
+    0 3px 10px rgba(0, 0, 0, 0.36),
+    0 1px 2px rgba(0, 0, 0, 0.24),
+    inset 0 1px 0 rgba(255, 255, 255, 0.22),
+    inset 0 -1px 0 rgba(0, 0, 0, 0.38);
   --btn-shadow-hover:
-    0 8px 22px rgba(0, 0, 0, 0.50),
+    0 8px 22px rgba(0, 0, 0, 0.48),
     0 0 16px rgba(64, 160, 255, 0.20),
-    inset 0 1.5px 0 rgba(255, 255, 255, 0.40),
-    inset 0 -1px 0 rgba(108, 192, 255, 0.20);
+    inset 0 1.25px 0 rgba(255, 255, 255, 0.34),
+    inset 0 -1px 0 rgba(108, 192, 255, 0.18);
   --btn-shadow-press: inset 0 2px 4px rgba(0, 0, 0, 0.46), 0 1px 2px rgba(0, 0, 0, 0.30);
-  --btn-fresnel: linear-gradient(var(--lg-angle, 145deg), rgba(255, 255, 255, 0.44) 0%, rgba(255, 255, 255, 0.08) 36%, rgba(108, 192, 255, 0.40) 70%, rgba(255, 255, 255, 0.32) 100%);
+  --btn-fresnel: linear-gradient(var(--lg-angle, 145deg), rgba(255, 255, 255, 0.34) 0%, rgba(255, 255, 255, 0.06) 36%, rgba(108, 192, 255, 0.32) 70%, rgba(255, 255, 255, 0.24) 100%);
   --btn-primary-bg:
-    radial-gradient(120% 76% at 50% -20%, rgba(255, 255, 255, 0.46) 0%, rgba(255, 255, 255, 0.12) 48%, transparent 66%),
+    radial-gradient(120% 76% at 50% -20%, rgba(255, 255, 255, 0.42) 0%, rgba(255, 255, 255, 0.10) 48%, transparent 66%),
     linear-gradient(168deg, rgba(96, 180, 255, 0.94) 0%, rgba(38, 136, 255, 0.92) 48%, rgba(10, 98, 228, 0.96) 100%);
   --btn-primary-bg-hover:
-    radial-gradient(120% 80% at 50% -20%, rgba(255, 255, 255, 0.58) 0%, rgba(255, 255, 255, 0.18) 50%, transparent 68%),
+    radial-gradient(120% 80% at 50% -20%, rgba(255, 255, 255, 0.54) 0%, rgba(255, 255, 255, 0.16) 50%, transparent 68%),
     linear-gradient(168deg, rgba(116, 192, 255, 0.98) 0%, rgba(56, 148, 255, 0.96) 48%, rgba(20, 110, 242, 0.98) 100%);
-  --btn-primary-border: rgba(176, 222, 255, 0.46);
+  --btn-primary-border: rgba(146, 206, 255, 0.34);
   --btn-primary-shadow:
     0 8px 22px -2px rgba(40, 136, 255, 0.44),
     0 2px 6px rgba(0, 0, 0, 0.38),
@@ -279,24 +283,22 @@
   --btn-danger-shadow: 0 3px 10px rgba(0, 0, 0, 0.32), inset 0 1.25px 0 rgba(255, 208, 208, 0.28), inset 0 -1px 0 rgba(0, 0, 0, 0.32);
   --btn-danger-shadow-hover: 0 7px 20px rgba(239, 68, 68, 0.28), inset 0 1.5px 0 rgba(255, 224, 224, 0.38);
 
-  --glass-blur: 32px;
+  --glass-blur: 28px;
   --glass-blur-sm: 20px;
-  --glass-sat: 215%;
-  --glass-border: rgba(255, 255, 255, 0.17);
-  --glass-border-strong: rgba(255, 255, 255, 0.30);
-  --glass-rim: inset 0 1.25px 0 rgba(255, 255, 255, 0.28), inset 0 -1px 0 rgba(0, 0, 0, 0.50), inset 1px 0 0 rgba(255, 255, 255, 0.11), inset -1px 0 0 rgba(112, 190, 255, 0.16);
-  --glass-fresnel: linear-gradient(var(--lg-angle, 134deg), rgba(255, 255, 255, 0.50) 0%, rgba(96, 190, 255, 0.36) 36%, rgba(178, 136, 255, 0.28) 66%, rgba(255, 255, 255, 0.38) 100%);
+  --glass-sat: 210%;
+  --glass-border: rgba(255, 255, 255, 0.12);
+  --glass-border-strong: rgba(255, 255, 255, 0.22);
+  --glass-rim: inset 0 1px 0 rgba(255, 255, 255, 0.22), inset 0 -1px 0 rgba(0, 0, 0, 0.44);
+  --glass-fresnel: linear-gradient(var(--lg-angle, 134deg), rgba(255, 255, 255, 0.36) 0%, rgba(96, 190, 255, 0.26) 36%, rgba(178, 136, 255, 0.22) 66%, rgba(255, 255, 255, 0.28) 100%);
   --glass-sheen:
-    radial-gradient(115% 44% at 50% -20%, rgba(164, 214, 255, 0.14) 0%, transparent 72%),
-    linear-gradient(172deg, rgba(255, 255, 255, 0.14) 0%, rgba(255, 255, 255, 0.03) 28%, transparent 56%, rgba(96, 178, 255, 0.05) 100%);
+    radial-gradient(115% 44% at 50% -20%, rgba(164, 214, 255, 0.12) 0%, transparent 72%),
+    linear-gradient(172deg, rgba(255, 255, 255, 0.12) 0%, rgba(255, 255, 255, 0.025) 28%, transparent 56%, rgba(96, 178, 255, 0.04) 100%);
   --glass-specular-bg:
-    radial-gradient(220px circle at var(--lg-x, 50%) var(--lg-y, 50%), rgba(255, 255, 255, calc(0.17 * var(--lg-active, 0))), transparent 60%),
-    radial-gradient(400px circle at var(--lg-x, 50%) var(--lg-y, 50%), rgba(82, 176, 255, calc(0.16 * var(--lg-active, 0))), transparent 66%),
-    radial-gradient(520px circle at var(--lg-x, 50%) var(--lg-y, 50%), rgba(172, 132, 255, calc(0.08 * var(--lg-active, 0))), transparent 72%);
-  --lens-shadow: 0 10px 30px rgba(0, 0, 0, 0.56), 0 2px 8px rgba(0, 0, 0, 0.40), inset 0 1.25px 0 rgba(255, 255, 255, 0.42), inset 0 -1.25px 0 rgba(74, 166, 255, 0.36);
-  --lens-sheen-opacity: 0.46;
-  --glass-specular: radial-gradient(155px circle at var(--lg-x, 50%) var(--lg-y, 50%), rgba(255, 255, 255, 0.30), transparent 62%), radial-gradient(360px circle at var(--lg-x, 50%) var(--lg-y, 50%), rgba(96, 186, 255, 0.20), transparent 66%);
-  --glass-specular-overlay: radial-gradient(145px circle at var(--lg-x, 50%) var(--lg-y, 50%), rgba(255, 255, 255, 0.20), transparent 60%), radial-gradient(340px circle at var(--lg-x, 50%) var(--lg-y, 50%), rgba(92, 186, 255, 0.14), transparent 66%);
+    radial-gradient(220px circle at var(--lg-x, 50%) var(--lg-y, 50%), rgba(255, 255, 255, calc(0.15 * var(--lg-active, 0))), transparent 60%),
+    radial-gradient(400px circle at var(--lg-x, 50%) var(--lg-y, 50%), rgba(82, 176, 255, calc(0.14 * var(--lg-active, 0))), transparent 66%),
+    radial-gradient(520px circle at var(--lg-x, 50%) var(--lg-y, 50%), rgba(172, 132, 255, calc(0.07 * var(--lg-active, 0))), transparent 72%);
+  --lens-shadow: 0 8px 26px rgba(0, 0, 0, 0.48), 0 2px 6px rgba(0, 0, 0, 0.34), inset 0 1px 0 rgba(255, 255, 255, 0.34), inset 0 -1px 0 rgba(74, 166, 255, 0.28);
+  --lens-sheen-opacity: 0.38;
 
   --text: #f5f5f7;
   --text-2: #d3d3db;
@@ -346,18 +348,18 @@
   :root:not([data-theme="light"]) {
     color-scheme: dark;
     --canvas: #050914;
-    --paper: linear-gradient(162deg, rgba(15, 23, 42, 0.74) 0%, rgba(10, 16, 32, 0.66) 56%, rgba(14, 21, 39, 0.72) 100%);
-    --glass: rgba(20, 30, 52, 0.60);
-    --panel: rgba(22, 33, 56, 0.62);
+    --paper: linear-gradient(162deg, rgba(15, 23, 42, 0.66) 0%, rgba(10, 16, 32, 0.58) 56%, rgba(14, 21, 39, 0.64) 100%);
+    --glass: rgba(20, 31, 56, 0.54);
+    --panel: rgba(22, 34, 60, 0.56);
     --panel-solid: #161c2b;
-    --rail: rgba(13, 18, 32, 0.58);
-    --soft: rgba(36, 49, 78, 0.52);
-    --soft-hover: rgba(54, 70, 108, 0.72);
-    --raised: rgba(21, 31, 54, 0.90);
-    --seg-active: rgba(82, 98, 136, 0.86);
+    --rail: rgba(13, 18, 32, 0.56);
+    --soft: rgba(36, 49, 78, 0.50);
+    --soft-hover: rgba(54, 70, 108, 0.70);
+    --raised: rgba(21, 31, 54, 0.86);
+    --seg-active: rgba(82, 98, 136, 0.82);
     --lens-bg:
-      radial-gradient(120% 76% at 50% -18%, rgba(255, 255, 255, 0.34) 0%, rgba(120, 196, 255, 0.14) 52%, transparent 74%),
-      linear-gradient(150deg, rgba(255, 255, 255, 0.28) 0%, rgba(82, 178, 255, 0.28) 44%, rgba(156, 128, 255, 0.22) 74%, rgba(255, 255, 255, 0.20) 100%);
+      radial-gradient(120% 76% at 50% -18%, rgba(255, 255, 255, 0.26) 0%, rgba(120, 196, 255, 0.10) 52%, transparent 74%),
+      linear-gradient(150deg, rgba(255, 255, 255, 0.18) 0%, rgba(82, 178, 255, 0.20) 44%, rgba(156, 128, 255, 0.16) 74%, rgba(255, 255, 255, 0.14) 100%);
     --lens-active-text: #f7fbff;
     --surface-lip: rgba(255, 255, 255, 0.22);
     --surface-lip-soft: rgba(255, 255, 255, 0.12);
@@ -375,27 +377,27 @@
     --btn-sheen-hover:
       radial-gradient(125% 82% at 50% -18%, rgba(255, 255, 255, 0.34) 0%, rgba(255, 255, 255, 0.10) 54%, transparent 74%),
       linear-gradient(180deg, rgba(255, 255, 255, 0.22) 0%, rgba(114, 190, 255, 0.14) 56%, rgba(88, 168, 255, 0.12) 100%);
-    --btn-border: rgba(255, 255, 255, 0.20);
-    --btn-border-hover: rgba(132, 202, 255, 0.46);
+    --btn-border: rgba(255, 255, 255, 0.14);
+    --btn-border-hover: rgba(132, 202, 255, 0.40);
     --btn-shadow:
-      0 3px 10px rgba(0, 0, 0, 0.38),
-      0 1px 2px rgba(0, 0, 0, 0.26),
-      inset 0 1.25px 0 rgba(255, 255, 255, 0.28),
-      inset 0 -1px 0 rgba(0, 0, 0, 0.42);
+      0 3px 10px rgba(0, 0, 0, 0.36),
+      0 1px 2px rgba(0, 0, 0, 0.24),
+      inset 0 1px 0 rgba(255, 255, 255, 0.22),
+      inset 0 -1px 0 rgba(0, 0, 0, 0.38);
     --btn-shadow-hover:
-      0 8px 22px rgba(0, 0, 0, 0.50),
+      0 8px 22px rgba(0, 0, 0, 0.48),
       0 0 16px rgba(64, 160, 255, 0.20),
-      inset 0 1.5px 0 rgba(255, 255, 255, 0.40),
-      inset 0 -1px 0 rgba(108, 192, 255, 0.20);
+      inset 0 1.25px 0 rgba(255, 255, 255, 0.34),
+      inset 0 -1px 0 rgba(108, 192, 255, 0.18);
     --btn-shadow-press: inset 0 2px 4px rgba(0, 0, 0, 0.46), 0 1px 2px rgba(0, 0, 0, 0.30);
-    --btn-fresnel: linear-gradient(var(--lg-angle, 145deg), rgba(255, 255, 255, 0.44) 0%, rgba(255, 255, 255, 0.08) 36%, rgba(108, 192, 255, 0.40) 70%, rgba(255, 255, 255, 0.32) 100%);
+    --btn-fresnel: linear-gradient(var(--lg-angle, 145deg), rgba(255, 255, 255, 0.34) 0%, rgba(255, 255, 255, 0.06) 36%, rgba(108, 192, 255, 0.32) 70%, rgba(255, 255, 255, 0.24) 100%);
     --btn-primary-bg:
-      radial-gradient(120% 76% at 50% -20%, rgba(255, 255, 255, 0.46) 0%, rgba(255, 255, 255, 0.12) 48%, transparent 66%),
+      radial-gradient(120% 76% at 50% -20%, rgba(255, 255, 255, 0.42) 0%, rgba(255, 255, 255, 0.10) 48%, transparent 66%),
       linear-gradient(168deg, rgba(96, 180, 255, 0.94) 0%, rgba(38, 136, 255, 0.92) 48%, rgba(10, 98, 228, 0.96) 100%);
     --btn-primary-bg-hover:
-      radial-gradient(120% 80% at 50% -20%, rgba(255, 255, 255, 0.58) 0%, rgba(255, 255, 255, 0.18) 50%, transparent 68%),
+      radial-gradient(120% 80% at 50% -20%, rgba(255, 255, 255, 0.54) 0%, rgba(255, 255, 255, 0.16) 50%, transparent 68%),
       linear-gradient(168deg, rgba(116, 192, 255, 0.98) 0%, rgba(56, 148, 255, 0.96) 48%, rgba(20, 110, 242, 0.98) 100%);
-    --btn-primary-border: rgba(176, 222, 255, 0.46);
+    --btn-primary-border: rgba(146, 206, 255, 0.34);
     --btn-primary-shadow:
       0 8px 22px -2px rgba(40, 136, 255, 0.44),
       0 2px 6px rgba(0, 0, 0, 0.38),
@@ -422,24 +424,22 @@
     --btn-danger-border-hover: rgba(252, 148, 148, 0.58);
     --btn-danger-shadow: 0 3px 10px rgba(0, 0, 0, 0.32), inset 0 1.25px 0 rgba(255, 208, 208, 0.28), inset 0 -1px 0 rgba(0, 0, 0, 0.32);
     --btn-danger-shadow-hover: 0 7px 20px rgba(239, 68, 68, 0.28), inset 0 1.5px 0 rgba(255, 224, 224, 0.38);
-    --glass-blur: 32px;
+    --glass-blur: 28px;
     --glass-blur-sm: 20px;
-    --glass-sat: 215%;
-    --glass-border: rgba(255, 255, 255, 0.17);
-    --glass-border-strong: rgba(255, 255, 255, 0.30);
-    --glass-rim: inset 0 1.25px 0 rgba(255, 255, 255, 0.28), inset 0 -1px 0 rgba(0, 0, 0, 0.50), inset 1px 0 0 rgba(255, 255, 255, 0.11), inset -1px 0 0 rgba(112, 190, 255, 0.16);
-    --glass-fresnel: linear-gradient(var(--lg-angle, 134deg), rgba(255, 255, 255, 0.50) 0%, rgba(96, 190, 255, 0.36) 36%, rgba(178, 136, 255, 0.28) 66%, rgba(255, 255, 255, 0.38) 100%);
+    --glass-sat: 210%;
+    --glass-border: rgba(255, 255, 255, 0.12);
+    --glass-border-strong: rgba(255, 255, 255, 0.22);
+    --glass-rim: inset 0 1px 0 rgba(255, 255, 255, 0.22), inset 0 -1px 0 rgba(0, 0, 0, 0.44);
+    --glass-fresnel: linear-gradient(var(--lg-angle, 134deg), rgba(255, 255, 255, 0.36) 0%, rgba(96, 190, 255, 0.26) 36%, rgba(178, 136, 255, 0.22) 66%, rgba(255, 255, 255, 0.28) 100%);
     --glass-sheen:
-      radial-gradient(115% 44% at 50% -20%, rgba(164, 214, 255, 0.14) 0%, transparent 72%),
-      linear-gradient(172deg, rgba(255, 255, 255, 0.14) 0%, rgba(255, 255, 255, 0.03) 28%, transparent 56%, rgba(96, 178, 255, 0.05) 100%);
+      radial-gradient(115% 44% at 50% -20%, rgba(164, 214, 255, 0.12) 0%, transparent 72%),
+      linear-gradient(172deg, rgba(255, 255, 255, 0.12) 0%, rgba(255, 255, 255, 0.025) 28%, transparent 56%, rgba(96, 178, 255, 0.04) 100%);
     --glass-specular-bg:
-      radial-gradient(220px circle at var(--lg-x, 50%) var(--lg-y, 50%), rgba(255, 255, 255, calc(0.17 * var(--lg-active, 0))), transparent 60%),
-      radial-gradient(400px circle at var(--lg-x, 50%) var(--lg-y, 50%), rgba(82, 176, 255, calc(0.16 * var(--lg-active, 0))), transparent 66%),
-      radial-gradient(520px circle at var(--lg-x, 50%) var(--lg-y, 50%), rgba(172, 132, 255, calc(0.08 * var(--lg-active, 0))), transparent 72%);
-    --lens-shadow: 0 10px 30px rgba(0, 0, 0, 0.56), 0 2px 8px rgba(0, 0, 0, 0.40), inset 0 1.25px 0 rgba(255, 255, 255, 0.42), inset 0 -1.25px 0 rgba(74, 166, 255, 0.36);
-    --lens-sheen-opacity: 0.46;
-    --glass-specular: radial-gradient(155px circle at var(--lg-x, 50%) var(--lg-y, 50%), rgba(255, 255, 255, 0.30), transparent 62%), radial-gradient(360px circle at var(--lg-x, 50%) var(--lg-y, 50%), rgba(96, 186, 255, 0.20), transparent 66%);
-    --glass-specular-overlay: radial-gradient(145px circle at var(--lg-x, 50%) var(--lg-y, 50%), rgba(255, 255, 255, 0.20), transparent 60%), radial-gradient(340px circle at var(--lg-x, 50%) var(--lg-y, 50%), rgba(92, 186, 255, 0.14), transparent 66%);
+      radial-gradient(220px circle at var(--lg-x, 50%) var(--lg-y, 50%), rgba(255, 255, 255, calc(0.15 * var(--lg-active, 0))), transparent 60%),
+      radial-gradient(400px circle at var(--lg-x, 50%) var(--lg-y, 50%), rgba(82, 176, 255, calc(0.14 * var(--lg-active, 0))), transparent 66%),
+      radial-gradient(520px circle at var(--lg-x, 50%) var(--lg-y, 50%), rgba(172, 132, 255, calc(0.07 * var(--lg-active, 0))), transparent 72%);
+    --lens-shadow: 0 8px 26px rgba(0, 0, 0, 0.48), 0 2px 6px rgba(0, 0, 0, 0.34), inset 0 1px 0 rgba(255, 255, 255, 0.34), inset 0 -1px 0 rgba(74, 166, 255, 0.28);
+    --lens-sheen-opacity: 0.38;
     --text: #f5f5f7;
     --text-2: #d3d3db;
     --muted: #a6a9b6;
@@ -599,7 +599,6 @@ pre {
   pointer-events: none;
   overflow: hidden;
   opacity: 0;
-  will-change: transform, width, height;
 }
 .lg-lens::before {
   content: "";
@@ -613,7 +612,7 @@ pre {
   mask: linear-gradient(#000 0 0) content-box, linear-gradient(#000 0 0);
   mask-composite: exclude;
   pointer-events: none;
-  opacity: 0.88;
+  opacity: 0.72;
 }
 .lg-lens::after {
   content: "";
@@ -626,34 +625,34 @@ pre {
   pointer-events: none;
 }
 html.lg-refract-ready .lg-lens {
-  backdrop-filter: blur(8px) url(#lg-refract-pill) saturate(215%) brightness(1.04);
-  -webkit-backdrop-filter: blur(8px) url(#lg-refract-pill) saturate(215%) brightness(1.04);
+  backdrop-filter: blur(8px) url(#lg-refract-pill) saturate(210%) brightness(1.03);
+  -webkit-backdrop-filter: blur(8px) url(#lg-refract-pill) saturate(210%) brightness(1.03);
 }
 :root[data-theme="dark"].lg-refract-ready .lg-lens {
-  backdrop-filter: blur(8px) url(#lg-refract-pill) saturate(220%) brightness(1.08);
-  -webkit-backdrop-filter: blur(8px) url(#lg-refract-pill) saturate(220%) brightness(1.08);
+  backdrop-filter: blur(8px) url(#lg-refract-pill) saturate(215%) brightness(1.06);
+  -webkit-backdrop-filter: blur(8px) url(#lg-refract-pill) saturate(215%) brightness(1.06);
 }
 @media (prefers-color-scheme: dark) {
   :root:not([data-theme="light"]).lg-refract-ready .lg-lens {
-    backdrop-filter: blur(8px) url(#lg-refract-pill) saturate(220%) brightness(1.08);
-    -webkit-backdrop-filter: blur(8px) url(#lg-refract-pill) saturate(220%) brightness(1.08);
+    backdrop-filter: blur(8px) url(#lg-refract-pill) saturate(215%) brightness(1.06);
+    -webkit-backdrop-filter: blur(8px) url(#lg-refract-pill) saturate(215%) brightness(1.06);
   }
 }
 .lg-lens.is-traveling {
-  filter: brightness(calc(1.04 + var(--lg-travel, 0.3) * 0.09)) saturate(calc(1.04 + var(--lg-travel, 0.3) * 0.14));
-  box-shadow: var(--lens-shadow), 0 0 calc(20px + var(--lg-travel, 0.3) * 20px) color-mix(in srgb, var(--accent) 34%, transparent);
+  filter: brightness(calc(1.02 + var(--lg-travel, 0.3) * 0.05)) saturate(calc(1.04 + var(--lg-travel, 0.3) * 0.14));
+  box-shadow: var(--lens-shadow), 0 0 calc(18px + var(--lg-travel, 0.3) * 18px) color-mix(in srgb, var(--accent) 30%, transparent);
 }
 .lg-lens.is-traveling::before,
 .lg-lens.is-dragging::before {
-  opacity: 1;
+  opacity: 0.96;
 }
 .lg-lens.is-dragging {
-  filter: brightness(1.10) saturate(1.18);
-  box-shadow: var(--lens-shadow), 0 12px 32px color-mix(in srgb, var(--accent) 36%, transparent);
+  filter: brightness(1.05) saturate(1.16);
+  box-shadow: var(--lens-shadow), 0 12px 30px color-mix(in srgb, var(--accent) 32%, transparent);
 }
 .lg-lens.is-pressed {
-  filter: brightness(1.07) saturate(1.12);
-  box-shadow: var(--lens-shadow), 0 0 22px color-mix(in srgb, var(--accent) 34%, transparent);
+  filter: brightness(1.04) saturate(1.10);
+  box-shadow: var(--lens-shadow), 0 0 20px color-mix(in srgb, var(--accent) 30%, transparent);
 }
 
 /* ==========================================================================
@@ -700,7 +699,7 @@ button {
   mask: linear-gradient(#000 0 0) content-box, linear-gradient(#000 0 0);
   mask-composite: exclude;
   pointer-events: none;
-  opacity: calc(0.68 + var(--lg-active, 0) * 0.32);
+  opacity: calc(0.46 + var(--lg-active, 0) * 0.42);
   transition: opacity 0.22s ease;
 }
 :where(button, a.btn-link):not(.theme-btn):not(.metric-card):not(.row-title):not(.stats-row):not(.picker-trigger):not(.time-cell):not(.tz-option):not(.filter-chip):not(.draft-indicator):not(.m-kpi):not([data-action="manage-account"]):not([data-page]):not([data-tab]):not([data-filter]):not([data-action="set-status-filter"])::after {
@@ -736,6 +735,19 @@ button:disabled {
   box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.32);
   transform: none;
   filter: saturate(0.55);
+}
+/* Merge 交互动词：异步提交按钮液态微光扫过反馈 */
+button[data-lg-loading="1"] {
+  opacity: 0.78;
+  cursor: progress;
+}
+@media (prefers-reduced-motion: no-preference) {
+  button[data-lg-loading="1"]::after {
+    opacity: 1;
+    width: 46%;
+    background: linear-gradient(90deg, transparent, color-mix(in srgb, var(--surface-lip) 58%, transparent), transparent);
+    animation: lg-sheen-slide 1.5s cubic-bezier(0.4, 0, 0.2, 1) infinite;
+  }
 }
 button .icon { width: 15px; height: 15px; opacity: 0.88; transition: transform 0.2s cubic-bezier(0.22, 1.32, 0.36, 1), opacity 0.16s ease; }
 button:hover:not(:disabled) .icon { transform: scale(1.08); opacity: 1; }
@@ -1215,6 +1227,7 @@ h1, h2, h3, .eyebrow, .small-note, .surface-title > h2, .surface-title > .small-
 
 .panel {
   position: relative;
+  isolation: isolate;
   margin-bottom: 18px;
   padding: 20px 22px;
   border: 1px solid var(--glass-border);
@@ -1223,7 +1236,7 @@ h1, h2, h3, .eyebrow, .small-note, .surface-title > h2, .surface-title > .small-
   backdrop-filter: blur(var(--glass-blur-sm)) saturate(var(--glass-sat));
   -webkit-backdrop-filter: blur(var(--glass-blur-sm)) saturate(var(--glass-sat));
   box-shadow: var(--glass-rim), var(--shadow-sm);
-  transition: border-color 0.22s ease, box-shadow 0.22s ease;
+  transition: --lg-active 0.28s ease, border-color 0.22s ease, box-shadow 0.22s ease;
 }
 .panel::before,
 .messager-preset-card::before,
@@ -1245,7 +1258,7 @@ h1, h2, h3, .eyebrow, .small-note, .surface-title > h2, .surface-title > .small-
   mask-composite: exclude;
   pointer-events: none;
   z-index: 2;
-  opacity: calc(0.56 + var(--lg-active, 0) * 0.44);
+  opacity: calc(0.42 + var(--lg-active, 0) * 0.44);
   transition: opacity 0.22s ease;
 }
 /* 动态光标反射改由容器 background-image (--glass-specular-bg) 承载，零遮罩发雾 */
@@ -2274,7 +2287,10 @@ html.lg-refract-ready .picker-popover {
 }
 .switch-toggle input[type="checkbox"]:active:not(:disabled)::after,
 .m-switch-row input[type="checkbox"]:active:not(:disabled)::after {
-  width: 20px;
+  width: 21px;
+  background: radial-gradient(circle at 42% 30%, rgba(255, 255, 255, 0.96) 0%, rgba(226, 242, 255, 0.68) 64%, rgba(255, 255, 255, 0.88) 100%);
+  box-shadow: 0 2px 8px color-mix(in srgb, var(--accent) 32%, rgba(15, 23, 42, 0.22)), inset 0 1px 1px rgba(255, 255, 255, 1), 0 0 0 1px rgba(255, 255, 255, 0.72);
+  transform: scale(1.08);
 }
 .switch-toggle input[type="checkbox"]:checked,
 .m-switch-row input[type="checkbox"]:checked {
@@ -2291,7 +2307,7 @@ html.lg-refract-ready .picker-popover {
 }
 .switch-toggle input[type="checkbox"]:checked:active:not(:disabled)::after,
 .m-switch-row input[type="checkbox"]:checked:active:not(:disabled)::after {
-  transform: translateX(12px);
+  transform: translateX(11px) scale(1.08);
 }
 .switch-toggle input[type="checkbox"]:disabled,
 .m-switch-row input[type="checkbox"]:disabled {

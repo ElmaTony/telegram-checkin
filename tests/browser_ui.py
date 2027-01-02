@@ -23,7 +23,7 @@ CFG={'group_delay_seconds':1,'account_delay_seconds':2,'reply_wait_seconds':6,'a
 
 
 async def main():
- cfg=copy.deepcopy(CFG);posts=[];errors=[];topic_calls=[];history_calls=[];history_multi_page=False;history_fail_once=False;force_401=False;revision='initial';busy=False
+ cfg=copy.deepcopy(CFG);posts=[];errors=[];topic_calls=[];history_calls=[];history_multi_page=False;history_fail_once=False;force_401=False;status_fail_once=False;revision='initial';busy=False
  status={'today':'2026-10-30','busy':False,'accounts':[], 'progress':{}, 'probe':{'running':False,'result':None},'job':None}
  for a in cfg['accounts']:
   groups=[]
@@ -41,7 +41,7 @@ async def main():
   status['accounts'].append({'name':a['name'],'status':'上次已登录','total':len(groups),'done':sum(g['confirm']=='success' for g in groups),'groups':groups})
 
  async def intercept(route):
-  nonlocal cfg,revision,busy,history_fail_once
+  nonlocal cfg,revision,busy,history_fail_once,status_fail_once
   req=route.request;path=urlparse(req.url).path
   if force_401 and req.headers.get('x-token','')!='valid-v116-tok':
    return await route.fulfill(status=401,json={'ok':False,'error':'需要访问令牌'})
@@ -61,7 +61,11 @@ async def main():
    if path=='/api/remote-access':return await route.fulfill(json={'ok':True,'gui_public_url':'https://example.invalid/m','revision':'ra-1'})
    return await route.fulfill(json={'ok':True})
   if path=='/api/config':return await route.fulfill(json={**cfg,'_revision':revision})
-  if path=='/api/status':return await route.fulfill(json=status)
+  if path=='/api/status':
+   if status_fail_once:
+    status_fail_once=False
+    return await route.fulfill(status=500,json={'ok':False,'error':'模拟状态服务暂不可用'})
+   return await route.fulfill(json=status)
   if path=='/api/dialogs':return await route.fulfill(json={'ok':True,'dialogs':[{'id':'-401','title':"O'Reilly <group>",'type':'群组','is_forum':False},{'id':'-402','title':'新社区','type':'群组','is_forum':False}],'folders':['签到'],'cached':True,'updated':'2026-10-30 20:00'})
   if path=='/api/topics':topic_calls.append(req.url);return await route.fulfill(json={'ok':True,'is_forum':False,'topics':[]})
   if path=='/api/history':
@@ -635,6 +639,45 @@ async def main():
   assert '工作台已锁定' in await page2.locator('#main').inner_text()
   force_401=False
   await page2.close()
+
+  # v1.18.0: 1) 规则编辑器手输 chat 实时切换 #load-topics 可用态；2) Liquid Glass 3.0 .topbar 启用 #lg-refract-bar 且静止透镜无常驻 will-change；3) 首屏 /api/status 500 显示错误重试卡而非 0 账号空态
+  await page.get_by_role('button',name='账号与规则',exact=True).click()
+  await page.locator('[data-action="edit-group"][data-index="0"]').click()
+  chat_inp=page.locator('[data-editor="chat"]')
+  load_topics_btn=page.locator('#load-topics')
+  await chat_inp.fill('')
+  assert await load_topics_btn.is_disabled()
+  await chat_inp.fill('123456789')
+  assert '机器人或私聊' in await page.locator('.topic-field').inner_text()
+  await chat_inp.fill('-100888777')
+  assert not await load_topics_btn.is_disabled()
+  await page.locator('#modal [data-action="close-modal"]').first.click()
+  await page.locator('#modal').wait_for(state='hidden')
+
+  await page.get_by_role('button',name='签到工作台',exact=True).click()
+  await page.wait_for_timeout(350)
+  lg3_desk=await page.evaluate('''() => {
+   const topbar = document.querySelector('.topbar');
+   const lens = document.querySelector('#navigation > .lg-lens');
+   return {
+    refractReady: document.documentElement.classList.contains('lg-refract-ready'),
+    topbarBackdrop: topbar ? (getComputedStyle(topbar).backdropFilter || getComputedStyle(topbar).webkitBackdropFilter || '') : '',
+    lensWillChange: lens ? lens.style.willChange : 'missing',
+   };
+  }''')
+  assert (not lg3_desk['refractReady']) or ('lg-refract-bar' in lg3_desk['topbarBackdrop']), lg3_desk
+  assert lg3_desk['lensWillChange'] == '', lg3_desk
+
+  page3=await browser.new_page(viewport={'width':1440,'height':900})
+  page3.on('pageerror',lambda e:errors.append(str(e)))
+  await page3.route('**/api/**',intercept)
+  status_fail_once=True
+  await page3.goto(BASE_URL)
+  await page3.locator('[data-action="retry-connect"]').wait_for(state='visible')
+  assert '模拟状态服务暂不可用' in await page3.locator('#main').inner_text()
+  await page3.locator('[data-action="retry-connect"]').click()
+  await page3.locator('tbody tr[data-row-key]').first.wait_for(state='visible')
+  await page3.close()
 
   await browser.close()
  assert not errors,errors

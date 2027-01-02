@@ -163,12 +163,26 @@ def main():
                 cfg = read_config()
             except (Exception, SystemExit) as err:
                 cfg_error = str(err)
-        st = load_state()
+        st = {}
+        state_error = ''
+        try:
+            st = load_state()
+        except Exception as err:
+            state_error = str(err)
         today = f'{local_now(cfg):%Y-%m-%d}'
         accounts = cfg.get('accounts') or []
         profiles_dir = BASE_DIR / 'data' / 'web_profiles'
         logged_in_count = 0
         staged_sessions = 0
+        pending_draft_backups = 0
+        if profiles_dir.is_dir():
+            for prof in profiles_dir.iterdir():
+                drafts_dir = prof / 'checkin-drafts'
+                if drafts_dir.is_dir():
+                    try:
+                        pending_draft_backups += sum(1 for f in drafts_dir.glob('*.json') if f.is_file())
+                    except OSError:
+                        pass
         counts = {'success': 0, 'unconfirmed': 0, 'failed': 0, 'pending': 0}
         total_groups = 0
         disabled_groups = 0
@@ -221,7 +235,7 @@ def main():
         else:
             service_running = True
         print(json.dumps({
-            'ok': not cfg_error,
+            'ok': not cfg_error and not state_error,
             'version': ver,
             'data_home': str(BASE_DIR),
             'service_running': service_running,
@@ -229,6 +243,8 @@ def main():
             'low_resource_mode': is_low_resource_mode(cfg, headless=bool(cfg.get('web_headless', False))),
             'config_exists': CONFIG_PATH.is_file(),
             'config_error': cfg_error,
+            'state_error': state_error,
+            'pending_draft_backups': pending_draft_backups,
             'today': today,
             'accounts_total': len(accounts),
             'accounts_logged_in': logged_in_count,
@@ -256,7 +272,7 @@ def main():
             'notification': notifications.last_status(),
             'update': updater.read_update_status(),
         }, ensure_ascii=False, indent=2))
-        return 0 if not cfg_error else 1
+        return 0 if (not cfg_error and not state_error) else 1
     elif args.login:
         from web_engine import cmd_login
         try:

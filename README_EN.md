@@ -11,7 +11,7 @@
   <p>No <code>api_id</code> or <code>api_hash</code> required. Sign in once via QR code and run 24/7 unattended across desktop, mobile <code>/m</code> remote control, and low-spec Windows &amp; Linux cloud servers.</p>
 
   <p>
-    <a href="#download--verification"><strong>Download v1.17.0</strong></a> ·
+    <a href="#download--verification"><strong>Download v1.18.0</strong></a> ·
     <a href="#architecture-overview">Architecture</a> ·
     <a href="#feature-reference">Features</a> ·
     <a href="#screenshots">Screenshots</a> ·
@@ -109,7 +109,7 @@ Before acting in any chat, the engine backs up the existing draft (including mul
 
 ### 6. Unified Apple Liquid Glass UI & Mobile Remote (`/m`)
 
-- **Shared Optical Material System**: Desktop `/` and mobile `/m` share the Apple Liquid Glass four-tier spatial hierarchy and light/dark/system glass tokens, featuring a blur-before-refract color-accurate RGB optical pipeline (lossless `feComposite` channel synthesis with 1px neutral safe borders), zero-haze background-composited specular highlights, full-track & 2D multi-row drag-to-switch fluid lenses, spring micro-physics, automatic mobile tab-bar hiding on soft keyboards, and running-state Merge shimmer bands—with full `prefers-reduced-motion` and no-blur fallbacks.
+- **Shared Optical Material System**: Desktop `/` and mobile `/m` share the Apple Liquid Glass 3.0 four-tier spatial hierarchy and light/dark/system glass tokens, featuring a blur-before-refract color-accurate RGB optical pipeline (lossless `feComposite` channel synthesis, `#lg-refract-bar` refraction on topbars & sticky floating bars, and zero nested blur/refraction stacks), single-layer crisp Fresnel rims, dynamic specular highlights, full-track drag-to-switch fluid lenses with rubber-band tab-bar feedback, Merge shimmer on async action buttons, `Free at rest` zero idle GPU layers, and soft-keyboard avoidance—with full `prefers-reduced-motion` and no-blur fallbacks.
 - **Zero-Install Mobile Remote (`/m`)**: Desktop topbar includes an offline SVG QR modal with TUN-filtered LAN IP detection, one-click `0.0.0.0` binding + auto-generated `gui_token` (with deferred saving while tasks run), direct cloud public-IP probing (`gui_public_url`), and `#token=` onboarding. `/m` supports overview monitoring, resend-guarded confirmations, remote QR + 2FA login, live multi-slot messaging adjustments, and system diagnostics.
 
 ---
@@ -133,12 +133,12 @@ Before acting in any chat, the engine backs up the existing draft (including mul
 
 ## Download & Verification
 
-Current stable release: **v1.17.0**. Prebuilt standalone packages are provided for **Windows x64** (bundling the complete Python runtime—only Chromium is installed on first setup). Linux and macOS users can run directly from the release source archive or `git clone`.
+Current stable release: **v1.18.0**. Prebuilt standalone packages are provided for **Windows x64** (bundling the complete Python runtime—only Chromium is installed on first setup). Linux and macOS users can run directly from the release source archive or `git clone`.
 
 | Platform & Architecture | Archive | SHA-256 |
 | --- | --- | --- |
-| **Windows x64 Standalone** | [`telegram-checkin-v1.17.0-windows-x64.zip`](https://github.com/ElmaTony/telegram-checkin/releases/download/v1.17.0/telegram-checkin-v1.17.0-windows-x64.zip) | [`.sha256`](https://github.com/ElmaTony/telegram-checkin/releases/download/v1.17.0/telegram-checkin-v1.17.0-windows-x64.zip.sha256) |
-| **Release Source Archive (All Platforms)** | [`telegram-checkin-v1.17.0.zip`](https://github.com/ElmaTony/telegram-checkin/releases/download/v1.17.0/telegram-checkin-v1.17.0.zip) | [`.sha256`](https://github.com/ElmaTony/telegram-checkin/releases/download/v1.17.0/telegram-checkin-v1.17.0.zip.sha256) |
+| **Windows x64 Standalone** | [`telegram-checkin-v1.18.0-windows-x64.zip`](https://github.com/ElmaTony/telegram-checkin/releases/download/v1.18.0/telegram-checkin-v1.18.0-windows-x64.zip) | [`.sha256`](https://github.com/ElmaTony/telegram-checkin/releases/download/v1.18.0/telegram-checkin-v1.18.0-windows-x64.zip.sha256) |
+| **Release Source Archive (All Platforms)** | [`telegram-checkin-v1.18.0.zip`](https://github.com/ElmaTony/telegram-checkin/releases/download/v1.18.0/telegram-checkin-v1.18.0.zip) | [`.sha256`](https://github.com/ElmaTony/telegram-checkin/releases/download/v1.18.0/telegram-checkin-v1.18.0.zip.sha256) |
 
 [Latest Release](https://github.com/ElmaTony/telegram-checkin/releases/latest) · [All Releases](https://github.com/ElmaTony/telegram-checkin/releases)
 
@@ -147,13 +147,13 @@ Current stable release: **v1.17.0**. Prebuilt standalone packages are provided f
 
 ```powershell
 # Windows (PowerShell)
-Get-FileHash .\telegram-checkin-v1.17.0-windows-x64.zip -Algorithm SHA256
+Get-FileHash .\telegram-checkin-v1.18.0-windows-x64.zip -Algorithm SHA256
 ```
 
 ```bash
 # Linux / macOS (verify source archive)
-sha256sum -c telegram-checkin-v1.17.0.zip.sha256
-# macOS: shasum -a 256 -c telegram-checkin-v1.17.0.zip.sha256
+sha256sum -c telegram-checkin-v1.18.0.zip.sha256
+# macOS: shasum -a 256 -c telegram-checkin-v1.18.0.zip.sha256
 ```
 
 </details>

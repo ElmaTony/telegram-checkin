@@ -41,6 +41,10 @@ if os.name == "nt":
 DEFAULT_BUSY_MESSAGE = "账号或任务正在被其他进程使用，请等待结束"
 
 
+class LockBusyError(RuntimeError):
+    """OS 文件锁被其他进程占用时抛出的专用异常。"""
+
+
 def disable_windows_quick_edit():
     """Disable Windows CMD QuickEdit click-freeze so stray RDP clicks never stall background schedules."""
     if os.name != "nt" or os.environ.get("CHECKIN_KEEP_QUICKEDIT", "").strip() == "1":
@@ -71,8 +75,9 @@ class FileLock:
         self.path.parent.mkdir(parents=True, exist_ok=True)
         deadline = (time.monotonic() + float(timeout)) if timeout and float(timeout) > 0 else None
         while True:
-            stream = self.path.open("a+b")
+            stream = None
             try:
+                stream = self.path.open("a+b")
                 if os.name == "nt":
                     handle = msvcrt.get_osfhandle(stream.fileno())
                     ov = _OVERLAPPED()
@@ -82,11 +87,15 @@ class FileLock:
                     import fcntl
                     fcntl.flock(stream.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
             except OSError as error:
-                stream.close()
+                if stream is not None:
+                    try:
+                        stream.close()
+                    except OSError:
+                        pass
                 if deadline is not None and time.monotonic() < deadline:
                     time.sleep(min(float(poll_interval), max(0.01, deadline - time.monotonic())))
                     continue
-                raise RuntimeError(self.busy_message) from error
+                raise LockBusyError(self.busy_message) from error
             self.stream = stream
             return self
 

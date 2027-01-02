@@ -215,6 +215,21 @@ def _prepare_export_config_and_images(root, cfg, *, missing_out=None):
             missing_seen.add(raw_text)
             missing_out.append(raw_text)
 
+    def _has_symlink_in_chain(path_obj):
+        try:
+            cur = path_obj
+            checked = 0
+            while checked < 64:
+                if cur.is_symlink():
+                    return True
+                if cur == root_resolved or cur.parent == cur:
+                    break
+                cur = cur.parent
+                checked += 1
+        except OSError:
+            return True
+        return False
+
     def _remap_single(raw_val):
         text = str(raw_val or '').strip()
         if not text:
@@ -222,8 +237,8 @@ def _prepare_export_config_and_images(root, cfg, *, missing_out=None):
         norm = _normalize_rel_image_str(text)
         src = resolve_image_path(text, base_dir=root_resolved)
         try:
-            # 先检查原路径与父级是否存在符号链接，再 resolve，防止 symlink 指向外部被放行
-            if src.is_symlink():
+            # 逐级检查原路径与所有父目录是否存在符号链接，防止目录级 symlink 逃逸到外部
+            if _has_symlink_in_chain(src):
                 _record_missing(text)
                 return norm
             resolved = src.resolve()
@@ -1281,6 +1296,12 @@ def import_cloud_bundle(bundle_path, *, base_dir=None, cloud_adapt=True, force_h
                     if old_host_norm not in ('127.0.0.1', 'localhost', '::1', '') and not merged_tok:
                         host_adapt_notes.append('当前主机监听非回环地址但未在配置文件或环境变量检测到 gui_token，已跳过合并 gui_host 以防导入后无法启动')
                         continue
+                trial_cfg = copy.deepcopy(parsed_cfg)
+                trial_cfg[host_key] = old_val
+                trial_err = validate_config(trial_cfg)
+                if trial_err:
+                    host_adapt_notes.append(f'目标主机原有控制台配置 {host_key} 格式无效（{trial_err}），已跳过合并并采用迁移包配置')
+                    continue
                 parsed_cfg[host_key] = old_val
                 if host_key == 'gui_token':
                     host_adapt_notes.append('已保留当前主机的控制台访问令牌以确保远程连接不中断')

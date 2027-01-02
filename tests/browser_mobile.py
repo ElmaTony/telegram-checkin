@@ -1108,6 +1108,68 @@ async def main():
         await page.locator('[data-action="refresh-logs"]').click()
         await page.locator('#m-log-output').filter(has_text='示例运行日志正常').wait_for(state='visible')
 
+        # v1.18.0: 1) 时间输入 0930 / 全角 ９：３０ 规范化；2) 日志级别含 CRITICAL 且切级失败不残留旧级日志；3) 详情抽屉防重发二次复核；4) Liquid Glass 3.0 光学防嵌套与顶栏折射
+        await page.locator('#m-sch-time').fill('0930')
+        await page.locator('#m-sch-time').dispatch_event('focusout')
+        assert await page.locator('#m-sch-time').input_value() == '09:30'
+        await page.locator('#m-sch-time').fill('９：０５')
+        await page.locator('#m-sch-time').dispatch_event('focusout')
+        assert await page.locator('#m-sch-time').input_value() == '09:05'
+        if await page.locator('[data-action="reset-automation-draft"]').is_visible():
+            await page.locator('[data-action="reset-automation-draft"]').click()
+
+        log_sel_info = await page.evaluate('''() => {
+            const sel = document.querySelector('#m-log-level');
+            return {
+                hasCritical: Boolean(sel && [...sel.options].some(o => o.value === 'CRITICAL')),
+                inlineStyle: sel ? (sel.getAttribute('style') || '') : '',
+            };
+        }''')
+        assert log_sel_info['hasCritical'] and 'font-size' not in log_sel_info['inlineStyle'], log_sel_info
+        logs_fail_once = True
+        await page.locator('#m-log-level').select_option('ERROR')
+        await page.locator('.toast.error').filter(has_text='模拟日志暂不可用').wait_for(state='visible')
+        assert '示例运行日志正常' not in await page.locator('#m-log-output').inner_text()
+        await page.locator('#m-log-level').select_option('')
+        await page.locator('#m-log-output').filter(has_text='示例运行日志正常').wait_for(state='visible')
+
+        # 详情抽屉打开时后台状态从 failed 变为 success，点击「立即签到」必须二次复核弹防重发确认框
+        await page.locator('#tab-checkin').click()
+        await page.locator('[data-action="set-status-filter"][data-filter="all"]').click()
+        await page.locator('.m-row-card', has_text='技术讨论群').locator('.m-row-title').click()
+        await page.locator('#sheet [data-action="run-chat"]').wait_for(state='visible')
+        status['accounts'][0]['groups'][1]['confirm'] = 'success'
+        status['accounts'][0]['groups'][1]['done'] = True
+        status['accounts'][0]['groups'][1]['sent'] = True
+        async with page.expect_response('**/api/status'):
+            await page.evaluate("() => document.querySelector('#m-refresh-btn')?.click()")
+        before_ci_posts = len([p for p in posts if p['path'] == '/api/checkin_now'])
+        await page.locator('#sheet [data-action="run-chat"]').click()
+        await page.locator('#sheet').filter(has_text='确认单群重签').wait_for(state='visible')
+        assert len([p for p in posts if p['path'] == '/api/checkin_now']) == before_ci_posts
+        await page.locator('#sheet [data-action="close-sheet"]').first.click()
+        status['accounts'][0]['groups'][1]['confirm'] = 'failed'
+        status['accounts'][0]['groups'][1]['done'] = False
+        status['accounts'][0]['groups'][1]['sent'] = False
+
+        # Liquid Glass 3.0 移动端光学检查：顶栏启用 #lg-refract-bar，#m-tabbar 透镜不叠加 SVG 折射，不可点击 KPI 标 is-static
+        await page.locator('#tab-overview').click()
+        await page.wait_for_timeout(300)
+        lg3_mob = await page.evaluate('''() => {
+            const tb = document.querySelector('.m-topbar');
+            const tabLens = document.querySelector('#m-tabbar > .lg-lens');
+            const staticKpi = document.querySelector('.m-kpi.is-static');
+            return {
+                refractReady: document.documentElement.classList.contains('lg-refract-ready'),
+                topbarBackdrop: tb ? (getComputedStyle(tb).backdropFilter || getComputedStyle(tb).webkitBackdropFilter || '') : '',
+                tabLensBackdrop: tabLens ? (getComputedStyle(tabLens).backdropFilter || getComputedStyle(tabLens).webkitBackdropFilter || '') : '',
+                hasStaticKpi: Boolean(staticKpi),
+            };
+        }''')
+        assert (not lg3_mob['refractReady']) or ('lg-refract-bar' in lg3_mob['topbarBackdrop']), lg3_mob
+        assert 'lg-refract-pill' not in lg3_mob['tabLensBackdrop'], lg3_mob
+        assert lg3_mob['hasStaticKpi'], lg3_mob
+
         assert not errors, errors
         await browser.close()
         print('Mobile UI verification passed across 390px and 320px viewports')

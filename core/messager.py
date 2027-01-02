@@ -131,6 +131,74 @@ def _consume_once_markers(service, markers):
             log.exception('[群聊发言] 消费单次预约标记失败：%s', payload)
 
 
+def _resolve_same_round_window(w_obj, slot, now_dt, *, has_unexpired_hard_stop=False, hard_stop_ts=None):
+    """在原中断轮次锚点日内解析子时段边界，严禁把当日已结束的白天时段滚向次日。"""
+    if not isinstance(w_obj, dict) or not w_obj.get('start_time') or not w_obj.get('end_time'):
+        return None
+    st_str = str(w_obj['start_time']).strip()
+    et_str = str(w_obj['end_time']).strip()
+    tz = now_dt.tzinfo
+    started_dt = None
+    raw_started = str((slot or {}).get('started_at') or '').strip()
+    if raw_started:
+        try:
+            parsed_st = datetime.fromisoformat(raw_started)
+            started_dt = parsed_st.astimezone(tz) if (parsed_st.tzinfo and tz) else parsed_st.replace(tzinfo=tz)
+        except ValueError:
+            started_dt = None
+    anchor_d = None
+    raw_qdate = str((slot or {}).get('quota_date') or '').strip()
+    if raw_qdate:
+        try:
+            anchor_d = date.fromisoformat(raw_qdate)
+        except ValueError:
+            anchor_d = None
+    if anchor_d is None:
+        anchor_d = started_dt.date() if started_dt is not None else now_dt.date()
+
+    def _bounds_on(d_obj):
+        sh, sm = map(int, st_str.split(':'))
+        eh, em = map(int, et_str.split(':'))
+        ws = datetime.combine(d_obj, dt_time(sh, sm), tzinfo=tz)
+        we = datetime.combine(d_obj, dt_time(eh, em), tzinfo=tz)
+        if we <= ws:
+            we += timedelta(days=1)
+        return ws, we
+
+    # 1) 若当前正在该时段内，优先校验是否属于同一轮次
+    anc, w_start, w_end = active_window_for_now(st_str, et_str, now_dt)
+    if anc:
+        if started_dt is None or w_start >= started_dt - timedelta(hours=12):
+            if _elapsed_sec(w_end, now_dt) >= 5 and (hard_stop_ts is None or w_start.timestamp() < float(hard_stop_ts)):
+                return w_start, w_end
+
+    # 2) 按原轮次锚点日计算当日边界
+    try:
+        d_s, d_e = _bounds_on(anchor_d)
+    except (ValueError, TypeError):
+        return None
+    if _elapsed_sec(d_e, now_dt) >= 5 and (hard_stop_ts is None or d_s.timestamp() < float(hard_stop_ts)):
+        return d_s, d_e
+
+    # 3) 仅对明确属于跨午夜次日凌晨段的子时段（原锚点日该时段早于本轮启动时刻）允许落到 anchor_d + 1
+    next_d = anchor_d + timedelta(days=1)
+    next_s, next_e = _bounds_on(next_d)
+    cross_midnight_followup = (
+        (started_dt is not None and d_e <= started_dt and next_s > started_dt and _elapsed_sec(next_s, started_dt) < 18 * 3600)
+        or (
+            started_dt is None
+            and has_unexpired_hard_stop
+            and hard_stop_ts is not None
+            and next_s > now_dt
+            and next_s.timestamp() < float(hard_stop_ts)
+            and _elapsed_sec(next_s, now_dt) < 18 * 3600
+        )
+    )
+    if cross_midnight_followup and _elapsed_sec(next_e, now_dt) >= 5 and (hard_stop_ts is None or next_s.timestamp() < float(hard_stop_ts)):
+        return next_s, next_e
+    return None
+
+
 def _rebuild_resumable_segments(slot, prev_task, rem_count, now_dt, active_win_bounds, has_unexpired_hard_stop=False, hard_stop_ts=None):
     """Reconstruct remaining multi-segment schedule without pulling future sub-window quotas forward."""
     if rem_count <= 0 or not isinstance(prev_task, dict):
@@ -164,17 +232,16 @@ def _rebuild_resumable_segments(slot, prev_task, rem_count, now_dt, active_win_b
             if w_obj is None or not w_obj.get('start_time') or not w_obj.get('end_time'):
                 continue
             try:
-                anc, w_start, w_end = active_window_for_now(str(w_obj['start_time']), str(w_obj['end_time']), now_dt)
-                if not anc:
-                    anc, w_start, w_end, _ = resolve_next_window_anchor(w_obj, now_dt)
-                    if hard_stop_ts is not None and w_start.timestamp() >= float(hard_stop_ts):
-                        continue
-                    if not has_unexpired_hard_stop and w_start.date() > now_dt.date() and w_start >= now_dt + timedelta(hours=18):
-                        continue
+                resolved = _resolve_same_round_window(
+                    w_obj, slot, now_dt,
+                    has_unexpired_hard_stop=has_unexpired_hard_stop,
+                    hard_stop_ts=hard_stop_ts,
+                )
             except ValueError:
                 continue
-            if _elapsed_sec(w_end, now_dt) < 5:
+            if not resolved:
                 continue
+            w_start, w_end = resolved
             orig_min = max(0, _safe_int(sp.get('min_count'), _safe_int(w_obj.get('min_count'), 0)))
             rem_min = min(s_rem, max(0, orig_min - sp_sent)) if orig_min > 0 else 0
             segments.append({
@@ -187,6 +254,10 @@ def _rebuild_resumable_segments(slot, prev_task, rem_count, now_dt, active_win_b
                 'window_end': w_end,
             })
         if segments:
+            imm_segs = [s for s in segments if s['kind'] == 'immediate']
+            win_segs = [s for s in segments if s['kind'] == 'window']
+            win_segs.sort(key=lambda s: s['window_start'])
+            segments = imm_segs + win_segs
             cur_sum = sum(int(s['count']) for s in segments)
             if cur_sum > rem_count:
                 excess = cur_sum - rem_count
@@ -226,11 +297,17 @@ def _rebuild_resumable_segments(slot, prev_task, rem_count, now_dt, active_win_b
             if not isinstance(w_obj, dict) or not w_obj.get('start_time') or not w_obj.get('end_time'):
                 continue
             try:
-                _, w_start, w_end, is_act = resolve_next_window_anchor(w_obj, now_dt)
+                resolved = _resolve_same_round_window(
+                    w_obj, slot, now_dt,
+                    has_unexpired_hard_stop=has_unexpired_hard_stop,
+                    hard_stop_ts=hard_stop_ts,
+                )
             except ValueError:
                 continue
-            if not is_act and w_start > now_dt and _elapsed_sec(w_start, now_dt) < 18 * 3600 and _elapsed_sec(w_end, now_dt) >= 5:
-                fut_wins.append((w_obj, w_start, w_end))
+            if resolved:
+                w_start, w_end = resolved
+                if w_start > now_dt and _elapsed_sec(w_end, now_dt) >= 5:
+                    fut_wins.append((w_obj, w_start, w_end))
         if fut_wins:
             fut_wins.sort(key=lambda item: item[1])
             fut_alloc = []
@@ -1796,10 +1873,10 @@ class MessagerService:
                                             cur_runs[rk] = rv
                             disk_pd = disk_st.get('pending_deletes')
                             if isinstance(disk_pd, list):
-                                disk_pd_sigs = {
-                                    (str(x.get('id') or ''), str(x.get('mid') or ''))
-                                    for x in disk_pd if isinstance(x, dict)
-                                }
+                                disk_pd_by_sig = {}
+                                for x in disk_pd:
+                                    if isinstance(x, dict):
+                                        disk_pd_by_sig[(str(x.get('id') or ''), str(x.get('mid') or ''))] = x
                                 raw_cur_pd = self._state.get('pending_deletes') or []
                                 cur_pd = []
                                 seen_pd = set()
@@ -1809,10 +1886,22 @@ class MessagerService:
                                     sig = (str(item.get('id') or ''), str(item.get('mid') or ''))
                                     acc_it = str(item.get('account') or '')
                                     # 外部进程已清理且本进程未持有/未新建的待删条目不再复活
-                                    if sig not in disk_pd_sigs and sig not in owned_pd and acc_it not in own_active_runs:
+                                    if sig not in disk_pd_by_sig and sig not in owned_pd and acc_it not in own_active_runs:
                                         continue
                                     if sig not in seen_pd:
-                                        cur_pd.append(item)
+                                        merged_item = dict(item)
+                                        disk_item = disk_pd_by_sig.get(sig)
+                                        if isinstance(disk_item, dict):
+                                            # 跨进程合并时保留更高的重试/退避进度，防止覆写外部进程的指数退避状态
+                                            cur_lat = float(merged_item.get('last_attempt_ts') or 0.0)
+                                            dsk_lat = float(disk_item.get('last_attempt_ts') or 0.0)
+                                            if dsk_lat > cur_lat:
+                                                merged_item = dict(disk_item)
+                                            merged_item['attempts'] = max(int(item.get('attempts') or 0), int(disk_item.get('attempts') or 0))
+                                            merged_item['deferred_attempts'] = max(int(item.get('deferred_attempts') or 0), int(disk_item.get('deferred_attempts') or 0))
+                                            merged_item['last_attempt_ts'] = max(cur_lat, dsk_lat)
+                                            merged_item['due_ts'] = max(float(item.get('due_ts') or 0.0), float(disk_item.get('due_ts') or 0.0))
+                                        cur_pd.append(merged_item)
                                         seen_pd.add(sig)
                                 for item in disk_pd:
                                     if isinstance(item, dict):
@@ -3998,13 +4087,12 @@ class MessagerService:
                                 if not w_chk or not w_chk.get('start_time') or not w_chk.get('end_time'):
                                     continue
                                 try:
-                                    _, chk_ws, chk_we, _ = resolve_next_window_anchor(w_chk, now_dt)
-                                    in_same_round = (
-                                        chk_ws.date() == now_dt.date()
-                                        or (has_unexpired_hs_pre and chk_ws.timestamp() < float(slot_hard_ts_pre))
-                                        or (0 <= _elapsed_sec(chk_ws, now_dt) < 18 * 3600)
+                                    resolved_chk = _resolve_same_round_window(
+                                        w_chk, slot, now_dt,
+                                        has_unexpired_hard_stop=has_unexpired_hs_pre,
+                                        hard_stop_ts=slot_hard_ts_pre,
                                     )
-                                    if in_same_round and _elapsed_sec(chk_we, now_dt) >= 5:
+                                    if resolved_chk is not None:
                                         has_upcoming_today = True
                                         break
                                 except ValueError:
@@ -4968,7 +5056,10 @@ class MessagerService:
                 continue
             raw_res = raw_task.get('reservation')
             has_scheme_res = bool(isinstance(raw_res, dict) and raw_res.get('enabled'))
-            scheduled_windows = iter_scheduled_windows(raw_task, include_once=True, include_checkin_linked=not has_scheme_res)
+            # 整套方案已启用预约时，所有子时段由整套方案预约托管，避免在非预约日独立越权触发
+            if has_scheme_res:
+                continue
+            scheduled_windows = iter_scheduled_windows(raw_task, include_once=True, include_checkin_linked=True)
             if not scheduled_windows:
                 continue
             try:
@@ -6786,7 +6877,7 @@ class MessagerService:
             run_id = uuid.uuid4().hex[:12]
             first = pending[0]
             prev_task = self._state.get('task')
-            if isinstance(prev_task, dict) and prev_task.get('messages'):
+            if isinstance(prev_task, dict) and (prev_task.get('messages') or prev_task.get('corpus_file')):
                 cleanup_task = copy.deepcopy(prev_task)
                 cleanup_task['show_browser'] = bool(visible_ok)
                 cleanup_task['delete_after_enabled'] = True
@@ -7094,9 +7185,10 @@ class MessagerService:
                     raise asyncio.CancelledError()
                 if ctx['pause_requested']:
                     return {'sent': 0, 'paused_early': True}
+                has_ctx_hs = 'hard_stop_ts' in ctx
                 cur_hs_ts = ctx.get('hard_stop_ts')
-                cur_hs_time = str(ctx.get('hard_stop_time') or hard_stop_time)
-            eff_hs_ts = cur_hs_ts if cur_hs_ts is not None else hard_stop_ts
+                cur_hs_time = str(ctx.get('hard_stop_time') or ('' if has_ctx_hs and cur_hs_ts is None else hard_stop_time))
+            eff_hs_ts = cur_hs_ts if has_ctx_hs else hard_stop_ts
             if eff_hs_ts is not None and local_now(self._safe_cfg()).timestamp() >= float(eff_hs_ts):
                 return {'sent': 0, 'hard_stop_hit': True}
             if gate is None:
@@ -7119,9 +7211,11 @@ class MessagerService:
 
             def _cur_hs_state():
                 with self._lock:
-                    val = ctx.get('hard_stop_ts')
-                    lbl = str(ctx.get('hard_stop_time') or cur_hs_time)
-                return (val if val is not None else eff_hs_ts), lbl
+                    if 'hard_stop_ts' in ctx:
+                        val = ctx.get('hard_stop_ts')
+                        lbl = str(ctx.get('hard_stop_time') or '')
+                        return val, lbl
+                return eff_hs_ts, cur_hs_time
 
             def _reached_hard_stop(offset_sec=0.0):
                 hs_val, _ = _cur_hs_state()
@@ -8068,8 +8162,11 @@ class MessagerService:
                                 window_stop_notes.append('冷却等待后当前时间段将结束')
                                 break
                         await self._sleep_cancellable(cd_sec, target_status='waiting', phase_prefix=cd_phase, deadline_ts=eff_deadline_ts, account=account)
+                        _sync_mutable_targets()
                         if _past_hard_stop(0.0):
                             hit_hard_stop = True
+                            break
+                        if seg_sent >= seg_total:
                             break
                         continue
                     if batch_res.get('topic_error'):
@@ -8090,8 +8187,11 @@ class MessagerService:
                             deadline_ts=eff_deadline_ts,
                             account=account,
                         )
+                        _sync_mutable_targets()
                         if _past_hard_stop(0.0):
                             hit_hard_stop = True
+                            break
+                        if seg_sent >= seg_total:
                             break
                         continue
                     if batch_res.get('transient_error'):
@@ -8105,8 +8205,11 @@ class MessagerService:
                                 deadline_ts=eff_deadline_ts,
                                 account=account,
                             )
+                            _sync_mutable_targets()
                             if _past_hard_stop(0.0):
                                 hit_hard_stop = True
+                                break
+                            if seg_sent >= seg_total:
                                 break
                             continue
                         if batch_sent == 0:
@@ -8137,16 +8240,22 @@ class MessagerService:
                             deadline_ts=eff_deadline_ts,
                             account=account,
                         )
+                        _sync_mutable_targets()
                         if _past_hard_stop(0.0):
                             hit_hard_stop = True
+                            break
+                        if seg_sent >= seg_total:
                             break
                         continue
                     if seg_sent >= seg_total:
                         break
                     if self._is_checkin_busy() or self._buffer_wait(cfg_after, account=account) > 0:
                         await self._yield_for_checkin(account)
+                        _sync_mutable_targets()
                         if _past_hard_stop(0.0):
                             hit_hard_stop = True
+                            break
+                        if seg_sent >= seg_total:
                             break
                         cfg_after = self._safe_cfg()
 

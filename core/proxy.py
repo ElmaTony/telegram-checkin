@@ -1046,7 +1046,7 @@ def resolve_telegram_proxy_candidates(cfg=None, *, account=None, fresh=True):
     return "auto", entries
 
 
-def _probe_http_endpoint_with_context(url, proxy_url=None, *, timeout=8.0, ssl_context=None):
+def _probe_http_endpoint_with_context(url, proxy_url=None, *, timeout=8.0, ssl_context=None, verify_telegram_body=False):
     t0 = time.monotonic()
     req = urllib.request.Request(
         url,
@@ -1058,6 +1058,23 @@ def _probe_http_endpoint_with_context(url, proxy_url=None, *, timeout=8.0, ssl_c
         with opener.open(req, timeout=timeout) as resp:
             status = getattr(resp, "status", 200) or 200
             ms = int(round((time.monotonic() - t0) * 1000))
+            if verify_telegram_body:
+                if status != 200:
+                    return False, ms, f"TLS 免验复核状态异常 HTTP {status}"
+                final_url = str(getattr(resp, "geturl", lambda: url)() or url)
+                try:
+                    req_host = (urllib.parse.urlsplit(url).hostname or "").lower()
+                    fin_host = (urllib.parse.urlsplit(final_url).hostname or "").lower()
+                except ValueError:
+                    req_host = fin_host = ""
+                if req_host.endswith("telegram.org") and fin_host and not fin_host.endswith("telegram.org"):
+                    return False, ms, f"TLS 免验复核域名漂移（{fin_host}）"
+                try:
+                    snippet = (resp.read(8192) or b"").decode("utf-8", errors="ignore").lower()
+                except Exception:
+                    snippet = ""
+                if req_host.endswith("telegram.org") and snippet and "telegram" not in snippet:
+                    return False, ms, "TLS 免验复核页面不含 Telegram 特征（疑似网络拦截或 DNS 污染）"
             return True, ms, f"HTTP {status}"
     except urllib.error.HTTPError as http_err:
         ms = int(round((time.monotonic() - t0) * 1000))
@@ -1066,7 +1083,7 @@ def _probe_http_endpoint_with_context(url, proxy_url=None, *, timeout=8.0, ssl_c
             http_err.close()
         except Exception:
             pass
-        if 200 <= code < 500 and code != 407:
+        if not verify_telegram_body and 200 <= code < 500 and code != 407:
             return True, ms, f"HTTP {code}"
         return False, ms, f"HTTP {code}"
     except Exception as err:
@@ -1084,11 +1101,24 @@ def _probe_http_endpoint_unverified(url, proxy_url=None, *, timeout=8.0):
         proxy_url,
         timeout=timeout,
         ssl_context=build_ssl_context(verify=False),
+        verify_telegram_body=True,
     )
 
 
 def _is_tls_cert_verify_error(detail):
     low = str(detail or "").lower()
+    # 域名或 IP 不匹配高度疑似 DNS 污染/流量劫持，禁止放行免验复核
+    if any(
+        bad in low
+        for bad in (
+            "hostname mismatch",
+            "ip address mismatch",
+            "doesn't match",
+            "does not match",
+            "certificate is not valid for",
+        )
+    ):
+        return False
     return any(
         sig in low
         for sig in (

@@ -17,7 +17,10 @@ export function inspector(row,busy){
 }
 
 export function accountsView(state){
- if(!state.draft)return empty('正在读取配置…');
+ if(!state.draft){
+  if(state.configError)return `<section class="panel"><div class="empty-state"><h3>读取账号与规则配置失败</h3><p>${esc(state.configError)}</p><div class="empty-actions">${button('retry-connect','重新加载',{primary:true,iconName:'refresh'})}</div></div></section>`;
+  return empty('正在读取配置…');
+ }
  const cfg=state.draft,accounts=cfg.accounts||[],account=accounts[state.accountIndex];
  let html=heading('账号与签到规则','配置作为草稿编辑，保存后生效。话题、文件夹与多步动作完整保留。',button('import-config','导入',{kind:'small'})+button('export-config','导出',{kind:'small',iconName:'download'})+button('discard-config','重新载入')+button('add-account','添加账号',{iconName:'plus'})+button('save-config','保存配置',{primary:true,disabled:state.status?.busy}));
  const cards=accounts.map((a,index)=>{

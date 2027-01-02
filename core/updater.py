@@ -484,6 +484,7 @@ def read_update_status(base_dir=None, app_dir=None, *, can_self_restart=None, re
         "target": current_target(),
         "cached_mode": str(data.get("mode") or ""),
         "cached_target": str(data.get("target") or ""),
+        "cached_repo": str(data.get("repo") or ""),
         "asset_name": str(data.get("asset_name") or ""),
         "asset_url": str(data.get("asset_url") or ""),
         "sha256_url": str(data.get("sha256_url") or ""),
@@ -525,6 +526,7 @@ _TRANSIENT_STATUS_KEYS = frozenset({
     "app_dir",
     "cached_mode",
     "cached_target",
+    "cached_repo",
 })
 
 
@@ -908,6 +910,7 @@ def check_for_updates(cfg=None, *, base_dir=None, app_dir=None, repo=None, froze
             and prev.get("sha256_url")
             and prev.get("cached_mode") == mode_str
             and prev.get("cached_target") == tgt
+            and (not prev.get("cached_repo") or prev.get("cached_repo") == repo_slug)
         )
         new_etag = "" if (force_refresh or not cache_complete) else str(prev.get("etag") or "")
         if fetch_json is not None:
@@ -935,6 +938,7 @@ def check_for_updates(cfg=None, *, base_dir=None, app_dir=None, repo=None, froze
                             "update_available": up_avail,
                             "mode": mode_str,
                             "target": tgt,
+                            "repo": repo_slug,
                             "checked_at": _utc_now_iso(),
                             "last_error": "",
                         }
@@ -978,6 +982,7 @@ def check_for_updates(cfg=None, *, base_dir=None, app_dir=None, repo=None, froze
             "update_available": update_avail,
             "mode": mode_str,
             "target": tgt,
+            "repo": repo_slug,
             "asset_name": asset_name,
             "asset_url": asset_url,
             "sha256_url": sha_url,
@@ -2090,7 +2095,16 @@ def apply_update(
         try:
             if _CANCEL_EVENT.is_set():
                 raise UpdateCancelledError("用户已取消检查更新")
-            info = dict(check_data) if isinstance(check_data, dict) else check_for_updates(
+            expected_mode = "portable" if frozen else "source"
+            expected_repo = _resolve_repo(cfg, repo=repo)
+            use_cached_check = isinstance(check_data, dict)
+            if use_cached_check:
+                c_mode = str(check_data.get("cached_mode") or check_data.get("mode") or "")
+                c_tgt = str(check_data.get("cached_target") or check_data.get("target") or "")
+                c_repo = str(check_data.get("cached_repo") or check_data.get("repo") or "")
+                if (c_mode and c_mode != expected_mode) or (c_tgt and c_tgt != tgt) or (c_repo and c_repo != expected_repo):
+                    use_cached_check = False
+            info = dict(check_data) if use_cached_check else check_for_updates(
                 cfg,
                 base_dir=bdir,
                 app_dir=adir,
@@ -2688,7 +2702,14 @@ class AutoUpdateScheduler:
                 return pending_res
 
         last_dt = _parse_iso(snap.get("checked_at"))
-        due = force_check or last_dt is None or (datetime.now(timezone.utc) - last_dt).total_seconds() >= hours * 3600
+        expected_repo = _resolve_repo(cfg)
+        cache_mismatch = bool(
+            (snap.get("cached_mode") and snap.get("cached_mode") != snap.get("mode"))
+            or (snap.get("cached_target") and snap.get("cached_target") != snap.get("target"))
+            or (snap.get("cached_repo") and snap.get("cached_repo") != expected_repo)
+            or (snap.get("update_available") and (not snap.get("asset_url") or not snap.get("sha256_url")))
+        )
+        due = force_check or cache_mismatch or last_dt is None or (datetime.now(timezone.utc) - last_dt).total_seconds() >= hours * 3600
         if due:
             snap = await asyncio.to_thread(self.check_fn, cfg, base_dir=self.base_dir, app_dir=self.app_dir)
 
