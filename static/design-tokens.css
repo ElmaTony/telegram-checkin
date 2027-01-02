@@ -9,32 +9,38 @@
   color-scheme: light;
 
   /* 四级静态空间层次：canvas(L0 画布) → paper(L1 壳层) → panel(L2 卡片) → raised(L3 浮层/弹窗) */
-  --canvas: #eef2f7;
-  --paper: #f7f9fc;
-  --glass: #ffffff;
+  --canvas: #e9eff6;
+  --paper: #f5f8fc;
   --panel: #ffffff;
   --panel-solid: #ffffff;
-  --rail: #eef2f7;
-  --soft: #f1f5f9;
-  --soft-hover: #e5edf6;
+  --rail: #e9eff6;
+  --soft: #eff4fa;
+  --soft-hover: #e3ecf6;
   --raised: #ffffff;
   --seg-active: #ffffff;
-  --active-surface: #e8f1fd;
+  --active-surface: #e6f0fd;
   --active-text: #0550ae;
+
+  /* 表单控件独立语义背景（彻底避免暗色选择器特异性覆写 :checked/:disabled） */
+  --input-bg: #ffffff;
+  --input-disabled-bg: #edf2f7;
+  --checkbox-border: rgba(15, 23, 42, 0.24);
+  --switch-track: #d5e0ec;
+  --select-chevron: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16' fill='none' stroke='%23526075' stroke-width='1.8' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='m4.5 6.25 3.5 3.5 3.5-3.5'/%3E%3C/svg%3E");
 
   /* 统一静态边框与语义投影（克制单层影，无花哨光晕与内发光杂讯） */
   --line: rgba(15, 23, 42, 0.09);
   --line-strong: rgba(15, 23, 42, 0.16);
-  --card-border: rgba(15, 23, 42, 0.10);
-  --card-border-hover: rgba(15, 23, 42, 0.20);
-  --raised-border: rgba(15, 23, 42, 0.14);
+  --card-border: rgba(15, 23, 42, 0.11);
+  --card-border-hover: rgba(15, 23, 42, 0.22);
+  --raised-border: rgba(15, 23, 42, 0.15);
 
   /* 四级按钮明确视觉梯度：Primary / Default / Ghost / Danger */
   --btn-bg: #ffffff;
   --btn-bg-hover: #f1f5f9;
   --btn-bg-active: #e2e8f0;
-  --btn-border: rgba(15, 23, 42, 0.16);
-  --btn-border-hover: rgba(15, 23, 42, 0.28);
+  --btn-border: rgba(15, 23, 42, 0.17);
+  --btn-border-hover: rgba(15, 23, 42, 0.30);
   --btn-shadow: 0 1px 2px rgba(15, 23, 42, 0.06);
 
   --btn-primary-bg: #0969da;
@@ -43,8 +49,8 @@
   --btn-primary-border: #0759bc;
 
   --btn-ghost-bg: transparent;
-  --btn-ghost-bg-hover: #eaf0f7;
-  --btn-ghost-bg-active: #dce6f2;
+  --btn-ghost-bg-hover: #e7eef6;
+  --btn-ghost-bg-active: #d9e4f1;
   --btn-ghost-border: transparent;
   --btn-ghost-border-hover: rgba(15, 23, 42, 0.12);
 
@@ -58,7 +64,7 @@
   --text: #0f172a;
   --text-2: #334155;
   --muted: #475569;
-  --faint: #64748b;
+  --faint: #526075;
 
   /* 主题强调色与语义色 */
   --accent: #0969da;
@@ -116,35 +122,42 @@
 :root[data-theme="dark"] {
   color-scheme: dark;
 
-  --canvas: #0b101b;
-  --paper: #111827;
-  --glass: #172033;
-  --panel: #172033;
-  --panel-solid: #172033;
-  --rail: #0b101b;
-  --soft: #1f2b42;
-  --soft-hover: #283754;
-  --raised: #1c273d;
-  --seg-active: #273652;
-  --active-surface: rgba(56, 139, 253, 0.18);
+  /* 暗色四级层次与亮色空间隐喻保持一致：L0(#090e18) < L1(#101726) < L2(#172133) < L3(#1e2a42)，内凹槽 --soft(#121b2c) 低于卡片 */
+  --canvas: #090e18;
+  --paper: #101726;
+  --panel: #172133;
+  --panel-solid: #172133;
+  --rail: #090e18;
+  --soft: #121b2c;
+  --soft-hover: #1b2840;
+  --raised: #1e2a42;
+  --seg-active: #273856;
+  --active-surface: rgba(56, 139, 253, 0.20);
   --active-text: #8cc4ff;
+
+  --input-bg: #0f1624;
+  --input-disabled-bg: #182235;
+  --checkbox-border: rgba(148, 163, 184, 0.42);
+  --switch-track: #2b3a55;
+  --select-chevron: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16' fill='none' stroke='%2394a3b8' stroke-width='1.8' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='m4.5 6.25 3.5 3.5 3.5-3.5'/%3E%3C/svg%3E");
 
   --line: rgba(148, 163, 184, 0.14);
   --line-strong: rgba(148, 163, 184, 0.24);
-  --card-border: rgba(148, 163, 184, 0.16);
-  --card-border-hover: rgba(148, 163, 184, 0.30);
-  --raised-border: rgba(148, 163, 184, 0.26);
+  --card-border: rgba(148, 163, 184, 0.17);
+  --card-border-hover: rgba(148, 163, 184, 0.32);
+  --raised-border: rgba(148, 163, 184, 0.28);
 
   --btn-bg: #212e47;
-  --btn-bg-hover: #2b3b59;
-  --btn-bg-active: #1b263b;
-  --btn-border: rgba(148, 163, 184, 0.24);
-  --btn-border-hover: rgba(148, 163, 184, 0.42);
+  --btn-bg-hover: #2b3c5b;
+  --btn-bg-active: #1a253a;
+  --btn-border: rgba(148, 163, 184, 0.25);
+  --btn-border-hover: rgba(148, 163, 184, 0.44);
   --btn-shadow: 0 1px 2px rgba(0, 0, 0, 0.28);
 
-  --btn-primary-bg: #1f6feb;
-  --btn-primary-bg-hover: #388bfd;
-  --btn-primary-bg-active: #195ec9;
+  /* 主按钮在暗色模式下配白字全部 >= 5.1:1 满足 WCAG AA */
+  --btn-primary-bg: #2563eb;
+  --btn-primary-bg-hover: #1d5ed6;
+  --btn-primary-bg-active: #1a4fb8;
   --btn-primary-border: #3b82f6;
 
   --btn-ghost-bg: transparent;
@@ -197,32 +210,36 @@
 @media (prefers-color-scheme: dark) {
   :root:not([data-theme="light"]) {
     color-scheme: dark;
-    --canvas: #0b101b;
-    --paper: #111827;
-    --glass: #172033;
-    --panel: #172033;
-    --panel-solid: #172033;
-    --rail: #0b101b;
-    --soft: #1f2b42;
-    --soft-hover: #283754;
-    --raised: #1c273d;
-    --seg-active: #273652;
-    --active-surface: rgba(56, 139, 253, 0.18);
+    --canvas: #090e18;
+    --paper: #101726;
+    --panel: #172133;
+    --panel-solid: #172133;
+    --rail: #090e18;
+    --soft: #121b2c;
+    --soft-hover: #1b2840;
+    --raised: #1e2a42;
+    --seg-active: #273856;
+    --active-surface: rgba(56, 139, 253, 0.20);
     --active-text: #8cc4ff;
+    --input-bg: #0f1624;
+    --input-disabled-bg: #182235;
+    --checkbox-border: rgba(148, 163, 184, 0.42);
+    --switch-track: #2b3a55;
+    --select-chevron: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16' fill='none' stroke='%2394a3b8' stroke-width='1.8' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='m4.5 6.25 3.5 3.5 3.5-3.5'/%3E%3C/svg%3E");
     --line: rgba(148, 163, 184, 0.14);
     --line-strong: rgba(148, 163, 184, 0.24);
-    --card-border: rgba(148, 163, 184, 0.16);
-    --card-border-hover: rgba(148, 163, 184, 0.30);
-    --raised-border: rgba(148, 163, 184, 0.26);
+    --card-border: rgba(148, 163, 184, 0.17);
+    --card-border-hover: rgba(148, 163, 184, 0.32);
+    --raised-border: rgba(148, 163, 184, 0.28);
     --btn-bg: #212e47;
-    --btn-bg-hover: #2b3b59;
-    --btn-bg-active: #1b263b;
-    --btn-border: rgba(148, 163, 184, 0.24);
-    --btn-border-hover: rgba(148, 163, 184, 0.42);
+    --btn-bg-hover: #2b3c5b;
+    --btn-bg-active: #1a253a;
+    --btn-border: rgba(148, 163, 184, 0.25);
+    --btn-border-hover: rgba(148, 163, 184, 0.44);
     --btn-shadow: 0 1px 2px rgba(0, 0, 0, 0.28);
-    --btn-primary-bg: #1f6feb;
-    --btn-primary-bg-hover: #388bfd;
-    --btn-primary-bg-active: #195ec9;
+    --btn-primary-bg: #2563eb;
+    --btn-primary-bg-hover: #1d5ed6;
+    --btn-primary-bg-active: #1a4fb8;
     --btn-primary-border: #3b82f6;
     --btn-ghost-bg: transparent;
     --btn-ghost-bg-hover: rgba(148, 163, 184, 0.14);
@@ -273,6 +290,7 @@
 
 *, *::before, *::after { box-sizing: border-box; }
 html { scrollbar-color: var(--scrollbar) transparent; }
+html:has(dialog[open]) { overflow: hidden; }
 
 body {
   position: relative;
@@ -304,14 +322,14 @@ h1 {
 }
 h2 {
   font-size: 15.5px;
-  font-weight: 650;
+  font-weight: 600;
   letter-spacing: -0.012em;
   line-height: 1.4;
   color: var(--text);
 }
 h3 {
   font-size: 14px;
-  font-weight: 620;
+  font-weight: 600;
   line-height: 1.45;
   color: var(--text);
 }
@@ -485,32 +503,18 @@ summary:focus-visible {
   outline-offset: 2px;
 }
 
-/* 表单输入框 */
+/* 表单输入框（全主题纯 Token 驱动，无特异性覆盖冲突） */
 input, select, textarea {
   min-width: 0;
   max-width: 100%;
   min-height: var(--control-h);
   padding: 6px 11px;
-  background: var(--panel-solid);
+  background: var(--input-bg);
   border: 1px solid var(--line-strong);
   border-radius: var(--r-btn);
   color: var(--text);
   font-size: 13px;
   box-shadow: inset 0 1px 2px rgba(15, 23, 42, 0.04);
-}
-:root[data-theme="dark"] input,
-:root[data-theme="dark"] select,
-:root[data-theme="dark"] textarea {
-  background: #111827;
-  box-shadow: none;
-}
-@media (prefers-color-scheme: dark) {
-  :root:not([data-theme="light"]) input,
-  :root:not([data-theme="light"]) select,
-  :root:not([data-theme="light"]) textarea {
-    background: #111827;
-    box-shadow: none;
-  }
 }
 input::placeholder, textarea::placeholder { color: var(--faint); }
 input:hover:not(:disabled), select:hover:not(:disabled), textarea:hover:not(:disabled) {
@@ -522,7 +526,7 @@ input:focus, select:focus, textarea:focus {
   box-shadow: var(--focus-ring);
 }
 input:disabled, select:disabled, textarea:disabled {
-  background: var(--soft);
+  background: var(--input-disabled-bg);
   color: var(--muted);
   cursor: not-allowed;
 }
@@ -530,7 +534,7 @@ select:not([multiple]):not([size]) {
   appearance: none;
   -webkit-appearance: none;
   padding-right: 30px;
-  background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16' fill='none' stroke='%2364748b' stroke-width='1.8' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='m4.5 6.25 3.5 3.5 3.5-3.5'/%3E%3C/svg%3E");
+  background-image: var(--select-chevron);
   background-repeat: no-repeat;
   background-position: right 9px center;
   background-size: 14px 14px;
@@ -553,27 +557,15 @@ input[type="radio"] {
   min-height: 17px;
   margin: 0;
   padding: 0;
-  border: 1.5px solid var(--line-strong);
+  border: 1.5px solid var(--checkbox-border);
   border-radius: 5px;
-  background: var(--panel-solid);
+  background: var(--input-bg);
   box-shadow: none;
   vertical-align: middle;
   flex-shrink: 0;
   cursor: pointer;
 }
 input[type="radio"] { border-radius: var(--r-pill); }
-:root[data-theme="dark"] input[type="checkbox"],
-:root[data-theme="dark"] input[type="radio"] {
-  background: #111827;
-  border-color: rgba(148, 163, 184, 0.38);
-}
-@media (prefers-color-scheme: dark) {
-  :root:not([data-theme="light"]) input[type="checkbox"],
-  :root:not([data-theme="light"]) input[type="radio"] {
-    background: #111827;
-    border-color: rgba(148, 163, 184, 0.38);
-  }
-}
 input[type="checkbox"]:hover:not(:disabled),
 input[type="radio"]:hover:not(:disabled) {
   border-color: var(--accent);
@@ -718,6 +710,12 @@ h1, h2, h3, .eyebrow, .small-note, .surface-title > h2, .surface-title > .small-
   flex-wrap: wrap;
   gap: 8px;
 }
+.actions > .small-note { margin-top: 0; }
+
+.account-scope { min-width: 0; margin: 0; padding: 0; border: 0; }
+.account-scope.section-gap { margin-top: 20px; }
+.account-scope legend { margin-bottom: 6px; color: var(--text-2); font-size: 12.5px; font-weight: 600; }
+.messager-precheck-warn { margin-top: 6px; color: var(--warn); font-weight: 600; }
 
 .eyebrow {
   margin-bottom: 6px;
@@ -838,26 +836,26 @@ h1, h2, h3, .eyebrow, .small-note, .surface-title > h2, .surface-title > .small-
 .evidence-block .eyebrow { margin-bottom: 4px; }
 .evidence-block.error-block {
   border-color: color-mix(in srgb, var(--bad) 32%, var(--line));
+  border-left: 3px solid var(--bad);
   background: var(--bad-fill);
-  box-shadow: inset 3px 0 0 var(--bad);
 }
 .evidence-block.error-block .eyebrow { color: var(--bad); }
 .evidence-block.draft-warning {
   border-color: color-mix(in srgb, var(--warn) 34%, var(--line));
+  border-left: 3px solid var(--warn);
   background: var(--warn-fill);
-  box-shadow: inset 3px 0 0 var(--warn);
 }
 
 .dialog-error {
   margin-bottom: 14px;
   padding: 10px 14px;
   border: 1px solid color-mix(in srgb, var(--bad) 32%, var(--line));
+  border-left: 3px solid var(--bad);
   border-radius: var(--r-md);
   background: var(--bad-fill);
   color: var(--bad);
   font-size: 12.5px;
-  font-weight: 580;
-  box-shadow: inset 3px 0 0 var(--bad);
+  font-weight: 600;
 }
 .plan-list {
   margin: 14px 0;
@@ -930,25 +928,33 @@ dialog h2 { margin-bottom: 10px; font-size: 17px; letter-spacing: -0.015em; }
 dialog > p, dialog form > p { margin-bottom: 16px; }
 
 .dialog-heading {
+  position: sticky;
+  top: -22px;
+  z-index: 5;
   display: flex;
   align-items: center;
   justify-content: space-between;
   gap: 14px;
-  margin: -2px 0 16px;
-  padding-bottom: 14px;
+  margin: -22px 0 16px;
+  padding: 20px 0 14px;
   border-bottom: 1px solid var(--line);
+  background: var(--raised);
 }
 .dialog-heading h2 { margin: 0; }
 .dialog-close { flex-shrink: 0; min-height: 30px; padding-inline: 8px; }
 .dialog-close .icon { width: 16px; height: 16px; }
 .dialog-actions {
+  position: sticky;
+  bottom: -22px;
+  z-index: 5;
   display: flex;
   justify-content: flex-end;
   flex-wrap: wrap;
   gap: 8px;
-  margin-top: 20px;
-  padding-top: 16px;
+  margin: 20px 0 -22px;
+  padding: 14px 0 20px;
   border-top: 1px solid var(--line);
+  background: var(--raised);
 }
 
 /* ==========================================================================
@@ -1038,8 +1044,8 @@ dialog > p, dialog form > p { margin-bottom: 16px; }
   overflow-wrap: anywhere;
 }
 .proxy-check-box { gap: 6px; }
-.proxy-check-box.is-warn { border-color: color-mix(in srgb, var(--warn) 34%, var(--line)); box-shadow: inset 3px 0 0 var(--warn); }
-.proxy-check-box.is-error { border-color: color-mix(in srgb, var(--bad) 34%, var(--line)); box-shadow: inset 3px 0 0 var(--bad); }
+.proxy-check-box.is-warn { border-color: color-mix(in srgb, var(--warn) 34%, var(--line)); border-left: 3px solid var(--warn); }
+.proxy-check-box.is-error { border-color: color-mix(in srgb, var(--bad) 34%, var(--line)); border-left: 3px solid var(--bad); }
 .cloud-diagnose-box { gap: 8px; margin-top: 12px; padding: 12px 14px; }
 .cloud-diag-list { display: grid; gap: 6px; }
 .cloud-diag-item {
@@ -1070,14 +1076,15 @@ dialog > p, dialog form > p { margin-bottom: 16px; }
   gap: 10px;
   color: var(--text);
   font-size: 12.5px;
+  font-variant-numeric: tabular-nums;
 }
-.update-progress-meta { font-size: 11.5px; line-height: 1.4; }
+.update-progress-meta { font-size: 11.5px; line-height: 1.4; font-variant-numeric: tabular-nums; }
 .update-error-box { margin-top: 8px; }
 .dialog-error.update-error-box.is-warn {
   border-color: color-mix(in srgb, var(--warn) 34%, var(--line));
+  border-left: 3px solid var(--warn);
   background: var(--warn-fill);
   color: var(--warn);
-  box-shadow: inset 3px 0 0 var(--warn);
 }
 .update-manual-hint { margin-top: 6px; color: var(--warn); }
 .update-progress-track { height: 6px; border-radius: var(--r-pill); background: var(--soft-hover); overflow: hidden; }
@@ -1116,11 +1123,7 @@ dialog > p, dialog form > p { margin-bottom: 16px; }
   padding: 1px 4px 1px 1px;
   border: 1px solid var(--line-strong);
   border-radius: var(--r-btn);
-  background: var(--panel-solid);
-}
-:root[data-theme="dark"] .picker-input-row { background: #111827; }
-@media (prefers-color-scheme: dark) {
-  :root:not([data-theme="light"]) .picker-input-row { background: #111827; }
+  background: var(--input-bg);
 }
 .picker-input-row:hover { border-color: var(--card-border-hover); }
 .picker-wrap.is-open .picker-input-row,
@@ -1357,9 +1360,9 @@ dialog > p, dialog form > p { margin-bottom: 16px; }
 }
 .messager-progress-fill.success { background: var(--ok); }
 .messager-progress-fill.failed { background: var(--bad); }
-.messager-phase-line { color: var(--text); }
-.messager-eta-line { color: var(--accent-text); font-weight: 560; }
-.messager-eta-badge { color: var(--accent-text); font-weight: 650; }
+.messager-phase-line { color: var(--text); font-variant-numeric: tabular-nums; }
+.messager-eta-line { color: var(--accent-text); font-weight: 500; font-variant-numeric: tabular-nums; }
+.messager-eta-badge { color: var(--accent-text); font-weight: 600; font-variant-numeric: tabular-nums; }
 .messager-retry-banner {
   margin-top: 6px;
   padding: 8px 11px;
@@ -1421,18 +1424,18 @@ dialog > p, dialog form > p { margin-bottom: 16px; }
   justify-content: space-between;
   gap: 8px;
 }
-.messager-adjust-head strong { font-size: 13.5px; font-weight: 630; }
+.messager-adjust-head strong { font-size: 13.5px; font-weight: 600; }
 .messager-adjust-grid {
   display: grid;
-  grid-template-columns: repeat(3, minmax(0, 1fr));
+  grid-template-columns: repeat(2, minmax(0, 1fr));
   gap: 10px 12px;
   align-items: end;
 }
-.messager-adjust-grid .span-2 { grid-column: span 2; }
+.messager-adjust-grid .span-2 { grid-column: 1 / -1; }
 .messager-adjust-grid .field { min-width: 0; font-size: 12px; gap: 5px; }
 .messager-adjust-grid input[type="number"],
 .messager-adjust-grid input[type="text"],
-.messager-adjust-grid select { min-height: 31px; padding: 4px 9px; font-size: 12.5px; }
+.messager-adjust-grid select { min-height: 32px; padding: 4px 9px; font-size: 12.5px; }
 .messager-stepper {
   display: grid;
   grid-template-columns: auto auto minmax(64px, 1fr) auto auto;
@@ -1440,8 +1443,8 @@ dialog > p, dialog form > p { margin-bottom: 16px; }
   gap: 5px;
   min-width: 0;
 }
-.messager-stepper button { min-height: 30px; min-width: 34px; padding: 3px 7px; font-variant-numeric: tabular-nums; }
-.messager-stepper input { text-align: center; font-weight: 620; }
+.messager-stepper button { min-height: 32px; min-width: 36px; padding: 3px 8px; font-variant-numeric: tabular-nums; }
+.messager-stepper input { text-align: center; font-weight: 600; }
 .messager-adjust-toggles {
   display: flex;
   flex-direction: row;
@@ -1479,17 +1482,18 @@ dialog > p, dialog form > p { margin-bottom: 16px; }
 }
 .messager-log-item.is-error {
   border-color: color-mix(in srgb, var(--bad) 32%, var(--line));
+  border-left: 3px solid var(--bad);
   background: var(--bad-fill);
   color: var(--bad);
-  box-shadow: inset 3px 0 0 var(--bad);
 }
 
 .messager-reservations-bar {
   margin-bottom: 16px;
   padding: 14px 18px;
   border: 1px solid var(--accent-line);
+  border-left: 3px solid var(--accent);
   background: color-mix(in srgb, var(--accent-fill) 52%, var(--panel));
-  box-shadow: inset 3px 0 0 var(--accent), var(--shadow-xs);
+  box-shadow: var(--shadow-xs);
 }
 .messager-res-head {
   display: flex;
@@ -1511,7 +1515,8 @@ dialog > p, dialog form > p { margin-bottom: 16px; }
   background: var(--panel);
 }
 .messager-res-main { display: flex; align-items: center; flex-wrap: wrap; gap: 6px 10px; min-width: 0; }
-.messager-res-window { color: var(--accent-text); font-weight: 650; font-family: var(--mono); font-size: 12.5px; }
+.messager-res-window { color: var(--accent-text); font-weight: 600; font-family: var(--mono); font-size: 12.5px; font-variant-numeric: tabular-nums; }
+.messager-res-cd { font-variant-numeric: tabular-nums; }
 
 .messager-weekdays-head { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 6px 10px; }
 .messager-weekdays-head .actions { flex-wrap: wrap; gap: 4px; }
@@ -1564,7 +1569,7 @@ dialog > p, dialog form > p { margin-bottom: 16px; }
 .messager-preset-card .actions { display: flex; flex-wrap: wrap; gap: 7px; padding-top: 4px; }
 .messager-preset-card .actions button { min-height: 29px; padding: 4px 11px; font-size: 12px; }
 
-/* 清晰静态胶囊开关（保持原生 checkbox 语义，零动画） */
+/* 清晰静态胶囊开关（全主题 Token 驱动，零动画且暗色 :checked 必显高亮强调蓝） */
 .switch-toggle input[type="checkbox"],
 .m-switch-row input[type="checkbox"] {
   appearance: none;
@@ -1579,21 +1584,9 @@ dialog > p, dialog form > p { margin-bottom: 16px; }
   padding: 0;
   border: 1px solid var(--line-strong);
   border-radius: var(--r-pill);
-  background: var(--soft-hover);
+  background: var(--switch-track);
   box-shadow: none;
   cursor: pointer;
-}
-:root[data-theme="dark"] .switch-toggle input[type="checkbox"],
-:root[data-theme="dark"] .m-switch-row input[type="checkbox"] {
-  background: #2b3954;
-  border-color: rgba(148, 163, 184, 0.34);
-}
-@media (prefers-color-scheme: dark) {
-  :root:not([data-theme="light"]) .switch-toggle input[type="checkbox"],
-  :root:not([data-theme="light"]) .m-switch-row input[type="checkbox"] {
-    background: #2b3954;
-    border-color: rgba(148, 163, 184, 0.34);
-  }
 }
 .switch-toggle input[type="checkbox"]::after,
 .m-switch-row input[type="checkbox"]::after {

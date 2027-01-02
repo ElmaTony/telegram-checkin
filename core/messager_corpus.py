@@ -171,6 +171,16 @@ def _decode_txt_bytes(raw_bytes):
     if not isinstance(raw_bytes, (bytes, bytearray)):
         raise ValueError('文件内容必须是字节流')
     data = bytes(raw_bytes)
+    if data.startswith((b'\xff\xfe\x00\x00', b'\x00\x00\xfe\xff')):
+        try:
+            return data.decode('utf-32')
+        except UnicodeDecodeError:
+            pass
+    if data.startswith((b'\xff\xfe', b'\xfe\xff')):
+        try:
+            return data.decode('utf-16')
+        except UnicodeDecodeError:
+            pass
     try:
         return data.decode('utf-8-sig')
     except UnicodeDecodeError:
@@ -272,6 +282,8 @@ def save_corpus_txt_file(
     if len(raw_bytes) > eff_max_bytes:
         raise ValueError('单个语料 TXT 文件大小不能超过 16 MB')
     text = _decode_txt_bytes(raw_bytes)
+    if '\x00' in text:
+        raise ValueError('所选 TXT 文件包含非法空字节或无法识别的编码，请保存为 UTF-8 或 UTF-16 纯文本后重试')
     cleaned = []
     skipped_too_long = 0
     for raw_line in text.splitlines():

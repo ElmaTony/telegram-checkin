@@ -781,7 +781,8 @@ def api_status():
     for account in raw_accounts:
         if not isinstance(account, dict) or not isinstance(account.get('name'), str) or not account['name'].strip():
             continue
-        raw_groups = [g for g in (account.get('groups') or []) if isinstance(g, dict) and g.get('chat') is not None]
+        raw_acc_groups = account.get('groups')
+        raw_groups = [g for g in raw_acc_groups if isinstance(g, dict) and g.get('chat') is not None] if isinstance(raw_acc_groups, list) else []
         groups = []
         blocked = _blocked_systems(raw_groups, state, account['name'], today)
         chat_cache = raw_chat_cache_all.get(account['name']) if isinstance(raw_chat_cache_all.get(account['name']), dict) else {}
@@ -814,15 +815,16 @@ def api_status():
                 if g_err and g_ts >= acc_last_error_ts:
                     acc_last_error = g_err[:180]
                     acc_last_error_ts = g_ts
+            share_grp = group.get('share_group') if isinstance(group.get('share_group'), str) else ''
             groups.append({**latest, 'actions': _slim_actions(latest.get('actions')),
                            'evidence': _slim_evidence(raw_ev), 'chat': chat,
                            'candidate_replies': candidates, 'feedback_hint': feedback_hint(safe_group, safe_judge_cfg, latest),
                            'name': group.get('title') or raw_titles.get(chat) or chat,
                            'method': infer_method(actions[0]), 'methods': [infer_method(action) for action in actions], 'action_count': len(actions),
-                           'share_group': group.get('share_group', ''), 'topic': group.get('topic', ''),
+                           'share_group': share_grp, 'topic': group.get('topic', ''),
                            'enabled': group.get('enabled') is not False,
                            'reply_wait_seconds': group.get('reply_wait_seconds'),
-                           'system_blocked': bool(group.get('share_group') and group.get('share_group') in blocked and not done and not latest.get('confirm')),
+                           'system_blocked': bool(share_grp and share_grp in blocked and not done and not latest.get('confirm')),
                            'topic_id': group.get('topic_id'), 'is_forum': bool(group.get('is_forum') or group.get('topic') or chat in forum_ids),
                            'source': latest.get('source') or ('legacy' if latest or done else 'unknown'),
                            'done': done, 'confirm': g_confirm,
@@ -1169,6 +1171,7 @@ def api_config_save():
         raise ValueError('配置必须是对象')
     cfg = copy.deepcopy(cfg)
     cfg.pop('_revision', None)
+    cfg.pop('_effective_low_resource_mode', None)
     if not has_wrapper:
         cfg.pop('revision', None)
         cfg.pop('renames', None)
@@ -1218,8 +1221,8 @@ def api_config_save():
             raise ValueError(error)
         MESSAGER.validate_checkin_schedule(cfg)
         normalize_config(cfg)
-        old_names = {a['name'] for a in current.get('accounts', [])}
-        new_names = {a['name'] for a in cfg.get('accounts', [])}
+        old_names = {a['name'] for a in (current.get('accounts') or []) if isinstance(a, dict) and isinstance(a.get('name'), str)}
+        new_names = {a['name'] for a in cfg.get('accounts', []) if isinstance(a, dict) and isinstance(a.get('name'), str)}
         for old, new in active_renames.items():
             if old not in old_names or new not in new_names:
                 raise ValueError('改名映射中的账号不存在')
@@ -1239,6 +1242,7 @@ def api_config_save():
         blocked_acc = next((acc for acc in ({*active_renames.keys(), *removed_accounts}) if MESSAGER.uses_account(acc)), None)
         if blocked_acc:
             raise RuntimeError(f'账号「{blocked_acc}」正在执行群聊发言任务，请先停止发言任务后再修改或移除')
+        BOT['busy'] = True
         state = load_state()
         locks, staged_moves, final_moves, removed_uid_moves = [], [], [], []
         staging_dir = None
@@ -1247,6 +1251,9 @@ def api_config_save():
         original_text = CONFIG_PATH.read_text(encoding='utf-8') if CONFIG_PATH.exists() else None
         config_written = False
         try:
+            blocked_acc = next((acc for acc in ({*active_renames.keys(), *removed_accounts}) if MESSAGER.uses_account(acc)), None)
+            if blocked_acc:
+                raise RuntimeError(f'账号「{blocked_acc}」正在执行群聊发言任务，请先停止发言任务后再修改或移除')
             new_profile_cf_set = {safe_name(n).casefold() for n in new_names if isinstance(n, str)}
             lock_names = sorted(
                 {safe_name(name).casefold() for pair in active_renames.items() for name in pair}
@@ -1365,6 +1372,7 @@ def api_config_save():
             MESSAGER.auth_service.invalidate_uid_cache()
             raise
         finally:
+            BOT['busy'] = False
             if staging_dir and staging_dir.exists():
                 if not any(staging_dir.iterdir()):
                     shutil.rmtree(staging_dir, ignore_errors=True)
@@ -1793,16 +1801,24 @@ def api_delete_session():
         _refresh_login()
         if BOT['busy']:
             raise RuntimeError(_busy_msg())
-        if not isinstance(name, str) or name not in {a['name'] for a in read_cfg().get('accounts', [])}:
+        cur_accounts = read_cfg().get('accounts')
+        valid_acc_names = {a['name'] for a in cur_accounts if isinstance(a, dict) and isinstance(a.get('name'), str)} if isinstance(cur_accounts, list) else set()
+        if not isinstance(name, str) or name not in valid_acc_names:
             raise ValueError('找不到指定账号，未删除任何会话')
         if MESSAGER.uses_account(name):
             raise RuntimeError(f'账号「{name}」正在执行群聊发言任务，请先停止发言任务后再清除会话')
-        _delete_session(name)
-        state = load_state()
-        if isinstance(state.get('_chat_cache'), dict) and name in state['_chat_cache']:
-            state['_chat_cache'].pop(name, None)
-            save_state(state)
-            _invalidate_state_cache()
+        BOT['busy'] = True
+        try:
+            if MESSAGER.uses_account(name):
+                raise RuntimeError(f'账号「{name}」正在执行群聊发言任务，请先停止发言任务后再清除会话')
+            _delete_session(name)
+            state = load_state()
+            if isinstance(state.get('_chat_cache'), dict) and name in state['_chat_cache']:
+                state['_chat_cache'].pop(name, None)
+                save_state(state)
+                _invalidate_state_cache()
+        finally:
+            BOT['busy'] = False
     return jsonify(ok=True)
 
 
@@ -1818,94 +1834,101 @@ def api_delete_account():
             raise RuntimeError(_busy_msg())
         cfg = read_cfg()
         _verify_revision(data, cfg)
-        if not isinstance(name, str) or name not in {a['name'] for a in cfg.get('accounts', [])}:
+        valid_del_names = {a['name'] for a in (cfg.get('accounts') or []) if isinstance(a, dict) and isinstance(a.get('name'), str)}
+        if not isinstance(name, str) or name not in valid_del_names:
             raise ValueError('找不到指定账号')
         if MESSAGER.uses_account(name):
             raise RuntimeError(f'账号「{name}」正在执行群聊发言任务，请先停止发言任务后再删除账号')
-        from web_engine import PROFILES_DIR
-        profile, marker, session_file = _session_paths(name)
-        # Stage the explicit deletion on the same volume. A failed config write can roll it back.
-        trash_root = (PROFILES_DIR.parent / 'session-trash').resolve()
-        trash = trash_root / uuid.uuid4().hex
-        if trash.parent != trash_root:
-            raise ValueError('删除暂存路径无效')
-        staged = []
-        original_text = CONFIG_PATH.read_text(encoding='utf-8') if CONFIG_PATH.exists() else None
-        state = load_state()
-        original_state = copy.deepcopy(state)
-        state.pop(name, None)
-        for key in ('_last', '_chat_cache'):
-            if isinstance(state.get(key), dict):
-                state[key].pop(name, None)
-        warnings = []
-        with FileLock(account_lock_path(PROFILES_DIR.parent.parent, safe_name(name))):
-            trash.mkdir(parents=True)
-            committed = False
-            config_written = False
-            try:
-                cfg['accounts'] = [a for a in cfg['accounts'] if a['name'] != name]
-                if isinstance(state.get('_titles'), dict):
-                    remaining_chats = {str(g.get('chat')) for a in cfg['accounts'] for g in a.get('groups', [])}
-                    for title_chat in list(state['_titles'].keys()):
-                        if title_chat not in remaining_chats:
-                            state['_titles'].pop(title_chat, None)
-                if isinstance(cfg.get('schedule'), dict) and isinstance(cfg['schedule'].get('accounts'), list):
-                    had_selected = bool(cfg['schedule']['accounts'])
-                    cfg['schedule']['accounts'] = [acc for acc in cfg['schedule']['accounts'] if acc != name]
-                    if cfg['schedule'].get('enabled') and ((had_selected and not cfg['schedule']['accounts']) or not any(
-                        a.get('enabled') is not False and any((not isinstance(g, dict) or g.get('enabled') is not False) for g in (a.get('groups') or []))
-                        for a in cfg['accounts']
-                        if not cfg['schedule']['accounts'] or a['name'] in cfg['schedule']['accounts']
-                    )):
-                        cfg['schedule']['enabled'] = False
-                        warnings.append('已自动关闭定时计划（删除账号后已无可用定时签到会话）')
-                error = validate_config(cfg)
-                if error:
-                    raise ValueError(error)
-                bak_file = (PROFILES_DIR.resolve() / (safe_name(name) + '.session.applied.bak')).resolve()
-                uid_file = (PROFILES_DIR.resolve() / (safe_name(name) + '.uid.json')).resolve()
-                session_sources = [profile, marker, session_file]
-                if bak_file.parent == PROFILES_DIR.resolve():
-                    session_sources.append(bak_file)
-                if uid_file.parent == PROFILES_DIR.resolve():
-                    session_sources.append(uid_file)
-                for source in session_sources:
-                    if source.exists():
-                        target = trash / source.name
-                        source.rename(target)
-                        staged.append((source, target))
-                with FileLock(BASE_DIR / 'data' / 'locks' / 'config.lock').acquire(timeout=5.0):
-                    save_config(cfg)
-                _invalidate_cfg_cache()
-                config_written = True
-                save_state(state)
-                _invalidate_state_cache()
-                MESSAGER.remove_account(name)
-                committed = True
-                MESSAGER.auth_service.invalidate_uid_cache(name)
-            except BaseException:
-                for source, target in reversed(staged):
-                    if target.exists():
-                        target.rename(source)
-                if config_written:
-                    if original_text is not None:
-                        atomic_write(CONFIG_PATH, original_text)
-                    else:
-                        CONFIG_PATH.unlink(missing_ok=True)
+        BOT['busy'] = True
+        try:
+            if MESSAGER.uses_account(name):
+                raise RuntimeError(f'账号「{name}」正在执行群聊发言任务，请先停止发言任务后再删除账号')
+            from web_engine import PROFILES_DIR
+            profile, marker, session_file = _session_paths(name)
+            # Stage the explicit deletion on the same volume. A failed config write can roll it back.
+            trash_root = (PROFILES_DIR.parent / 'session-trash').resolve()
+            trash = trash_root / uuid.uuid4().hex
+            if trash.parent != trash_root:
+                raise ValueError('删除暂存路径无效')
+            staged = []
+            original_text = CONFIG_PATH.read_text(encoding='utf-8') if CONFIG_PATH.exists() else None
+            state = load_state()
+            original_state = copy.deepcopy(state)
+            state.pop(name, None)
+            for key in ('_last', '_chat_cache'):
+                if isinstance(state.get(key), dict):
+                    state[key].pop(name, None)
+            warnings = []
+            with FileLock(account_lock_path(PROFILES_DIR.parent.parent, safe_name(name))):
+                trash.mkdir(parents=True)
+                committed = False
+                config_written = False
+                try:
+                    cfg['accounts'] = [a for a in cfg['accounts'] if a['name'] != name]
+                    if isinstance(state.get('_titles'), dict):
+                        remaining_chats = {str(g.get('chat')) for a in cfg['accounts'] for g in a.get('groups', [])}
+                        for title_chat in list(state['_titles'].keys()):
+                            if title_chat not in remaining_chats:
+                                state['_titles'].pop(title_chat, None)
+                    if isinstance(cfg.get('schedule'), dict) and isinstance(cfg['schedule'].get('accounts'), list):
+                        had_selected = bool(cfg['schedule']['accounts'])
+                        cfg['schedule']['accounts'] = [acc for acc in cfg['schedule']['accounts'] if acc != name]
+                        if cfg['schedule'].get('enabled') and ((had_selected and not cfg['schedule']['accounts']) or not any(
+                            a.get('enabled') is not False and any((not isinstance(g, dict) or g.get('enabled') is not False) for g in (a.get('groups') or []))
+                            for a in cfg['accounts']
+                            if not cfg['schedule']['accounts'] or a['name'] in cfg['schedule']['accounts']
+                        )):
+                            cfg['schedule']['enabled'] = False
+                            warnings.append('已自动关闭定时计划（删除账号后已无可用定时签到会话）')
+                    error = validate_config(cfg)
+                    if error:
+                        raise ValueError(error)
+                    bak_file = (PROFILES_DIR.resolve() / (safe_name(name) + '.session.applied.bak')).resolve()
+                    uid_file = (PROFILES_DIR.resolve() / (safe_name(name) + '.uid.json')).resolve()
+                    session_sources = [profile, marker, session_file]
+                    if bak_file.parent == PROFILES_DIR.resolve():
+                        session_sources.append(bak_file)
+                    if uid_file.parent == PROFILES_DIR.resolve():
+                        session_sources.append(uid_file)
+                    for source in session_sources:
+                        if source.exists():
+                            target = trash / source.name
+                            source.rename(target)
+                            staged.append((source, target))
+                    with FileLock(BASE_DIR / 'data' / 'locks' / 'config.lock').acquire(timeout=5.0):
+                        save_config(cfg)
                     _invalidate_cfg_cache()
-                    save_state(original_state)
+                    config_written = True
+                    save_state(state)
                     _invalidate_state_cache()
-                MESSAGER.auth_service.invalidate_uid_cache(name)
-                raise
-            finally:
-                # trash is an exact generated child of the verified task-owned trash root.
-                if committed and trash.exists():
-                    try:
-                        shutil.rmtree(trash)
-                    except OSError:
-                        warnings.append(f'账号配置已移除；会话暂存目录仍被占用，关闭相关浏览器后清理：{trash}')
-                elif trash.exists() and not any(trash.iterdir()):
-                    trash.rmdir()
+                    MESSAGER.remove_account(name)
+                    committed = True
+                    MESSAGER.auth_service.invalidate_uid_cache(name)
+                except BaseException:
+                    for source, target in reversed(staged):
+                        if target.exists():
+                            target.rename(source)
+                    if config_written:
+                        if original_text is not None:
+                            atomic_write(CONFIG_PATH, original_text)
+                        else:
+                            CONFIG_PATH.unlink(missing_ok=True)
+                        _invalidate_cfg_cache()
+                        save_state(original_state)
+                        _invalidate_state_cache()
+                    MESSAGER.auth_service.invalidate_uid_cache(name)
+                    raise
+                finally:
+                    # trash is an exact generated child of the verified task-owned trash root.
+                    if committed and trash.exists():
+                        try:
+                            shutil.rmtree(trash)
+                        except OSError:
+                            warnings.append(f'账号配置已移除；会话暂存目录仍被占用，关闭相关浏览器后清理：{trash}')
+                    elif trash.exists() and not any(trash.iterdir()):
+                        trash.rmdir()
+        finally:
+            BOT['busy'] = False
     return jsonify(ok=True, revision=revision(cfg), warnings=warnings)
 
 
@@ -2755,35 +2778,42 @@ def api_cloud_import():
             _refresh_login()
             if BOT['busy'] or BOT['scanning'] or MESSAGER.active:
                 raise RuntimeError('当前有正在执行的签到或群聊发言任务，请等待完成后再导入迁移数据包')
+            BOT['busy'] = True
             try:
-                old_cfg = read_cfg()
-            except ValueError:
-                old_cfg = {}
-            old_token = str(old_cfg.get('gui_token') or _RUNTIME_LISTEN.get('token') or '').strip()
-            listen_host = _RUNTIME_LISTEN.get('host')
-            env_token = os.environ.get('CHECKIN_GUI_TOKEN', '').strip()
-            from zipfile import BadZipFile
-            try:
-                res = migration.import_cloud_bundle(bundle_path, base_dir=BASE_DIR, cloud_adapt=True)
-            except BadZipFile:
-                raise ValueError('上传的文件不是有效的 .zip 压缩包') from None
-            _invalidate_cfg_cache()
-            _invalidate_state_cache()
-            if not env_token and old_token:
+                if MESSAGER.active:
+                    raise RuntimeError('当前有正在执行的签到或群聊发言任务，请等待完成后再导入迁移数据包')
                 try:
-                    new_cfg = read_cfg()
-                    if not str(new_cfg.get('gui_token') or '').strip():
-                        new_cfg['gui_token'] = old_token
-                        with FileLock(BASE_DIR / 'data' / 'locks' / 'config.lock').acquire(timeout=5.0):
-                            save_config(new_cfg)
-                        _invalidate_cfg_cache()
-                        res.setdefault('adaptations', []).append('已保留当前控制台访问令牌以确保远程连接不中断')
+                    old_cfg = read_cfg()
                 except ValueError:
-                    pass
-            MESSAGER.reload_from_disk()
-            MESSAGER.auth_service.invalidate_all_caches()
-            scheduler._invalidate_runtime_cache()
-            notifications._invalidate_status_cache()
+                    old_cfg = {}
+                old_token = str(old_cfg.get('gui_token') or _RUNTIME_LISTEN.get('token') or '').strip()
+                listen_host = _RUNTIME_LISTEN.get('host')
+                env_token = os.environ.get('CHECKIN_GUI_TOKEN', '').strip()
+                from zipfile import BadZipFile
+                try:
+                    res = migration.import_cloud_bundle(bundle_path, base_dir=BASE_DIR, cloud_adapt=True)
+                except BadZipFile:
+                    raise ValueError('上传的文件不是有效的 .zip 压缩包') from None
+                _invalidate_cfg_cache()
+                _invalidate_state_cache()
+                if not env_token and old_token:
+                    try:
+                        new_cfg = read_cfg()
+                        if not str(new_cfg.get('gui_token') or '').strip():
+                            new_cfg['gui_token'] = old_token
+                            with FileLock(BASE_DIR / 'data' / 'locks' / 'config.lock').acquire(timeout=5.0):
+                                save_config(new_cfg)
+                            _invalidate_cfg_cache()
+                            res.setdefault('adaptations', []).append('已保留当前控制台访问令牌以确保远程连接不中断')
+                    except ValueError:
+                        pass
+                if not MESSAGER.reload_from_disk():
+                    raise RuntimeError('导入数据包已写入磁盘，但群聊发言服务正忙未能重载新状态，请停止发言后重启控制台')
+                MESSAGER.auth_service.invalidate_all_caches()
+                scheduler._invalidate_runtime_cache()
+                notifications._invalidate_status_cache()
+            finally:
+                BOT['busy'] = False
     finally:
         shutil.rmtree(tmp_dir, ignore_errors=True)
     return jsonify(**res)
@@ -3557,30 +3587,35 @@ def _normalize_origin_netloc(raw_netloc, scheme=''):
     return text
 
 
-def _allowed_origin_netlocs():
+def _allowed_origins():
     allowed = set()
-    req_scheme = str(request.headers.get('X-Forwarded-Proto') or request.scheme or '').split(',')[0].strip().lower()
+    is_loopback = _is_loopback_peer(request.remote_addr)
+    raw_fwd_proto = str(request.headers.get('X-Forwarded-Proto') or '').split(',')[0].strip().lower() if is_loopback else ''
+    req_scheme = raw_fwd_proto if raw_fwd_proto in ('http', 'https') else str(request.scheme or 'http').strip().lower()
+    if req_scheme not in ('http', 'https'):
+        req_scheme = 'http'
     req_host = str(request.host or '').strip().lower()
     if req_host:
-        allowed.add(req_host)
-        allowed.add(_normalize_origin_netloc(req_host, req_scheme))
+        allowed.add((req_scheme, req_host))
+        allowed.add((req_scheme, _normalize_origin_netloc(req_host, req_scheme)))
     # 仅在回环反代且已启用令牌保护时接受 X-Forwarded-Host，避免外部伪造污染白名单
-    if _is_loopback_peer(request.remote_addr) and bool(_current_token()):
+    if is_loopback and bool(_current_token()):
         fwd_host = str(request.headers.get('X-Forwarded-Host') or '').split(',')[0].strip().lower()
         if fwd_host and not any(ch in fwd_host for ch in ('/', '\\', '@', ' ', '\r', '\n')):
-            allowed.add(fwd_host)
-            allowed.add(_normalize_origin_netloc(fwd_host, req_scheme))
+            allowed.add((req_scheme, fwd_host))
+            allowed.add((req_scheme, _normalize_origin_netloc(fwd_host, req_scheme)))
     try:
         pub = str(read_cfg().get('gui_public_url') or '').strip()
         if pub:
             parsed_pub = urllib.parse.urlsplit(pub)
-            if parsed_pub.netloc:
-                allowed.add(parsed_pub.netloc.lower())
-                allowed.add(_normalize_origin_netloc(parsed_pub.netloc, parsed_pub.scheme))
+            pub_scheme = parsed_pub.scheme.strip().lower()
+            if pub_scheme in ('http', 'https') and parsed_pub.netloc:
+                pub_netloc = parsed_pub.netloc.lower()
+                allowed.add((pub_scheme, pub_netloc))
+                allowed.add((pub_scheme, _normalize_origin_netloc(pub_netloc, pub_scheme)))
     except Exception:
         pass
-    allowed.discard('')
-    return allowed
+    return {(sch, nl) for sch, nl in allowed if sch and nl}
 
 
 @app.before_request
@@ -3596,12 +3631,15 @@ def _require_token():
             return jsonify(ok=False, error='拒绝来自隔离源的跨站请求'), 403
         try:
             parsed_origin = urllib.parse.urlsplit(origin)
+            origin_scheme = parsed_origin.scheme.strip().lower()
             origin_netloc = parsed_origin.netloc.strip().lower()
-            origin_norm = _normalize_origin_netloc(origin_netloc, parsed_origin.scheme)
+            origin_norm = _normalize_origin_netloc(origin_netloc, origin_scheme)
         except ValueError:
             return jsonify(ok=False, error='无效的 Origin 请求头'), 403
-        allowed_origins = _allowed_origin_netlocs()
-        if not origin_netloc or (origin_netloc not in allowed_origins and origin_norm not in allowed_origins):
+        if origin_scheme not in ('http', 'https') or not origin_netloc:
+            return jsonify(ok=False, error='拒绝跨站请求（Origin 校验未通过）'), 403
+        allowed_origins = _allowed_origins()
+        if (origin_scheme, origin_netloc) not in allowed_origins and (origin_scheme, origin_norm) not in allowed_origins:
             return jsonify(ok=False, error='拒绝跨站请求（Origin 校验未通过）'), 403
     token = _current_token()
     if token:

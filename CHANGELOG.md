@@ -1,5 +1,24 @@
 # 更新记录
 
+## 1.20.0 — 2027-01-02
+
+- **签到核心稳定性与防重发红线深度加固**（`web_engine.py`、`core/runner.py`、`core/logic.py`、`core/locks.py`、`core/proxy.py`、`checkin.py`）：
+  - **临时浮点 ID、派发后防重发与渲染假死自愈**：新增 `_short_mid_float()` 统一解析带超级群 `2^32` 偏移的临时浮点 `data-mid` 并覆盖 `_track_sent_mid()`、`_has_new_outgoing_since()`、`watch_new_incoming()` 与 `_SEND_RESTRICTION_JS`；`_raise_if_unsent_restricted()` 在 `_dispatch_attempted` 置位后仅允许 `.is-error` 气泡（`send_error`）标为明确未发送，其余慢速/限流/冻结一律保守置 `sent=None, uncertain=True` 严防重发；`_click_send_button()` 将 `before_send` 检查点推迟至真正命中发送按钮前；新增 `probe_page_responsive()` 在每群开始前探测渲染进程假死并自动触发零发送重建；`close()` 超时按当前账号 `--user-data-dir` 精准清理 Windows 残留 Chromium 进程树防止锁死 Profile。
+  - **路由、发送、按钮与草稿全链路健壮性**：`is_logged_in()` 放宽 Web K 纠偏上限至 3 次，登录凭证落盘等待与 `_navigate()` 壳节点等待更充裕；`_CHAT_VIEW_JS` 与 `_SEND_RESTRICTION_JS` 反向优先取最新 `.chat.active`；`_open_by_search()` 截断长群名动态拉宽超时，`_enter_topic()` 与 `watch_new_incoming()` 统一展开超级群 `mid`，`@username` 改用词边界匹配；`_scroll_chat_bottom()` 私聊兜底要求加载器消失且满足最小等待时间消除冷启动空快照；`send_image()` 补齐发前清遮罩与说明文字 DOM 完整性核验；`click_button()` 点击前实时重采、`read_button_popup()` 兼容更多弹窗样式、`collect_feedback_history()` 凭 `baseline_max_mid` 免疫时钟偏移、`recover_sent_mids()` 放宽时钟上限；草稿恢复区分普通 Emoji 与非 Emoji 原子、识别自动补全 `@` 残留并在删备份前用 `_CONN_STATE_JS` 复核 Telegram 实时在线态。
+  - **执行器状态保护、锁重试、代理探活与跨午夜调度**：`core/runner.py` 合并保留多步 `draft_warning`，为 `_store()` 新增 `preserve_prior_mark` 防止手动单群重签 0 发送失败误抹当日已有成功标记，派发后取消/冻结/掉线及反馈阶段异常保底 `unconfirmed` 且允许 `sent=None` 经只读补查转正，外层异常保留类名识别永久失败；`core/logic.py` 放宽 `recheck_eligible()`、补齐草稿暂存失败标记并扫描 `unconfirmed` 动作 `warning` 中的冻结熔断信号；`core/locks.py` 纳入 Windows 打开句柄共享冲突（`winerror 32/33`）自动重试；`core/proxy.py` 收紧 HTTP 探活仅放行 `200–399` 并禁止同端口 `socks5` 失败后降级 `socks4`；`checkin.py` 取得 `round.lock` 后重校准当日跨午夜边界。
+- **后端控制面、群聊发言、语料、更新、迁移与日志脱敏修复**（`gui.py`、`core/messager.py`、`core/messager_corpus.py`、`core/updater.py`、`core/migration.py`、`core/log.py`、`app.py`）：
+  - **并发门禁与协议级来源校验**：`gui.py` 加固 `api_status()` 容错畸形 `config.yaml`、`api_config_save()` 剥离只读派生键 `_effective_low_resource_mode`，并在配置保存/删会话/删账号/云端导入临界区同步置位 `BOT['busy']` 消除与发言调度的 TOCTOU 竞态；升级 `_allowed_origins()` 严格校验 `(scheme, netloc)` 仅在回环peer下采信 `X-Forwarded-Proto`。
+  - **群聊发言续发、冲突校验与语料安全**：`core/messager.py` 修复 `_rebuild_resumable_segments()` 不再把已过期子时段配额回灌到 `immediate` 段；`_run_loop()` 将语料解析移入保护块并校验空池，`stop()` 兜底清理已结束/僵死任务槽；`validate_messager_task()` 默认严检整套方案预约与每日签到 ±30 分钟冲突，`save_tasks()` 为 `once` 单次预约自动固化 `once_anchor_date`；调度与撤回任务统一避让账号忙碌态；`core/messager_corpus.py` 优先支持 UTF-32/UTF-16 BOM 解码并拦截含 `\x00` 损坏文本。
+  - **平滑升级、云开箱包与堆栈脱敏**：`core/updater.py` 刷新延迟替换计划时同步更新 `relaunch_cmd`/`relaunch_cwd`/`show_console`，为异步更新绑定 `_run_token` 防并发错清进度，`app.py --update` 补齐替换拉起失败回落；`core/migration.py` 在 `--with-browser` 缺失 Windows 内核时显式报错，仅内嵌 `headless_shell` 时自动切 `--only-shell`；`core/log.py` 新增 `_ProxyRedactFormatter` 同步脱敏异常堆栈中的代理凭据。
+- **桌面端 `/` 与移动端 `/m` 全页面交互链路系统修复**（`static/core.js`、`static/app.js`、`static/mobile.js`、`static/messager.js`、`static/automation.js`、`static/views.js`、`static/workbench.js`）：
+  - **桌面端 `/` 全链路交互修复**：移除 `set-theme` 遗留的废弃函数调用修复切主题 `ReferenceError`；为全量配置/定时/检测/导入异步链新增 `authEpoch` 与 `reqSeq` 守卫防止锁屏后慢响应覆写界面；开启远程访问提交期间免误触发 401 锁屏；修复轮询重绘误清日志搜索框、编辑聚焦态云体检按钮失效、状态驱动控制按钮失败后卡死禁用态及规则页搜索过滤态「移出系统」误改隐藏行；群聊页新增脏草稿切换二次确认弹窗、切账号自动解绑运行中预设并清空目标群、多号并发识别 UID 互斥锁、优化运行卡与预约栏局部无抖动更新及聚焦保护，并补齐定时页加载失败重试卡与历史筛选失败回滚。
+  - **移动端 `/m` 全链路交互修复**：修复预约倒计时调用 `patchReservationCountdowns()` 传参错位导致每秒归零的缺陷；修复详情抽屉读取不存在字段导致回执证据分类与标签错误的问题（对齐 `item.source` 精确映射）；重构底部抽屉历史栈为单源幂等 `unwindSheetHistory()` 状态机，根治重复 `history.back()` 退页与历史栈泄漏；为签到/补查/体检/扫码等抢占任务增补共享并发锁 `bot-job-launch` 防弱网误触重发；补齐延迟局部刷新保留展开日志与滚动位置、系统页定时脏态同步更新窗口/升级信息、授权写操作防竞态及锁定态全字段复位。
+- **前端样式缺陷修复与双端视觉层级精雕（保持零动效与零模糊）**（`static/design-tokens.css`、`static/app.css`、`static/mobile.css`）：
+  - **根治暗色表单 BUG 与表面层级反转**：抽离 `--input-bg`、`--input-disabled-bg`、`--checkbox-border`、`--switch-track`、`--select-chevron` 语义令牌并移除高特异性暗色覆写，彻底修复暗色模式下复选框黑底白勾、滑动开关变灰蓝、禁用输入框无灰底、时区搜索黑块及 `--soft`/`--raised` 表面亮度层级反转问题；提升暗色主按钮悬停与亮色弱化文字对比度全达 WCAG AA；上移 `.account-scope` 与 `.messager-precheck-warn` 至共享样式消除移动端原生边框裸露。
+  - **双端视觉层级、排版与交互细节优化**：桌面 KPI 卡片顶部彩条改用 `::before` 消除悬停闪断并对非零待核对/失败数字做语义强调；工作台表头吸顶、列宽均衡、右侧详情增柔和分隔线、激活账号卡「当前管理」高亮、停用模块柔和降噪、全局复选框与特定时段改为双列齐整排布；双端弹窗与抽屉统一锁定背景滚动且标题吸顶、底栏吸底，移动端抓手增加 `touch-action: none` 防手势打架、修正状态点间距与 16px 控件高度比例，并补齐全局数字 `tabular-nums` 等宽对齐。
+- **防回归测试与公开截图同步**（`tests/test_audit_fixes.py`、`tests/browser_ui.py`、`tests/browser_messager.py`、`tests/browser_mobile.py`、`docs/assets/`）：
+  - 新增 `V1200StabilityAndInteractionTests`（5 组核心回归单测）及双端暗色视觉层级、搜索防误清、脏草稿切换保护、预约倒计时、抽屉历史栈与证据来源标签等浏览器断言；全部 **542 项单元测试 + 52 项离线自检 + 7 套双端 GUI 浏览器回归验证** 100% 通过且零 JS 错误；同步更新 3 张经高清目视复核的匿名公开截图与 SHA-256 清单。
+
 ## 1.19.0 — 2027-01-02
 
 - **签到核心稳定性与防重发深度增强**（`web_engine.py`、`core/runner.py`、`core/logic.py`、`core/locks.py`、`core/proxy.py`、`core/notifications.py`、`checkin.py`、`gui.py`）：

@@ -16,8 +16,10 @@ import hashlib
 import inspect
 import json
 import logging
+import math
 import os
 import re
+import subprocess
 import sys
 import time
 import uuid
@@ -390,8 +392,54 @@ class WebEngine:
                 except Exception:
                     pass
 
+    def _force_kill_browser_processes(self, browser=None, pw=None):
+        """Force-terminate hung Chromium process tree belonging strictly to this profile."""
+        killed = False
+        proc = getattr(browser, "process", None) if browser is not None else None
+        if proc is not None:
+            for fn_name in ("terminate", "kill"):
+                try:
+                    getattr(proc, fn_name)()
+                    killed = True
+                except Exception:
+                    pass
+        if not killed and os.name == "nt" and getattr(self, "profile", None) is not None:
+            try:
+                prof_str = str(self.profile.resolve())
+                if prof_str:
+                    # 仅按当前账号精确 --user-data-dir 匹配 Chromium 进程树，绝不波及其他账号
+                    ps_cmd = (
+                        "$p = $env:TG_KILL_PROF; "
+                        "Get-CimInstance Win32_Process | Where-Object { "
+                        "$_.Name -match 'chrome|chromium|headless_shell' -and $_.CommandLine -and $_.CommandLine.Contains($p) "
+                        "} | ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }"
+                    )
+                    env = {**os.environ, "TG_KILL_PROF": prof_str}
+                    subprocess.run(
+                        ["powershell", "-NoProfile", "-NonInteractive", "-Command", ps_cmd],
+                        env=env,
+                        timeout=6,
+                        stdout=subprocess.DEVNULL,
+                        stderr=subprocess.DEVNULL,
+                        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000),
+                    )
+                    killed = True
+            except Exception:
+                pass
+        if not killed and pw is not None:
+            try:
+                impl = getattr(pw, "_impl_obj", None)
+                t_proc = getattr(getattr(getattr(impl, "_connection", None), "_transport", None), "_proc", None)
+                if t_proc is not None and getattr(t_proc, "returncode", None) is None:
+                    t_proc.kill()
+            except Exception:
+                pass
+
     async def close(self):
         async def _teardown():
+            timed_out = False
+            browser = None
+            pw = None
             try:
                 await self._disarm_in_capture()
             except Exception:
@@ -402,16 +450,8 @@ class WebEngine:
                     try:
                         await asyncio.wait_for(browser.close(), timeout=15)
                     except Exception:
-                        proc = getattr(browser, "process", None)
-                        if proc is not None:
-                            try:
-                                proc.terminate()
-                            except Exception:
-                                pass
-                            try:
-                                proc.kill()
-                            except Exception:
-                                pass
+                        timed_out = True
+                        self._force_kill_browser_processes(browser=browser, pw=self.pw)
             finally:
                 try:
                     if self.pw:
@@ -419,7 +459,8 @@ class WebEngine:
                         try:
                             await asyncio.wait_for(pw.stop(), timeout=10)
                         except Exception:
-                            pass
+                            if not timed_out:
+                                self._force_kill_browser_processes(browser=browser, pw=pw)
                 finally:
                     self.page = None
                     if self._profile_lock:
@@ -638,7 +679,7 @@ class WebEngine:
                 log.warning('[%s] Telegram 连接暂时中断，重试打开网页（%d/2）', self.name, attempt + 1)
                 await asyncio.sleep(.5 * (attempt + 1))
 
-        corrected_web_version = await self.ensure_web_k()
+        web_version_corrections = 1 if await self.ensure_web_k() else 0
         deadline = time.monotonic() + 35
         auth_hits = 0
         auth_seen_since = None
@@ -646,9 +687,9 @@ class WebEngine:
         reloaded_for_auth = False
         last_has_user_auth = False
         while time.monotonic() < deadline:
-            if not corrected_web_version:
+            if web_version_corrections < 3:
                 if await self.ensure_web_k():
-                    corrected_web_version = True
+                    web_version_corrections += 1
                     auth_hits = 0
                     auth_seen_since = None
                     continue
@@ -815,11 +856,11 @@ class WebEngine:
                         try:
                             await self.page.wait_for_function(
                                 f"() => {{ const hasTelegramAuth = {_HAS_TELEGRAM_AUTH_JS}; return Boolean(document.querySelector('.chatlist-chat[data-peer-id]') && hasTelegramAuth(window.localStorage)); }}",
-                                timeout=3000,
+                                timeout=5000,
                             )
                         except Exception:
                             pass
-                        await asyncio.sleep(0.8)
+                        await asyncio.sleep(1.2)
                         self.marker().write_text("ok", encoding="utf-8")
                         self._cleanup_staged_session_files()
                         try:
@@ -856,7 +897,7 @@ class WebEngine:
             options ||= {};
             const clean = v => String(v || '').replace(/[\uE000-\uF8FF\u200b-\u200f\uFEFF]/g, '').replace(/\s+/g, ' ').trim();
             const activeChats = [...document.querySelectorAll('.chat.active')].filter(c => c.checkVisibility());
-            const root = activeChats.find(c => c.querySelector('.chat-info .peer-title')?.checkVisibility()) || activeChats[activeChats.length - 1] || document;
+            const root = [...activeChats].reverse().find(c => c.querySelector('.chat-info .peer-title')?.checkVisibility()) || activeChats[activeChats.length - 1] || document;
             const visible = el => el && el.checkVisibility() && !el.closest('.pinned-message, .pinned-container, .reply, .bubbles, .chatlist-container, ul.chatlist, .sidebar-right, .topics-slider');
             const infoTitles = [...root.querySelectorAll('.chat-info .peer-title, .topbar .chat-info .peer-title')].filter(visible);
             const titles = infoTitles.length ? infoTitles : [...root.querySelectorAll('.topbar .peer-title')].filter(visible);
@@ -1212,7 +1253,8 @@ class WebEngine:
                     box = await self._first(SEL_SEARCH, timeout=1500)
                     await box.click(timeout=1500)
                     await box.fill('', timeout=1500)
-                    await box.type(query, delay=30, timeout=2000)
+                    short_q = str(query)[:24]
+                    await box.type(short_q, delay=25, timeout=max(2500, len(short_q) * 100 + 1000))
                     await box.press('Enter', timeout=1500)
                     deadline = time.monotonic() + 3.5
                     while time.monotonic() < deadline:
@@ -1343,8 +1385,9 @@ class WebEngine:
                         steps += 1
                         await asyncio.sleep(0.08)
                 if configured:
-                    all_matches = [thread for thread in all_matches if thread == configured]
-                    if not all_matches and info.get('topic_id') != configured:
+                    cfg_expanded = _expand_peer_mids(peer, [configured])
+                    all_matches = [thread for thread in all_matches if thread in cfg_expanded]
+                    if not all_matches and str(info.get('topic_id') or '') not in cfg_expanded:
                         if saw_rows:
                             raise TopicSelectionError('所选话题 ID 已不可用或名称已改变，请在规则中重新选择话题；未发送')
                         return False
@@ -1446,7 +1489,20 @@ class WebEngine:
                 return False
         return True
 
-    _SEND_RESTRICTION_JS = r"""({peer=null, sinceTs=null, checkPopups=false} = {}) => {
+    async def probe_page_responsive(self, timeout=3.0):
+        """Detect a frozen Chromium renderer process before entering the next chat (0-send stage only)."""
+        if not self.is_page_alive():
+            return False
+        page = getattr(self, 'page', None)
+        if page is None or not hasattr(page, 'evaluate'):
+            return True
+        try:
+            res = await asyncio.wait_for(page.evaluate("() => 1 + 1"), timeout=timeout)
+            return res == 2
+        except Exception:
+            return False
+
+    _SEND_RESTRICTION_JS = r"""({peer=null, sinceTs=null, baselineMaxMid=0, checkPopups=false} = {}) => {
         const clean = v => String(v || '').replace(/[\u200b-\u200f\uFEFF\uFE0E\uFE0F\uE000-\uF8FF]/g, '').replace(/\s+/g, ' ').trim();
         const isVisible = el => {
             if (!el) return false;
@@ -1455,18 +1511,18 @@ class WebEngine:
             return r.width > 0 || r.height > 0 || el.offsetParent !== null;
         };
         const activeChats = [...document.querySelectorAll('.chat.active')].filter(isVisible);
-        const root = (peer && activeChats.find(c =>
+        const root = (peer && [...activeChats].reverse().find(c =>
             c.querySelector(`.peer-title[data-peer-id="${peer}"], [data-peer-id="${peer}"]`)
-        )) || activeChats[0] || document;
+        )) || activeChats[activeChats.length - 1] || document;
         const hasEditable = [...root.querySelectorAll(
             "div[contenteditable='true'].input-message-input, div[contenteditable='true'][data-peer-id]"
         )].some(isVisible);
         let composerBanner = '';
         if (!hasEditable) {
-            const centering = [...root.querySelectorAll('.chat-input-container.is-centering')].find(isVisible);
+            const centering = [...root.querySelectorAll('.chat-input-container.is-centering, .chat-input-container')].find(isVisible);
             if (centering) {
                 const blockedInput = centering.querySelector('.input-message-input');
-                if (!blockedInput || blockedInput.getAttribute('contenteditable') === 'false') {
+                if (!blockedInput || blockedInput.getAttribute('contenteditable') === 'false' || !isVisible(blockedInput)) {
                     const ctrl = centering.querySelector('.chat-input-control');
                     if (ctrl && isVisible(ctrl)) {
                         composerBanner = clean(ctrl.innerText || '');
@@ -1489,12 +1545,20 @@ class WebEngine:
         const cap = window.__checkinPopupCapture;
         if (sinceTs !== null && sinceTs !== undefined) {
             const floorTs = Math.floor(Number(sinceTs)) - 5;
+            const baseMid = Number(baselineMaxMid || 0);
+            const isGroup = String(peer || '').startsWith('-');
+            const shortMidFloat = raw => {
+                const n = Number(raw);
+                if (!Number.isFinite(n) || n <= 0) return 0;
+                return (isGroup && n >= 4294967296) ? (n - 4294967296) : n;
+            };
             hasSendError = [...root.querySelectorAll('.bubbles .bubble.is-out.is-error')].some(b => {
                 if (!isVisible(b)) return false;
                 if (cap?.preErrors?.has?.(b)) return false;
                 if (peer && b.dataset.peerId && b.dataset.peerId !== String(peer)) return false;
                 const ts = Number(b.dataset.timestamp || 0);
-                return !b.dataset.timestamp || ts >= floorTs;
+                const midF = shortMidFloat(b.dataset.mid);
+                return !b.dataset.timestamp || ts >= floorTs || (baseMid > 0 && midF > baseMid);
             });
         }
         const popups = [];
@@ -1588,10 +1652,13 @@ class WebEngine:
         """Detect frozen account banner, restricted composer, active slow mode, outgoing error bubble, or flood popup."""
         if not self.page or not hasattr(self.page, 'evaluate'):
             return None
+        boundary = self._capture_by_chat.get(self._mids_chat, {})
+        baseline_max_mid = int(boundary.get('max_mid') or 0) if since_ts is not None else 0
         try:
             data = await self.page.evaluate(self._SEND_RESTRICTION_JS, {
                 'peer': str(self._expected_peer) if self._expected_peer is not None else None,
                 'sinceTs': since_ts,
+                'baselineMaxMid': baseline_max_mid,
                 'checkPopups': bool(check_popups),
             })
         except Exception:
@@ -1692,14 +1759,15 @@ class WebEngine:
                         username = await candidate.get_attribute('data-username') or ''
                         exact_user = username.lstrip('@').lower() == ref[1:].lower()
                         text = await candidate.inner_text()
-                        if exact_user or ref.lower() in text.lower().split():
+                        token_match = bool(re.search(r'(?<![A-Za-z0-9_])' + re.escape(ref.lower()) + r'(?![A-Za-z0-9_])', text.lower()))
+                        if exact_user or token_match:
                             self._expected_peer = pid
                             await candidate.click()
                             if await ready():
                                 if not exact_user:
                                     opened_info = await self.opened_chat_info()
                                     opened_user = str(opened_info.get('username') or '').lstrip('@').lower()
-                                    if opened_user != ref[1:].lower():
+                                    if opened_user and opened_user != ref[1:].lower():
                                         self._expected_peer = None
                                         rejected_pids.add(pid)
                                         continue
@@ -1792,7 +1860,7 @@ class WebEngine:
             try:
                 await self.page.wait_for_function(
                     "() => !!document.querySelector('.sidebar, .chatlist-container, #auth-pages, .chat.active')",
-                    timeout=4000,
+                    timeout=8000,
                 )
             except Exception:
                 pass
@@ -2153,6 +2221,7 @@ class WebEngine:
             except Exception:
                 pass
         has_atoms = await composer.locator('img,custom-emoji-element,[data-type="mention"]').count()
+        has_non_emoji_atoms = await composer.locator('custom-emoji-element,[data-type="mention"],img:not([alt]),img[alt=""]').count()
         if not text.strip() and not has_atoms:
             try:
                 yield
@@ -2169,7 +2238,7 @@ class WebEngine:
                         raise asyncio.CancelledError()
             return
         record = {'peer':str(self._expected_peer),'topic':self._expected_topic,
-                  'topic_id':self._expected_topic_id,'text':text,'html':html,'has_atoms':bool(has_atoms),'created':time.time(),'cut_completed':False}
+                  'topic_id':self._expected_topic_id,'text':text,'html':html,'has_atoms':bool(has_atoms),'has_non_emoji_atoms':bool(has_non_emoji_atoms),'created':time.time(),'cut_completed':False}
         backup = self.profile / 'checkin-drafts' / (uuid.uuid4().hex + '.json')
         atomic_write(backup, json.dumps(record, ensure_ascii=False, indent=2))
         try:
@@ -2224,7 +2293,7 @@ class WebEngine:
                     auto = str(self._automation_text or '').strip()
                     cur = current_plain.strip()
                     cur_norm, auto_norm = _normalize_msg_text(cur), _normalize_msg_text(auto)
-                    is_auto_residue = bool(auto_norm and cur_norm and not current_non_emoji_atoms and (cur_norm == auto_norm or auto_norm.startswith(cur_norm)))
+                    is_auto_residue = bool(auto_norm and cur_norm and not current_non_emoji_atoms and (cur_norm == auto_norm or auto_norm.startswith(cur_norm) or cur_norm.startswith(auto_norm + '@')))
                     if not is_auto_residue:
                         raise RuntimeError('输入框出现了新的草稿，已保留现有内容')
                     await self._focus_composer(composer);await composer.press('ControlOrMeta+a');await composer.press('Backspace')
@@ -2236,16 +2305,17 @@ class WebEngine:
             }""",record)
             await asyncio.sleep(.3)
             fallback = False
-            _, after_paste_plain, _, after_paste_atoms = await self._composer_residue_info(composer)
+            _, after_paste_plain, after_paste_non_emoji, after_paste_atoms = await self._composer_residue_info(composer)
             if not after_paste_plain.strip() and record['text'].strip():
                 await self.page.keyboard.insert_text(record['text'])
                 fallback = True
-                _, restored_plain, _, restored_atoms = await self._composer_residue_info(composer)
+                _, restored_plain, restored_non_emoji, restored_atoms = await self._composer_residue_info(composer)
             else:
-                restored_plain, restored_atoms = after_paste_plain, after_paste_atoms
+                restored_plain, restored_non_emoji, restored_atoms = after_paste_plain, after_paste_non_emoji, after_paste_atoms
             if _normalize_draft_cmp(restored_plain) != orig_cmp:
                 raise RuntimeError('编辑器恢复后的内容与原草稿不一致')
-            if record.get('has_atoms') and not restored_atoms:
+            need_atoms = bool(record.get('has_non_emoji_atoms', record.get('has_atoms'))) if fallback else bool(record.get('has_atoms'))
+            if need_atoms and not (restored_non_emoji if fallback else restored_atoms):
                 raise RuntimeError('原草稿包含表情或富文本元素，未能确认完整恢复')
             if fallback and any(tag in record['html'].lower() for tag in ('<strong','<em>','<a ','<code','custom-emoji','data-type="mention"')):
                 raise RuntimeError('草稿文字已恢复，富文本格式需要核对')
@@ -2255,11 +2325,12 @@ class WebEngine:
                 pass
             if hasattr(self.page, 'evaluate'):
                 try:
-                    is_online = await self.page.evaluate("() => navigator.onLine !== false")
+                    conn_st = await self.page.evaluate(self._CONN_STATE_JS)
+                    is_online = bool(conn_st.get('ready', True)) if isinstance(conn_st, dict) else True
                 except Exception:
                     is_online = True
                 if not is_online:
-                    raise RuntimeError('当前浏览器处于离线状态，无法确认草稿已同步到 Telegram 云端，已保留本地备份')
+                    raise RuntimeError('当前浏览器处于离线或断连状态，无法确认草稿已同步到 Telegram 云端，已保留本地备份')
             await asyncio.sleep(1.6)  # Allow Telegram Web enough time to sync restored draft to cloud.
             backup.unlink(missing_ok=True)
             log.info('[%s] 已恢复原会话草稿',self.name)
@@ -2355,7 +2426,7 @@ class WebEngine:
                               and str(record['mid']) not in existing
                               and (
                                   record.get('ts', 0) >= cutoff
-                                  or (baseline_max_mid > 0 and _short_mid_int(peer, record.get('mid')) > baseline_max_mid)
+                                  or (baseline_max_mid > 0 and _short_mid_float(peer, record.get('mid')) > baseline_max_mid)
                               )]
                 failed_mids = {str(record['mid']) for record in candidates if record.get('failed')}
                 if failed_mids:
@@ -2415,12 +2486,13 @@ class WebEngine:
                         )
                         if all_removed or mod_notice:
                             own = self._self_peer
-                            other_in_mids = {str(x.get('mid') or '') for x in items if not x.get('out') and x.get('mid')}
+                            seen_expanded = _expand_peer_mids(peer, seen)
+                            other_in_mids = _expand_peer_mids(peer, [x.get('mid') for x in items if not x.get('out') and x.get('mid')])
                             fast_reply = []
                             for r in items:
                                 is_after = (
                                     r.get('ts', 0) >= cutoff
-                                    or (baseline_max_mid > 0 and _short_mid_int(peer, r.get('mid')) > baseline_max_mid)
+                                    or (baseline_max_mid > 0 and _short_mid_float(peer, r.get('mid')) > baseline_max_mid)
                                 )
                                 if r.get('out') or r.get('pending') or str(r.get('mid', '')) in seen or not is_after:
                                     continue
@@ -2430,7 +2502,7 @@ class WebEngine:
                                 if mentions and (not own or any(m != str(own) for m in mentions)):
                                     continue
                                 rm_val = str(r.get('rm') or '').strip()
-                                if rm_val and (rm_val in seen or rm_val in other_in_mids):
+                                if rm_val and (rm_val in seen_expanded or rm_val in other_in_mids):
                                     continue
                                 if (own and mentions == [str(own)]) or bool(r.get('replyDeleted')) or bool(_EXPLICIT_RESULT.search(str(r.get('t') or ''))):
                                     fast_reply.append(r)
@@ -2507,12 +2579,12 @@ class WebEngine:
             and str(record['mid']) not in existing
             and (
                 record.get('ts', 0) >= cutoff
-                or (baseline_max_mid > 0 and _short_mid_int(peer, record.get('mid')) > baseline_max_mid)
+                or (baseline_max_mid > 0 and _short_mid_float(peer, record.get('mid')) > baseline_max_mid)
             )
             for record in observed.get('items', [])
         )
 
-    async def _click_send_button(self, on_dispatch=None):
+    async def _click_send_button(self, on_dispatch=None, *, before_dispatch=None):
         if not self.page or not hasattr(self.page, 'query_selector_all'):
             return 'not_found'
         try:
@@ -2555,6 +2627,8 @@ class WebEngine:
                     await control.dispose()
             if target is None:
                 return 'not_found'
+            if before_dispatch is not None:
+                await before_dispatch()
             if on_dispatch is not None:
                 on_dispatch()
             dispatched = True
@@ -2575,7 +2649,6 @@ class WebEngine:
         restriction = await self.detect_send_restriction(since_ts=capture_since, check_popups=True)
         if not restriction:
             return
-        await self._clear_unsent_automation_text(composer)
         kind = restriction.get('kind')
         reason = restriction.get('reason') or '发送被限制，消息未能发出'
         if kind == 'frozen':
@@ -2585,8 +2658,15 @@ class WebEngine:
         else:
             err = RuntimeError(reason)
         err.restriction = dict(restriction)
-        err.sent = False
-        err.uncertain = False
+        # 防重发红线：一旦已经触发发送动作，仅明确出现 .is-error 气泡（send_error）才能确认 0 发送；
+        # 其余发后慢速/限流/冻结横幅可能发生在消息发出之后，必须保守置待核对严禁回滚当日标记或触发重发
+        if self._dispatch_attempted and kind != 'send_error':
+            err.sent = None
+            err.uncertain = True
+        else:
+            await self._clear_unsent_automation_text(composer)
+            err.sent = False
+            err.uncertain = False
         raise err
 
     async def _assert_pre_send_unrestricted(self):
@@ -2690,17 +2770,21 @@ class WebEngine:
         def _mark_dispatched():
             self._dispatch_attempted = True
 
+        async def _invoke_click_send_button():
+            click_fn = self._click_send_button
+            if getattr(click_fn, '__func__', None) is WebEngine._click_send_button:
+                return await click_fn(on_dispatch=_mark_dispatched, before_dispatch=_ensure_before_send)
+            return await click_fn(on_dispatch=_mark_dispatched)
+
         try:
             capture_since = time.time()
-            # 有发送按钮候选时先通过回调落盘防重发检查点再点击，避免提前锁死未发状态
+            # 确认命中有效发送按钮后再落盘检查点并标记派发，避免未找到按钮误锁未发状态
             has_send_btn_probe = bool(self.page and hasattr(self.page, 'query_selector_all'))
-            if has_send_btn_probe:
-                await _ensure_before_send()
-            btn_state = await self._click_send_button(on_dispatch=_mark_dispatched)
+            btn_state = await _invoke_click_send_button()
             if btn_state == 'not_found' and has_send_btn_probe:
                 for _ in range(16):
                     await asyncio.sleep(0.06)
-                    btn_state = await self._click_send_button(on_dispatch=_mark_dispatched)
+                    btn_state = await _invoke_click_send_button()
                     if btn_state != 'not_found':
                         break
             clicked_btn = btn_state == 'clicked'
@@ -2975,6 +3059,7 @@ class WebEngine:
         pre_mid = await self._last_out_mid()
 
         # 1) 展开附件菜单 + 选中「图片或视频」，捕获文件选择框
+        await self._dismiss_transient_overlays()
         try:
             async with self.page.expect_file_chooser(timeout=10000) as fc_info:
                 if not await self._open_attach():
@@ -2984,6 +3069,7 @@ class WebEngine:
                     ".btn-menu-item:has-text('相片或影片')",
                     ".btn-menu-item:has-text('圖片或影片')",
                     ".btn-menu-item:has-text('Photo or Video')",
+                    ".btn-menu-item:has([data-i18n='Chat.Input.Attach.PhotoOrVideo'])",
                     ".btn-menu-item:has(.tgico-image)",
                 ], timeout=2500)
                 await menu.click(timeout=1500)
@@ -3001,13 +3087,30 @@ class WebEngine:
 
         # 3) 说明文字填到预览层的输入框里（主输入框此时不是发送目标）
         if caption:
+            norm_caption = str(caption).replace("\r\n", "\n").replace("\r", "\n")
             el = await self._media_control(preview,['[contenteditable="true"]','textarea','input[placeholder]'],'说明输入框')
             try:
                 await el.click(timeout=1500)
-                for index, line in enumerate(str(caption).replace("\r\n", "\n").replace("\r", "\n").split("\n")):
+                for index, line in enumerate(norm_caption.split("\n")):
                     if index:
                         await self.page.keyboard.press("Shift+Enter")
                     await self.page.keyboard.type(line, delay=random_delay(30, 80))
+                cap_dom = await self._read_composer_dom_text(el)
+                if cap_dom is not None and _normalize_msg_text(cap_dom) != _normalize_msg_text(norm_caption):
+                    log.warning('[%s] 图片说明写入内容不完整，重填一次', self.name)
+                    await el.click(timeout=1500)
+                    await self.page.keyboard.press("ControlOrMeta+a")
+                    await self.page.keyboard.press("Backspace")
+                    for index, line in enumerate(norm_caption.split("\n")):
+                        if index:
+                            await self.page.keyboard.press("Shift+Enter")
+                        await self.page.keyboard.type(line, delay=random_delay(20, 45))
+                    cap_dom = await self._read_composer_dom_text(el)
+                    if cap_dom is not None and _normalize_msg_text(cap_dom) != _normalize_msg_text(norm_caption):
+                        err_cap = RuntimeError("图片说明文字写入不完整，已中止发送，本次未发送")
+                        err_cap.sent = False
+                        err_cap.uncertain = False
+                        raise err_cap
             finally:
                 await el.dispose()
 
@@ -3015,7 +3118,7 @@ class WebEngine:
         await self._wait_connection_ready(raise_on_offline=True)
         await self._arm_popup_capture()
         # 4) 点预览层的发送按钮（Enter 在预览层不保证触发）
-        btn = await self._media_control(preview,['.simple-message-input-confirm','.btn-send'],'发送按钮')
+        btn = await self._media_control(preview,['.simple-message-input-confirm','.btn-send','.btn-primary'],'发送按钮')
         try:
             if self.before_send:
                 await self.before_send()
@@ -3192,7 +3295,12 @@ class WebEngine:
                         if button:
                             if meta.get("mid"):
                                 self._last_button_mid = str(meta["mid"])
-                                rec = next((r for r in observed.get("items", []) if str(r.get("mid")) == self._last_button_mid), None)
+                                try:
+                                    fresh_obs = await self.page.evaluate(self._IN_COLLECT_JS, {"peer": peer_str, "reset": False})
+                                except Exception:
+                                    fresh_obs = observed
+                                btn_mid_set = _expand_peer_mids(peer_str, [self._last_button_mid])
+                                rec = next((r for r in (fresh_obs or observed).get("items", []) if str(r.get("mid")) in btn_mid_set), None)
                                 if rec is not None:
                                     self._last_button_initial_text = rec.get("t")
                                     self._last_button_initial_buttons = list(rec.get("btns") or [])
@@ -3339,7 +3447,8 @@ class WebEngine:
                 topic_ok = (ln < 4294967296 and 4294967296 + ln == en) or (en < 4294967296 and 4294967296 + en == ln)
             if not topic_ok:
                 raise ValueError("按钮消息链接与所选话题不符")
-            route = f'{peer}?message={mid}'
+            route_mid = _short_mid_int(peer, mid) or mid
+            route = f'{peer}?message={route_mid}'
             if self._expected_topic_id:
                 route += f'&thread={self._expected_topic_id}'
             await self._set_hash(route, force=True)
@@ -3429,10 +3538,10 @@ class WebEngine:
                 const clean = v => String(v || '').replace(/[\u200b-\u200f\uFEFF\uFE0E\uFE0F\uE000-\uF8FF]/g, '').trim();
                 const visible = el => el.checkVisibility() && el.getBoundingClientRect().height > 0;
                 const cap = window.__checkinPopupCapture;
-                const dialogs = [...document.querySelectorAll('.popup-confirmation')].filter(el => visible(el) && !cap?.preDialogs?.has(el));
+                const dialogs = [...document.querySelectorAll('.popup-confirmation, .popup.popup-peer')].filter(el => visible(el) && !cap?.preDialogs?.has(el));
                 if (dialogs.length === 1) {
                     const popup = dialogs[0];
-                    const buttons = [...popup.querySelectorAll('.popup-buttons button, .popup-footer button')].filter(visible);
+                    const buttons = [...popup.querySelectorAll('.popup-buttons button, .popup-footer button, .popup-button')].filter(visible);
                     const okBtn = buttons.length === 1 && !popup.querySelector('input, textarea, select');
                     const descEl = popup.querySelector('.popup-description, .popup-body, .popup-text');
                     const desc = clean(descEl ? (descEl.innerText || descEl.textContent) : '');
@@ -3593,7 +3702,12 @@ class WebEngine:
                     or (auto_scroll_hits>=3 and (current-started)>=2.0)
                 )
             )
-            if (state['ready'] or settled_inner or empty_loader_settled or str(self._expected_peer).isdigit()) and not waiting_initial and not waiting_unread and not waiting_stale and not effective_jump and (not state['scrolled'] or busy_group_converged):
+            private_empty_settled=bool(
+                str(self._expected_peer).isdigit()
+                and not state.get('has_loader')
+                and ((current-started)>=1.8 or state.get('empty_preview'))
+            )
+            if (state['ready'] or settled_inner or empty_loader_settled or private_empty_settled) and not waiting_initial and not waiting_unread and not waiting_stale and not effective_jump and (not state['scrolled'] or busy_group_converged):
                 settled=settled or current
                 if current-settled>=.15:
                     await self.assert_destination()
@@ -3830,8 +3944,13 @@ class WebEngine:
                 aliases.extend(data.get('aliases', []))
                 # 忽略远早于本轮发送窗的固定历史气泡（例如 inspect_message_by_mid 跳转采集的旧按钮消息）
                 cutoff_ts = float(known['cutoff'])
+                peer_str_h = str(known['peer'])
+                baseline_max_mid_h = int(known.get('max_mid') or 0)
                 stamps = [r['ts'] for r in data['items'] if r.get('ts') and r['ts'] >= cutoff_ts - 3600]
-                if stamps and min(stamps) < cutoff_ts - 2 or time.monotonic() >= deadline:
+                short_mids_h = [_short_mid_int(peer_str_h, r.get('mid')) for r in data['items'] if _short_mid_int(peer_str_h, r.get('mid')) > 0]
+                reached_base_mid = bool(baseline_max_mid_h > 0 and short_mids_h and min(short_mids_h) <= baseline_max_mid_h)
+                reached_cutoff = reached_base_mid if baseline_max_mid_h > 0 else bool(stamps and min(stamps) < cutoff_ts - 2)
+                if reached_cutoff or time.monotonic() >= deadline:
                     break
                 previous = await self.page.evaluate('''peer => {
                     const active = [...document.querySelectorAll('.chat.active')].filter(c => c.checkVisibility());
@@ -3881,13 +4000,14 @@ class WebEngine:
             return empty
         await self.assert_destination()
         data = await self.page.evaluate(self._IN_COLLECT_JS, {'peer':known['peer'], 'reset':False})
-        seen = {str(mid) for mid in known.get('seen', [])}
         peer_str_r = str(known['peer'])
+        seen = {str(mid) for mid in known.get('seen', [])}
+        seen_expanded = _expand_peer_mids(peer_str_r, seen)
         baseline_max_mid = int(known.get('max_mid') or 0)
         window = [r for r in data['items'] if not r.get('pending') and (str(r['mid']) not in seen or str(r['mid']) in known.get('versions', {}))
                   and (
                       int(known['cutoff']) - 5 <= r.get('ts',0) <= known['cutoff'] + 30
-                      or (baseline_max_mid > 0 and _short_mid_int(peer_str_r, r.get('mid')) > baseline_max_mid and r.get('ts', 0) <= known['cutoff'] + 60)
+                      or (baseline_max_mid > 0 and _short_mid_int(peer_str_r, r.get('mid')) > baseline_max_mid and r.get('ts', 0) <= known['cutoff'] + 1800)
                   )]
         expected_norm_text = _normalize_msg_text(sent_text) if sent_text is not None else None
         outgoing = [r for r in window if r.get('out') and expected_norm_text is not None and _normalize_msg_text(r.get('t')) == expected_norm_text]
@@ -3895,7 +4015,7 @@ class WebEngine:
             return {'sent_mids':[str(outgoing[0]['mid'])], 'evidence':outgoing, 'source':'own_outgoing_history'}
         if len(outgoing) > 1:
             return empty
-        replies = [r for r in window if not r.get('out') and r.get('rm') and str(r['rm']) not in seen
+        replies = [r for r in window if not r.get('out') and r.get('rm') and str(r['rm']) not in seen_expanded
                    and len(r.get('mentions', [])) == 1]
         if not replies:
             return empty
@@ -3955,6 +4075,11 @@ class WebEngine:
             try:
                 await self.page.evaluate(self._LATEST_VIEW_JS, {'peer': peer_str, 'forceClick': True})
                 await self.page.evaluate(self._LATEST_VIEW_JS, {'peer': peer_str, 'align': True})
+                if hasattr(self, '_scroll_chat_bottom'):
+                    try:
+                        await asyncio.wait_for(self._scroll_chat_bottom(timeout=3.0), timeout=3.5)
+                    except Exception:
+                        pass
             except Exception:
                 pass
 
@@ -3995,7 +4120,7 @@ class WebEngine:
                         last_related = time.monotonic()
                         if is_complete is None or is_complete(replied):
                             break
-                if not jumped_back and getattr(self, '_jumped_button_slice', False) and not replied and time.monotonic() - loop_started_at >= 2.5:
+                if not jumped_back and getattr(self, '_jumped_button_slice', False) and (not replied or (is_complete is not None and not is_complete(replied))) and time.monotonic() - loop_started_at >= 2.5:
                     jumped_back = True
                     self._jumped_button_slice = False
                     if hasattr(self.page, 'evaluate'):
@@ -4025,10 +4150,12 @@ class WebEngine:
                 peer_str_w = str(known["peer"])
                 baseline_max_mid = int(known.get('max_mid') or 0)
                 allowed_expanded = _expand_peer_mids(peer_str_w, allowed)
+                baseline_seen_expanded = _expand_peer_mids(peer_str_w, baseline_seen)
+                button_mid_expanded = _expand_peer_mids(peer_str_w, [button_mid_str]) if button_mid_str else set()
                 allowed_short_mids = sorted({m for m in (_short_mid_int(peer_str_w, x) for x in allowed) if m > 0})
                 if any(
                     r.get('out') and r.get('removed')
-                    and (str(r.get('mid')) in allowed_expanded or (str(r.get('mid')) not in baseline_seen and (r.get('ts', 0) >= int(sent_ref) - 5 or (baseline_max_mid > 0 and _short_mid_int(peer_str_w, r.get('mid')) > baseline_max_mid))))
+                    and (str(r.get('mid')) in allowed_expanded or (str(r.get('mid')) not in baseline_seen and (r.get('ts', 0) >= int(sent_ref) - 5 or (baseline_max_mid > 0 and _short_mid_float(peer_str_w, r.get('mid')) > baseline_max_mid))))
                     for r in items
                 ) or any(
                     not r.get('out')
@@ -4045,10 +4172,11 @@ class WebEngine:
                     rec_short = _short_mid_int(peer_str_w, mid)
                     rm_val = str(record.get("rm") or "").strip()
                     exact = bool(rm_val and rm_val in allowed_expanded)
-                    edited_text = bool(button_mid_str and mid == button_mid_str and eff_init_text is not None and record.get('t', '') != eff_init_text)
-                    new_btns = [lbl for lbl in (record.get('btns') or []) if lbl not in initial_btns_set] if (button_mid_str and mid == button_mid_str and initial_btns_set is not None) else []
+                    is_target_btn = bool(button_mid_expanded and mid in button_mid_expanded)
+                    edited_text = bool(is_target_btn and eff_init_text is not None and record.get('t', '') != eff_init_text)
+                    new_btns = [lbl for lbl in (record.get('btns') or []) if lbl not in initial_btns_set] if (is_target_btn and initial_btns_set is not None) else []
                     edited_button = edited_text or bool(new_btns)
-                    if button_mid_str and mid == button_mid_str and (eff_init_text is not None or initial_btns_set is not None) and not edited_button:
+                    if is_target_btn and (eff_init_text is not None or initial_btns_set is not None) and not edited_button:
                         continue
                     if edited_text and new_btns:
                         effective_text = f"{record.get('t')}\n{' / '.join(new_btns)}" if record.get('t') else " / ".join(new_btns)
@@ -4080,7 +4208,7 @@ class WebEngine:
                         other_mentioned = bool(mentions) and not mentioned_self
                         rm_str = rm_val
                         rm_points_other = bool(rm_str and (
-                            rm_str in baseline_seen
+                            rm_str in baseline_seen_expanded
                             or any(not other.get("out") and str(other.get("mid") or "") in _expand_peer_mids(peer_str_w, [rm_str]) for other in items)
                         ))
                         in_window = sent_ref <= 0 or newer_than_baseline or (int(sent_ref) - 2 <= int(record.get("ts") or 0) <= int(sent_ref) + 12)
@@ -4887,6 +5015,22 @@ def _short_mid_int(peer, mid_val):
     return n
 
 
+def _short_mid_float(peer, mid_val):
+    """Parse integer or temporary fractional Web K data-mid (e.g. 4294967396.001) into comparable short mid float."""
+    s = str(mid_val or '').strip()
+    if not s:
+        return 0.0
+    try:
+        n = float(s)
+    except ValueError:
+        return 0.0
+    if not math.isfinite(n) or n <= 0:
+        return 0.0
+    if str(peer or '').startswith('-') and n >= _SUPERGROUP_MID_OFFSET:
+        return n - _SUPERGROUP_MID_OFFSET
+    return n
+
+
 def _expand_peer_mids(peer, mids):
     out = set()
     is_group = str(peer or '').startswith('-')
@@ -5080,11 +5224,11 @@ class HeadlessQrLoginSession:
             try:
                 await page.wait_for_function(
                     f"() => {{ const hasTelegramAuth = {_HAS_TELEGRAM_AUTH_JS}; return Boolean(document.querySelector('.chatlist-chat[data-peer-id]') && hasTelegramAuth(window.localStorage)); }}",
-                    timeout=3500,
+                    timeout=5000,
                 )
             except Exception:
                 pass
-        await asyncio.sleep(0.5)
+        await asyncio.sleep(1.0)
         if self.engine.profile.exists():
             try:
                 self.engine.marker().write_text('ok', encoding='utf-8')

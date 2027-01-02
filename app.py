@@ -337,7 +337,15 @@ def main():
             'warning': result.get('warning', ''),
         }, ensure_ascii=False, indent=2))
         if result.get('deferred_swap') and result.get('swap_plan_path'):
-            updater.spawn_deferred_swap_helper(result['swap_plan_path'], relaunch=False)
+            try:
+                updater.spawn_deferred_swap_helper(result['swap_plan_path'], relaunch=False)
+            except Exception as err:
+                updater._record_update_failure(
+                    f'拉起延迟替换脚本失败：{err}',
+                    clear_deferred=True,
+                )
+                print(json.dumps({'ok': False, 'updated': False, 'error': f'拉起延迟替换脚本失败：{err}'}, ensure_ascii=False, indent=2))
+                return 1
         return 0
     elif args.export_data or args.import_data or args.inspect_bundle or args.adapt_cloud or args.pack_cloud_ready:
         from core.config import CONFIG_PATH

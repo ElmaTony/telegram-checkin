@@ -1270,11 +1270,28 @@ async def main():
         await page.locator('#messager-auth-tokens-input').fill('')
         await page.locator('#messager-auth-import-form [data-action="close-modal"]').first.click()
 
-        # v1.12.1: running preset with dirty draft & unchecked save_before submits edited draft payload
-        await page.locator('#messager-presets .messager-preset-card').first.locator('[data-action="load-messager-preset"]').click()
+        async def load_first_preset(*, expect_confirm=False):
+            await page.locator('#messager-presets .messager-preset-card').first.locator('[data-action="load-messager-preset"]').click()
+            confirm_btn = page.locator('#modal [data-action="confirm-messager-switch"]')
+            if expect_confirm:
+                await confirm_btn.wait_for(state='visible')
+                await confirm_btn.click()
+                await page.locator('#modal').wait_for(state='hidden')
+            elif await confirm_btn.is_visible():
+                await confirm_btn.click()
+                await page.locator('#modal').wait_for(state='hidden')
+
+        # v1.12.1 + v1.20.0: 脏草稿切换预设弹出确认框保护；确认载入后修改草稿且取消同步保存提交编辑后草稿
+        await load_first_preset()
         cur_tot = int(await page.locator('#messager-total').input_value() or '10')
         dirty_tot = cur_tot + 3
         await page.locator('#messager-total').fill(str(dirty_tot))
+        # 验证脏草稿点「载入配置」被保护弹窗拦截，点「返回继续编辑」草稿保留
+        await page.locator('#messager-presets .messager-preset-card').first.locator('[data-action="load-messager-preset"]').click()
+        await page.locator('#modal [data-action="confirm-messager-switch"]').wait_for(state='visible')
+        await page.locator('#modal [data-action="close-modal"]').first.click()
+        await page.locator('#modal').wait_for(state='hidden')
+        assert int(await page.locator('#messager-total').input_value()) == dirty_tot
         await page.locator('#messager-presets .messager-preset-card').first.locator('[data-action="run-messager-preset"]').click()
         await page.locator('#messager-save-before-start').wait_for(state='visible')
         await page.locator('#messager-save-before-start').uncheck()
@@ -1286,7 +1303,7 @@ async def main():
         await page.locator('#messager-total:not([disabled])').wait_for()
 
         # v1.14.0: 已保存预设通过顶栏「立即启动发送」且保持勾选保存时仍携带 preset_id；新建空白草稿不显示「启动前同步保存」
-        await page.locator('#messager-presets .messager-preset-card').first.locator('[data-action="load-messager-preset"]').click()
+        await load_first_preset(expect_confirm=True)
         cur_tot_114 = int(await page.locator('#messager-total').input_value() or '10')
         await page.locator('#messager-total').fill(str(cur_tot_114 + 2))
         await page.locator('main .page-heading [data-action="start-messager"]').click()
@@ -1302,6 +1319,9 @@ async def main():
 
         # 新建空白草稿不出现「启动前同步保存」勾选框；且 batch_size === 1 时不误显示「批间休息」
         await page.locator('main .page-heading [data-action="new-messager-draft"]').click()
+        if await page.locator('#modal [data-action="confirm-messager-switch"]').is_visible():
+            await page.locator('#modal [data-action="confirm-messager-switch"]').click()
+            await page.locator('#modal').wait_for(state='hidden')
         await page.locator('#messager-chat').fill('-101')
         await page.locator('#messager-total').fill('5')
         await page.locator('#messager-batch').fill('1')
@@ -1315,7 +1335,7 @@ async def main():
         await page.locator('#modal').wait_for(state='hidden')
 
         # v1.14.1 & v1.14.2: 预约弹窗取消勾选同步保存预览回退 + 停止时间早于预约窗结束时间前端预检
-        await page.locator('#messager-presets .messager-preset-card').first.locator('[data-action="load-messager-preset"]').click()
+        await load_first_preset(expect_confirm=True)
         saved_tot_v1141 = int(await page.locator('#messager-total').input_value() or '10')
         dirty_tot_v1141 = saved_tot_v1141 + 11
         await page.locator('#messager-total').fill(str(dirty_tot_v1141))
@@ -1419,7 +1439,7 @@ async def main():
         messager_data['tasks'] = [t for t in messager_data['tasks'] if t.get('id') != 'preset-all-ended-1145']
 
         # v1.16.0: 1) 预约弹窗前端拦截每日定时签到 ±30 分钟冲突且绝不提前保存草稿；2) 启动弹窗切换 #messager-save-before-start 保留焦点
-        await page.locator('#messager-presets .messager-preset-card').first.locator('[data-action="load-messager-preset"]').click()
+        await load_first_preset()
         orig_tot_116 = int(await page.locator('#messager-total').input_value() or '10')
         await page.locator('#messager-total').fill(str(orig_tot_116 + 7))
         await page.locator('#messager-presets .messager-preset-card').first.locator('[data-action="messager-preset-reserve"]').click()
@@ -1441,6 +1461,20 @@ async def main():
         assert await page.evaluate("document.activeElement?.id === 'messager-save-before-start'")
         await page.locator('#modal [data-action="close-modal"]').first.click()
         await page.locator('#modal').wait_for(state='hidden')
+
+        # v1.20.0: 账号切换解绑原账号预设 ID 与目标群聊，避免篡改运行中预设
+        if not any(a.get('name') == '示例账号乙' for a in status.get('accounts', [])):
+            status['accounts'].append({'name': '示例账号乙', 'status': '上次已登录', 'total': 0, 'done': 0, 'groups': []})
+        if not any(a.get('name') == '示例账号乙' for a in cfg.get('accounts', [])):
+            cfg['accounts'].append({'name': '示例账号乙', 'groups': []})
+        await page.reload()
+        await page.locator('#messager-account').wait_for(state='visible')
+        await page.wait_for_function("() => Boolean(document.querySelector('#messager-account option[value=\"示例账号乙\"]'))", timeout=8000)
+        await load_first_preset()
+        assert await page.locator('#messager-chat').input_value()
+        await page.locator('#messager-account').select_option('示例账号乙')
+        assert await page.locator('#messager-chat').input_value() == ''
+        assert await page.locator('#messager-presets .messager-preset-card.is-selected').count() == 0
 
         await browser.close()
 

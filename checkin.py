@@ -572,6 +572,14 @@ async def scheduled_main():
             status, error = 'completed', ''
             try:
                 try:
+                    # 礼让发言浏览器等待最多可达 90 秒，拿到轮次锁后重取当前时间防 23:59:55→00:01 跨午夜写错日期触发连发
+                    effective_now = local_now(cfg) if current is not None else None
+                    if effective_now is not None and current is not None:
+                        if date_for(cfg, effective_now) != date_for(cfg, current):
+                            if not scheduler.is_due(cfg, scheduler.read_runtime(), effective_now):
+                                return False
+                            current = effective_now
+                            round_date = date_for(cfg, effective_now)
                     if not scheduler.claim(cfg, job_id, current):
                         return False
                     cfg = dict(cfg)

@@ -150,7 +150,7 @@ export function messagerAuthModalHtml(messagerPayload,{closeAction='close-modal'
     ?`<span class="mono messager-auth-uid">UID ${esc(info.uid)}</span>${button('messager-copy-uid','复制 UID',{kind:'small ghost',extra:`data-uid="${esc(info.uid)}"`})}`
     :((info.status==='not_logged_in'||info.logged_in===false)
      ?'<span class="small-note">尚未登录 Telegram（无需识别 UID）</span>'
-     :`<span class="small-note">未缓存 UID</span>${button('messager-detect-uid',isDet?'识别中…':'识别 UID',{kind:'small',disabled:busy||isDet,extra:`data-account="${esc(info.account)}"`})}`);
+     :`<span class="small-note">未缓存 UID</span>${button('messager-detect-uid',isDet?'识别中…':'识别 UID',{kind:'small',disabled:busy||Boolean(detectingAcc),extra:`data-account="${esc(info.account)}"`})}`);
    return `<div class="messager-auth-item">
     <div class="messager-auth-item-head">
      <strong>${esc(info.account)}</strong>
@@ -853,7 +853,7 @@ export function resolveCheckinSchedule(messagerPayload,cfg,status){
  const fromPayload=messagerPayload?.checkin_schedule;
  const fromStatus=status?.automation?.settings;
  const fromCfg=cfg?.schedule;
- const src=fromPayload?.enabled!==undefined?fromPayload:(fromStatus?.enabled!==undefined?fromStatus:fromCfg);
+ const src=fromStatus?.enabled!==undefined?fromStatus:(fromPayload?.enabled!==undefined?fromPayload:fromCfg);
  if(!src||!src.enabled)return {enabled:false,time:src?.time||'09:00',timezone:src?.timezone||'Asia/Hong_Kong',avoid_start:'',avoid_end:''};
  const t=String(src.time||'09:00').trim();
  const [avoidStart,avoidEnd]=(src.avoid_start&&src.avoid_end)?[src.avoid_start,src.avoid_end]:forbiddenCheckinBand(t,MESSAGER_CHECKIN_BUFFER_MINUTES);
@@ -1359,11 +1359,11 @@ function messagerAdjustBoxHtml(runtime,{adjustDrafts=null,corpusFiles=[],visible
    <div class="field span-2">
     <span>剩余发送条数（1–${maxRem}）</span>
     <div class="messager-stepper">
-     ${button('messager-adjust-step','−5',{kind:'small ghost',extra:`data-delta="-5" ${slotAttr} aria-label="剩余条数减 5"`})}
-     ${button('messager-adjust-step','−1',{kind:'small ghost',extra:`data-delta="-1" ${slotAttr} aria-label="剩余条数减 1"`})}
+     ${button('messager-adjust-step','−5',{kind:'small',extra:`data-delta="-5" ${slotAttr} aria-label="剩余条数减 5"`})}
+     ${button('messager-adjust-step','−1',{kind:'small',extra:`data-delta="-1" ${slotAttr} aria-label="剩余条数减 1"`})}
      <input type="number" min="1" max="${maxRem}" data-adjust-field="remaining_count" ${slotAttr} value="${esc(draft.remaining_count)}" aria-label="剩余发送条数">
-     ${button('messager-adjust-step','+1',{kind:'small ghost',extra:`data-delta="1" ${slotAttr} aria-label="剩余条数加 1"`})}
-     ${button('messager-adjust-step','+5',{kind:'small ghost',extra:`data-delta="5" ${slotAttr} aria-label="剩余条数加 5"`})}
+     ${button('messager-adjust-step','+1',{kind:'small',extra:`data-delta="1" ${slotAttr} aria-label="剩余条数加 1"`})}
+     ${button('messager-adjust-step','+5',{kind:'small',extra:`data-delta="5" ${slotAttr} aria-label="剩余条数加 5"`})}
     </div>
    </div>
    <label class="field"><span>每批连续条数</span><input type="number" min="1" max="${MESSAGER_MAX_BATCH}" data-adjust-field="batch_size" ${slotAttr} value="${esc(draft.batch_size)}" aria-label="调整每批连续条数"></label>

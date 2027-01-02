@@ -118,7 +118,11 @@ def _result(group, actions, engine=None, error=None, cfg=None):
     else:
         sent = False
     warning = '；'.join(action['warning'] for action in actions if action.get('warning'))
-    draft_warning = '；'.join(action['draft_warning'] for action in actions if action.get('draft_warning')) or getattr(engine,'last_draft_warning',None) or ''
+    act_draft_warns = [action['draft_warning'] for action in actions if action.get('draft_warning')]
+    eng_draft_warn = getattr(engine, 'last_draft_warning', None) or ''
+    if eng_draft_warn and eng_draft_warn not in act_draft_warns and not any(eng_draft_warn in w for w in act_draft_warns):
+        act_draft_warns.append(eng_draft_warn)
+    draft_warning = '；'.join(dict.fromkeys(act_draft_warns))
     sources = {item.get('source') for item in evidence}
     source = next((kind for kind in ('button_popup', 'reply_to_sent', 'mention_self', 'private_chat') if kind in sources), 'unknown')
     waiting = '已点击按钮，尚未取得可关联的反馈' if any(action.get('button_only') for action in actions) else '已发送，尚未捕获与本轮消息关联的签到反馈'
@@ -135,10 +139,12 @@ def _result(group, actions, engine=None, error=None, cfg=None):
             'actual_peer': getattr(engine, '_last_actual_peer', None)}
 
 
-def _store(state, name, group, result, today, history=True):
+def _store(state, name, group, result, today, history=True, *, preserve_prior_mark=False):
     # An unconfirmed send is remembered to prevent accidental duplicate sends.
-    # 当确凿未发送（sent is False 且未达成功/待核对）时，传入 mark_date=False 回滚此前 checkpoint 预写的当日标记。
+    # 当确凿未发送（sent is False 且未达成功/待核对）时，仅当本群此前当日无已签标记才回滚本轮 checkpoint 预写的当日标记。
     if result['confirm'] in ('success', 'unconfirmed') or result.get('sent') is not False:
+        mark_date = today
+    elif preserve_prior_mark:
         mark_date = today
     else:
         mark_date = False
@@ -482,19 +488,25 @@ async def _execute_group_actions(engine, state, name, group, cfg, lo, hi, today=
                 )
                 excl_mids = clicked_button_mids | ({str(action.get('button_mid'))} if action.get('button_mid') else set())
                 allowed_after = [m for m in getattr(engine, 'last_allowed_mids', action['sent_mids']) if m in set(outgoing_mids) or m not in excl_mids]
-                action['sent_mids'] = allowed_after if outgoing_mids else action['sent_mids']
+                action['sent_mids'] = allowed_after if (outgoing_mids or allowed_after) else action['sent_mids']
                 action['trusted_replies'] = list(engine.last_replied)
                 action['evidence'] = list(engine.last_evidence)
             action['confirm'] = _judge_action(group, cfg, action)
             _reconcile_action_warning(action)
         except asyncio.CancelledError:
-            action['error'] = '用户取消任务；如已发出，请先核对反馈，不要重复发送'
             unsettled = dispatch_prepared or action['sent'] or any(a.get('sent') for a in actions)
-            action['confirm'] = 'unconfirmed' if unsettled else 'failed'
-            if dispatch_prepared and not action['sent']:
-                action.update(sent=None, warning='发送结果待核对，请先检查 Telegram，不要直接重发')
+            if unsettled:
+                action['ok'] = True
+                action['confirm'] = 'unconfirmed'
+                action['error'] = None
+                action['warning'] = '用户取消任务；消息已发出或状态待核对，可稍后只读补查反馈，不要重复发送'
+                if dispatch_prepared and not action['sent']:
+                    action['sent'] = None
+            else:
+                action['error'] = '用户取消任务；本次未发送'
+                action['confirm'] = 'failed'
             actions.append(action)
-            result = _result(group, actions, engine, action['error'], cfg=cfg)
+            result = _result(group, actions, engine, None if unsettled else action['error'], cfg=cfg)
             if unsettled:
                 result.update(confirm='unconfirmed', stage='awaiting_confirmation', sent=True if any(a.get('sent') for a in actions) else None)
             if cancelled_holder is not None:
@@ -509,11 +521,13 @@ async def _execute_group_actions(engine, state, name, group, cfg, lo, hi, today=
                 action['sent'] = True
                 action['confirm'] = 'unconfirmed'
                 action['ok'] = True
+                action['error'] = None
                 action['warning'] = f'消息已发出，后续检测到账号异常（{fatal_err}），请先核对 Telegram'
             elif (dispatch_prepared or getattr(engine, '_dispatch_attempted', False)) and getattr(fatal_err, 'sent', None) is not False:
                 action['sent'] = None
                 action['confirm'] = 'unconfirmed'
                 action['ok'] = True
+                action['error'] = None
                 action['warning'] = f'发送过程中检测到账号异常（{fatal_err}），请先核对 Telegram'
             actions.append(action)
             fatal_err.partial_actions = actions
@@ -597,6 +611,8 @@ async def _execute_group_actions(engine, state, name, group, cfg, lo, hi, today=
                     action['warning'] += f'；反馈采集未完成：{feedback_error}'
             elif button_only and action.get('clicked'):
                 action.update(ok=True, confirm='unconfirmed', warning=f'按钮已点击，反馈读取未完成：{error}')
+            elif action.get('sent') is True and action.get('buttons_complete') is not False:
+                action.update(ok=True, confirm='unconfirmed', error=None, warning=f'消息已发出，后续反馈读取未完成（{type(error).__name__}: {error}）；请优先只读补查，勿重发')
             else:
                 action['error'] = f'{type(error).__name__}: {error}'
                 action['confirm'] = 'failed'
@@ -632,6 +648,8 @@ def _finalize_recheck_action(action, group, cfg):
     action.setdefault('ok', not action.get('error'))
     action['confirm'] = _judge_action(group, cfg, action)
     _reconcile_action_warning(action)
+    if action['confirm'] == 'success' and action.get('sent') is not False:
+        action['ok'] = True
     if action.get('ok') and action['confirm'] != 'unconfirmed':
         action['error'] = None
         action.pop('warning', None)
@@ -648,7 +666,7 @@ async def _recheck(engine, group, result, cfg):
         engine._automation_text = None
         reviewable_failure = action.get('confirm') == 'failed' and action.get('ok') and not action.get('error')
         if action.get('button_only'):
-            if not (action.get('clicked') or (action.get('sent') is True and bool(action.get('button_mid')))):
+            if not (action.get('clicked') or (action.get('sent') is not False and bool(action.get('button_mid')))):
                 continue
             if action.get('confirm') != 'unconfirmed' and not reviewable_failure:
                 continue
@@ -672,7 +690,7 @@ async def _recheck(engine, group, result, cfg):
             action.setdefault('buttons_complete', False)
         if action.get('buttons_complete') is False and action.get('confirm') == 'success':
             action['confirm'] = 'unconfirmed'
-        if (action.get('confirm') != 'unconfirmed' and not reviewable_failure) or (not action.get('sent') and not action.get('sent_mids')):
+        if (action.get('confirm') != 'unconfirmed' and not reviewable_failure) or (action.get('sent') is False and not action.get('sent_mids')):
             continue
         history = await engine.collect_feedback_history(action['boundary'])
         ids = set(action.get('sent_mids') or [])
@@ -856,8 +874,11 @@ async def _web_account_worker(account, cfg, state, today, lo, hi, wait_seconds, 
         await engine.ensure_login()
 
     async def _ensure_alive_before_group():
-        if rebuilds < max_rebuilds and hasattr(engine, 'is_page_alive') and not engine.is_page_alive():
-            if is_real_web_engine(engine, cfg) or getattr(engine, 'page', None) is not None:
+        if rebuilds < max_rebuilds and hasattr(engine, 'is_page_alive'):
+            alive = bool(engine.is_page_alive())
+            if alive and is_real_web_engine(engine, cfg) and hasattr(engine, 'probe_page_responsive'):
+                alive = await engine.probe_page_responsive(timeout=3.0)
+            if not alive and (is_real_web_engine(engine, cfg) or getattr(engine, 'page', None) is not None):
                 log.warning('[%s] 检测到浏览器页面已关闭或崩溃，自动重建会话继续后续群（%s/%s）', name, rebuilds + 1, max_rebuilds)
                 await _boot_engine(recreate=True)
 
@@ -951,6 +972,7 @@ async def _web_account_worker(account, cfg, state, today, lo, hi, wait_seconds, 
                     for group in groups:
                         _clear_engine_peer_state(engine)
                         chat_id = str(group['chat'])
+                        had_prior_today_mark = (state.get(name, {}).get(chat_id) == today)
                         try:
                             await _ensure_alive_before_group()
                             try:
@@ -986,13 +1008,16 @@ async def _web_account_worker(account, cfg, state, today, lo, hi, wait_seconds, 
                             raise
                         except (web_engine.AccountFrozenError, web_engine.LoginRequiredError) as error:
                             partial_acts = getattr(error, 'partial_actions', None) or []
-                            result = _result(group, partial_acts, engine, None if partial_acts else error, cfg=cfg)
+                            result = _result(group, partial_acts, engine, None if partial_acts else f'{type(error).__name__}: {error}', cfg=cfg)
                             frozen_error = error
                         except Exception as error:
-                            result = _result(group, [], engine, error, cfg=cfg)
+                            result = _result(group, [], engine, f'{type(error).__name__}: {error}', cfg=cfg)
                         results[result['chat']] = (group, result)
                         needs_check = result['confirm'] == 'unconfirmed' and cfg.get('reply_second_pass') and recheck_eligible(result)
-                        _store(state, name, group, result, today, history=not needs_check)
+                        store_kw = {'history': not needs_check}
+                        if had_prior_today_mark and _accepts_kw(_store, 'preserve_prior_mark'):
+                            store_kw['preserve_prior_mark'] = True
+                        _store(state, name, group, result, today, **store_kw)
                         if frozen_error is not None:
                             log.error('[%s] 检测到账号不可用（冻结或登录失效），立即终止该账号后续会话：%s', name, frozen_error)
                             break

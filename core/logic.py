@@ -230,7 +230,7 @@ def recheck_eligible(result, today=None):
             continue
         cutoff = boundary.get('cutoff')
         if action.get('button_only'):
-            if (action.get('clicked') is True or (action.get('sent') is True and bool(action.get('button_mid')))) and (
+            if (action.get('clicked') is True or (action.get('sent') is not False and bool(action.get('button_mid')))) and (
                 action.get('button_mid')
                 or action.get('trusted_replies')
                 or (isinstance(cutoff, (int, float)) and math.isfinite(cutoff) and cutoff > 0)
@@ -239,7 +239,7 @@ def recheck_eligible(result, today=None):
             continue
         if action.get('sent_mids'):
             return True
-        if action.get('sent') is True and isinstance(cutoff, (int, float)) and math.isfinite(cutoff) and cutoff > 0:
+        if action.get('sent') is not False and isinstance(cutoff, (int, float)) and math.isfinite(cutoff) and cutoff > 0:
             return True
     return False
 
@@ -388,6 +388,7 @@ _PERMANENT_FAILURE_MARKERS = (
     "发送失败标记",
     "回复引用",
     "已有草稿",
+    "未能暂存输入框草稿",
     "网址按钮",
     "无法可靠解析",
     "不可点击按钮",
@@ -416,12 +417,15 @@ def _account_has_same_day_fatal_error(acc_last, today):
     for prev in acc_last.values():
         if not isinstance(prev, dict) or prev.get("date") != today:
             continue
-        if prev.get("confirm") != "failed":
+        if prev.get("confirm") not in ("failed", "unconfirmed"):
             continue
         parts = [str(prev.get("error") or "")]
         for act in prev.get("actions") or []:
-            if isinstance(act, dict) and act.get("error"):
-                parts.append(str(act["error"]))
+            if isinstance(act, dict):
+                if act.get("error"):
+                    parts.append(str(act["error"]))
+                if act.get("warning"):
+                    parts.append(str(act["warning"]))
         text = " ".join(p for p in parts if p).lower()
         if text and any(m.lower() in text for m in _ACCOUNT_FATAL_MARKERS):
             return True

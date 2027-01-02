@@ -687,6 +687,57 @@ async def main():
   await page3.locator('tbody tr[data-row-key]').first.wait_for(state='visible')
   await page3.close()
 
+  # v1.20.0: 1) 日夜主题切换无 JS 错；2) 暗色四级表面层级不反转、已勾选 checkbox/switch 不变黑底或灰蓝；3) 搜索筛选态「移出系统」不误清隐藏行
+  await page.locator('#theme-dark').click()
+  await page.wait_for_timeout(120)
+  assert await page.locator('.toast.error').count()==0
+  await page.screenshot(path=str(OUT/'overview-desktop-dark.png'),full_page=True)
+  await page.get_by_role('button',name='账号与规则',exact=True).click()
+  await page.locator('.global-settings summary').click()
+  await page.wait_for_timeout(120)
+  await page.screenshot(path=str(OUT/'accounts-desktop-dark.png'),full_page=True)
+  dark_visual=await page.evaluate('''() => {
+   const lum = (str) => {
+    const m = String(str || '').match(/\\d+/g);
+    if (!m || m.length < 3) return -1;
+    return Number(m[0]) * 0.299 + Number(m[1]) * 0.587 + Number(m[2]) * 0.114;
+   };
+   const probe = (v) => {
+    const d = document.createElement('div');
+    d.style.color = `var(${v})`;
+    document.body.appendChild(d);
+    const c = getComputedStyle(d).color;
+    d.remove();
+    return {color: c, lum: lum(c)};
+   };
+   const soft = probe('--soft');
+   const panel = probe('--panel');
+   const raised = probe('--raised');
+   const cb = document.querySelector('[data-global="reply_second_pass"]');
+   if (cb && !cb.checked) cb.checked = true;
+   const cbBg = cb ? getComputedStyle(cb).backgroundColor : '';
+   const sw = document.querySelector('.account-card .switch-toggle input:checked');
+   const swBeforeBg = sw ? getComputedStyle(sw, '::before').backgroundColor : '';
+   return {soft, panel, raised, cbBg, swBeforeBg};
+  }''')
+  assert dark_visual['soft']['lum'] < dark_visual['panel']['lum'] < dark_visual['raised']['lum'], dark_visual
+  assert dark_visual['cbBg'] not in ('', 'rgb(17, 24, 39)', 'rgba(0, 0, 0, 0)'), dark_visual
+  if dark_visual['swBeforeBg']:
+   assert dark_visual['swBeforeBg'] not in ('rgb(43, 57, 84)', 'rgb(17, 24, 39)'), dark_visual
+
+  # 搜索过滤态全选后「移出系统」不得误清隐藏行（开发者社区）的 share_group
+  await page.get_by_role('button',name='管理会话：主账号').click()
+  await page.locator('#group-search').fill('')
+  await page.get_by_role('checkbox',name='选择全部群',exact=True).check()
+  await page.locator('#group-search').fill('摄影')
+  assert '已选 1 个会话' in await page.locator('.bulk-bar').inner_text()
+  await page.locator('[data-action="clear-system"]').click()
+  await page.locator('#group-search').fill('')
+  first_row_text=await page.locator('.config-table tbody tr').first.inner_text()
+  assert '社区积分' in first_row_text, first_row_text
+  await page.locator('#theme-light').click()
+  await page.wait_for_timeout(80)
+
   await browser.close()
  assert not errors,errors
  result={'passed':True,'js_errors':errors,'tested':['filters','search','filtered_inspector','progress_without_repaint','live_row_stage','single_chat_probe','row_feedback_recheck','evidence_expansion_preserved','completion_summary','scalar_delay','draft_preservation','group_field_roundtrip','multilevel_buttons','random_messages','quoted_chat_title','account_card_checkin','filtered_account_checkin','config_single_chat','successful_chat_recheck_send','processed_account_no_send','busy_execution_buttons','run_preview','cancel','history_filter','stats','logs','responsive_1024_736_390_320','theme_persistence','mobile_inspector_return'],'writes_intercepted':len(posts)}

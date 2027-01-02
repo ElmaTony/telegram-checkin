@@ -1601,14 +1601,15 @@ def import_cloud_bundle(bundle_path, *, base_dir=None, cloud_adapt=True, force_h
     }
 
 
-def _windows_cloud_scripts(version):
+def _windows_cloud_scripts(version, *, browser_install_flag='--no-shell'):
+    b_flag = f' {browser_install_flag}' if browser_install_flag else ''
     start_bat = (
         '@echo off\r\n'
         'chcp 65001 >nul\r\n'
         'set "CHECKIN_HOME=%~dp0user_data"\r\n'
         'set "PLAYWRIGHT_BROWSERS_PATH=%~dp0user_data\\data\\browsers"\r\n'
         '"%~dp0app\\telegram-checkin.exe" --home "%~dp0user_data" --adapt-cloud >nul 2>nul\r\n'
-        '"%~dp0app\\telegram-checkin.exe" --home "%~dp0user_data" --install-browser --no-shell --if-missing\r\n'
+        f'"%~dp0app\\telegram-checkin.exe" --home "%~dp0user_data" --install-browser{b_flag} --if-missing\r\n'
         'if errorlevel 1 (\r\n'
         '  echo Chromium 浏览器内核安装或校验失败，请检查网络或代理设置。\r\n'
         '  if not "%CHECKIN_NO_BROWSER%"=="1" pause\r\n'
@@ -1630,7 +1631,7 @@ def _windows_cloud_scripts(version):
         'if not exist "%~dp0user_data\\logs" mkdir "%~dp0user_data\\logs" 2>nul\r\n'
         'set "BOOT_LOG=%~dp0user_data\\logs\\bootstrap.log"\r\n'
         '"%~dp0app\\telegram-checkin.exe" --home "%~dp0user_data" --adapt-cloud --headless >>"%BOOT_LOG%" 2>&1\r\n'
-        '"%~dp0app\\telegram-checkin.exe" --home "%~dp0user_data" --install-browser --no-shell --if-missing >>"%BOOT_LOG%" 2>&1\r\n'
+        f'"%~dp0app\\telegram-checkin.exe" --home "%~dp0user_data" --install-browser{b_flag} --if-missing >>"%BOOT_LOG%" 2>&1\r\n'
         'if errorlevel 1 (\r\n'
         '  echo [%DATE% %TIME%] Chromium 内核安装或校验失败，等待自启服务重试 >>"%BOOT_LOG%"\r\n'
         '  exit /b 1\r\n'
@@ -1871,9 +1872,31 @@ async def build_cloud_ready_package_async(
                 atomic_write(cfg_stage, yaml.safe_dump(cfg_obj, allow_unicode=True, sort_keys=False))
 
         browser_included = None
+        chosen_kernel_dir = None
+        browser_install_flag = '--no-shell'
+        if include_browser:
+            b_info = detect_installed_browsers(base_dir=root)
+            win_candidates = [p for p in (b_info['full_chromium'], b_info['headless_shell']) if p and Path(p).name.lower().endswith('.exe')]
+            chosen_exe = win_candidates[0] if win_candidates else None
+            if (b_info['full_chromium'] or b_info['headless_shell']) and not chosen_exe:
+                raise ValueError('--with-browser 内嵌浏览器内核与 Windows 开箱包平台不匹配（需要 Windows .exe 浏览器内核）')
+            if not chosen_exe:
+                raise FileNotFoundError('当前环境未检测到可内嵌的 Windows Chromium 浏览器内核，请先运行 --install-browser 后再使用 --with-browser')
+            exe_path = Path(chosen_exe).resolve()
+            # Locate the top chromium-<rev> directory (parent of chrome-win64 / chrome-linux64)
+            chosen_kernel_dir = next(
+                (anc for anc in exe_path.parents if anc.name.startswith(('chromium-', 'chromium_headless_shell-'))),
+                None,
+            )
+            if not chosen_kernel_dir or not chosen_kernel_dir.is_dir():
+                raise FileNotFoundError(f'未能定位浏览器内核目录：{exe_path}')
+            browser_included = chosen_kernel_dir.name
+            if chosen_kernel_dir.name.startswith('chromium_headless_shell-'):
+                browser_install_flag = '--only-shell'
+
         with ZipFile(tmp_zip, 'w', compression=ZIP_DEFLATED, compresslevel=9) as zf:
             prefix = 'TelegramCheckin'
-            for name, content in _windows_cloud_scripts(version).items():
+            for name, content in _windows_cloud_scripts(version, browser_install_flag=browser_install_flag).items():
                 info = ZipInfo(f'{prefix}/{name}', date_time=(2024, 1, 1, 0, 0, 0))
                 info.compress_type = ZIP_DEFLATED
                 info.external_attr = (0o100755 if name.endswith('.bat') else 0o100644) << 16
@@ -1889,25 +1912,11 @@ async def build_cloud_ready_package_async(
                     rel = p.relative_to(user_data_stage).as_posix()
                     zf.write(p, f'{prefix}/user_data/{rel}')
 
-            if include_browser:
-                b_info = detect_installed_browsers(base_dir=root)
-                win_candidates = [p for p in (b_info['full_chromium'], b_info['headless_shell']) if p and Path(p).name.lower().endswith('.exe')]
-                chosen_exe = win_candidates[0] if win_candidates else None
-                if (b_info['full_chromium'] or b_info['headless_shell']) and not chosen_exe:
-                    raise ValueError('--with-browser 内嵌浏览器内核与 Windows 开箱包平台不匹配（需要 Windows .exe 浏览器内核）')
-                if chosen_exe:
-                    exe_path = Path(chosen_exe).resolve()
-                    # Locate the top chromium-<rev> directory (parent of chrome-win64 / chrome-linux64)
-                    kernel_dir = next(
-                        (anc for anc in exe_path.parents if anc.name.startswith(('chromium-', 'chromium_headless_shell-'))),
-                        None,
-                    )
-                    if kernel_dir and kernel_dir.is_dir():
-                        browser_included = kernel_dir.name
-                        for p in sorted(kernel_dir.rglob('*')):
-                            if p.is_file() and not p.is_symlink():
-                                rel = p.relative_to(kernel_dir.parent).as_posix()
-                                zf.write(p, f'{prefix}/user_data/data/browsers/{rel}')
+            if chosen_kernel_dir is not None:
+                for p in sorted(chosen_kernel_dir.rglob('*')):
+                    if p.is_file() and not p.is_symlink():
+                        rel = p.relative_to(chosen_kernel_dir.parent).as_posix()
+                        zf.write(p, f'{prefix}/user_data/data/browsers/{rel}')
 
         os.replace(tmp_zip, out_path)
     finally:

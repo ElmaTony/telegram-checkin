@@ -1195,6 +1195,71 @@ async def main():
         assert not has_both_cls, 'risk confirm button must not have both primary and danger classes'
         await page.locator('#sheet [data-action="close-sheet"]').first.click()
 
+        # v1.20.0: 1) 预约倒计时每秒刷新不归零；2) 预约抽屉 .account-scope 共享样式生效且 .m-sheet-grab 具 touch-action:none；3) 抽屉关闭不残留 history.state；4) 详情抽屉按 source 渲染真实证据标签
+        demo_res = [{
+            'task_id': 'preset-m1',
+            'task_name': '晚间交流方案',
+            'account': '示例账号甲',
+            'chat': '-100101',
+            'target_name': '日常交流群',
+            'count': 20,
+            'kind': 'scheme',
+            'window_id': '__scheme__',
+            'schedule_mode': 'daily',
+            'start_time': '20:00',
+            'end_time': '20:30',
+            'stop_time': '23:00',
+            'anchor_date': '2026-12-15',
+            'active_now': False,
+            'seconds_until_start': 600,
+        }]
+        status['messager']['upcoming_reservations'] = demo_res
+        messager_data['upcoming_reservations'] = demo_res
+        await page.locator('#tab-messager').click()
+        await page.locator('#m-refresh-btn').click()
+        await page.locator('.messager-res-cd').first.wait_for(state='visible')
+        await page.wait_for_timeout(1300)
+        cd_text = (await page.locator('.messager-res-cd').first.inner_text()).strip()
+        assert cd_text and '约 0 秒' not in cd_text and ('分' in cd_text), cd_text
+
+        await page.locator('[data-preset-id="preset-m1"] [data-action="messager-preset-reserve"]').click()
+        await page.locator('#sheet').wait_for(state='visible')
+        sheet_check = await page.evaluate('''() => {
+            const grab = document.querySelector('.m-sheet-grab');
+            const scope = document.querySelector('#sheet .account-scope');
+            return {
+                grabTouch: grab ? getComputedStyle(grab).touchAction : '',
+                scopeBorder: scope ? getComputedStyle(scope).borderTopWidth : '',
+                inSheetHistory: Boolean(window.history.state && window.history.state.mSheet),
+            };
+        }''')
+        assert sheet_check['grabTouch'] == 'none', sheet_check
+        assert sheet_check['scopeBorder'] in ('', '0px'), sheet_check
+        assert sheet_check['inSheetHistory'], sheet_check
+        await page.locator('#sheet [data-action="close-sheet"]').first.click()
+        await page.locator('#sheet').wait_for(state='hidden')
+        await page.wait_for_timeout(150)
+        after_close_state = await page.evaluate('() => Boolean(window.history.state && window.history.state.mSheet)')
+        assert not after_close_state, 'closing sheet must unwind history.state.mSheet'
+        status['messager']['upcoming_reservations'] = []
+        messager_data['upcoming_reservations'] = []
+
+        # 详情抽屉按 item.source 分类并渲染可信回执标签（非 unrelated 为可信，unrelated 入参考区）
+        status['accounts'][0]['groups'][0]['evidence'] = [
+            {'mid': '21', 't': '弹窗确认签到成功', 'source': 'button_popup'},
+            {'mid': '22', 't': '回复本人：+10 积分', 'source': 'reply_to_sent'},
+            {'mid': '23', 't': '路人群友闲聊消息', 'source': 'unrelated'},
+        ]
+        await page.locator('#tab-checkin').click()
+        async with page.expect_response('**/api/status'):
+            await page.locator('#m-refresh-btn').click()
+        await page.locator('.m-row-card', has_text='日常交流群').locator('.m-row-title').click()
+        await page.locator('#sheet').wait_for(state='visible')
+        sheet_txt = await page.locator('#sheet').inner_text()
+        assert '按钮弹窗' in sheet_txt and '回复本人' in sheet_txt and '路人群友闲聊消息' in sheet_txt, sheet_txt
+        await page.locator('#sheet [data-action="close-sheet"]').first.click()
+        await page.locator('#sheet').wait_for(state='hidden')
+
         assert not errors, errors
         await browser.close()
         print('Mobile UI verification passed across 390px and 320px viewports')

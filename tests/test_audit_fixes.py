@@ -4340,5 +4340,308 @@ class V1180StabilityAndInteractionTests(unittest.TestCase):
         self.assertIn('_has_symlink_in_chain', migration._prepare_export_config_and_images.__code__.co_cellvars + migration._prepare_export_config_and_images.__code__.co_varnames)
 
 
+class V1200StabilityAndInteractionTests(unittest.TestCase):
+    def test_v1200_web_engine_anti_resend_float_mid_responsive_and_draft_conn(self):
+        from unittest.mock import MagicMock
+        # 1) _short_mid_float 正确折算带 2^32 偏移的超级群临时浮点 mid
+        self.assertAlmostEqual(web_engine._short_mid_float('-1001', str(4294967296 + 42.5)), 42.5)
+        self.assertAlmostEqual(web_engine._short_mid_float('-1001', '1234.25'), 1234.25)
+        self.assertEqual(web_engine._short_mid_float('-1001', 'not-a-mid'), 0.0)
+
+        # 2) _raise_if_unsent_restricted: _dispatch_attempted=True 时仅 send_error 允许 sent=False/uncertain=False
+        eng = web_engine.WebEngine({'name': 'AntiResendAcc', 'groups': []}, {})
+        eng._has_new_outgoing_since = AsyncMock(return_value=False)
+        eng._clear_unsent_automation_text = AsyncMock()
+        eng.detect_send_restriction = AsyncMock(return_value={'kind': 'slow_mode', 'reason': 'Slow mode enabled'})
+        eng._dispatch_attempted = True
+        with self.assertRaises(web_engine.ChatRestrictedError) as cm_slow:
+            asyncio.run(eng._raise_if_unsent_restricted(10, 100.0))
+        self.assertIsNone(getattr(cm_slow.exception, 'sent', 'missing'))
+        self.assertTrue(getattr(cm_slow.exception, 'uncertain', False))
+
+        eng.detect_send_restriction = AsyncMock(return_value={'kind': 'send_error', 'reason': '发送失败'})
+        eng._dispatch_attempted = True
+        with self.assertRaises(RuntimeError) as cm_err:
+            asyncio.run(eng._raise_if_unsent_restricted(10, 100.0))
+        self.assertIs(getattr(cm_err.exception, 'sent', 'missing'), False)
+        self.assertIs(getattr(cm_err.exception, 'uncertain', 'missing'), False)
+
+        # 3) probe_page_responsive 区分正常响应与假死超时页面
+        eng_ok = web_engine.WebEngine({'name': 'RespOk', 'groups': []}, {})
+        eng_ok.page = MagicMock()
+        eng_ok.page.is_closed.return_value = False
+        eng_ok.page.evaluate = AsyncMock(return_value=2)
+        self.assertTrue(asyncio.run(eng_ok.probe_page_responsive(timeout=0.5)))
+
+        async def _hang(*_a, **_kw):
+            await asyncio.sleep(5)
+        eng_hang = web_engine.WebEngine({'name': 'RespHang', 'groups': []}, {})
+        eng_hang.page = MagicMock()
+        eng_hang.page.is_closed.return_value = False
+        eng_hang.page.evaluate = _hang
+        self.assertFalse(asyncio.run(eng_hang.probe_page_responsive(timeout=0.1)))
+
+        # 4) _restore_draft 检测到 Telegram 断连时（即使 navigator.onLine=True）保留备份并记录告警
+        with tempfile.TemporaryDirectory() as tmp:
+            backup = Path(tmp) / 'draft.json'
+            backup.write_text('{"text":"保留草稿"}', encoding='utf-8')
+            eng_d = web_engine.WebEngine({'name': 'DraftAcc', 'groups': []}, {})
+            eng_d._expected_peer = '-1001'
+            eng_d._expected_topic_id = ''
+            eng_d.assert_destination = AsyncMock()
+            eng_d.opened_chat_info = AsyncMock(return_value={'composer_peer': '-1001', 'topic_id': ''})
+            fake_box = MagicMock()
+            fake_box.evaluate = AsyncMock(return_value=None)
+            eng_d._locate_active_composer = AsyncMock(return_value=fake_box)
+            eng_d._focus_composer = AsyncMock()
+            eng_d._composer_residue_info = AsyncMock(side_effect=[
+                ('', '', False, False),
+                ('保留草稿', '保留草稿', False, False),
+            ])
+            eng_d.page = MagicMock()
+            eng_d.page.is_closed.return_value = False
+            eng_d.page.evaluate = AsyncMock(return_value={'ready': False, 'online': True, 'status': 'connecting'})
+            rec = {'peer': '-1001', 'topic_id': '', 'text': '保留草稿', 'html': '保留草稿', 'has_atoms': False}
+            asyncio.run(eng_d._restore_draft(rec, backup))
+            self.assertTrue(backup.exists())
+            self.assertIn('离线或断连', eng_d.last_draft_warning or '')
+
+    def test_v1200_runner_and_logic_preserve_prior_and_uncertain_recheck(self):
+        # 1) sent=None 且有合法 boundary(peer + cutoff>0) 的待核对动作可通过 recheck_eligible 并由 _finalize_recheck_action 转正
+        act_uncertain = {
+            'ok': True,
+            'method': 'text',
+            'sent': None,
+            'confirm': 'unconfirmed',
+            'boundary': {'peer': '-1001', 'cutoff': 1000.0, 'seen': []},
+        }
+        self.assertTrue(logic.recheck_eligible({'date': '2026-12-31', 'confirm': 'unconfirmed', 'sent': None, 'actions': [act_uncertain]}))
+
+        # 2) _account_has_same_day_fatal_error 识别 unconfirmed 动作 warning 中的冻结标记
+        cfg_f = {'accounts': [{'name': 'FrozenWarnAcc', 'enabled': True, 'groups': [
+            {'chat': '-1001', 'enabled': True},
+            {'chat': '-1002', 'enabled': True},
+        ]}]}
+        st_f = {'_last': {'FrozenWarnAcc': {
+            '-1001': {
+                'date': '2026-12-31', 'confirm': 'unconfirmed', 'sent': True,
+                'actions': [{'confirm': 'unconfirmed', 'sent': True, 'warning': '账号已被冻结，已停止后续发送'}],
+            },
+            '-1002': {'date': '2026-12-31', 'confirm': 'unconfirmed', 'sent': True, 'actions': [{'confirm': 'unconfirmed', 'sent': True, 'boundary': {'peer': '-1002', 'cutoff': 100.0}}]},
+        }}}
+        self.assertEqual(logic.collect_recheck_targets(cfg_f, st_f, '2026-12-31'), {})
+
+        # 3) _store(..., preserve_prior_mark=True) 在 0 发送失败时保留当日原本已成功的签到标记（mark_date=today 而非 False）
+        st_keep = {'_last': {'AccK': {'-1001': {'date': '2026-12-31', 'confirm': 'success', 'sent': True, 'done': True, 'replies': ['已成功']}}}}
+        with patch.object(runner, 'record_last') as m_rec, \
+             patch.object(runner, 'append_history'):
+            runner._store(
+                st_keep, 'AccK', {'chat': '-1001', 'title': 'G1'},
+                {'chat': '-1001', 'name': 'G1', 'date': '2026-12-31', 'confirm': 'failed', 'sent': False, 'error': '打开群超时'},
+                '2026-12-31',
+                preserve_prior_mark=True,
+            )
+            self.assertTrue(m_rec.called)
+            self.assertEqual(m_rec.call_args.kwargs.get('mark_date'), '2026-12-31')
+        with patch.object(runner, 'record_last') as m_rec2, \
+             patch.object(runner, 'append_history'):
+            runner._store(
+                st_keep, 'AccK', {'chat': '-1001', 'title': 'G1'},
+                {'chat': '-1001', 'name': 'G1', 'date': '2026-12-31', 'confirm': 'failed', 'sent': False, 'error': '打开群超时'},
+                '2026-12-31',
+                preserve_prior_mark=False,
+            )
+            self.assertIs(m_rec2.call_args.kwargs.get('mark_date'), False)
+
+    def test_v1200_proxy_locks_and_log_exc_redaction(self):
+        import logging
+        from unittest.mock import MagicMock
+        from core import log as core_log, proxy
+
+        # 1) prefer_socks5=True 将 socks4 升级为 socks5 且不再附带 socks4:// 降级候选
+        cands = proxy._normalize_candidate_urls('socks4://127.0.0.1:7890', prefer_socks5=True)
+        self.assertEqual(cands, ['socks5://127.0.0.1:7890'])
+
+        # 2) HTTP 探活拒放行 404/403（仅 200 <= code < 400 视作可达）
+        import urllib.error
+        fake_opener = MagicMock()
+        fake_opener.open.side_effect = urllib.error.HTTPError('https://api.github.com/', 404, 'Not Found', {}, None)
+        with patch.object(proxy, 'build_opener_for_proxy', return_value=fake_opener):
+            ok_404, _ms, detail_404 = proxy._probe_http_endpoint_with_context('https://api.github.com/', proxy_url=None, timeout=1.0, verify_telegram_body=False)
+            self.assertFalse(ok_404)
+            self.assertIn('404', detail_404)
+
+        # 3) Windows FileLock 在打开阶段遇共享冲突(winerror=32)时重试并在超时后抛 LockBusyError
+        if os.name == 'nt':
+            with tempfile.TemporaryDirectory() as tmp:
+                lk = locks.FileLock(Path(tmp) / 'busy.lock')
+                err32 = PermissionError(13, 'sharing violation')
+                err32.winerror = 32
+                with patch.object(Path, 'open', side_effect=err32):
+                    with self.assertRaises(locks.LockBusyError):
+                        lk.acquire(timeout=0.05, poll_interval=0.01)
+
+        # 4) _ProxyRedactFormatter / _ProxyRedactFilter 同时脱敏异常堆栈中的代理密码
+        fmt = core_log._ProxyRedactFormatter('%(levelname)s %(message)s')
+        filt = core_log._ProxyRedactFilter()
+        try:
+            raise RuntimeError('connect http://alice:supersecret99@127.0.0.1:7890 failed')
+        except RuntimeError:
+            rec = logging.LogRecord('test', logging.ERROR, __file__, 1, 'fail http://alice:supersecret99@127.0.0.1:7890', (), sys.exc_info())
+        filt.filter(rec)
+        formatted = fmt.format(rec)
+        self.assertNotIn('supersecret99', formatted)
+        self.assertIn('***', formatted)
+
+    def test_v1200_messager_corpus_and_schedule_guards(self):
+        from unittest.mock import MagicMock
+        from core import messager, messager_corpus
+
+        # 1) _rebuild_resumable_segments 不将已过期子时段配额回灌到 immediate 段
+        tz = ZoneInfo('Asia/Hong_Kong')
+        now_dt = datetime(2026, 12, 31, 14, 0, tzinfo=tz)
+        task = {
+            'id': 't-exp', 'name': '双段过期', 'account': 'AccM', 'chat': '-101',
+            'messages': ['一', '二'], 'windows_enabled': True, 'total_count': 10, 'batch_size': 5,
+            'interval_min_seconds': 5, 'interval_max_seconds': 10,
+            'windows': [
+                {'id': 'w1', 'start_time': '09:00', 'end_time': '11:00', 'count': 5},
+                {'id': 'w2', 'start_time': '16:00', 'end_time': '18:00', 'count': 5},
+            ],
+        }
+        slot = {
+            'run_id': 'r-exp', 'account': 'AccM', 'started_at': '2026-12-31T08:50:00+08:00',
+            'sent_count': 2, 'total_count': 10, 'window_constrained': True, 'task': task,
+            'segment_progress': [
+                {'kind': 'window', 'count': 5, 'sent': 2, 'window': {'id': 'w1', 'start_time': '09:00', 'end_time': '11:00', 'count': 5}},
+                {'kind': 'window', 'count': 5, 'sent': 0, 'window': {'id': 'w2', 'start_time': '16:00', 'end_time': '18:00', 'count': 5}},
+            ],
+        }
+        segs = messager._rebuild_resumable_segments(slot, task, 8, now_dt, None)
+        self.assertFalse(any(s.get('kind') == 'immediate' for s in segs), segs)
+        self.assertEqual(sum(int(s.get('count') or 0) for s in segs), 5)
+
+        # 2) validate_messager_task 默认校验整套方案预约与每日签到 ±30 分钟冲突，allow_scheme_checkin_gap=True 放行
+        cfg = {
+            'accounts': [{'name': 'AccM', 'groups': [{'chat': '-101', 'title': 'G', 'message': 'hi'}]}],
+            'schedule': {'enabled': True, 'time': '09:00', 'timezone': 'Asia/Hong_Kong'},
+        }
+        conflict_task = {
+            'id': 't-gap', 'name': '冲突方案', 'account': 'AccM', 'chat': '-101',
+            'messages': ['hello'], 'total_count': 2, 'batch_size': 2,
+            'interval_min_seconds': 5, 'interval_max_seconds': 10,
+            'reservation': {'enabled': True, 'schedule_mode': 'daily', 'start_time': '09:10', 'end_time': '09:30', 'random_start': False},
+        }
+        with self.assertRaises(ValueError):
+            messager.validate_messager_task(conflict_task, cfg)
+        ok_task, _warns = messager.validate_messager_task(conflict_task, cfg, allow_scheme_checkin_gap=True)
+        self.assertEqual(ok_task['id'], 't-gap')
+
+        # 3) save_tasks 自动固化 once 单次方案的 once_anchor_date
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            svc = messager.MessagerService(lambda: cfg, lambda: False, base_dir=root)
+            once_task = {
+                'id': 't-once', 'name': '单次预约', 'account': 'AccM', 'chat': '-101',
+                'messages': ['hello'], 'total_count': 2, 'batch_size': 2,
+                'interval_min_seconds': 5, 'interval_max_seconds': 10,
+                'reservation': {'enabled': True, 'schedule_mode': 'once', 'start_time': '22:00', 'end_time': '22:30', 'random_start': False},
+            }
+            saved_res = svc.save_tasks([once_task], cfg)
+            saved_list = saved_res['tasks'] if isinstance(saved_res, dict) else saved_res
+            self.assertRegex(str(saved_list[0]['reservation'].get('once_anchor_date') or ''), r'^\d{4}-\d{2}-\d{2}$')
+
+            # 4) UTF-16 LE BOM 语料正常解码，含 NUL 字节的损坏文本被拒绝
+            raw_u16 = '第一句\r\n第二句\r\n'.encode('utf-16')
+            self.assertIn('第一句', messager_corpus._decode_txt_bytes(raw_u16))
+            with self.assertRaises(ValueError):
+                messager_corpus.save_corpus_txt_file('bad.txt', b'abc\x00def', base_dir=root)
+
+            # 5) stop() 兜底清理已结束/僵死 Task 的活跃槽位
+            done_future = MagicMock()
+            done_future.done.return_value = True
+            svc._state.setdefault('runs', {})['AccM'] = {
+                'run_id': 'r-stale', 'account': 'AccM', 'status': 'running',
+                'sent_count': 0, 'total_count': 2, 'task': once_task, 'logs': [],
+            }
+            ctx_m = svc._ctx_for('AccM')
+            ctx_m['task'] = done_future
+            ctx_m['sending_now'] = False
+            stop_out = svc.stop(account='AccM')
+            self.assertFalse(stop_out['active'])
+            self.assertEqual(svc._state['runs']['AccM']['status'], 'stopped')
+
+    def test_v1200_gui_updater_and_migration_fixes(self):
+        from core import migration, updater
+
+        c = gui.app.test_client()
+        # 1) 畸形 config.yaml（groups 非列表、share_group 非字符串）不致 /api/status 500
+        malformed_cfg = {'accounts': [{'name': 'BadAcc', 'groups': 'not-a-list'}, {'name': 'BadAcc2', 'groups': [{'chat': '-101', 'share_group': 12345}]}]}
+        with patch.object(gui, 'read_cfg', return_value=malformed_cfg), \
+             patch.object(gui, 'validate_config', return_value=None), \
+             patch.object(gui, '_fast_load_state', return_value={}):
+            r_st = c.get('/api/status')
+            self.assertEqual(r_st.status_code, 200)
+
+        # 2) /api/config 剥离 _effective_low_resource_mode 只读派生键
+        saved_holder = {}
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cfg_path = root / 'config.yaml'
+            cfg_path.write_text('accounts: []\n', encoding='utf-8')
+            with patch.object(gui, 'BASE_DIR', root), \
+                 patch.object(gui, 'CONFIG_PATH', cfg_path), \
+                 patch.object(config, 'CONFIG_PATH', cfg_path), \
+                 patch.object(gui, 'save_config', side_effect=lambda obj: saved_holder.update(copy.deepcopy(obj))):
+                rev0 = gui.revision(gui.read_cfg())
+                r_save = c.post('/api/config', json={
+                    'cfg': {'accounts': [], '_effective_low_resource_mode': True},
+                    'revision': rev0,
+                })
+            self.assertEqual(r_save.status_code, 200)
+            self.assertNotIn('_effective_low_resource_mode', saved_holder)
+
+        # 3) _allowed_origins 区分 http/https 协议
+        with gui.app.test_request_context('/api/config', base_url='http://127.0.0.1:8577'):
+            with patch.object(gui, 'read_cfg', return_value={'accounts': [], 'gui_public_url': 'https://demo.example.invalid/m'}):
+                origins = gui._allowed_origins()
+            self.assertIn(('http', '127.0.0.1:8577'), origins)
+            self.assertIn(('https', 'demo.example.invalid'), origins)
+            self.assertNotIn(('http', 'demo.example.invalid'), origins)
+
+        # 4) updater._refresh_swap_plan_parent_pid(..., relaunch=True) 刷新 relaunch_cmd 与 show_console
+        with tempfile.TemporaryDirectory() as tmp:
+            plan_p = Path(tmp) / 'swap-plan.json'
+            plan_p.write_text(json.dumps({'parent_pid': 1, 'relaunch_cmd': ['old.exe', '--update'], 'show_console': True}), encoding='utf-8')
+            updater._refresh_swap_plan_parent_pid(plan_p, parent_pid=4321, relaunch=True)
+            updated_plan = json.loads(plan_p.read_text(encoding='utf-8'))
+            self.assertEqual(updated_plan['parent_pid'], 4321)
+            self.assertNotEqual(updated_plan['relaunch_cmd'], ['old.exe', '--update'])
+            self.assertIn('show_console', updated_plan)
+
+        # 5) migration.build_cloud_ready_package_async(--with-browser) 无内核抛 FileNotFoundError；仅 headless_shell 时批处理用 --only-shell
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            app_dir = root / 'portable'
+            app_dir.mkdir()
+            (app_dir / 'telegram-checkin.exe').write_bytes(b'MZ')
+            (app_dir / 'VERSION').write_text('1.20.0', encoding='utf-8')
+            (root / 'config.yaml').write_text('accounts: []\n', encoding='utf-8')
+            with patch.object(migration, 'detect_installed_browsers', return_value={'full_chromium': None, 'headless_shell': None}):
+                with self.assertRaises(FileNotFoundError):
+                    asyncio.run(migration.build_cloud_ready_package_async(root / 'out.zip', app_dir=app_dir, base_dir=root, include_browser=True))
+
+            hs_exe = root / 'data' / 'browsers' / 'chromium_headless_shell-1234' / 'chrome-win' / 'headless_shell.exe'
+            hs_exe.parent.mkdir(parents=True)
+            hs_exe.write_bytes(b'MZ')
+            with patch.object(migration, 'detect_installed_browsers', return_value={'full_chromium': None, 'headless_shell': str(hs_exe)}):
+                res_pkg = asyncio.run(migration.build_cloud_ready_package_async(root / 'out_hs.zip', app_dir=app_dir, base_dir=root, include_browser=True))
+            self.assertTrue(res_pkg['ok'])
+            import zipfile
+            with zipfile.ZipFile(root / 'out_hs.zip') as zf:
+                bat_text = zf.read('TelegramCheckin/Start-GUI.bat').decode('utf-8', errors='replace')
+            self.assertIn('--only-shell', bat_text)
+
+
 if __name__ == '__main__':
     unittest.main()

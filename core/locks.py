@@ -98,7 +98,13 @@ class FileLock:
                     except OSError:
                         pass
                 is_busy = False
-                if locking_stage:
+                if not locking_stage:
+                    if os.name == "nt":
+                        win_code = getattr(error, "winerror", None)
+                        if win_code is None and error.errno in (33, 32):
+                            win_code = error.errno
+                        is_busy = win_code in (33, 32)  # 打开句柄瞬时共享冲突同样视为锁忙
+                else:
                     if os.name == "nt":
                         win_code = getattr(error, "winerror", None)
                         if win_code is None and error.errno in (33, 32):

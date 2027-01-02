@@ -1975,14 +1975,21 @@ if (-not $swapOk) {{ exit 1 }}
 """
 
 
-def _refresh_swap_plan_parent_pid(plan_path, parent_pid=None):
-    """Refresh parent_pid in swap-plan.json so restarted processes do not hold stale PIDs."""
+def _refresh_swap_plan_parent_pid(plan_path, parent_pid=None, *, relaunch=True):
+    """Refresh parent_pid (and relaunch command/console settings when relaunching) in swap-plan.json."""
     p_path = Path(plan_path).resolve()
     try:
         plan_obj = json.loads(p_path.read_text(encoding="utf-8"))
         if isinstance(plan_obj, dict):
             target_pid = int(parent_pid) if parent_pid else os.getpid()
             plan_obj["parent_pid"] = target_pid
+            if relaunch:
+                if is_frozen_install():
+                    plan_obj["relaunch_cmd"] = [str(Path(sys.executable).resolve()), *BOOT_ARGV[1:]]
+                else:
+                    plan_obj["relaunch_cmd"] = [sys.executable, str(BOOT_SCRIPT), *BOOT_ARGV[1:]]
+                plan_obj["relaunch_cwd"] = str(app_root_dir())
+                plan_obj["show_console"] = _has_visible_windows_console()
             atomic_write(p_path, json.dumps(plan_obj, ensure_ascii=False, indent=2))
             return target_pid
     except (OSError, ValueError, TypeError):
@@ -1997,8 +2004,8 @@ def spawn_deferred_swap_helper(plan_path, *, relaunch=True, parent_pid=None):
     p_path = Path(plan_path).resolve()
     if not p_path.is_file():
         raise FileNotFoundError(f"找不到更新替换计划：{p_path}")
-    # 若更新包暂存后进程曾重启，写回当前即将退出的真实 PID，避免替换脚本跳过 Wait-Process 提前抢锁覆盖
-    _refresh_swap_plan_parent_pid(p_path, parent_pid=parent_pid)
+    # 若更新包暂存后进程曾重启或跨进程接管，写回当前即将退出的真实 PID 与拉起命令，避免跳过 Wait-Process 或误拉起旧 CLI 参数
+    _refresh_swap_plan_parent_pid(p_path, parent_pid=parent_pid, relaunch=relaunch)
     ps1_file = Path(tempfile.gettempdir()) / f"tg_upd_helper_{uuid.uuid4().hex[:10]}.ps1"
     ps1_file.write_text(_build_windows_swap_ps1(p_path, relaunch=relaunch), encoding="utf-8-sig")
     ps_candidates = [
@@ -2512,6 +2519,8 @@ def start_async_update(cfg=None, *, base_dir=None, app_dir=None, on_complete=Non
                 )
             return {"ok": True, "started": False, "already_running": True, "progress": snap_prog}
         _CANCEL_EVENT.clear()
+        run_token = uuid.uuid4().hex
+        _PROGRESS["_run_token"] = run_token
         _set_progress(
             "checking",
             "正在准备下载并校验新版本…",
@@ -2556,7 +2565,12 @@ def start_async_update(cfg=None, *, base_dir=None, app_dir=None, on_complete=Non
             if UPDATER_BUSY_MESSAGE in str(exc):
                 log.info("[自动更新] 已有另一更新流程正在执行，本次异步请求自动合并等待")
                 with _PROGRESS_LOCK:
-                    if _PROGRESS.get("in_progress") and _PROGRESS.get("phase") == "checking" and _PROGRESS.get("percent", 0) <= 10:
+                    if (
+                        _PROGRESS.get("_run_token") == run_token
+                        and _PROGRESS.get("in_progress")
+                        and _PROGRESS.get("phase") == "checking"
+                        and _PROGRESS.get("percent", 0) <= 10
+                    ):
                         _PROGRESS["in_progress"] = False
                         _PROGRESS["phase"] = "idle"
                         _PROGRESS["phase_text"] = ""

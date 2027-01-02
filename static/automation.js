@@ -323,7 +323,10 @@ export function cloudDiagnoseHtml(state){
 
 export function automationView(state){
  const data=state.automation,draft=state.automationDraft;
- if(!data||!draft)return empty('正在读取定时与通知设置…');
+ if(!data||!draft){
+  if(state.automationError)return `<section class="panel"><div class="empty-state"><h3>无法加载定时与通知设置</h3><p>${esc(state.automationError)}</p><div class="empty-actions">${button('retry-connect','重新加载',{primary:true,iconName:'refresh'})}</div></div></section>`;
+  return empty('正在读取定时与通知设置…');
+ }
  const s=draft.schedule,n=draft.notifications,busy=state.status?.busy;
  const runtime=state.status?.automation||data,delivery=state.status?.notification||data.notification||{};
  const savedZone=runtime.settings?.timezone||s.timezone;

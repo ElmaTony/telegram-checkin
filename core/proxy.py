@@ -477,6 +477,7 @@ def _normalize_candidate_urls(raw_url, *, prefer_socks5=False):
     # Windows registry turns `socks=...` into socks4:// on http/https keys; prefer socks5 first on loopback.
     if scheme == "socks4" and prefer_socks5:
         out.append(urllib.parse.urlunsplit(("socks5", parsed.netloc, parsed.path, parsed.query, "")))
+        return out
     # Local proxies misconfigured as https:// usually speak plain HTTP CONNECT on loopback.
     if scheme == "https" and _is_loopback_host(parsed.hostname):
         out.append(urllib.parse.urlunsplit(("http", parsed.netloc, parsed.path, parsed.query, "")))
@@ -1086,7 +1087,7 @@ def _probe_http_endpoint_with_context(url, proxy_url=None, *, timeout=8.0, ssl_c
             http_err.close()
         except Exception:
             pass
-        if not verify_telegram_body and 200 <= code < 500 and code != 407:
+        if not verify_telegram_body and 200 <= code < 400:
             return True, ms, f"HTTP {code}"
         return False, ms, f"HTTP {code}"
     except Exception as err:
@@ -1262,11 +1263,20 @@ def verify_telegram_connectivity(
     for attempt in range(total_tries):
         if attempt > 0:
             time.sleep(retry_delays[min(attempt - 1, len(retry_delays) - 1)])
+        failed_socks5_netlocs = set()
         for cand in candidates:
             lbl = cand["label"]
             if not cand.get("tcp_ok", True):
                 attempts.append(f"{lbl}: 端口未监听")
                 last_err = "端口未监听"
+                continue
+            cand_url = cand.get("url") or ""
+            try:
+                p_cand = urllib.parse.urlsplit(cand_url) if cand_url else None
+            except ValueError:
+                p_cand = None
+            if p_cand and p_cand.scheme.lower() == "socks4" and p_cand.netloc in failed_socks5_netlocs:
+                attempts.append(f"{lbl}: 同端口 SOCKS5 实测失败，跳过 SOCKS4 降级")
                 continue
             ok, ms, detail, used_cand, recs, tls_warn = _probe_candidate_with_protocol_retry(url, cand, timeout=timeout)
             attempts.extend(recs)
@@ -1283,6 +1293,8 @@ def verify_telegram_connectivity(
                     "error": "",
                     "attempts": attempts,
                 }
+            if p_cand and p_cand.scheme.lower() == "socks5":
+                failed_socks5_netlocs.add(p_cand.netloc)
             last_err = detail
 
     # 兼容旧版 --adapt-cloud 遗留的 web_proxy: direct：裸直连失败时检测当前是否已有活跃本地/系统 VPN 代理可通行
